@@ -38,10 +38,11 @@ use std::time::{Duration, SystemTime};
 
 use omnifrons_domain::adapter::{AdapterId, AgentPrompt, PromptError};
 use omnifrons_domain::executable::Sha256Digest;
+use omnifrons_domain::redaction::scrub_secrets;
 use omnifrons_domain::switch_brief::{compose_prompt, render_brief};
 use omnifrons_domain::switch_checkpoint::{
-    CheckpointError, CheckpointFacts, CheckpointState, Consistency, OutgoingRun, SwitchCheckpoint,
-    Unproven, split_sealed,
+    CheckpointError, CheckpointFacts, CheckpointState, Consistency, Inventory, InventoryEntry,
+    OutgoingRun, RootRelativePath, SwitchCheckpoint, Unproven, split_sealed,
 };
 
 use crate::clock::Clock;
@@ -439,10 +440,13 @@ pub fn prepare(
         chosen_host,
         goal,
     } = request;
-    let inventory = ports
-        .inventory
-        .take(&workspace)
-        .map_err(SwitchError::Inventory)?;
+    let inventory = opaque_paths(
+        &ports
+            .inventory
+            .take(&workspace)
+            .map_err(SwitchError::Inventory)?,
+        ports.hasher,
+    )?;
     let switch_check = switch_check(
         &ports.definition(),
         &workspace,
@@ -512,10 +516,13 @@ pub fn restart(
     if derive_project_identity(ports.hasher, &workspace).0 != facts.project {
         return Err(SwitchError::ProjectMismatch);
     }
-    let now = ports
-        .inventory
-        .take(&workspace)
-        .map_err(SwitchError::Inventory)?;
+    let now = opaque_paths(
+        &ports
+            .inventory
+            .take(&workspace)
+            .map_err(SwitchError::Inventory)?,
+        ports.hasher,
+    )?;
     let consistency = facts.inventory.compare(&now);
     let brief = render_brief(&checkpoint, &sealed_digest, &consistency);
     let prompt = compose_prompt(&brief, &prompt).map_err(|error| match error {
@@ -588,4 +595,37 @@ fn unix_seconds(time: SystemTime) -> u64 {
     time.duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_secs()
+}
+
+/// `inventory` with every secret-shaped path replaced by
+/// `redacted/<sha256 of the path>`. The same names come out at prepare and
+/// at restart, so the comparison still works, and no secret reaches the
+/// checkpoint or the brief (TM-001-R6), which
+/// [`SwitchCheckpoint::new`] enforces.
+fn opaque_paths(
+    inventory: &Inventory,
+    hasher: &dyn ContentHasher,
+) -> Result<Inventory, SwitchError> {
+    let complete = inventory.is_complete();
+    // `redacted/` and 64 hex digits is always a valid root-relative path, so
+    // this error cannot occur; it is mapped rather than unwrapped.
+    let invalid = |_| SwitchError::Inventory(WorkspaceInventoryError::RootUnreadable);
+    let entries = inventory
+        .entries()
+        .iter()
+        .map(|entry| {
+            let path = entry.path.as_str();
+            if scrub_secrets(path) == path {
+                return Ok(entry.clone());
+            }
+            let opaque = format!("redacted/{}", hasher.sha256(path.as_bytes()).to_hex());
+            Ok(InventoryEntry {
+                path: RootRelativePath::new(opaque).map_err(invalid)?,
+                digest: entry.digest,
+                size: entry.size,
+            })
+        })
+        .collect::<Result<Vec<_>, SwitchError>>()?;
+    Inventory::new(entries, complete)
+        .map_err(|error| SwitchError::Inventory(WorkspaceInventoryError::Invalid(error)))
 }

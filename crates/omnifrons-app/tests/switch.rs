@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
 use omnifrons_app::WorkspaceRoot;
-use omnifrons_app::content_hasher::derive_project_identity;
+use omnifrons_app::content_hasher::{ContentHasher, derive_project_identity};
 use omnifrons_app::contract::approval_store::FixedClock;
 use omnifrons_app::contract::definition::{InMemoryDefinitionTree, TreeSnapshotBuilder};
 use omnifrons_app::contract::publication::FakeHasher;
@@ -494,4 +494,36 @@ fn a_checkpoint_id_is_a_bounded_token() {
         CheckpointId::new("../checkpoint"),
         Err(CheckpointIdError::InvalidCharacter)
     );
+}
+
+#[test]
+fn a_secret_shaped_file_name_gets_an_opaque_name_and_still_compares() {
+    let named = || {
+        Ok(inventory(
+            &[("keys/sk-ant-abcdefgh1234.txt", 7), ("src/lib.rs", 1)],
+            true,
+        ))
+    };
+    let fixture = Fixture::new(vec![named(), named()]);
+    let prepared = fixture.prepare(stopped());
+    let stored = fixture.store.texts.borrow()[0].clone();
+    assert!(!stored.contains("sk-ant"), "{stored}");
+    let opaque = format!(
+        "redacted/{}",
+        FakeHasher.sha256(b"keys/sk-ant-abcdefgh1234.txt").to_hex()
+    );
+    let paths: Vec<&str> = prepared
+        .checkpoint
+        .facts()
+        .inventory
+        .entries()
+        .iter()
+        .map(|e| e.path.as_str())
+        .collect();
+    assert_eq!(paths, [opaque.as_str(), "src/lib.rs"]);
+    let plan = fixture
+        .restart(&prepared.id, "Carry on.")
+        .expect("restart succeeds");
+    assert_eq!(plan.consistency(), &Consistency::Consistent);
+    assert_eq!(plan.state(), &SwitchState::Ready);
 }
