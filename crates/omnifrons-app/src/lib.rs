@@ -36,6 +36,7 @@ pub mod switch_check;
 pub mod switch_checkpoint;
 pub mod terminal_normalizer;
 pub mod work_area;
+pub mod workspace_inventory;
 pub mod wrong_root;
 
 pub use approval_store::{ApprovalStore, ApprovalStoreError};

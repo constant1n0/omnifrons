@@ -68,6 +68,12 @@
 //! a real, plain-`std::fs` walk of a workspace's agent-identity files
 //! and discovered skills, never through a symlink). Dependency tables
 //! unchanged.
+//!
+//! As of the checkpoint-and-restart switch this crate also implements
+//! [`FsWorkspaceInventory`]
+//! (`omnifrons_app::workspace_inventory::WorkspaceInventory`; the bounded,
+//! link-recording walk a same-device switch takes before and after the
+//! stop). Dependency tables unchanged.
 
 mod apply_record_dto;
 mod catalog_record_dto;
@@ -83,6 +89,7 @@ pub mod fs_quarantine_store;
 pub mod fs_recovery_entries;
 pub mod fs_run_outbox_preparer;
 pub mod fs_snapshot_store;
+pub mod fs_workspace_inventory;
 pub mod fs_wrong_root_scanner;
 pub mod json_outbox_policy_store;
 pub mod jsonl_approval_store;
@@ -111,6 +118,7 @@ pub use fs_quarantine_store::FsQuarantineStore;
 pub use fs_recovery_entries::open_recovery_dir;
 pub use fs_run_outbox_preparer::FsRunOutboxPreparer;
 pub use fs_snapshot_store::FsSnapshotStore;
+pub use fs_workspace_inventory::FsWorkspaceInventory;
 pub use fs_wrong_root_scanner::FsWrongRootScanner;
 pub use json_outbox_policy_store::JsonOutboxPolicyStore;
 pub use jsonl_approval_store::JsonlApprovalStore;
