@@ -1,0 +1,497 @@
+//! The same-device switch as an application service (target-architecture.md
+//! § Model and harness switching): `prepare` seals and stores a checkpoint,
+//! `restart` reopens it and plans the target's prompt, and the outcome the
+//! shell reports is derived from the plan, never named by the shell.
+//!
+//! Only compiled with `--features contract-tests`: the fake hasher, the
+//! fixed clock and the in-memory definition tree live behind that feature.
+
+#![cfg(feature = "contract-tests")]
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::time::{Duration, SystemTime};
+
+use omnifrons_app::WorkspaceRoot;
+use omnifrons_app::content_hasher::derive_project_identity;
+use omnifrons_app::contract::approval_store::FixedClock;
+use omnifrons_app::contract::definition::{InMemoryDefinitionTree, TreeSnapshotBuilder};
+use omnifrons_app::contract::publication::FakeHasher;
+use omnifrons_app::switch::{
+    CheckpointId, CheckpointIdError, CheckpointStore, CheckpointStoreError, PrepareRequest,
+    PreparedSwitch, RestartEnd, RestartPlan, RestartRequest, SwitchError, SwitchOutcome,
+    SwitchPorts, SwitchReason, SwitchState, prepare, record_outcome, restart,
+};
+use omnifrons_app::switch_checkpoint::open;
+use omnifrons_app::workspace_inventory::{WorkspaceInventory, WorkspaceInventoryError};
+use omnifrons_domain::adapter::{AdapterId, AgentPrompt};
+use omnifrons_domain::definition::{FileShape, IdentityFile, IdentityKind};
+use omnifrons_domain::executable::Sha256Digest;
+use omnifrons_domain::outbox::RunId;
+use omnifrons_domain::scope::ProcessTerminalState;
+use omnifrons_domain::switch_brief::render_brief;
+use omnifrons_domain::switch_check::DefinitionReference;
+use omnifrons_domain::switch_checkpoint::{
+    CheckpointState, Consistency, Inventory, InventoryEntry, OutgoingRun, RootRelativePath,
+    Unproven, split_sealed,
+};
+
+const CREATED: u64 = 1_795_770_799;
+const AGENTS_BYTES: &[u8] = b"# Sample\n\nYou are Sample.\n";
+const GOAL: &str = "Fix the failing test.";
+
+/// Sealed texts by id, and every outcome recorded, in order.
+#[derive(Default)]
+struct MemoryStore {
+    texts: RefCell<Vec<String>>,
+    outcomes: RefCell<Vec<(CheckpointId, SwitchOutcome)>>,
+}
+
+impl MemoryStore {
+    fn index(id: &CheckpointId) -> Option<usize> {
+        id.as_str().strip_prefix("checkpoint-")?.parse().ok()
+    }
+
+    /// Overwrites the text stored under `id`, as a corrupted file would.
+    fn replace(&self, id: &CheckpointId, text: String) {
+        let at = Self::index(id).expect("an id this store issued");
+        self.texts.borrow_mut()[at] = text;
+    }
+}
+
+impl CheckpointStore for MemoryStore {
+    fn save(&self, sealed: &str) -> Result<CheckpointId, CheckpointStoreError> {
+        let mut texts = self.texts.borrow_mut();
+        texts.push(sealed.to_string());
+        Ok(CheckpointId::new(format!("checkpoint-{}", texts.len() - 1)).expect("valid id"))
+    }
+
+    fn load(&self, id: &CheckpointId) -> Result<String, CheckpointStoreError> {
+        Self::index(id)
+            .and_then(|at| self.texts.borrow().get(at).cloned())
+            .ok_or(CheckpointStoreError::NotFound)
+    }
+
+    fn record_outcome(
+        &self,
+        id: &CheckpointId,
+        outcome: SwitchOutcome,
+    ) -> Result<(), CheckpointStoreError> {
+        self.load(id)?;
+        self.outcomes.borrow_mut().push((id.clone(), outcome));
+        Ok(())
+    }
+}
+
+/// A [`WorkspaceInventory`] that answers each take with the next scripted
+/// result, and panics when the script runs out.
+struct ScriptedInventory(RefCell<VecDeque<Result<Inventory, WorkspaceInventoryError>>>);
+
+impl WorkspaceInventory for ScriptedInventory {
+    fn take(&self, _root: &WorkspaceRoot) -> Result<Inventory, WorkspaceInventoryError> {
+        self.0
+            .borrow_mut()
+            .pop_front()
+            .expect("an inventory was scripted for this take")
+    }
+}
+
+fn workspace() -> WorkspaceRoot {
+    WorkspaceRoot::new(std::env::temp_dir()).expect("valid workspace")
+}
+
+fn inventory(files: &[(&str, u8)], complete: bool) -> Inventory {
+    let entries = files
+        .iter()
+        .map(|&(path, byte)| InventoryEntry {
+            path: RootRelativePath::new(path).expect("root-relative path"),
+            digest: Sha256Digest([byte; 32]),
+            size: 1,
+        })
+        .collect();
+    Inventory::new(entries, complete).expect("inventory")
+}
+
+/// `count` complete inventories of the same files.
+fn unchanged(count: usize) -> Vec<Result<Inventory, WorkspaceInventoryError>> {
+    (0..count)
+        .map(|_| Ok(inventory(&[("src/lib.rs", 1)], true)))
+        .collect()
+}
+
+fn stopped() -> OutgoingRun {
+    OutgoingRun {
+        adapter: AdapterId::claude_code(),
+        run: Some(RunId::new("run-1").expect("run id")),
+        terminal: Some(ProcessTerminalState::Exited { code: Some(0) }),
+    }
+}
+
+fn not_seen_to_end() -> OutgoingRun {
+    OutgoingRun {
+        terminal: None,
+        ..stopped()
+    }
+}
+
+fn prompt(text: &str) -> AgentPrompt {
+    AgentPrompt::new(text).expect("prompt")
+}
+
+fn tokens(state: &SwitchState) -> Vec<&'static str> {
+    match state {
+        SwitchState::Ready => Vec::new(),
+        SwitchState::Uncertain(reasons) => reasons.iter().map(|r| r.as_str()).collect(),
+    }
+}
+
+/// The fakes one switch runs against: a root holding `AGENTS.md`, a clock
+/// fixed at [`CREATED`], and the inventories each take answers, in order.
+struct Fixture {
+    tree: InMemoryDefinitionTree,
+    inventory: ScriptedInventory,
+    clock: FixedClock,
+    store: MemoryStore,
+}
+
+impl Fixture {
+    fn new(takes: Vec<Result<Inventory, WorkspaceInventoryError>>) -> Self {
+        let agents = IdentityFile {
+            kind: IdentityKind::Agents,
+            bytes: AGENTS_BYTES.to_vec(),
+            shape: FileShape::Regular,
+        };
+        let snapshot = TreeSnapshotBuilder::new()
+            .directory(".", vec![agents], Vec::new(), Vec::new())
+            .build();
+        Self {
+            tree: InMemoryDefinitionTree::new().with_snapshot(&workspace(), snapshot),
+            inventory: ScriptedInventory(RefCell::new(takes.into())),
+            clock: FixedClock::new(SystemTime::UNIX_EPOCH + Duration::from_secs(CREATED)),
+            store: MemoryStore::default(),
+        }
+    }
+
+    fn ports(&self) -> SwitchPorts<'_> {
+        SwitchPorts {
+            tree: &self.tree,
+            hasher: &FakeHasher,
+            inventory: &self.inventory,
+            clock: &self.clock,
+            store: &self.store,
+        }
+    }
+
+    fn try_prepare(&self, outgoing: OutgoingRun) -> Result<PreparedSwitch, SwitchError> {
+        prepare(
+            &self.ports(),
+            PrepareRequest {
+                workspace: workspace(),
+                outgoing,
+                target: AdapterId::stream_json_cli(),
+                chosen_host: None,
+                goal: Some(prompt(GOAL)),
+            },
+        )
+    }
+
+    fn prepare(&self, outgoing: OutgoingRun) -> PreparedSwitch {
+        self.try_prepare(outgoing).expect("prepare succeeds")
+    }
+
+    fn restart_in(
+        &self,
+        workspace: WorkspaceRoot,
+        id: &CheckpointId,
+        text: &str,
+    ) -> Result<RestartPlan, SwitchError> {
+        restart(
+            &self.ports(),
+            RestartRequest {
+                id: id.clone(),
+                workspace,
+                prompt: prompt(text),
+            },
+        )
+    }
+
+    fn restart(&self, id: &CheckpointId, text: &str) -> Result<RestartPlan, SwitchError> {
+        self.restart_in(workspace(), id, text)
+    }
+}
+
+#[test]
+fn prepare_saves_a_sealed_checkpoint_that_open_accepts() {
+    let fixture = Fixture::new(unchanged(1));
+    let prepared = fixture.prepare(stopped());
+
+    let text = fixture
+        .store
+        .load(&prepared.id)
+        .expect("the checkpoint is saved");
+    assert_eq!(open(&text, &FakeHasher), Ok(prepared.checkpoint.clone()));
+    let (_, sealed) = split_sealed(&text).expect("a sealed text");
+    assert_eq!(prepared.sealed_digest, sealed);
+
+    let facts = prepared.checkpoint.facts();
+    assert_eq!(facts.goal, Some(prompt(GOAL)));
+    assert_eq!(facts.outgoing, stopped());
+    assert_eq!(facts.target, AdapterId::stream_json_cli());
+    assert_eq!(facts.created_unix_seconds, CREATED);
+    assert_eq!(
+        facts.project,
+        derive_project_identity(&FakeHasher, &workspace()).0
+    );
+    assert_eq!(facts.inventory, inventory(&[("src/lib.rs", 1)], true));
+    assert_eq!(facts.definition, prepared.switch_check.reference);
+    assert_eq!(
+        facts.definition.as_ref().map(DefinitionReference::path),
+        Some("AGENTS.md")
+    );
+    assert_eq!(prepared.state(), CheckpointState::Prepared);
+}
+
+#[test]
+fn an_unreadable_root_is_an_error_and_saves_nothing() {
+    let fixture = Fixture::new(vec![Err(WorkspaceInventoryError::RootUnreadable)]);
+    assert_eq!(
+        fixture.try_prepare(stopped()),
+        Err(SwitchError::Inventory(
+            WorkspaceInventoryError::RootUnreadable
+        ))
+    );
+    assert!(fixture.store.texts.borrow().is_empty());
+}
+
+#[test]
+fn a_stopped_run_and_an_unchanged_workspace_give_a_ready_plan() {
+    let fixture = Fixture::new(unchanged(2));
+    let prepared = fixture.prepare(stopped());
+    let plan = fixture
+        .restart(&prepared.id, "Carry on.")
+        .expect("restart succeeds");
+
+    assert_eq!(plan.state(), &SwitchState::Ready);
+    assert_eq!(plan.consistency(), &Consistency::Consistent);
+    assert_eq!(plan.target(), &AdapterId::stream_json_cli());
+    assert_eq!(plan.id(), &prepared.id);
+    assert_eq!(
+        plan.brief(),
+        render_brief(
+            &prepared.checkpoint,
+            &prepared.sealed_digest,
+            &Consistency::Consistent
+        )
+    );
+    assert!(plan.brief().contains("Switch state: prepared\n"));
+    assert!(plan.prompt().as_str().starts_with(plan.brief()));
+    assert!(plan.prompt().as_str().ends_with("\nCarry on."));
+}
+
+#[test]
+fn a_run_not_seen_to_end_gives_an_uncertain_plan() {
+    let fixture = Fixture::new(unchanged(2));
+    let prepared = fixture.prepare(not_seen_to_end());
+    assert_eq!(
+        prepared.state(),
+        CheckpointState::Uncertain(vec![Unproven::RunNotTerminal])
+    );
+
+    let plan = fixture
+        .restart(&prepared.id, "Go.")
+        .expect("restart succeeds");
+    assert_eq!(
+        plan.state(),
+        &SwitchState::Uncertain(vec![SwitchReason::Unproven(Unproven::RunNotTerminal)])
+    );
+    assert_eq!(tokens(plan.state()), ["run-not-terminal"]);
+    assert!(plan.brief().contains("Switch state: uncertain\n"));
+}
+
+#[test]
+fn a_workspace_changed_between_prepare_and_restart_gives_workspace_changed() {
+    let fixture = Fixture::new(vec![
+        Ok(inventory(&[("src/lib.rs", 1)], true)),
+        Ok(inventory(&[("src/lib.rs", 2)], true)),
+    ]);
+    let prepared = fixture.prepare(stopped());
+    let plan = fixture
+        .restart(&prepared.id, "Go.")
+        .expect("restart succeeds");
+
+    assert_eq!(
+        plan.state(),
+        &SwitchState::Uncertain(vec![SwitchReason::WorkspaceChanged])
+    );
+    assert_eq!(tokens(plan.state()), ["workspace-changed"]);
+    assert!(matches!(plan.consistency(), Consistency::Changed(_)));
+    // The plan's token is the one the brief lists, so the two never drift.
+    assert!(plan.brief().contains("\n- workspace-changed: "));
+}
+
+#[test]
+fn a_capped_inventory_gives_inventory_incomplete_once() {
+    let files = [("src/lib.rs", 1)];
+    for (at_prepare, at_restart) in [(false, false), (true, false), (false, true)] {
+        let fixture = Fixture::new(vec![
+            Ok(inventory(&files, at_prepare)),
+            Ok(inventory(&files, at_restart)),
+        ]);
+        let prepared = fixture.prepare(stopped());
+        let plan = fixture
+            .restart(&prepared.id, "Go.")
+            .expect("restart succeeds");
+        assert_eq!(
+            tokens(plan.state()),
+            ["inventory-incomplete"],
+            "complete at prepare: {at_prepare}, at restart: {at_restart}"
+        );
+        assert_eq!(plan.consistency(), &Consistency::Unproven);
+    }
+}
+
+#[test]
+fn a_tampered_stored_text_is_unverified() {
+    let fixture = Fixture::new(unchanged(1));
+    let prepared = fixture.prepare(stopped());
+    let text = fixture.store.load(&prepared.id).expect("saved");
+    let tampered = text.replacen("created=10:1795770799", "created=10:1795770800", 1);
+    assert_ne!(tampered, text);
+    fixture.store.replace(&prepared.id, tampered);
+
+    assert_eq!(
+        fixture.restart(&prepared.id, "Go."),
+        Err(SwitchError::CheckpointUnverified)
+    );
+}
+
+#[test]
+fn a_malformed_stored_text_is_malformed() {
+    let fixture = Fixture::new(unchanged(1));
+    let prepared = fixture.prepare(stopped());
+    fixture
+        .store
+        .replace(&prepared.id, "not a checkpoint".to_string());
+
+    assert!(matches!(
+        fixture.restart(&prepared.id, "Go."),
+        Err(SwitchError::CheckpointMalformed(_))
+    ));
+}
+
+#[test]
+fn a_checkpoint_of_another_project_is_refused() {
+    let fixture = Fixture::new(unchanged(1));
+    let prepared = fixture.prepare(stopped());
+    let elsewhere = WorkspaceRoot::new(env!("CARGO_MANIFEST_DIR")).expect("valid workspace");
+    assert_ne!(elsewhere, workspace());
+
+    assert_eq!(
+        fixture.restart_in(elsewhere, &prepared.id, "Go."),
+        Err(SwitchError::ProjectMismatch)
+    );
+}
+
+#[test]
+fn a_too_long_prompt_is_refused_and_a_shorter_one_then_succeeds() {
+    let fixture = Fixture::new(unchanged(3));
+    let prepared = fixture.prepare(stopped());
+    let long = "x".repeat(AgentPrompt::MAX_BYTES - 16);
+
+    assert_eq!(
+        fixture.restart(&prepared.id, &long),
+        Err(SwitchError::PromptTooLarge)
+    );
+    let plan = fixture
+        .restart(&prepared.id, "Go.")
+        .expect("restart succeeds");
+    assert_eq!(plan.state(), &SwitchState::Ready);
+}
+
+#[test]
+fn the_outcome_is_derived_from_the_plan_and_what_the_shell_did() {
+    let fixture = Fixture::new(unchanged(7));
+    let ports = fixture.ports();
+    let ready = fixture.prepare(stopped());
+    let unproven = fixture.prepare(not_seen_to_end());
+    let failing = fixture.prepare(stopped());
+    let cancelled = fixture.prepare(stopped());
+    let ready_plan = fixture.restart(&ready.id, "Go.").expect("restart");
+    let uncertain_plan = fixture.restart(&unproven.id, "Go.").expect("restart");
+    let failing_plan = fixture.restart(&failing.id, "Go.").expect("restart");
+    assert_eq!(ready_plan.state(), &SwitchState::Ready);
+    assert_ne!(uncertain_plan.state(), &SwitchState::Ready);
+
+    // `claimed` only for a ready plan whose spawn succeeded.
+    assert_eq!(
+        record_outcome(&ports, RestartEnd::Spawned(&ready_plan)),
+        Ok(SwitchOutcome::Claimed)
+    );
+    // Started anyway after an uncertain plan: never `claimed`.
+    assert_eq!(
+        record_outcome(&ports, RestartEnd::Spawned(&uncertain_plan)),
+        Ok(SwitchOutcome::Uncertain)
+    );
+    // A ready plan whose spawn failed.
+    assert_eq!(
+        record_outcome(&ports, RestartEnd::SpawnFailed(&failing_plan)),
+        Ok(SwitchOutcome::Uncertain)
+    );
+    assert_eq!(
+        record_outcome(&ports, RestartEnd::Cancelled(&cancelled.id)),
+        Ok(SwitchOutcome::Aborted)
+    );
+
+    assert_eq!(
+        *fixture.store.outcomes.borrow(),
+        vec![
+            (ready.id, SwitchOutcome::Claimed),
+            (unproven.id, SwitchOutcome::Uncertain),
+            (failing.id, SwitchOutcome::Uncertain),
+            (cancelled.id, SwitchOutcome::Aborted),
+        ]
+    );
+    assert_eq!(
+        [
+            SwitchOutcome::Claimed,
+            SwitchOutcome::Uncertain,
+            SwitchOutcome::Aborted
+        ]
+        .map(SwitchOutcome::as_str),
+        ["claimed", "uncertain", "aborted"]
+    );
+}
+
+#[test]
+fn an_unknown_id_is_a_store_error() {
+    let fixture = Fixture::new(Vec::new());
+    let unknown = CheckpointId::new("checkpoint-9").expect("valid id");
+
+    assert_eq!(
+        fixture.restart(&unknown, "Go."),
+        Err(SwitchError::Store(CheckpointStoreError::NotFound))
+    );
+    assert_eq!(
+        record_outcome(&fixture.ports(), RestartEnd::Cancelled(&unknown)),
+        Err(SwitchError::Store(CheckpointStoreError::NotFound))
+    );
+    assert!(fixture.store.outcomes.borrow().is_empty());
+}
+
+#[test]
+fn a_checkpoint_id_is_a_bounded_token() {
+    assert_eq!(
+        CheckpointId::new("checkpoint-1_A").map(|id| id.to_string()),
+        Ok("checkpoint-1_A".to_string())
+    );
+    assert!(CheckpointId::new("a".repeat(CheckpointId::MAX_CHARS)).is_ok());
+    assert_eq!(CheckpointId::new(""), Err(CheckpointIdError::Empty));
+    assert_eq!(
+        CheckpointId::new("a".repeat(CheckpointId::MAX_CHARS + 1)),
+        Err(CheckpointIdError::TooLong)
+    );
+    assert_eq!(
+        CheckpointId::new("../checkpoint"),
+        Err(CheckpointIdError::InvalidCharacter)
+    );
+}
