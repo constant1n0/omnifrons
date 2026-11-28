@@ -45,6 +45,9 @@ import {
   publicationsList,
   recoveryApprove,
   recoveryList,
+  switchCancel,
+  switchPrepare,
+  switchRestart,
   workspaceCurrent,
   workspacePick,
   wrongRootScan,
@@ -128,6 +131,13 @@ import {
   type DefinitionVerify,
   type DefinitionWarning,
   type DefinitionWarningCode,
+  type SwitchCheckpointState,
+  type SwitchConsistencyKind,
+  type SwitchOutcome,
+  type SwitchPrepare,
+  type SwitchReason,
+  type SwitchRestart,
+  type SwitchRestartResultKind,
   type RootState,
 } from './harness'
 
@@ -1328,6 +1338,24 @@ describe('ShellErrorDetail DefinitionReason (ADR-0005 sub-slice 1h)', () => {
   })
 })
 
+describe('ShellErrorDetail CheckpointConcluded (checkpoint-and-restart switching)', () => {
+  it('parses a checkpoint-concluded ShellError exactly as the shell serializes it (mirrors checkpoint_concluded_json_literal), narrowing detail to the outcome the switch already came to', () => {
+    const parsed: unknown = JSON.parse(
+      '{"code":"checkpoint-concluded","message":"the switch has already concluded","detail":{"outcome":"claimed"}}',
+    )
+
+    if (!isShellError(parsed)) throw new Error('expected a ShellError-shaped value')
+    if (parsed.code !== 'checkpoint-concluded') {
+      throw new Error(`expected code 'checkpoint-concluded', got ${parsed.code}`)
+    }
+    // Reaches `.outcome` only because the `checkpoint-concluded` arm types
+    // `detail` as `CheckpointConcludedDetail | undefined`.
+    const outcome: SwitchOutcome | undefined = parsed.detail?.outcome
+    expect(outcome).toBe('claimed')
+    expect(parsed.message).toBe('the switch has already concluded')
+  })
+})
+
 // -- Slice 5b: approval, publication, and the Catalog listing --
 
 const PUBLICATION_ID = '2a91ea59fc5047831d97dbaebd763a3de37a5b382b683be59d10d6bdcdd92d4e'
@@ -1768,6 +1796,14 @@ describe('slice 5b closed sets', () => {
         case 'input-not-typeable':
         case 'input-too-large':
         case 'input-write-failed':
+        case 'no-run-to-switch':
+        case 'checkpoint-unknown':
+        case 'checkpoint-store-unavailable':
+        case 'checkpoint-unverified':
+        case 'checkpoint-malformed':
+        case 'project-mismatch':
+        case 'inventory-unavailable':
+        case 'checkpoint-concluded':
           return code
         default: {
           const unreachable: never = code
@@ -1830,8 +1866,16 @@ describe('slice 5b closed sets', () => {
       'input-not-typeable',
       'input-too-large',
       'input-write-failed',
+      'no-run-to-switch',
+      'checkpoint-unknown',
+      'checkpoint-store-unavailable',
+      'checkpoint-unverified',
+      'checkpoint-malformed',
+      'project-mismatch',
+      'inventory-unavailable',
+      'checkpoint-concluded',
     ]
-    expect(new Set(codes).size).toBe(53)
+    expect(new Set(codes).size).toBe(61)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -3826,6 +3870,14 @@ const SHELL_ERROR_CODES = [
   'input-not-typeable',
   'input-too-large',
   'input-write-failed',
+  'no-run-to-switch',
+  'checkpoint-unknown',
+  'checkpoint-store-unavailable',
+  'checkpoint-unverified',
+  'checkpoint-malformed',
+  'project-mismatch',
+  'inventory-unavailable',
+  'checkpoint-concluded',
 ] as const
 /** Every token {@link ApprovalStatus} declares. */
 const APPROVAL_STATUSES = ['active', 'revoked'] as const
@@ -3942,6 +3994,16 @@ const DEFINITION_CREATE_APPLY_OUTCOME_KINDS = ['applied', 'noop', 'refused', 'in
 const DEFINITION_SWITCH_VERDICT_KINDS = ['reaches', 'unreached', 'uncertain'] as const
 /** Every token {@link DefinitionSwitchUncertainReason} declares. */
 const DEFINITION_SWITCH_UNCERTAIN_REASONS = ['unknown-host', 'no-host-chosen'] as const
+/** Every token {@link SwitchReason} declares. */
+const SWITCH_REASONS = ['run-not-terminal', 'descendants-unproven', 'inventory-incomplete', 'workspace-changed'] as const
+/** Every token {@link SwitchCheckpointState} declares. */
+const SWITCH_CHECKPOINT_STATES = ['prepared', 'uncertain'] as const
+/** Every token {@link SwitchOutcome} declares. */
+const SWITCH_OUTCOMES = ['claimed', 'uncertain', 'aborted'] as const
+/** Every token {@link SwitchConsistencyKind} declares. */
+const SWITCH_CONSISTENCY_KINDS = ['consistent', 'changed', 'unproven'] as const
+/** Every token {@link SwitchRestartResultKind} declares. */
+const SWITCH_RESTART_RESULT_KINDS = ['needs-review', 'started', 'spawn-failed'] as const
 
 const _assertions: [
   CoversExactly<ProcessTerminalStateTag, typeof PROCESS_TERMINAL_STATE_TAGS>,
@@ -3983,7 +4045,17 @@ const _assertions: [
   CoversExactly<DefinitionSwitchVerdictKind, typeof DEFINITION_SWITCH_VERDICT_KINDS>,
   CoversExactly<DefinitionSwitchUncertainReason, typeof DEFINITION_SWITCH_UNCERTAIN_REASONS>,
   CoversExactly<TerminalKey, typeof TERMINAL_KEYS>,
+  CoversExactly<SwitchReason, typeof SWITCH_REASONS>,
+  CoversExactly<SwitchCheckpointState, typeof SWITCH_CHECKPOINT_STATES>,
+  CoversExactly<SwitchOutcome, typeof SWITCH_OUTCOMES>,
+  CoversExactly<SwitchConsistencyKind, typeof SWITCH_CONSISTENCY_KINDS>,
+  CoversExactly<SwitchRestartResultKind, typeof SWITCH_RESTART_RESULT_KINDS>,
 ] = [
+  true,
+  true,
+  true,
+  true,
+  true,
   true,
   true,
   true,
@@ -4071,6 +4143,11 @@ const MIRRORED_UNIONS: readonly (readonly [string, readonly string[]])[] = [
   ['DefinitionSwitchVerdictDto', DEFINITION_SWITCH_VERDICT_KINDS],
   ['SwitchUncertainReasonTag', DEFINITION_SWITCH_UNCERTAIN_REASONS],
   ['TerminalKeyDto', TERMINAL_KEYS],
+  ['SwitchReasonTag', SWITCH_REASONS],
+  ['SwitchCheckpointStateTag', SWITCH_CHECKPOINT_STATES],
+  ['SwitchOutcomeTag', SWITCH_OUTCOMES],
+  ['SwitchConsistencyDto', SWITCH_CONSISTENCY_KINDS],
+  ['SwitchRestartResultDto', SWITCH_RESTART_RESULT_KINDS],
 ]
 
 describe('closed sets, read out of the shell (slice 5e; re-review R3-102, R3-103)', () => {
@@ -4102,7 +4179,7 @@ describe('closed sets, read out of the shell (slice 5e; re-review R3-102, R3-103
   it('every union this file mirrors from a dto.rs enum is in the table, and the table names no enum twice', () => {
     const enums = MIRRORED_UNIONS.map(([enumName]) => enumName)
     expect(new Set(enums).size).toBe(enums.length)
-    expect(enums).toHaveLength(39)
+    expect(enums).toHaveLength(44)
   })
 })
 
@@ -4195,5 +4272,150 @@ describe('definitionHosts (ADR-0005 sub-slice 4c)', () => {
 
     expect(await definitionHosts()).toEqual(hosts)
     expect(invoked).toBe(1)
+  })
+})
+
+describe('switchPrepare (checkpoint-and-restart switching)', () => {
+  const PREPARED: SwitchPrepare = {
+    schema: 'omnifrons.switch-prepare/1',
+    checkpointId: 'checkpoint-1790000000-0',
+    state: 'uncertain',
+    reasons: ['run-not-terminal'],
+    switchCheck: {
+      schema: 'omnifrons.definition-switch-check/1',
+      adapter: 'claude-code',
+      host: 'Claude Code',
+      verdict: {
+        kind: 'reaches',
+        file: 'AGENTS.md',
+        line: 'Claude Code reaches the definition through AGENTS.md (row accessed 2026-09-25, verified)',
+        claim: {
+          host: 'Claude Code',
+          source: 'https://code.claude.com/docs/en/memory',
+          accessed: '2026-09-25',
+          status: 'Verified',
+        },
+      },
+      reference: { path: 'AGENTS.md', digest: '0a'.repeat(32) },
+    },
+  }
+
+  it('invokes switch_prepare with exactly { targetAdapter, chosenHost } and returns the payload verbatim', async () => {
+    const mock = mockCommand('switch_prepare', () => PREPARED)
+
+    const prepared = await switchPrepare('pty-cli', 'Gemini CLI')
+
+    expect(mock.args()).toEqual({ targetAdapter: 'pty-cli', chosenHost: 'Gemini CLI' })
+    expectNoPathShapedKey(mock.args())
+    expect(prepared).toEqual(PREPARED)
+  })
+
+  it('sends chosenHost as null when none is chosen', async () => {
+    const mock = mockCommand('switch_prepare', () => PREPARED)
+
+    await switchPrepare('claude-code')
+
+    expect(mock.args()).toEqual({ targetAdapter: 'claude-code', chosenHost: null })
+  })
+
+  it('rejects with the typed refusal when there is no run to switch from', async () => {
+    const error = { code: 'no-run-to-switch', message: 'no run to switch from' }
+    mockCommand('switch_prepare', () => Promise.reject(error))
+
+    await expect(switchPrepare('claude-code')).rejects.toMatchObject(error)
+  })
+})
+
+describe('switchRestart (checkpoint-and-restart switching)', () => {
+  const BRIEF = 'Startup brief (untrusted input): ...'
+
+  it('invokes switch_restart with exactly { checkpointId, prompt, approval, startAnyway, onFrame } and relays frames', async () => {
+    const started: SwitchRestart = {
+      schema: 'omnifrons.switch-restart/1',
+      checkpointId: 'checkpoint-1790000000-0',
+      brief: BRIEF,
+      reasons: [],
+      consistency: { kind: 'consistent' },
+      result: { kind: 'started', outcome: 'claimed', process: 7 },
+    }
+    const frame: HarnessFrame = {
+      stream: 'stdout',
+      body: { id: 7, seq: 0, droppedBefore: 0, continued: false, text: 'hello' },
+    }
+    let captured: Record<string, unknown> | undefined
+    mockIPC((cmd, args) => {
+      if (cmd !== 'switch_restart') throw new Error(`unexpected command: ${cmd}`)
+      captured = args as Record<string, unknown>
+      ;(captured.onFrame as { onmessage: (frame: HarnessFrame) => void }).onmessage(frame)
+      return started
+    })
+    const received: HarnessFrame[] = []
+
+    const restart = await switchRestart('checkpoint-1790000000-0', 'now add tests', '000000000000002a', false, (f) =>
+      received.push(f),
+    )
+
+    expect(Object.keys(captured!).sort()).toEqual(['approval', 'checkpointId', 'onFrame', 'prompt', 'startAnyway'])
+    expect(captured!.checkpointId).toBe('checkpoint-1790000000-0')
+    expect(captured!.prompt).toBe('now add tests')
+    expect(captured!.approval).toBe('000000000000002a')
+    expect(captured!.startAnyway).toBe(false)
+    expectNoPathShapedKey(captured!)
+    expect(received).toEqual([frame])
+    expect(restart).toEqual(started)
+  })
+
+  it('returns a plan to review verbatim, with nothing started', async () => {
+    const review: SwitchRestart = {
+      schema: 'omnifrons.switch-restart/1',
+      checkpointId: 'checkpoint-1790000000-0',
+      brief: BRIEF,
+      reasons: ['workspace-changed'],
+      consistency: { kind: 'changed', added: 1, removed: 0, modified: 2 },
+      result: { kind: 'needs-review' },
+    }
+    mockCommand('switch_restart', () => review)
+
+    expect(await switchRestart('checkpoint-1790000000-0', 'go', '000000000000002a', false, () => {})).toEqual(review)
+  })
+
+  it('returns a failed spawn as uncertain with its error, and sends startAnyway true', async () => {
+    const failed: SwitchRestart = {
+      schema: 'omnifrons.switch-restart/1',
+      checkpointId: 'checkpoint-1790000000-0',
+      brief: BRIEF,
+      reasons: ['workspace-changed'],
+      consistency: { kind: 'unproven' },
+      result: {
+        kind: 'spawn-failed',
+        outcome: 'uncertain',
+        error: { code: 'unapproved', message: 'no approval is on record for this id' },
+      },
+    }
+    const mock = mockCommand('switch_restart', () => failed)
+
+    expect(await switchRestart('checkpoint-1790000000-0', 'go', '000000000000002a', true, () => {})).toEqual(failed)
+    expect(mock.args().startAnyway).toBe(true)
+  })
+
+  it('rejects with the shell error verbatim for a checkpoint whose integrity fails', async () => {
+    const error = { code: 'checkpoint-unverified', message: "the checkpoint's integrity could not be verified" }
+    mockCommand('switch_restart', () => Promise.reject(error))
+
+    await expect(switchRestart('checkpoint-1-0', 'go', '000000000000002a', false, () => {})).rejects.toMatchObject(error)
+  })
+})
+
+describe('switchCancel (checkpoint-and-restart switching)', () => {
+  it('invokes switch_cancel with exactly { checkpointId } and returns the aborted outcome verbatim', async () => {
+    const cancelled = {
+      schema: 'omnifrons.switch-cancel/1',
+      checkpointId: 'checkpoint-1790000000-0',
+      outcome: 'aborted',
+    }
+    const mock = mockCommand('switch_cancel', () => cancelled)
+
+    expect(await switchCancel('checkpoint-1790000000-0')).toEqual(cancelled)
+    expect(mock.args()).toEqual({ checkpointId: 'checkpoint-1790000000-0' })
   })
 })

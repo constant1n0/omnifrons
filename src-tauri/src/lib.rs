@@ -34,6 +34,7 @@ use ipc::guidance::{
 };
 use ipc::publication::{artifact_approve, artifact_publish, publications_list};
 use ipc::recovery::{recovery_approve, recovery_list};
+use ipc::switch::{SwitchCheckpoints, switch_cancel, switch_prepare, switch_restart};
 use ipc::wrong_root::{misplaced_list, misplaced_remedy, wrongroot_scan, wrongroot_status};
 use omnifrons_supervisor::TokioProcessSupervisor;
 use outbox_state::OutboxState;
@@ -105,6 +106,12 @@ pub fn run() {
             app.manage(harness_log::HarnessLogs(harness_log::HarnessLogDir::open(
                 &store_dir,
             )));
+            // The same-device switch's sealed checkpoints sit beside them
+            // (`crate::ipc::switch`); the directory is created owner-only
+            // on the first save, so a failure is reported per switch.
+            app.manage(SwitchCheckpoints(
+                omnifrons_adapters::FsCheckpointStore::under(&store_dir),
+            ));
             app.manage(ExecutableState::open(store_dir)?);
 
             // The closed, built-in adapter catalog and the single active-
@@ -164,6 +171,9 @@ pub fn run() {
             definition_create_apply,
             definition_switch_check,
             definition_hosts,
+            switch_prepare,
+            switch_restart,
+            switch_cancel,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Omnifrons Tauri application");

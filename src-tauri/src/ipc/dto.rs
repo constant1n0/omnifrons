@@ -1784,7 +1784,12 @@ pub enum ShellErrorCode {
     /// supervised process is running: the publication surface is frozen
     /// until every run has reached its terminal state -- a spike default
     /// mirroring the renderer's own guard so direct IPC cannot bypass it
-    /// (spike slice 5b, renderer risk review R1-001).
+    /// (spike slice 5b, renderer risk review R1-001). The same-device
+    /// switch answers it too: a switch step refused while a launch, a
+    /// workspace pick or another step holds the shell's launch slot, or
+    /// while another run is still live; and `harness_spawn` and
+    /// `workspace_pick` refused while a switch step holds the slot
+    /// (`crate::ipc::switch`).
     RunActive,
     /// A guidance command named a file outside RCS-001's file-name rule
     /// (a path, a reserved device name, not Markdown), or the managed file
@@ -1897,6 +1902,38 @@ pub enum ShellErrorCode {
     /// progress, or did not finish within the supervisor's bounded wait;
     /// part of the input may have reached the terminal (#187).
     InputWriteFailed,
+    /// `switch_prepare` found no live run to stop and no finished run of
+    /// this app instance to switch from (checkpoint-and-restart
+    /// switching). Nothing was stopped or saved.
+    NoRunToSwitch,
+    /// `switch_restart` or `switch_cancel` named a checkpoint id the store
+    /// does not hold: never issued, or pruned. Nothing was spawned.
+    CheckpointUnknown,
+    /// The switch checkpoint store could not be read or written. Nothing
+    /// was spawned.
+    CheckpointStoreUnavailable,
+    /// The stored checkpoint's body no longer digests to its sealed value:
+    /// integrity is unproven, so no run may start from it
+    /// (target-architecture.md § Model and harness switching). Nothing was
+    /// spawned.
+    CheckpointUnverified,
+    /// The stored text is not a sealed checkpoint this version reads, or
+    /// the facts gathered did not form a checkpoint. Nothing was spawned.
+    CheckpointMalformed,
+    /// The active workspace is not the project the checkpoint was taken
+    /// in: a switch restarts in the same active project root. Nothing was
+    /// spawned.
+    ProjectMismatch,
+    /// The switch could not inventory the active workspace root at all (a
+    /// capped inventory is not this error: it makes the switch
+    /// `uncertain`). Nothing was saved or spawned.
+    InventoryUnavailable,
+    /// `switch_restart` or `switch_cancel` named a switch that already
+    /// came to an outcome, which is terminal: a restart spawns nothing
+    /// and a cancel changes nothing. A cancel of an `aborted` switch is a
+    /// compatible retry and succeeds instead. Carries
+    /// [`ShellErrorDetail::CheckpointConcluded`].
+    CheckpointConcluded,
 }
 
 /// Structured detail for a [`ShellError`], carrying values a fixed
@@ -1926,6 +1963,9 @@ pub enum ShellErrorDetail {
     /// token (ADR-0005 sub-slice 1h; never a path -- see its own `reason`
     /// method).
     DefinitionReason { reason: String },
+    /// [`ShellErrorCode::CheckpointConcluded`]: the outcome the switch
+    /// already came to, which stays.
+    CheckpointConcluded { outcome: SwitchOutcomeTag },
 }
 
 /// A failed IPC command's error payload. `message` is always a catalogue
@@ -3312,6 +3352,216 @@ impl DefinitionCreateApplyDto {
             outcome,
         }
     }
+}
+
+// -- Checkpoint-and-restart switching (same device) --
+
+/// One reason a switch is `uncertain`: a condition its checkpoint could not
+/// prove (`omnifrons_domain::switch_checkpoint::Unproven`), or a workspace
+/// that changed between the stop and the restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SwitchReasonTag {
+    RunNotTerminal,
+    DescendantsUnproven,
+    InventoryIncomplete,
+    WorkspaceChanged,
+}
+
+impl From<omnifrons_domain::switch_checkpoint::Unproven> for SwitchReasonTag {
+    fn from(reason: omnifrons_domain::switch_checkpoint::Unproven) -> Self {
+        use omnifrons_domain::switch_checkpoint::Unproven;
+        match reason {
+            Unproven::RunNotTerminal => Self::RunNotTerminal,
+            Unproven::DescendantsUnproven => Self::DescendantsUnproven,
+            Unproven::InventoryIncomplete => Self::InventoryIncomplete,
+        }
+    }
+}
+
+impl From<omnifrons_app::switch::SwitchReason> for SwitchReasonTag {
+    fn from(reason: omnifrons_app::switch::SwitchReason) -> Self {
+        use omnifrons_app::switch::SwitchReason;
+        match reason {
+            SwitchReason::Unproven(reason) => reason.into(),
+            SwitchReason::WorkspaceChanged => Self::WorkspaceChanged,
+        }
+    }
+}
+
+/// A checkpoint's HTP-001-R1 handoff state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SwitchCheckpointStateTag {
+    Prepared,
+    Uncertain,
+}
+
+/// What became of a switch, as an HTP-001-R1 state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SwitchOutcomeTag {
+    Claimed,
+    Uncertain,
+    Aborted,
+}
+
+impl From<omnifrons_app::switch::SwitchOutcome> for SwitchOutcomeTag {
+    fn from(outcome: omnifrons_app::switch::SwitchOutcome) -> Self {
+        use omnifrons_app::switch::SwitchOutcome;
+        match outcome {
+            SwitchOutcome::Claimed => Self::Claimed,
+            SwitchOutcome::Uncertain => Self::Uncertain,
+            SwitchOutcome::Aborted => Self::Aborted,
+        }
+    }
+}
+
+/// `switch_prepare`'s payload: the sealed checkpoint's opaque id, its
+/// state, and the switch check for the target. No path: the checkpoint
+/// itself stays in the app data directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchPrepareDto {
+    pub schema: String,
+    pub checkpoint_id: String,
+    pub state: SwitchCheckpointStateTag,
+    /// Every condition the checkpoint could not prove; empty when
+    /// `state` is `prepared`.
+    pub reasons: Vec<SwitchReasonTag>,
+    /// The switch check for the target adapter, with its verdict's `line`
+    /// and the definition reference the checkpoint carries.
+    pub switch_check: DefinitionSwitchCheckDto,
+}
+
+impl SwitchPrepareDto {
+    /// The payload for `prepared`.
+    #[must_use]
+    pub fn from_prepared(prepared: &omnifrons_app::switch::PreparedSwitch) -> Self {
+        use omnifrons_domain::switch_checkpoint::CheckpointState;
+        let (state, reasons) = match prepared.state() {
+            CheckpointState::Prepared => (SwitchCheckpointStateTag::Prepared, Vec::new()),
+            CheckpointState::Uncertain(reasons) => (
+                SwitchCheckpointStateTag::Uncertain,
+                reasons.into_iter().map(SwitchReasonTag::from).collect(),
+            ),
+        };
+        Self {
+            schema: "omnifrons.switch-prepare/1".to_string(),
+            checkpoint_id: prepared.id.as_str().to_string(),
+            state,
+            reasons,
+            switch_check: DefinitionSwitchCheckDto::from_check(
+                &prepared.checkpoint.facts().target,
+                &prepared.switch_check,
+            ),
+        }
+    }
+}
+
+/// How the workspace compares with the checkpoint's inventory. Counts
+/// only: the changed names are in the startup brief, bounded there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum SwitchConsistencyDto {
+    Consistent,
+    Changed {
+        added: usize,
+        removed: usize,
+        modified: usize,
+    },
+    Unproven,
+}
+
+impl From<&omnifrons_domain::switch_checkpoint::Consistency> for SwitchConsistencyDto {
+    fn from(consistency: &omnifrons_domain::switch_checkpoint::Consistency) -> Self {
+        use omnifrons_domain::switch_checkpoint::Consistency;
+        match consistency {
+            Consistency::Consistent => Self::Consistent,
+            Consistency::Changed(changes) => Self::Changed {
+                added: changes.added.len(),
+                removed: changes.removed.len(),
+                modified: changes.modified.len(),
+            },
+            Consistency::Unproven => Self::Unproven,
+        }
+    }
+}
+
+/// What `switch_restart` did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum SwitchRestartResultDto {
+    /// The plan is uncertain and `startAnyway` was false: nothing was
+    /// spawned and no outcome was recorded, so the switch can still be
+    /// started anyway or cancelled.
+    NeedsReview,
+    /// The target was spawned; follow `process` like any run.
+    Started {
+        outcome: SwitchOutcomeTag,
+        process: ProcessIdDto,
+    },
+    /// The spawn failed with `error`; the switch is recorded `uncertain`.
+    SpawnFailed {
+        outcome: SwitchOutcomeTag,
+        error: ShellError,
+    },
+}
+
+/// `switch_restart`'s payload. `brief` is the startup brief exactly as the
+/// target receives it ahead of the prompt: the brief capture (VP-S29).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchRestartDto {
+    pub schema: String,
+    pub checkpoint_id: String,
+    pub brief: String,
+    /// Why the plan is uncertain; empty when it is ready.
+    pub reasons: Vec<SwitchReasonTag>,
+    pub consistency: SwitchConsistencyDto,
+    pub result: SwitchRestartResultDto,
+}
+
+impl SwitchRestartDto {
+    /// The payload for `plan`, which ended in `result`.
+    #[must_use]
+    pub fn from_plan(
+        plan: &omnifrons_app::switch::RestartPlan,
+        result: SwitchRestartResultDto,
+    ) -> Self {
+        use omnifrons_app::switch::SwitchState;
+        let reasons = match plan.state() {
+            SwitchState::Ready => Vec::new(),
+            SwitchState::Uncertain(reasons) => {
+                reasons.iter().copied().map(SwitchReasonTag::from).collect()
+            }
+        };
+        Self {
+            schema: "omnifrons.switch-restart/1".to_string(),
+            checkpoint_id: plan.id().as_str().to_string(),
+            brief: plan.brief().to_string(),
+            reasons,
+            consistency: plan.consistency().into(),
+            result,
+        }
+    }
+}
+
+/// `switch_cancel`'s payload: the outcome recorded, always `aborted`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchCancelDto {
+    pub schema: String,
+    pub checkpoint_id: String,
+    pub outcome: SwitchOutcomeTag,
 }
 
 #[cfg(test)]
@@ -6457,6 +6707,161 @@ mod tests {
                 "name": "No\npe",
                 "line": "No loader row for host No\\npe: the check is uncertain"
             })
+        );
+    }
+
+    /// The switch error codes each render as their documented kebab-case
+    /// token (checkpoint-and-restart switching).
+    #[test]
+    fn switch_error_codes_serialize_as_kebab_case() {
+        let cases = [
+            (ShellErrorCode::NoRunToSwitch, "no-run-to-switch"),
+            (ShellErrorCode::CheckpointUnknown, "checkpoint-unknown"),
+            (
+                ShellErrorCode::CheckpointStoreUnavailable,
+                "checkpoint-store-unavailable",
+            ),
+            (
+                ShellErrorCode::CheckpointUnverified,
+                "checkpoint-unverified",
+            ),
+            (ShellErrorCode::CheckpointMalformed, "checkpoint-malformed"),
+            (ShellErrorCode::ProjectMismatch, "project-mismatch"),
+            (
+                ShellErrorCode::InventoryUnavailable,
+                "inventory-unavailable",
+            ),
+            (ShellErrorCode::CheckpointConcluded, "checkpoint-concluded"),
+        ];
+        for (code, token) in cases {
+            let error = ShellError::new(code, "message");
+            assert_eq!(json(&error)["code"], serde_json::json!(token));
+        }
+    }
+
+    /// `checkpoint-concluded` carries the outcome the switch already came
+    /// to, as its HTP-001-R1 token.
+    #[test]
+    fn checkpoint_concluded_json_literal() {
+        use super::{ShellErrorDetail, SwitchOutcomeTag};
+
+        let error = ShellError::with_detail(
+            ShellErrorCode::CheckpointConcluded,
+            "the switch has already concluded",
+            ShellErrorDetail::CheckpointConcluded {
+                outcome: SwitchOutcomeTag::Claimed,
+            },
+        );
+        assert_eq!(
+            json(&error),
+            serde_json::json!({
+                "code": "checkpoint-concluded",
+                "message": "the switch has already concluded",
+                "detail": { "outcome": "claimed" },
+            })
+        );
+    }
+
+    /// The switch's closed sets reach the wire as kebab-case tokens.
+    #[test]
+    fn switch_tags_serialize_as_kebab_case() {
+        use super::{SwitchCheckpointStateTag, SwitchOutcomeTag, SwitchReasonTag};
+        assert_eq!(
+            json(&[
+                SwitchReasonTag::RunNotTerminal,
+                SwitchReasonTag::DescendantsUnproven,
+                SwitchReasonTag::InventoryIncomplete,
+                SwitchReasonTag::WorkspaceChanged,
+            ]),
+            serde_json::json!([
+                "run-not-terminal",
+                "descendants-unproven",
+                "inventory-incomplete",
+                "workspace-changed"
+            ])
+        );
+        assert_eq!(
+            json(&[
+                SwitchCheckpointStateTag::Prepared,
+                SwitchCheckpointStateTag::Uncertain
+            ]),
+            serde_json::json!(["prepared", "uncertain"])
+        );
+        assert_eq!(
+            json(&[
+                SwitchOutcomeTag::Claimed,
+                SwitchOutcomeTag::Uncertain,
+                SwitchOutcomeTag::Aborted
+            ]),
+            serde_json::json!(["claimed", "uncertain", "aborted"])
+        );
+    }
+
+    /// Each domain reason maps to the token of the same name, and the
+    /// shell's `workspace-changed` to its own.
+    #[test]
+    fn switch_reasons_map_from_the_domain_tokens() {
+        use super::SwitchReasonTag;
+        use omnifrons_app::switch::SwitchReason;
+        use omnifrons_domain::switch_checkpoint::Unproven;
+        for reason in [
+            Unproven::RunNotTerminal,
+            Unproven::DescendantsUnproven,
+            Unproven::InventoryIncomplete,
+        ] {
+            assert_eq!(
+                json(&SwitchReasonTag::from(reason)),
+                serde_json::json!(reason.as_str())
+            );
+        }
+        assert_eq!(
+            json(&SwitchReasonTag::from(SwitchReason::WorkspaceChanged)),
+            serde_json::json!(omnifrons_app::switch::WORKSPACE_CHANGED)
+        );
+    }
+
+    /// A restart's result and consistency are tagged by `kind`, fields in
+    /// camelCase; consistency carries counts and never a name.
+    #[test]
+    fn switch_restart_results_and_consistency_are_tagged_by_kind() {
+        use super::{SwitchConsistencyDto, SwitchOutcomeTag, SwitchRestartResultDto};
+        assert_eq!(
+            json(&SwitchRestartResultDto::NeedsReview),
+            serde_json::json!({"kind": "needs-review"})
+        );
+        assert_eq!(
+            json(&SwitchRestartResultDto::Started {
+                outcome: SwitchOutcomeTag::Claimed,
+                process: ProcessIdDto(7),
+            }),
+            serde_json::json!({"kind": "started", "outcome": "claimed", "process": 7})
+        );
+        assert_eq!(
+            json(&SwitchRestartResultDto::SpawnFailed {
+                outcome: SwitchOutcomeTag::Uncertain,
+                error: ShellError::new(ShellErrorCode::Unapproved, "m"),
+            }),
+            serde_json::json!({
+                "kind": "spawn-failed",
+                "outcome": "uncertain",
+                "error": {"code": "unapproved", "message": "m"}
+            })
+        );
+        assert_eq!(
+            json(&SwitchConsistencyDto::Changed {
+                added: 1,
+                removed: 2,
+                modified: 3,
+            }),
+            serde_json::json!({"kind": "changed", "added": 1, "removed": 2, "modified": 3})
+        );
+        assert_eq!(
+            json(&SwitchConsistencyDto::Consistent),
+            serde_json::json!({"kind": "consistent"})
+        );
+        assert_eq!(
+            json(&SwitchConsistencyDto::Unproven),
+            serde_json::json!({"kind": "unproven"})
         );
     }
 }

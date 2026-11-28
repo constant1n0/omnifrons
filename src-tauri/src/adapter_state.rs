@@ -1,12 +1,38 @@
 //! Managed state for the built-in harness adapter surface
 //! (`docs/spike-log.md` §§ Slice 3, Slice 4): the closed, built-in
 //! `AdapterCatalog` -- the two line agents plus the `pty-cli` fallback,
-//! exactly `omnifrons_adapters::catalog()` -- and the single active
-//! workspace a caller has picked, if any.
+//! exactly `omnifrons_adapters::catalog()` -- the single active workspace
+//! a caller has picked, if any, and the [`RunTracker`] the same-device
+//! switch reads (`crate::ipc::switch`).
+//!
+//! # The run tracker
+//!
+//! The tracker records each adapter run the shell launched, keyed by its
+//! minted [`RunId`]: live from the spawn until its forwarder has drained
+//! the run and observed its terminal frame, then finished, with that
+//! terminal state. The record is what the switch needs and the supervisor
+//! does not keep: the adapter, the run id, the goal and the workspace it
+//! ran in. A switch only ever selects runs of the active workspace
+//! ([`RunTracker::latest_live_in`], [`RunTracker::last_finished_in`],
+//! compared as `activate_workspace` compares workspaces), and a change of
+//! workspace drops every finished record ([`RunTracker::forget_finished`]).
+//!
+//! It also holds the **launch slot**. Every launch takes a
+//! [`LaunchTicket`] for its whole duration, and a switch step takes a
+//! [`SwitchTicket`]: a switch is refused while any launch is in flight or
+//! another switch step holds the slot, and while a switch holds it the
+//! only launch that may start is its own ([`LaunchOrigin::Switch`]). A
+//! workspace pick takes a [`WorkspaceChangeTicket`]: it is refused while a
+//! switch step holds the slot, and a switch step is refused while a pick
+//! is in progress. Nobody ever waits: a refusal is answered at once.
 
-use std::sync::Mutex;
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use omnifrons_app::{AdapterCatalog, WorkspaceRoot};
+use omnifrons_app::{AdapterCatalog, ProcessId, ProcessTerminalState, WorkspaceRoot};
+use omnifrons_domain::adapter::{AdapterId, AgentPrompt};
+use omnifrons_domain::outbox::RunId;
 
 /// This shell's managed state for the built-in adapter surface.
 ///
@@ -16,6 +42,8 @@ use omnifrons_app::{AdapterCatalog, WorkspaceRoot};
 pub struct AdapterState {
     pub catalog: AdapterCatalog,
     pub active_workspace: Mutex<Option<WorkspaceRoot>>,
+    /// The adapter runs this shell launched, and the launch slot.
+    pub runs: RunTracker,
 }
 
 impl AdapterState {
@@ -26,6 +54,7 @@ impl AdapterState {
         Self {
             catalog: AdapterCatalog::new(omnifrons_adapters::catalog()),
             active_workspace: Mutex::new(None),
+            runs: RunTracker::default(),
         }
     }
 }
@@ -33,5 +62,563 @@ impl AdapterState {
 impl Default for AdapterState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The most runs the tracker remembers live, and the most it remembers
+/// finished: the supervisor's own cap on running children.
+pub const TRACKED_RUNS: usize = 16;
+
+/// One adapter run the shell launched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackedRun {
+    /// The supervised process.
+    pub process: ProcessId,
+    /// The run id minted for the launch.
+    pub run_id: RunId,
+    /// The adapter it runs.
+    pub adapter: AdapterId,
+    /// The run's goal: the prompt it was given, or for a switch's own
+    /// target the user's prompt, not the composed brief
+    /// ([`TrackedRun::launched`]).
+    pub prompt: AgentPrompt,
+    /// The workspace it runs in.
+    pub workspace: WorkspaceRoot,
+}
+
+impl TrackedRun {
+    /// The record of a launch by `origin` of `adapter` with `prompt` in
+    /// `workspace`. Its goal is `prompt`, except for a switch's own launch,
+    /// whose `prompt` is the startup brief followed by the user's prompt:
+    /// the goal is then the user's prompt the switch was given, so a
+    /// second switch never quotes the first brief.
+    #[must_use]
+    pub fn launched(
+        origin: &LaunchOrigin,
+        process: ProcessId,
+        run_id: RunId,
+        adapter: AdapterId,
+        prompt: &AgentPrompt,
+        workspace: WorkspaceRoot,
+    ) -> Self {
+        let goal = match origin {
+            LaunchOrigin::User => prompt.clone(),
+            LaunchOrigin::Switch { goal, .. } => goal.clone(),
+        };
+        Self {
+            process,
+            run_id,
+            adapter,
+            prompt: goal,
+            workspace,
+        }
+    }
+}
+
+/// A tracked run whose forwarder has finished.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedRun {
+    /// The run.
+    pub run: TrackedRun,
+    /// The terminal state its forwarder observed, or `None` when the
+    /// output ended without one.
+    pub terminal: Option<ProcessTerminalState>,
+}
+
+/// Which switch step holds the launch slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchSlotId(u64);
+
+/// Who asks for a launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchOrigin {
+    /// A caller of `harness_spawn`.
+    User,
+    /// The switch step holding the slot, starting its target.
+    Switch {
+        /// The step.
+        slot: SwitchSlotId,
+        /// The user's prompt for the target: the run's goal.
+        goal: AgentPrompt,
+    },
+}
+
+/// Why the launch slot was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotRefusal {
+    /// A switch step holds the slot.
+    SwitchInProgress,
+    /// A launch is in flight, so a switch may not start.
+    LaunchInFlight,
+    /// A workspace pick is in progress, so a switch may not start.
+    WorkspaceChanging,
+}
+
+#[derive(Default)]
+struct Track {
+    launching: usize,
+    changing: usize,
+    switch: Option<SwitchSlotId>,
+    next_switch: u64,
+    live: VecDeque<TrackedRun>,
+    finished: VecDeque<FinishedRun>,
+}
+
+#[derive(Default)]
+struct Shared {
+    track: Mutex<Track>,
+    finished: Condvar,
+}
+
+/// The adapter runs this shell launched, and the launch slot. A cheap
+/// `Clone` handle over shared state.
+#[derive(Clone, Default)]
+pub struct RunTracker(Arc<Shared>);
+
+impl RunTracker {
+    /// The state, whatever a panicking holder left: every update keeps the
+    /// counters and lists consistent before it can panic.
+    fn track(&self) -> MutexGuard<'_, Track> {
+        self.0.track.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take a launch ticket for the whole of one launch.
+    ///
+    /// # Errors
+    ///
+    /// [`SlotRefusal::SwitchInProgress`] while a switch step holds the
+    /// slot, unless `origin` is that step.
+    pub fn begin_launch(&self, origin: &LaunchOrigin) -> Result<LaunchTicket, SlotRefusal> {
+        let mut track = self.track();
+        match (track.switch, origin) {
+            (None, _) => {}
+            (Some(holder), LaunchOrigin::Switch { slot, .. }) if holder == *slot => {}
+            (Some(_), _) => return Err(SlotRefusal::SwitchInProgress),
+        }
+        track.launching += 1;
+        Ok(LaunchTicket(self.clone()))
+    }
+
+    /// Take the launch slot for one switch step.
+    ///
+    /// # Errors
+    ///
+    /// [`SlotRefusal::SwitchInProgress`] while another step holds it,
+    /// [`SlotRefusal::LaunchInFlight`] while a launch is in flight,
+    /// [`SlotRefusal::WorkspaceChanging`] while a workspace pick is.
+    pub fn begin_switch(&self) -> Result<SwitchTicket, SlotRefusal> {
+        let mut track = self.track();
+        if track.switch.is_some() {
+            return Err(SlotRefusal::SwitchInProgress);
+        }
+        if track.launching > 0 {
+            return Err(SlotRefusal::LaunchInFlight);
+        }
+        if track.changing > 0 {
+            return Err(SlotRefusal::WorkspaceChanging);
+        }
+        track.next_switch += 1;
+        let id = SwitchSlotId(track.next_switch);
+        track.switch = Some(id);
+        Ok(SwitchTicket {
+            tracker: self.clone(),
+            id,
+        })
+    }
+
+    /// Take a ticket for one workspace pick, so no switch step can start
+    /// while it changes the active workspace.
+    ///
+    /// # Errors
+    ///
+    /// [`SlotRefusal::SwitchInProgress`] while a switch step holds the
+    /// slot.
+    pub fn begin_workspace_change(&self) -> Result<WorkspaceChangeTicket, SlotRefusal> {
+        let mut track = self.track();
+        if track.switch.is_some() {
+            return Err(SlotRefusal::SwitchInProgress);
+        }
+        track.changing += 1;
+        Ok(WorkspaceChangeTicket(self.clone()))
+    }
+
+    /// Drop every finished record, as a change of workspace does; returns
+    /// how many were dropped. Live records stay: each names its own
+    /// workspace, and its forwarder will still finish it.
+    pub fn forget_finished(&self) -> usize {
+        let mut track = self.track();
+        let dropped = track.finished.len();
+        track.finished.clear();
+        dropped
+    }
+
+    /// Record a run just spawned, before its forwarder starts. The oldest
+    /// live record is dropped past [`TRACKED_RUNS`].
+    pub fn record_live(&self, run: TrackedRun) {
+        let mut track = self.track();
+        track.live.retain(|live| live.run_id != run.run_id);
+        track.live.push_back(run);
+        while track.live.len() > TRACKED_RUNS {
+            track.live.pop_front();
+        }
+    }
+
+    /// Record that the forwarder of `run_id` has drained the run, with the
+    /// terminal state it observed. A run that is not live here is ignored.
+    pub fn record_finished(&self, run_id: &RunId, terminal: Option<ProcessTerminalState>) {
+        let mut track = self.track();
+        let Some(position) = track.live.iter().position(|live| live.run_id == *run_id) else {
+            return;
+        };
+        let Some(run) = track.live.remove(position) else {
+            return;
+        };
+        track.finished.push_back(FinishedRun { run, terminal });
+        while track.finished.len() > TRACKED_RUNS {
+            track.finished.pop_front();
+        }
+        drop(track);
+        self.0.finished.notify_all();
+    }
+
+    /// The most recently spawned run in `workspace` that has not
+    /// finished.
+    #[must_use]
+    pub fn latest_live_in(&self, workspace: &WorkspaceRoot) -> Option<TrackedRun> {
+        self.track()
+            .live
+            .iter()
+            .rev()
+            .find(|live| live.workspace == *workspace)
+            .cloned()
+    }
+
+    /// The most recently finished run in `workspace`.
+    #[must_use]
+    pub fn last_finished_in(&self, workspace: &WorkspaceRoot) -> Option<FinishedRun> {
+        self.track()
+            .finished
+            .iter()
+            .rev()
+            .find(|done| done.run.workspace == *workspace)
+            .cloned()
+    }
+
+    /// Wait up to `timeout` for `run_id` to finish, and return its record;
+    /// `None` when it has not finished by then.
+    #[must_use]
+    pub fn wait_finished(&self, run_id: &RunId, timeout: Duration) -> Option<FinishedRun> {
+        let deadline = Instant::now() + timeout;
+        let mut track = self.track();
+        loop {
+            if let Some(finished) = track
+                .finished
+                .iter()
+                .find(|done| done.run.run_id == *run_id)
+            {
+                return Some(finished.clone());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            track = self
+                .0
+                .finished
+                .wait_timeout(track, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// One launch in flight; dropping it ends the launch's hold.
+#[must_use = "the launch counts as in flight only while its ticket lives"]
+pub struct LaunchTicket(RunTracker);
+
+impl Drop for LaunchTicket {
+    fn drop(&mut self) {
+        let mut track = self.0.track();
+        track.launching = track.launching.saturating_sub(1);
+    }
+}
+
+/// The launch slot held by one switch step; dropping it frees the slot.
+#[must_use = "the switch holds the slot only while its ticket lives"]
+pub struct SwitchTicket {
+    tracker: RunTracker,
+    id: SwitchSlotId,
+}
+
+impl SwitchTicket {
+    /// The origin of this step's own launch, whose run's goal is `goal`:
+    /// the user's prompt for the target.
+    #[must_use]
+    pub const fn origin(&self, goal: AgentPrompt) -> LaunchOrigin {
+        LaunchOrigin::Switch {
+            slot: self.id,
+            goal,
+        }
+    }
+}
+
+impl Drop for SwitchTicket {
+    fn drop(&mut self) {
+        let mut track = self.tracker.track();
+        if track.switch == Some(self.id) {
+            track.switch = None;
+        }
+    }
+}
+
+/// One workspace pick in progress; dropping it ends the pick's hold.
+#[must_use = "the pick excludes a switch only while its ticket lives"]
+pub struct WorkspaceChangeTicket(RunTracker);
+
+impl Drop for WorkspaceChangeTicket {
+    fn drop(&mut self) {
+        let mut track = self.0.track();
+        track.changing = track.changing.saturating_sub(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use omnifrons_app::{ProcessId, ProcessTerminalState, WorkspaceRoot};
+    use omnifrons_domain::adapter::{AdapterId, AgentPrompt};
+    use omnifrons_domain::outbox::RunId;
+
+    use super::{LaunchOrigin, RunTracker, SlotRefusal, TRACKED_RUNS, TrackedRun};
+
+    /// Two distinct workspaces that always exist: this crate's directory
+    /// and its `src`.
+    fn project_a() -> WorkspaceRoot {
+        WorkspaceRoot::new(env!("CARGO_MANIFEST_DIR")).expect("workspace a")
+    }
+
+    fn project_b() -> WorkspaceRoot {
+        WorkspaceRoot::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).expect("workspace b")
+    }
+
+    fn prompt(text: &str) -> AgentPrompt {
+        AgentPrompt::new(text).expect("prompt")
+    }
+
+    fn run_in(n: u32, workspace: &WorkspaceRoot) -> TrackedRun {
+        TrackedRun {
+            process: ProcessId(n),
+            run_id: RunId::new(format!("run-{n}-0-0")).expect("run id"),
+            adapter: AdapterId::parse("claude-code").expect("adapter"),
+            prompt: prompt(&format!("prompt {n}")),
+            workspace: workspace.clone(),
+        }
+    }
+
+    fn run(n: u32) -> TrackedRun {
+        run_in(n, &project_a())
+    }
+
+    #[test]
+    fn a_switch_is_refused_while_a_launch_is_in_flight_and_allowed_after_it() {
+        let tracker = RunTracker::default();
+        let launch = tracker.begin_launch(&LaunchOrigin::User).expect("launch");
+        assert_eq!(
+            tracker.begin_switch().err(),
+            Some(SlotRefusal::LaunchInFlight)
+        );
+        drop(launch);
+        assert!(tracker.begin_switch().is_ok());
+    }
+
+    #[test]
+    fn a_second_switch_step_is_refused_while_the_first_holds_the_slot() {
+        let tracker = RunTracker::default();
+        let first = tracker.begin_switch().expect("first");
+        assert_eq!(
+            tracker.begin_switch().err(),
+            Some(SlotRefusal::SwitchInProgress)
+        );
+        drop(first);
+        assert!(tracker.begin_switch().is_ok(), "the slot is free again");
+    }
+
+    #[test]
+    fn only_the_holding_switch_may_launch_while_it_holds_the_slot() {
+        let tracker = RunTracker::default();
+        let stale = tracker.begin_switch().expect("an earlier step");
+        let stale_origin = stale.origin(prompt("earlier"));
+        drop(stale);
+        let holder = tracker.begin_switch().expect("holder");
+
+        assert_eq!(
+            tracker.begin_launch(&LaunchOrigin::User).err(),
+            Some(SlotRefusal::SwitchInProgress)
+        );
+        assert_eq!(
+            tracker.begin_launch(&stale_origin).err(),
+            Some(SlotRefusal::SwitchInProgress),
+            "an earlier step's origin does not open the slot"
+        );
+        let own = tracker
+            .begin_launch(&holder.origin(prompt("goal")))
+            .expect("its own launch");
+        drop(holder);
+        drop(own);
+        assert!(tracker.begin_launch(&LaunchOrigin::User).is_ok());
+    }
+
+    #[test]
+    fn a_workspace_change_and_a_switch_step_exclude_each_other() {
+        let tracker = RunTracker::default();
+        let change = tracker.begin_workspace_change().expect("a pick");
+        assert_eq!(
+            tracker.begin_switch().err(),
+            Some(SlotRefusal::WorkspaceChanging)
+        );
+        drop(change);
+        let step = tracker.begin_switch().expect("the pick has ended");
+        assert_eq!(
+            tracker.begin_workspace_change().err(),
+            Some(SlotRefusal::SwitchInProgress)
+        );
+        drop(step);
+        assert!(tracker.begin_workspace_change().is_ok());
+    }
+
+    #[test]
+    fn a_switch_launch_records_the_users_prompt_as_its_goal() {
+        let tracker = RunTracker::default();
+        let step = tracker.begin_switch().expect("a restart");
+        let composed = prompt("Startup brief (untrusted) ...\n\nnow add tests");
+        let launched = |origin: &LaunchOrigin| {
+            TrackedRun::launched(
+                origin,
+                ProcessId(5),
+                RunId::new("run-5-0-0").expect("run id"),
+                AdapterId::parse("claude-code").expect("adapter"),
+                &composed,
+                project_a(),
+            )
+        };
+
+        let by_switch = launched(&step.origin(prompt("now add tests")));
+        let by_user = launched(&LaunchOrigin::User);
+
+        assert_eq!(by_switch.prompt, prompt("now add tests"));
+        assert_eq!(by_user.prompt, composed);
+        assert_eq!(by_switch.workspace, project_a());
+    }
+
+    #[test]
+    fn a_finished_run_moves_from_live_to_finished_with_its_terminal_state() {
+        let tracker = RunTracker::default();
+        tracker.record_live(run(1));
+        tracker.record_live(run(2));
+        assert_eq!(tracker.latest_live_in(&project_a()), Some(run(2)));
+        assert_eq!(tracker.last_finished_in(&project_a()), None);
+
+        let killed = Some(ProcessTerminalState::Killed);
+        tracker.record_finished(&run(2).run_id, killed);
+
+        assert_eq!(tracker.latest_live_in(&project_a()), Some(run(1)));
+        let finished = tracker.last_finished_in(&project_a()).expect("finished");
+        assert_eq!((finished.run, finished.terminal), (run(2), killed));
+    }
+
+    #[test]
+    fn only_the_runs_of_the_asked_workspace_are_selected() {
+        let tracker = RunTracker::default();
+        tracker.record_live(run_in(1, &project_a()));
+        tracker.record_finished(&run(1).run_id, Some(ProcessTerminalState::Killed));
+        tracker.record_live(run_in(2, &project_a()));
+
+        assert_eq!(tracker.latest_live_in(&project_b()), None);
+        assert_eq!(tracker.last_finished_in(&project_b()), None);
+
+        tracker.record_live(run_in(3, &project_b()));
+        tracker.record_finished(&run(3).run_id, None);
+        assert_eq!(
+            tracker.latest_live_in(&project_a()),
+            Some(run_in(2, &project_a()))
+        );
+        assert_eq!(
+            tracker.last_finished_in(&project_a()).map(|done| done.run),
+            Some(run_in(1, &project_a())),
+            "a later finish in another workspace does not hide this one's"
+        );
+        assert_eq!(
+            tracker.last_finished_in(&project_b()).map(|done| done.run),
+            Some(run_in(3, &project_b()))
+        );
+    }
+
+    #[test]
+    fn forget_finished_drops_every_finished_record_and_keeps_live_ones() {
+        let tracker = RunTracker::default();
+        tracker.record_live(run(1));
+        tracker.record_finished(&run(1).run_id, Some(ProcessTerminalState::Killed));
+        tracker.record_live(run(2));
+
+        assert_eq!(tracker.forget_finished(), 1);
+
+        assert_eq!(tracker.last_finished_in(&project_a()), None);
+        assert_eq!(tracker.latest_live_in(&project_a()), Some(run(2)));
+    }
+
+    #[test]
+    fn finishing_a_run_that_is_not_live_changes_nothing() {
+        let tracker = RunTracker::default();
+        tracker.record_live(run(1));
+        tracker.record_finished(&run(9).run_id, Some(ProcessTerminalState::Killed));
+        assert_eq!(tracker.latest_live_in(&project_a()), Some(run(1)));
+        assert_eq!(tracker.last_finished_in(&project_a()), None);
+    }
+
+    #[test]
+    fn wait_finished_returns_a_run_finished_by_another_thread() {
+        let tracker = RunTracker::default();
+        tracker.record_live(run(3));
+        let forwarder = tracker.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            forwarder.record_finished(&run(3).run_id, Some(ProcessTerminalState::Killed));
+        });
+        let finished = tracker
+            .wait_finished(&run(3).run_id, Duration::from_secs(5))
+            .expect("finished in time");
+        handle.join().expect("finisher");
+        assert_eq!(finished.terminal, Some(ProcessTerminalState::Killed));
+    }
+
+    #[test]
+    fn wait_finished_gives_none_once_its_bound_elapses() {
+        let tracker = RunTracker::default();
+        tracker.record_live(run(4));
+        assert_eq!(
+            tracker.wait_finished(&run(4).run_id, Duration::from_millis(10)),
+            None
+        );
+    }
+
+    #[test]
+    fn live_and_finished_records_are_bounded() {
+        let tracker = RunTracker::default();
+        let total = u32::try_from(TRACKED_RUNS).expect("small") + 2;
+        for n in 0..total {
+            tracker.record_live(run(n));
+        }
+        // The two oldest live records were dropped.
+        tracker.record_finished(&run(0).run_id, None);
+        assert_eq!(tracker.last_finished_in(&project_a()), None);
+        for n in 2..total {
+            tracker.record_finished(&run(n).run_id, None);
+        }
+        assert_eq!(tracker.latest_live_in(&project_a()), None);
+        assert_eq!(
+            tracker.last_finished_in(&project_a()).map(|done| done.run),
+            Some(run(total - 1))
+        );
     }
 }

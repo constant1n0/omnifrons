@@ -53,7 +53,7 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::adapter_state::AdapterState;
+use crate::adapter_state::{AdapterState, LaunchOrigin, TrackedRun};
 use crate::executable_state::{CandidateId, CandidateTable, ExecutableState, ShellLaunchGate};
 use crate::harness_log::{self, HarnessLog, HarnessLogDir, HarnessLogError, HarnessLogs};
 use crate::ipc::dto::{
@@ -332,7 +332,7 @@ fn validate_deadline_ms(deadline_ms: u64) -> Result<Duration, ShellError> {
 /// # Panics
 ///
 /// Panics if the blocking task itself panics.
-async fn with_supervisor<T, F>(app: AppHandle, f: F) -> T
+pub(crate) async fn with_supervisor<T, F>(app: AppHandle, f: F) -> T
 where
     F: FnOnce(&mut TokioProcessSupervisor) -> T + Send + 'static,
     T: Send + 'static,
@@ -444,7 +444,7 @@ fn forward_adapter_output(
         let (mut run_log, opening) =
             open_run_log(&app.state::<HarnessLogs>().0, &run_id, &adapter_id);
         let mut send = |frame: HarnessFrame| on_frame.send(frame).is_ok();
-        match forwarder_for(adapter.describe().transport_class) {
+        let terminal = match forwarder_for(adapter.describe().transport_class) {
             ForwarderKind::Line => {
                 let mut assembler = LineAssembler::new();
                 relay_logged_run(
@@ -457,7 +457,7 @@ fn forward_adapter_output(
                     &mut |sequencer, frame| {
                         adapter_wire_frames(adapter, &mut assembler, sequencer, frame)
                     },
-                );
+                )
             }
             ForwarderKind::Pty => {
                 let mut forwarder = PtyForwarder::new();
@@ -469,9 +469,12 @@ fn forward_adapter_output(
                     &mut sequencer,
                     opening,
                     &mut |sequencer, frame| pty_wire_frames(&mut forwarder, sequencer, frame),
-                );
+                )
             }
-        }
+        };
+        // The run is drained, logged and its run end concluded: a switch
+        // waiting on it may now take its inventory (`crate::ipc::switch`).
+        adapter_state.runs.record_finished(&run_id, terminal);
     });
 }
 
@@ -485,6 +488,8 @@ fn forward_adapter_output(
 /// terminal frame, the log ends with its state line, and the run-end
 /// tracker inside `sequencer` sees the terminal frame. The loop ends when
 /// the receiver closes (the process is confirmed terminal and drained).
+/// Returns the terminal state the run's own terminal frame carried, or
+/// `None` when the output ended without one.
 fn relay_logged_run(
     id_dto: ProcessIdDto,
     receiver: Receiver<OutputFrame>,
@@ -493,13 +498,17 @@ fn relay_logged_run(
     sequencer: &mut AdapterWireSequencer,
     opening: AdapterEventDto,
     map: &mut dyn FnMut(&mut AdapterWireSequencer, OutputFrame) -> Vec<HarnessFrame>,
-) {
+) -> Option<ProcessTerminalState> {
     let mut send_failures = 0u32;
+    let mut terminal = None;
     let mut open = send(sequencer.shell_event(opening));
     if !open {
         send_failures += 1;
     }
     for frame in receiver {
+        if let FramePayload::State(state) = &frame.payload {
+            terminal = Some(*state);
+        }
         let mut frames = log_frame(run_log, sequencer, &frame);
         frames.extend(map(sequencer, frame));
         if !open {
@@ -520,6 +529,7 @@ fn relay_logged_run(
             "adapter output forwarder lost its channel; the run was still drained and logged"
         );
     }
+    terminal
 }
 
 /// One run's harness log as the forwarder holds it: the open log, or
@@ -1190,18 +1200,38 @@ fn assembled_wire_frames(
 /// [`ShellErrorCode::LaunchPanicked`] and one that outlasts
 /// [`LAUNCH_BUDGET`] answers [`ShellErrorCode::LaunchTimedOut`], each
 /// naming the last adapter-launch step reached.
+///
+/// While a model switch step holds the shell's launch slot
+/// (`crate::ipc::switch`), the launch is refused with
+/// [`ShellErrorCode::RunActive`] before anything else is done.
 #[tauri::command]
 pub async fn harness_spawn(
     app: AppHandle,
     kind: HarnessKindDto,
     on_frame: Channel<HarnessFrame>,
 ) -> Result<ProcessIdDto, ShellError> {
+    spawn_harness(app, kind, on_frame, LaunchOrigin::User).await
+}
+
+/// [`harness_spawn`]'s body, for `origin`: a caller of `harness_spawn`, or
+/// the switch step holding the launch slot, which starts its target
+/// through exactly this path (`crate::ipc::switch`).
+///
+/// # Errors
+///
+/// As [`harness_spawn`].
+pub(crate) async fn spawn_harness(
+    app: AppHandle,
+    kind: HarnessKindDto,
+    on_frame: Channel<HarnessFrame>,
+    origin: LaunchOrigin,
+) -> Result<ProcessIdDto, ShellError> {
     let progress = LaunchProgress::new();
     let stop_app = app.clone();
     run_launch_watchdog(
         LAUNCH_BUDGET,
         progress.clone(),
-        launch_harness(app, kind, on_frame, progress),
+        launch_harness(app, kind, on_frame, progress, origin),
         |outcome| match outcome {
             // The caller was told the launch timed out, so the panel holds
             // no id for this process; the watchdog stops it right after
@@ -1275,7 +1305,15 @@ async fn launch_harness(
     kind: HarnessKindDto,
     on_frame: Channel<HarnessFrame>,
     progress: LaunchProgress,
+    origin: LaunchOrigin,
 ) -> Result<ProcessIdDto, ShellError> {
+    // Held for the whole launch, so a switch cannot start while it is in
+    // flight; refused while a switch holds the slot, unless `origin` is it.
+    let _launch = app
+        .state::<AdapterState>()
+        .runs
+        .begin_launch(&origin)
+        .map_err(|_| launch_refused_during_switch())?;
     match kind {
         HarnessKindDto::DemoLines { rate_hz, lines } => {
             spawn_demo_harness(
@@ -1314,6 +1352,7 @@ async fn launch_harness(
                 prompt,
                 on_frame,
                 &progress,
+                &origin,
             )
             .await
         }
@@ -1447,6 +1486,14 @@ fn default_approved_plan() -> Result<LaunchPlan, ShellError> {
     })
 }
 
+/// The refusal of a launch while a switch step holds the launch slot.
+fn launch_refused_during_switch() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::RunActive,
+        "a model switch is in progress; start once it has finished",
+    )
+}
+
 /// Validate `adapter_id`/`prompt` and an active workspace, decide (via the
 /// managed `LaunchGate`) whether `approval_id` may launch right now, build
 /// that adapter's own [`LaunchPlan`] for the current workspace and prompt,
@@ -1470,6 +1517,7 @@ async fn spawn_adapter_harness(
     prompt: String,
     on_frame: Channel<HarnessFrame>,
     progress: &LaunchProgress,
+    origin: &LaunchOrigin,
 ) -> Result<ProcessIdDto, ShellError> {
     let adapter_id = AdapterId::parse(&adapter_id).ok_or_else(|| {
         ShellError::new(
@@ -1478,6 +1526,9 @@ async fn spawn_adapter_harness(
         )
     })?;
     let prompt = AgentPrompt::new(prompt)?;
+    // Kept for the run's record, should a switch leave it
+    // (`crate::ipc::switch`).
+    let launched_prompt = prompt.clone();
 
     progress.reach("workspace");
     let workspace = {
@@ -1494,6 +1545,7 @@ async fn spawn_adapter_harness(
                 )
             })?
     };
+    let run_workspace = workspace.clone();
 
     progress.reach("gate");
     let decision = with_gate(app.clone(), move |gate| gate.decide(approval_id)).await;
@@ -1564,6 +1616,19 @@ async fn spawn_adapter_harness(
                 Some(approval_id),
             ),
         );
+
+    // Recorded before the forwarder starts, so its end always finds the
+    // record (`crate::adapter_state::RunTracker`).
+    app.state::<AdapterState>()
+        .runs
+        .record_live(TrackedRun::launched(
+            origin,
+            id,
+            minted_run_id.clone(),
+            adapter_id.clone(),
+            &launched_prompt,
+            run_workspace,
+        ));
 
     progress.reach("forwarder");
     forward_adapter_output(id, adapter_id, minted_run_id, receiver, on_frame, app);
@@ -2118,7 +2183,8 @@ pub async fn approvals_list(app: AppHandle) -> Result<Vec<ApprovalDto>, ShellErr
 ///
 /// Returns [`ShellError`] with [`ShellErrorCode::NoWorkspace`] if no
 /// folder was selected (canceled), or if the selected path could not be
-/// resolved into a valid, existing directory.
+/// resolved into a valid, existing directory; [`pick_workspace`]'s
+/// [`ShellErrorCode::RunActive`] while a model switch step is in progress.
 #[tauri::command]
 pub async fn workspace_pick(app: AppHandle) -> Result<WorkspaceDto, ShellError> {
     let dialog_app = app.clone();
@@ -2134,11 +2200,44 @@ pub async fn workspace_pick(app: AppHandle) -> Result<WorkspaceDto, ShellError> 
     let candidate_path = picked.into_path().map_err(|_| no_workspace())?;
     let workspace = WorkspaceRoot::new(candidate_path).map_err(|_| no_workspace())?;
 
-    Ok(activate_workspace(
+    pick_workspace(
         &app.state::<AdapterState>(),
         &app.state::<OutboxState>(),
         &app.state::<PublicationState>(),
         &app.state::<std::sync::Arc<crate::wrong_root_state::WrongRootState>>(),
+        workspace,
+    )
+}
+
+/// [`activate_workspace`], unless a model switch step holds the launch
+/// slot: a switch's checkpoint and target belong to the workspace it read,
+/// so the workspace may not change under it (`crate::ipc::switch`). The
+/// pick holds its own ticket while it runs, so no switch step can start
+/// half-way either. With no switch in progress it answers exactly what
+/// [`activate_workspace`] answers.
+///
+/// # Errors
+///
+/// [`ShellErrorCode::RunActive`] while a switch step holds the slot;
+/// nothing is changed.
+pub(crate) fn pick_workspace(
+    adapter_state: &AdapterState,
+    outbox_state: &OutboxState,
+    publication_state: &PublicationState,
+    wrong_root_state: &crate::wrong_root_state::WrongRootState,
+    workspace: WorkspaceRoot,
+) -> Result<WorkspaceDto, ShellError> {
+    let _change = adapter_state.runs.begin_workspace_change().map_err(|_| {
+        ShellError::new(
+            ShellErrorCode::RunActive,
+            "a model switch is in progress; pick a workspace once it has finished",
+        )
+    })?;
+    Ok(activate_workspace(
+        adapter_state,
+        outbox_state,
+        publication_state,
+        wrong_root_state,
         workspace,
     ))
 }
@@ -2190,9 +2289,13 @@ fn activate_workspace(
         // about one project, recomputed by every scan and never persisted,
         // so it goes with the run records.
         let scan_forgotten = wrong_root_state.clear();
+        // A switch only ever switches from a run of the active workspace;
+        // the previous workspace's finished runs go with its records.
+        let switch_forgotten = adapter_state.runs.forget_finished();
         tracing::debug!(
             forgotten,
             scan_forgotten,
+            switch_forgotten,
             "the active workspace changed; the previous workspace's run records were forgotten \
              and their handles released, and its wrong-root scan was discarded"
         );
@@ -5285,6 +5388,146 @@ mod tests {
     /// workspace re-checks the configured work area against it and reports
     /// the outcome on the `WorkspaceDto`, so the next publication command
     /// is not the first to notice; the check creates nothing.
+    /// A5: while a switch step holds the launch slot, a workspace pick is
+    /// refused with `run-active` and changes nothing: the active workspace,
+    /// its run records and the switch's run records all stay.
+    #[test]
+    fn a_workspace_pick_is_refused_while_a_switch_step_holds_the_slot() {
+        let project_a = TempProject::new("pick-switch-a");
+        let project_b = TempProject::new("pick-switch-b");
+        let device = TempProject::new("pick-switch-device");
+        let adapter_state = crate::adapter_state::AdapterState::new();
+        let outbox_state = crate::outbox_state::OutboxState::new();
+        let publication_state = crate::publication_state::PublicationState::under(&device.0);
+        let wrong_root = crate::wrong_root_state::WrongRootState::new();
+        let pick = |project: &TempProject| {
+            super::pick_workspace(
+                &adapter_state,
+                &outbox_state,
+                &publication_state,
+                &wrong_root,
+                project.workspace(),
+            )
+        };
+        pick(&project_a).expect("picked A");
+        let _handle = register_run(&outbox_state.runs, &project_a, ProcessId(41), "run-under-a");
+        let finished = crate::adapter_state::TrackedRun {
+            process: ProcessId(41),
+            run_id: omnifrons_domain::outbox::RunId::new("run-under-a").expect("valid"),
+            adapter: omnifrons_domain::adapter::AdapterId::claude_code(),
+            prompt: omnifrons_domain::adapter::AgentPrompt::new("go").expect("prompt"),
+            workspace: project_a.workspace(),
+        };
+        adapter_state.runs.record_live(finished.clone());
+        adapter_state.runs.record_finished(&finished.run_id, None);
+        let step = adapter_state.runs.begin_switch().expect("a switch step");
+
+        let error = pick(&project_b).expect_err("refused during a switch");
+
+        assert_eq!(error.code, ShellErrorCode::RunActive);
+        assert_eq!(
+            error.message,
+            "a model switch is in progress; pick a workspace once it has finished"
+        );
+        assert_eq!(
+            *adapter_state.active_workspace.lock().expect("slot"),
+            Some(project_a.workspace())
+        );
+        assert!(
+            outbox_state
+                .runs
+                .lock()
+                .expect("table")
+                .find_by_run_id(&finished.run_id)
+                .is_some(),
+            "the run records are kept"
+        );
+        assert_eq!(
+            adapter_state
+                .runs
+                .last_finished_in(&project_a.workspace())
+                .map(|done| done.run),
+            Some(finished)
+        );
+        drop(step);
+        assert!(pick(&project_b).is_ok(), "allowed once the step ends");
+    }
+
+    /// A5: with no switch in progress, a pick answers exactly what the
+    /// unguarded activation answers and has the same effects, and a change
+    /// of workspace also drops the switch's finished run records (B1).
+    #[test]
+    fn a_workspace_pick_with_no_switch_behaves_as_before() {
+        let project_a = TempProject::new("pick-plain-a");
+        let project_b = TempProject::new("pick-plain-b");
+        let device = TempProject::new("pick-plain-device");
+        let publication_state = crate::publication_state::PublicationState::under(&device.0);
+        let picked_state = crate::adapter_state::AdapterState::new();
+        let picked_outbox = crate::outbox_state::OutboxState::new();
+        let picked_wrong_root = crate::wrong_root_state::WrongRootState::new();
+        let plain_state = crate::adapter_state::AdapterState::new();
+        let plain_outbox = crate::outbox_state::OutboxState::new();
+        let plain_wrong_root = crate::wrong_root_state::WrongRootState::new();
+
+        // A first pick, the same pick again, then a change of workspace.
+        for (step, project) in [&project_a, &project_a, &project_b].into_iter().enumerate() {
+            let picked = super::pick_workspace(
+                &picked_state,
+                &picked_outbox,
+                &publication_state,
+                &picked_wrong_root,
+                project.workspace(),
+            )
+            .expect("no switch in progress");
+            let plain = super::activate_workspace(
+                &plain_state,
+                &plain_outbox,
+                &publication_state,
+                &plain_wrong_root,
+                project.workspace(),
+            );
+            assert_eq!(picked, plain);
+            assert_eq!(
+                *picked_state.active_workspace.lock().expect("slot"),
+                *plain_state.active_workspace.lock().expect("slot")
+            );
+            if step == 0 {
+                let _ = register_run(&picked_outbox.runs, project, ProcessId(51), "run-51-0-0");
+                let _ = register_run(&plain_outbox.runs, project, ProcessId(52), "run-52-0-0");
+                let run = crate::adapter_state::TrackedRun {
+                    process: ProcessId(51),
+                    run_id: omnifrons_domain::outbox::RunId::new("run-51-0-0").expect("valid"),
+                    adapter: omnifrons_domain::adapter::AdapterId::claude_code(),
+                    prompt: omnifrons_domain::adapter::AgentPrompt::new("go").expect("prompt"),
+                    workspace: project.workspace(),
+                };
+                picked_state.runs.record_live(run.clone());
+                picked_state.runs.record_finished(&run.run_id, None);
+            }
+        }
+
+        for (outbox, token) in [
+            (&picked_outbox, "run-51-0-0"),
+            (&plain_outbox, "run-52-0-0"),
+        ] {
+            let run_id = omnifrons_domain::outbox::RunId::new(token).expect("valid");
+            assert!(
+                outbox
+                    .runs
+                    .lock()
+                    .expect("table")
+                    .find_by_run_id(&run_id)
+                    .is_none(),
+                "the previous workspace's run records are forgotten, as before"
+            );
+        }
+        assert_eq!(
+            picked_state.runs.last_finished_in(&project_a.workspace()),
+            None,
+            "the change of workspace dropped the finished switch records"
+        );
+    }
+
     #[test]
     fn activating_a_workspace_over_the_work_area_reports_work_area_invalid() {
         let project = TempProject::new("activate-work-area");
@@ -5594,6 +5837,63 @@ mod tests {
         let lines = log_lines(&temp.0, "run-9-000000000-3");
         assert_eq!(lines.len(), 4, "header, two text frames, state: {lines:?}");
         assert_eq!(lines[3]["kind"], "state");
+    }
+
+    /// The relay hands back the terminal state of the run's own terminal
+    /// frame, which the switch's run tracker records, and `None` for
+    /// output that ended without one (checkpoint-and-restart switching).
+    #[test]
+    fn the_relay_returns_the_terminal_state_its_terminal_frame_carried() {
+        let temp = TempProject::new("relay-terminal");
+        let logs = crate::harness_log::HarnessLogDir::open(&temp.0);
+        let relay = |frames: Vec<omnifrons_app::OutputFrame>, token: &str| {
+            let run_id = omnifrons_domain::outbox::RunId::new(token).expect("valid");
+            let (mut run_log, opening) = super::open_run_log(
+                &logs,
+                &run_id,
+                &omnifrons_domain::adapter::AdapterId::claude_code(),
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            for frame in frames {
+                tx.send(frame).expect("queue");
+            }
+            drop(tx);
+            let mut sequencer = super::AdapterWireSequencer::new(ProcessIdDto(7));
+            super::relay_logged_run(
+                ProcessIdDto(7),
+                rx,
+                &mut |_frame| true,
+                &mut run_log,
+                &mut sequencer,
+                opening,
+                &mut |_sequencer, _frame| Vec::new(),
+            )
+        };
+        let killed = omnifrons_app::OutputFrame::new(
+            1,
+            omnifrons_app::FramePayload::State(omnifrons_app::ProcessTerminalState::Killed),
+        );
+
+        assert_eq!(
+            relay(vec![a_text_frame(0, "work"), killed], "run-9-000000000-5"),
+            Some(omnifrons_app::ProcessTerminalState::Killed)
+        );
+        assert_eq!(
+            relay(vec![a_text_frame(0, "cut off")], "run-9-000000000-6"),
+            None
+        );
+    }
+
+    /// A launch refused while a switch holds the launch slot answers the
+    /// shared `run-active` code (checkpoint-and-restart switching).
+    #[test]
+    fn a_launch_during_a_switch_is_refused_as_run_active() {
+        let error = super::launch_refused_during_switch();
+        assert_eq!(error.code, ShellErrorCode::RunActive);
+        assert_eq!(
+            error.message,
+            "a model switch is in progress; start once it has finished"
+        );
     }
 
     /// A write that fails raises one diagnostic, later frames are not

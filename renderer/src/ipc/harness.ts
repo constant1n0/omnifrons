@@ -495,6 +495,26 @@ export type ShellErrorCode =
    * not finish within the shell's bounded wait (#187).
    */
   | 'input-write-failed'
+  /** {@link switchPrepare} found no live run and no finished run of this app instance to switch from. */
+  | 'no-run-to-switch'
+  /** A switch named a checkpoint id the store does not hold: never issued, or pruned. */
+  | 'checkpoint-unknown'
+  /** The switch checkpoint store could not be read or written. */
+  | 'checkpoint-store-unavailable'
+  /** The stored checkpoint no longer digests to its sealed value: no run may start from it. */
+  | 'checkpoint-unverified'
+  /** The stored text is not a sealed checkpoint this version reads. */
+  | 'checkpoint-malformed'
+  /** The active workspace is not the project the checkpoint was taken in. */
+  | 'project-mismatch'
+  /** The switch could not inventory the active workspace root at all. */
+  | 'inventory-unavailable'
+  /**
+   * {@link switchRestart} or {@link switchCancel} named a switch that
+   * already came to an outcome, which is terminal: nothing was spawned and
+   * the outcome is unchanged. Carries {@link CheckpointConcludedDetail}.
+   */
+  | 'checkpoint-concluded'
 
 /** `changed-since-approval`'s detail: both digests as short hex prefixes. */
 export interface ChangedSinceApprovalDetail {
@@ -523,6 +543,11 @@ export interface DefinitionReasonDetail {
   reason: string
 }
 
+/** `checkpoint-concluded`'s detail: the outcome the switch already came to, which stays. */
+export interface CheckpointConcludedDetail {
+  outcome: SwitchOutcome
+}
+
 /**
  * Structured detail for a {@link ShellError}, carrying values a fixed
  * catalogue `message` must not. Mirrors `dto.rs`'s untagged
@@ -533,6 +558,7 @@ export type ShellErrorDetail =
   | ChangedSinceApprovalDetail
   | DuplicatePublicationDetail
   | DefinitionReasonDetail
+  | CheckpointConcludedDetail
 
 /**
  * A failed IPC command's error payload. `detail` is present only for the
@@ -558,6 +584,7 @@ export type ShellError =
         | 'definition-invalid'
         | 'plan-stale'
         | 'scan-failed'
+        | 'checkpoint-concluded'
       >
       message: string
       detail?: undefined
@@ -567,6 +594,7 @@ export type ShellError =
   | { code: 'definition-invalid'; message: string; detail?: DefinitionReasonDetail }
   | { code: 'plan-stale'; message: string; detail?: DefinitionReasonDetail }
   | { code: 'scan-failed'; message: string; detail?: DefinitionReasonDetail }
+  | { code: 'checkpoint-concluded'; message: string; detail?: CheckpointConcludedDetail }
 
 /** Type guard for a rejected `invoke`'s error value being a {@link ShellError}. */
 export function isShellError(error: unknown): error is ShellError {
@@ -818,7 +846,9 @@ export async function approvalsList(): Promise<Approval[]> {
  *
  * # Errors
  * Rejects with `no-workspace` if the dialog was canceled, or the selected
- * path could not be resolved into a valid, existing directory.
+ * path could not be resolved into a valid, existing directory; with
+ * `run-active`, changing nothing, while a model switch step is in
+ * progress ({@link switchPrepare}, {@link switchRestart}).
  */
 export async function workspacePick(): Promise<Workspace> {
   return invoke('workspace_pick')
@@ -2612,4 +2642,126 @@ export interface DefinitionHost {
  */
 export async function definitionHosts(): Promise<DefinitionHost[]> {
   return invoke('definition_hosts')
+}
+
+// -- Checkpoint-and-restart switching (same device) --
+
+/** `dto.rs`'s `SwitchReasonTag`: one reason a switch is `uncertain`. */
+export type SwitchReason = 'run-not-terminal' | 'descendants-unproven' | 'inventory-incomplete' | 'workspace-changed'
+
+/** `dto.rs`'s `SwitchCheckpointStateTag`: a checkpoint's HTP-001-R1 handoff state. */
+export type SwitchCheckpointState = 'prepared' | 'uncertain'
+
+/** `dto.rs`'s `SwitchOutcomeTag`: what became of a switch, as an HTP-001-R1 state. */
+export type SwitchOutcome = 'claimed' | 'uncertain' | 'aborted'
+
+/** `switchPrepare`'s payload, schema `"omnifrons.switch-prepare/1"`. */
+export interface SwitchPrepare {
+  schema: string
+  /** The sealed checkpoint's opaque id, for {@link switchRestart} and {@link switchCancel}. */
+  checkpointId: string
+  state: SwitchCheckpointState
+  /** Every condition the checkpoint could not prove; empty when `state` is `prepared`. */
+  reasons: SwitchReason[]
+  /** The switch check for the target adapter: its verdict, `line` included, and the definition reference. */
+  switchCheck: DefinitionSwitchCheck
+}
+
+/** `dto.rs`'s `SwitchConsistencyDto` tags. */
+export type SwitchConsistencyKind = 'consistent' | 'changed' | 'unproven'
+
+/** How the workspace compares with the checkpoint's inventory: counts only; the names are in the brief. */
+export type SwitchConsistency =
+  | { kind: 'consistent' }
+  | { kind: 'changed'; added: number; removed: number; modified: number }
+  | { kind: 'unproven' }
+
+/** `dto.rs`'s `SwitchRestartResultDto` tags. */
+export type SwitchRestartResultKind = 'needs-review' | 'started' | 'spawn-failed'
+
+/** What {@link switchRestart} did. */
+export type SwitchRestartResult =
+  /** The plan is uncertain and `startAnyway` was false: nothing was spawned and no outcome recorded. */
+  | { kind: 'needs-review' }
+  /** The target was spawned: follow `process` like any run; `outcome` is never `claimed` for an uncertain plan. */
+  | { kind: 'started'; outcome: SwitchOutcome; process: ProcessId }
+  /** The spawn failed with `error`; the switch is recorded `uncertain`. */
+  | { kind: 'spawn-failed'; outcome: SwitchOutcome; error: ShellError }
+
+/** `switchRestart`'s payload, schema `"omnifrons.switch-restart/1"`. */
+export interface SwitchRestart {
+  schema: string
+  checkpointId: string
+  /** The startup brief exactly as the target receives it ahead of the prompt: the brief capture (VP-S29). */
+  brief: string
+  /** Why the plan is uncertain; empty when it is ready. */
+  reasons: SwitchReason[]
+  consistency: SwitchConsistency
+  result: SwitchRestartResult
+}
+
+/** `switchCancel`'s payload, schema `"omnifrons.switch-cancel/1"`: the outcome recorded, always `aborted`. */
+export interface SwitchCancel {
+  schema: string
+  checkpointId: string
+  outcome: SwitchOutcome
+}
+
+/**
+ * Prepare a same-device switch of the active workspace to `targetAdapter`:
+ * the shell stops the live run first, if any, waits for its end, takes the
+ * workspace inventory and seals the checkpoint. `chosenHost` is the
+ * loader-table host for a target bound to none; it is sent as `null` when
+ * omitted. Invokes `switch_prepare` with `{ targetAdapter, chosenHost }`.
+ * Nothing is spawned.
+ *
+ * # Errors
+ * `no-run-to-switch` with no run to switch from; `run-active` while a
+ * switch step or a launch is in progress, or another run is still live;
+ * `unknown-adapter`, `workspace-unavailable`, `inventory-unavailable`,
+ * `checkpoint-store-unavailable`.
+ */
+export async function switchPrepare(targetAdapter: string, chosenHost?: string): Promise<SwitchPrepare> {
+  return invoke('switch_prepare', { targetAdapter, chosenHost: chosenHost ?? null })
+}
+
+/**
+ * Restart a prepared switch with the user's `prompt`. An `uncertain` plan
+ * spawns nothing unless `startAnyway` is true; otherwise the target starts
+ * through `harness_spawn`'s own launch path under `approval`, its output
+ * streamed to `onFrame` like any run. Invokes `switch_restart` with
+ * `{ checkpointId, prompt, approval, startAnyway, onFrame }`.
+ *
+ * # Errors
+ * `checkpoint-unknown`, `checkpoint-unverified`, `checkpoint-malformed`,
+ * `project-mismatch`, `prompt-too-large`, `inventory-unavailable`,
+ * `run-active`; `checkpoint-concluded`, with the existing outcome, for a
+ * switch that already has one, before anything is spawned. A spawn that
+ * fails is not an error: the payload carries it.
+ */
+export async function switchRestart(
+  checkpointId: string,
+  prompt: string,
+  approval: ApprovalId,
+  startAnyway: boolean,
+  onFrame: (frame: HarnessFrame) => void,
+): Promise<SwitchRestart> {
+  const channel = new Channel<HarnessFrame>()
+  channel.onmessage = onFrame
+
+  return invoke('switch_restart', { checkpointId, prompt, approval, startAnyway, onFrame: channel })
+}
+
+/**
+ * Cancel a prepared switch before any spawn; the shell records `aborted`.
+ * Invokes `switch_cancel` with `{ checkpointId }`.
+ *
+ * # Errors
+ * `checkpoint-unknown`, `run-active`, `invalid-request`;
+ * `checkpoint-concluded`, with the existing outcome, for a switch that came
+ * to another outcome, which stays. Cancelling an `aborted` switch again
+ * succeeds.
+ */
+export async function switchCancel(checkpointId: string): Promise<SwitchCancel> {
+  return invoke('switch_cancel', { checkpointId })
 }

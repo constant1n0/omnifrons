@@ -8,4 +8,5 @@ pub mod dto;
 pub mod guidance;
 pub mod publication;
 pub mod recovery;
+pub mod switch;
 pub mod wrong_root;
