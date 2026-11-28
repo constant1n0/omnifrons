@@ -42,9 +42,13 @@
 //! otherwise spawn the target through `harness_spawn`'s own launch path
 //! (gate, probe, watchdog, harness log, the caller's event channel) with
 //! the composed prompt, recording the user's prompt alone as the new
-//! run's goal, then `record_outcome`; free the slot. Since no pick can
-//! happen while the slot is held, the target starts in the workspace the
-//! plan was checked against. `switch_cancel` takes the slot and records
+//! run's goal, then `record_outcome`. The slot is freed once both the
+//! step and the target's launch task have ended: the launch owns a share
+//! of the step's ticket, so one the watchdog answered `launch-timed-out`
+//! (recorded `uncertain`) keeps the slot until its late task ends, and
+//! nothing can start, pick or switch beside it. Since no pick can happen
+//! while the slot is held, the target starts in the workspace the plan
+//! was checked against. `switch_cancel` takes the slot and records
 //! `aborted`.
 //!
 //! An outcome is terminal (`omnifrons_app::switch`): a restart of a switch
@@ -59,6 +63,7 @@
 //! its opaque id, the store lives in the app data directory.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use omnifrons_adapters::{FsCheckpointStore, FsDefinitionTree, FsWorkspaceInventory, Sha2Hasher};
@@ -75,7 +80,9 @@ use omnifrons_supervisor::TokioProcessSupervisor;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager as _};
 
-use crate::adapter_state::{AdapterState, RunTracker, SlotRefusal, SwitchTicket, TrackedRun};
+use crate::adapter_state::{
+    AdapterState, LaunchOrigin, RunTracker, SlotRefusal, SwitchTicket, TrackedRun,
+};
 use crate::executable_state::SystemClock;
 use crate::ipc::commands::{active_workspace, spawn_harness, with_supervisor};
 use crate::ipc::dto::{
@@ -364,28 +371,41 @@ pub(crate) fn plan_restart(
 }
 
 /// Spawn the target of `plan`, unless it is uncertain and `start_anyway`
-/// is false, and record what became of the switch.
+/// is false, and record what became of the switch, within the launch slot
+/// `slot` holds.
 ///
-/// `spawn` is handed the target and the composed prompt; `record` is
+/// `spawn` is handed the target, the composed prompt and the launch's
+/// origin, which carries `goal` (the user's prompt) and a share of
+/// `slot`: the launch must own that origin for as long as it runs, as
+/// `launch_harness` does. The slot is freed once both this step and the
+/// launch have dropped their shares, so a launch the watchdog answered
+/// `launch-timed-out` keeps it until its late task ends. `record` is
 /// handed the plan and whether the spawn succeeded, and records the
-/// outcome ([`record_spawn`]). An outcome that cannot be recorded is
-/// reported `uncertain`, never `claimed`: the switch then needs review.
+/// outcome ([`record_spawn`]): a timed-out launch is a failed spawn, so
+/// `uncertain`. An outcome that cannot be recorded is reported
+/// `uncertain`, never `claimed`: the switch then needs review.
 pub(crate) async fn conclude_restart<Spawn, SpawnFut, Record, RecordFut>(
     plan: RestartPlan,
     start_anyway: bool,
+    slot: SwitchTicket,
+    goal: AgentPrompt,
     spawn: Spawn,
     record: Record,
 ) -> SwitchRestartDto
 where
-    Spawn: FnOnce(AdapterId, AgentPrompt) -> SpawnFut,
+    Spawn: FnOnce(AdapterId, AgentPrompt, LaunchOrigin) -> SpawnFut,
     SpawnFut: Future<Output = Result<ProcessIdDto, ShellError>>,
     Record: FnOnce(RestartPlan, bool) -> RecordFut,
     RecordFut: Future<Output = Result<SwitchOutcome, ShellError>>,
 {
+    // This step's share; the launch's is in its origin. Dropped when this
+    // function returns, early return and unwinding included.
+    let slot = Arc::new(slot);
     if matches!(plan.state(), SwitchState::Uncertain(_)) && !start_anyway {
         return SwitchRestartDto::from_plan(&plan, SwitchRestartResultDto::NeedsReview);
     }
-    let spawned = spawn(plan.target().clone(), plan.prompt().clone()).await;
+    let origin = slot.origin(goal);
+    let spawned = spawn(plan.target().clone(), plan.prompt().clone(), origin).await;
     let outcome = match record(plan.clone(), spawned.is_ok()).await {
         Ok(outcome) => SwitchOutcomeTag::from(outcome),
         Err(error) => {
@@ -553,7 +573,7 @@ pub async fn switch_restart(
     let prompt = AgentPrompt::new(prompt)?;
     // The target's goal: the user's prompt, not the brief composed with it.
     let goal = prompt.clone();
-    let (_tracker, ticket) = take_slot(&app)?;
+    let (_tracker, slot) = take_slot(&app)?;
     let (workspace, outbox, store) = switch_context(&app)?;
     let (plan_outbox, plan_store) = (outbox.clone(), store.clone());
     let plan = with_supervisor(app.clone(), move |supervisor| {
@@ -566,16 +586,19 @@ pub async fn switch_restart(
         plan_restart(supervisor, &real.ports(), request)
     })
     .await?;
-    let origin = ticket.origin(goal);
     let dto = conclude_restart(
         plan,
         start_anyway,
-        |adapter, prompt| {
+        slot,
+        goal,
+        |adapter, prompt, origin| {
             let kind = HarnessKindDto::Adapter {
                 adapter_id: adapter.as_str().to_string(),
                 approval_id: approval,
                 prompt: prompt.as_str().to_string(),
             };
+            // `launch_harness` owns `origin` for the whole launch, in its
+            // watchdog task, so a late launch keeps the slot.
             spawn_harness(app.clone(), kind, on_frame, origin)
         },
         |plan, started| async move {
@@ -588,7 +611,6 @@ pub async fn switch_restart(
         },
     )
     .await;
-    drop(ticket);
     Ok(dto)
 }
 
@@ -626,7 +648,7 @@ mod tests {
     use omnifrons_adapters::{
         FsCheckpointStore, FsDefinitionTree, FsWorkspaceInventory, Sha2Hasher,
     };
-    use omnifrons_app::switch::{CheckpointStore as _, RestartRequest, SwitchPorts};
+    use omnifrons_app::switch::{CheckpointStore as _, RestartRequest, SwitchOutcome, SwitchPorts};
     use omnifrons_app::workspace_inventory::{WorkspaceInventory, WorkspaceInventoryError};
     use omnifrons_app::{
         Clock, ProcessId, ProcessSpec, ProcessStatus, ProcessSupervisor, ProcessTerminalState,
@@ -640,7 +662,7 @@ mod tests {
         RunningProcesses, SwitchBounds, SwitchRequest, begin_step, cancel_switch, conclude_restart,
         parse_checkpoint_id, plan_restart, prepare_switch, record_spawn,
     };
-    use crate::adapter_state::{LaunchOrigin, RunTracker, TrackedRun};
+    use crate::adapter_state::{LaunchOrigin, RunTracker, SlotRefusal, TrackedRun};
     use crate::ipc::dto::{
         ProcessIdDto, ShellError, ShellErrorCode, ShellErrorDetail, SwitchCheckpointStateTag,
         SwitchConsistencyDto, SwitchOutcomeTag, SwitchReasonTag, SwitchRestartResultDto,
@@ -1388,10 +1410,12 @@ mod tests {
         }
     }
 
-    /// What one restart spawned, through a fake spawn answering `answer`.
+    /// What one restart spawned, through a fake spawn answering `answer`,
+    /// and whether the slot was free once it answered.
     struct Restarted {
         dto: crate::ipc::dto::SwitchRestartDto,
         spawned: Vec<(AdapterId, AgentPrompt)>,
+        slot_free_after: bool,
     }
 
     fn restart(
@@ -1405,10 +1429,18 @@ mod tests {
         let plan = plan_restart(&Idle, &ports, restart_request(fixture, id, "now add tests"))
             .expect("plan");
         let spawned = RefCell::new(Vec::new());
+        let tracker = RunTracker::default();
+        let slot = begin_step(&tracker).expect("slot");
         let dto = tauri::async_runtime::block_on(conclude_restart(
             plan,
             start_anyway,
-            |adapter, prompt| {
+            slot,
+            AgentPrompt::new("now add tests").expect("prompt"),
+            |adapter, prompt, origin| {
+                assert!(
+                    tracker.begin_launch(&origin).is_ok(),
+                    "the launch is the step's own"
+                );
                 spawned.borrow_mut().push((adapter, prompt));
                 std::future::ready(answer)
             },
@@ -1417,6 +1449,7 @@ mod tests {
         Restarted {
             dto,
             spawned: spawned.into_inner(),
+            slot_free_after: tracker.begin_switch().is_ok(),
         }
     }
 
@@ -1450,6 +1483,10 @@ mod tests {
         );
         assert!(prompt.as_str().ends_with("now add tests"));
         assert_eq!(fixture.outcome(&id).as_deref(), Some("claimed"));
+        assert!(
+            restarted.slot_free_after,
+            "a launch that ended frees the slot"
+        );
     }
 
     /// B2: a switch whose target then switches again: the second
@@ -1476,14 +1513,13 @@ mod tests {
         // `spawn_adapter_harness` records it.
         let user_prompt = AgentPrompt::new("now add tests").expect("prompt");
         let step = begin_step(&tracker).expect("slot");
-        let origin = step.origin(user_prompt.clone());
         let plan = plan_restart(
             &Idle,
             &ports,
             RestartRequest {
                 id: parse_checkpoint_id(&first.checkpoint_id).expect("id"),
                 workspace: fixture.workspace(),
-                prompt: user_prompt,
+                prompt: user_prompt.clone(),
             },
         )
         .expect("plan");
@@ -1491,7 +1527,9 @@ mod tests {
         let dto = tauri::async_runtime::block_on(conclude_restart(
             plan,
             false,
-            |adapter, prompt| {
+            step,
+            user_prompt,
+            |adapter, prompt, origin| {
                 let _launch = tracker.begin_launch(&origin).expect("its own launch");
                 tracker.record_live(TrackedRun::launched(
                     &origin,
@@ -1505,7 +1543,6 @@ mod tests {
             },
             |plan, started| std::future::ready(record_spawn(&ports, &plan, started)),
         ));
-        drop(step);
         assert!(matches!(
             dto.result,
             SwitchRestartResultDto::Started {
@@ -1557,6 +1594,7 @@ mod tests {
         assert!(dto.brief.contains("new.txt"), "{}", dto.brief);
         assert!(restarted.spawned.is_empty(), "nothing was spawned");
         assert_eq!(fixture.outcome(&id), None, "no outcome was recorded");
+        assert!(restarted.slot_free_after, "an early return frees the slot");
     }
 
     #[test]
@@ -1578,6 +1616,7 @@ mod tests {
         assert_eq!(dto.reasons, [SwitchReasonTag::WorkspaceChanged]);
         assert_eq!(restarted.spawned.len(), 1);
         assert_eq!(fixture.outcome(&id).as_deref(), Some("uncertain"));
+        assert!(restarted.slot_free_after, "a failed launch frees the slot");
     }
 
     #[test]
@@ -1598,6 +1637,111 @@ mod tests {
         );
         assert_eq!(restarted.spawned.len(), 1);
         assert_eq!(fixture.outcome(&id).as_deref(), Some("uncertain"));
+        assert!(restarted.slot_free_after, "a failed launch frees the slot");
+    }
+
+    /// P1: a launch answered `launch-timed-out` goes on in the watchdog's
+    /// late task, which keeps the launch and with it the step's origin.
+    /// The switch is recorded `uncertain`, never `claimed`, and the slot
+    /// stays held until that task ends: a Start, a pick and another step
+    /// are refused meanwhile, and all are allowed once it has ended.
+    #[test]
+    fn a_timed_out_switch_launch_keeps_the_slot_until_its_late_task_ends() {
+        let fixture = Fixture::new("timed-out");
+        let id = prepare_from_finished(&fixture);
+        let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+        let ports = fixture.ports(&inventory);
+        let plan = plan_restart(
+            &Idle,
+            &ports,
+            restart_request(&fixture, &id, "now add tests"),
+        )
+        .expect("plan");
+        let tracker = RunTracker::default();
+        let slot = begin_step(&tracker).expect("slot");
+        let timed_out = ShellError::new(
+            ShellErrorCode::LaunchTimedOut,
+            "the launch did not finish within 30 s; last step reached: `gate`",
+        );
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let mut late = None;
+
+        let dto = tauri::async_runtime::block_on(conclude_restart(
+            plan,
+            false,
+            slot,
+            AgentPrompt::new("now add tests").expect("prompt"),
+            |_adapter, _prompt, origin| {
+                late = Some(std::thread::spawn(move || {
+                    let _origin = origin;
+                    let _ = released.recv();
+                }));
+                std::future::ready(Err(timed_out.clone()))
+            },
+            |plan, started| std::future::ready(record_spawn(&ports, &plan, started)),
+        ));
+
+        assert_eq!(
+            dto.result,
+            SwitchRestartResultDto::SpawnFailed {
+                outcome: SwitchOutcomeTag::Uncertain,
+                error: timed_out.clone(),
+            }
+        );
+        assert_eq!(fixture.outcome(&id).as_deref(), Some("uncertain"));
+        assert_eq!(
+            tracker.begin_launch(&LaunchOrigin::User).err(),
+            Some(SlotRefusal::SwitchInProgress),
+            "a Start is refused while the late task runs"
+        );
+        assert_eq!(
+            tracker.begin_workspace_change().err(),
+            Some(SlotRefusal::SwitchInProgress),
+            "a pick is refused while the late task runs"
+        );
+        assert_eq!(
+            tracker.begin_switch().err(),
+            Some(SlotRefusal::SwitchInProgress),
+            "another step is refused while the late task runs"
+        );
+
+        release.send(()).expect("the late task still runs");
+        late.expect("a late task")
+            .join()
+            .expect("the late task ends");
+        assert!(tracker.begin_launch(&LaunchOrigin::User).is_ok());
+        assert!(tracker.begin_workspace_change().is_ok());
+        assert!(tracker.begin_switch().is_ok(), "the slot is free");
+    }
+
+    /// A panic after the spawn (here, while recording the outcome) unwinds
+    /// both the step's share and the launch's: the slot is freed.
+    #[test]
+    fn a_panic_after_the_spawn_frees_the_slot() {
+        let fixture = Fixture::new("panic-record");
+        let id = prepare_from_finished(&fixture);
+        let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+        let ports = fixture.ports(&inventory);
+        let plan = plan_restart(&Idle, &ports, restart_request(&fixture, &id, "go")).expect("plan");
+        let tracker = RunTracker::default();
+        let slot = begin_step(&tracker).expect("slot");
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tauri::async_runtime::block_on(conclude_restart(
+                plan,
+                false,
+                slot,
+                AgentPrompt::new("go").expect("prompt"),
+                |_adapter, _prompt, _origin| std::future::ready(Ok(ProcessIdDto(7))),
+                |_plan, _started| -> std::future::Ready<Result<SwitchOutcome, ShellError>> {
+                    panic!("the outcome write panicked")
+                },
+            ))
+        }));
+
+        assert!(unwound.is_err(), "the panic reached the caller");
+        assert!(tracker.begin_switch().is_ok(), "the slot is free");
+        assert_eq!(fixture.outcome(&id), None);
     }
 
     #[test]

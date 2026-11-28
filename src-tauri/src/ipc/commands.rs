@@ -1309,6 +1309,9 @@ async fn launch_harness(
 ) -> Result<ProcessIdDto, ShellError> {
     // Held for the whole launch, so a switch cannot start while it is in
     // flight; refused while a switch holds the slot, unless `origin` is it.
+    // `origin` itself is owned for the whole launch too: a switch's origin
+    // holds a share of its step's ticket, so the slot outlives a launch
+    // its caller was told timed out until this task ends.
     let _launch = app
         .state::<AdapterState>()
         .runs
@@ -5388,6 +5391,124 @@ mod tests {
     /// workspace re-checks the configured work area against it and reports
     /// the outcome on the `WorkspaceDto`, so the next publication command
     /// is not the first to notice; the check creates nothing.
+    /// P1, under the real watchdog: a switch's launch that outlives its
+    /// budget is answered `launch-timed-out` while its task goes on, and
+    /// that task, which owns the launch's origin as `launch_harness` does,
+    /// keeps the step's slot: a pick, a Start and another step are refused
+    /// until it ends, and the slot is free once it has.
+    #[test]
+    fn a_timed_out_switch_launch_keeps_the_slot_until_its_late_task_ends() {
+        let project = TempProject::new("late-switch");
+        let device = TempProject::new("late-switch-device");
+        let adapter_state = crate::adapter_state::AdapterState::new();
+        let outbox_state = crate::outbox_state::OutboxState::new();
+        let publication_state = crate::publication_state::PublicationState::under(&device.0);
+        let wrong_root = crate::wrong_root_state::WrongRootState::new();
+        let pick = || {
+            super::pick_workspace(
+                &adapter_state,
+                &outbox_state,
+                &publication_state,
+                &wrong_root,
+                project.workspace(),
+            )
+        };
+        let tracker = adapter_state.runs.clone();
+        let step = std::sync::Arc::new(tracker.begin_switch().expect("a restart"));
+        let origin =
+            step.origin(omnifrons_domain::adapter::AgentPrompt::new("go").expect("prompt"));
+        // The restart step has answered and let go: only the launch's share
+        // is left.
+        drop(step);
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let launch_tracker = tracker.clone();
+        let launch = async move {
+            let _launch = launch_tracker
+                .begin_launch(&origin)
+                .map_err(|_| super::launch_refused_during_switch())?;
+            let _ = released.await;
+            Ok::<u32, ShellError>(1)
+        };
+        let (late, late_outcome) = std::sync::mpsc::channel();
+
+        let error = watchdog(
+            std::time::Duration::from_millis(50),
+            super::LaunchProgress::new(),
+            launch,
+            move |outcome| {
+                let _ = late.send(outcome.is_ok());
+            },
+            |_id| {},
+        )
+        .expect_err("the budget elapsed");
+
+        assert_eq!(error.code, ShellErrorCode::LaunchTimedOut);
+        assert_eq!(
+            pick().expect_err("a pick is refused").code,
+            ShellErrorCode::RunActive
+        );
+        assert_eq!(
+            tracker
+                .begin_launch(&crate::adapter_state::LaunchOrigin::User)
+                .err(),
+            Some(crate::adapter_state::SlotRefusal::SwitchInProgress),
+            "a Start is refused"
+        );
+        assert!(tracker.begin_switch().is_err(), "another step is refused");
+
+        release.send(()).expect("the late task still runs");
+        assert_eq!(
+            late_outcome.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "the late outcome reached on_late"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tracker.begin_switch().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the slot is freed once the late task ends"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(pick().is_ok(), "a pick is allowed again");
+        assert!(
+            tracker
+                .begin_launch(&crate::adapter_state::LaunchOrigin::User)
+                .is_ok()
+        );
+    }
+
+    /// Under the real watchdog, a switch's launch that panics drops its
+    /// share of the slot with its task: the slot is free once the watchdog
+    /// has answered `launch-panicked`.
+    #[test]
+    fn a_panicking_switch_launch_frees_the_slot_once_its_task_has_unwound() {
+        let tracker = crate::adapter_state::RunTracker::default();
+        let step = std::sync::Arc::new(tracker.begin_switch().expect("a restart"));
+        let origin =
+            step.origin(omnifrons_domain::adapter::AgentPrompt::new("go").expect("prompt"));
+        drop(step);
+        let launch = async move {
+            let _origin = origin;
+            if explode("the switch launch panicked") > 0 {
+                return Ok::<u32, ShellError>(1);
+            }
+            Ok(0)
+        };
+
+        let error = watchdog(
+            std::time::Duration::from_secs(5),
+            super::LaunchProgress::new(),
+            launch,
+            |_outcome| {},
+            |_id| {},
+        )
+        .expect_err("panicked");
+
+        assert_eq!(error.code, ShellErrorCode::LaunchPanicked);
+        assert!(tracker.begin_switch().is_ok(), "the slot is free");
+    }
+
     /// A5: while a switch step holds the launch slot, a workspace pick is
     /// refused with `run-active` and changes nothing: the active workspace,
     /// its run records and the switch's run records all stay.

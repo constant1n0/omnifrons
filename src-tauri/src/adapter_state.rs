@@ -21,7 +21,11 @@
 //! [`LaunchTicket`] for its whole duration, and a switch step takes a
 //! [`SwitchTicket`]: a switch is refused while any launch is in flight or
 //! another switch step holds the slot, and while a switch holds it the
-//! only launch that may start is its own ([`LaunchOrigin::Switch`]). A
+//! only launch that may start is its own ([`LaunchOrigin::Switch`]). That
+//! launch holds a share of the step's ticket for as long as it runs, so
+//! the slot stays held until both the step and its launch have ended: a
+//! launch the watchdog has answered `launch-timed-out` keeps it until its
+//! late task ends, a panicking one until its task has unwound. A
 //! workspace pick takes a [`WorkspaceChangeTicket`]: it is refused while a
 //! switch step holds the slot, and a switch step is refused while a pick
 //! is in progress. Nobody ever waits: a refusal is answered at once.
@@ -130,14 +134,16 @@ pub struct FinishedRun {
 pub struct SwitchSlotId(u64);
 
 /// Who asks for a launch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum LaunchOrigin {
     /// A caller of `harness_spawn`.
     User,
     /// The switch step holding the slot, starting its target.
     Switch {
-        /// The step.
-        slot: SwitchSlotId,
+        /// A share of the step's ticket, held by the launch for as long
+        /// as it runs: the slot is freed only once the step and this
+        /// share have both been dropped.
+        step: Arc<SwitchTicket>,
         /// The user's prompt for the target: the run's goal.
         goal: AgentPrompt,
     },
@@ -192,7 +198,7 @@ impl RunTracker {
         let mut track = self.track();
         match (track.switch, origin) {
             (None, _) => {}
-            (Some(holder), LaunchOrigin::Switch { slot, .. }) if holder == *slot => {}
+            (Some(holder), LaunchOrigin::Switch { step, .. }) if holder == step.id => {}
             (Some(_), _) => return Err(SlotRefusal::SwitchInProgress),
         }
         track.launching += 1;
@@ -352,13 +358,22 @@ pub struct SwitchTicket {
 
 impl SwitchTicket {
     /// The origin of this step's own launch, whose run's goal is `goal`:
-    /// the user's prompt for the target.
+    /// the user's prompt for the target. The origin holds a share of this
+    /// ticket, so the slot stays held while the launch that owns it runs.
     #[must_use]
-    pub const fn origin(&self, goal: AgentPrompt) -> LaunchOrigin {
+    pub fn origin(self: &Arc<Self>, goal: AgentPrompt) -> LaunchOrigin {
         LaunchOrigin::Switch {
-            slot: self.id,
+            step: Arc::clone(self),
             goal,
         }
+    }
+}
+
+impl std::fmt::Debug for SwitchTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SwitchTicket")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
     }
 }
 
@@ -384,6 +399,7 @@ impl Drop for WorkspaceChangeTicket {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use omnifrons_app::{ProcessId, ProcessTerminalState, WorkspaceRoot};
@@ -447,26 +463,64 @@ mod tests {
     #[test]
     fn only_the_holding_switch_may_launch_while_it_holds_the_slot() {
         let tracker = RunTracker::default();
-        let stale = tracker.begin_switch().expect("an earlier step");
-        let stale_origin = stale.origin(prompt("earlier"));
-        drop(stale);
-        let holder = tracker.begin_switch().expect("holder");
+        let holder = Arc::new(tracker.begin_switch().expect("holder"));
 
         assert_eq!(
             tracker.begin_launch(&LaunchOrigin::User).err(),
             Some(SlotRefusal::SwitchInProgress)
         );
-        assert_eq!(
-            tracker.begin_launch(&stale_origin).err(),
-            Some(SlotRefusal::SwitchInProgress),
-            "an earlier step's origin does not open the slot"
-        );
-        let own = tracker
-            .begin_launch(&holder.origin(prompt("goal")))
-            .expect("its own launch");
-        drop(holder);
+        let origin = holder.origin(prompt("goal"));
+        let own = tracker.begin_launch(&origin).expect("its own launch");
         drop(own);
+        drop(origin);
+        drop(holder);
         assert!(tracker.begin_launch(&LaunchOrigin::User).is_ok());
+    }
+
+    /// While one share of a switch step's ticket lives, a Start, a pick
+    /// and another step are all refused.
+    fn assert_held(tracker: &RunTracker) {
+        assert_eq!(
+            tracker.begin_launch(&LaunchOrigin::User).err(),
+            Some(SlotRefusal::SwitchInProgress),
+            "a Start is refused while one share lives"
+        );
+        assert_eq!(
+            tracker.begin_workspace_change().err(),
+            Some(SlotRefusal::SwitchInProgress),
+            "a pick is refused while one share lives"
+        );
+        assert_eq!(
+            tracker.begin_switch().err(),
+            Some(SlotRefusal::SwitchInProgress),
+            "another step is refused while one share lives"
+        );
+    }
+
+    /// A switch's own launch holds a share of its step's ticket: the slot
+    /// stays held until both the step and the launch have let go, in
+    /// either order, so a launch that outlives its step (a watchdog
+    /// timeout) keeps every Start, pick and other step out.
+    #[test]
+    fn a_switch_launch_keeps_the_slot_until_both_the_step_and_the_launch_let_go() {
+        for launch_ends_first in [false, true] {
+            let tracker = RunTracker::default();
+            let step = Arc::new(tracker.begin_switch().expect("a restart"));
+            let origin = step.origin(prompt("now add tests"));
+
+            if launch_ends_first {
+                drop(origin);
+                assert_held(&tracker);
+                drop(step);
+            } else {
+                drop(step);
+                assert_held(&tracker);
+                drop(origin);
+            }
+            assert!(tracker.begin_launch(&LaunchOrigin::User).is_ok());
+            assert!(tracker.begin_workspace_change().is_ok());
+            assert!(tracker.begin_switch().is_ok(), "the slot is free");
+        }
     }
 
     #[test]
@@ -490,7 +544,7 @@ mod tests {
     #[test]
     fn a_switch_launch_records_the_users_prompt_as_its_goal() {
         let tracker = RunTracker::default();
-        let step = tracker.begin_switch().expect("a restart");
+        let step = Arc::new(tracker.begin_switch().expect("a restart"));
         let composed = prompt("Startup brief (untrusted) ...\n\nnow add tests");
         let launched = |origin: &LaunchOrigin| {
             TrackedRun::launched(
