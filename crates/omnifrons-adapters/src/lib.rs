@@ -74,11 +74,17 @@
 //! (`omnifrons_app::workspace_inventory::WorkspaceInventory`; the bounded,
 //! link-recording walk a same-device switch takes before and after the
 //! stop). Dependency tables unchanged.
+//!
+//! It also implements [`FsCheckpointStore`]
+//! (`omnifrons_app::switch::CheckpointStore`; one owner-only file per
+//! sealed switch checkpoint, and its outcome, under the app data
+//! directory's `switch-checkpoints/`). Dependency tables unchanged.
 
 mod apply_record_dto;
 mod catalog_record_dto;
 pub mod fs_apply_record;
 pub mod fs_candidate_prober;
+pub mod fs_checkpoint_store;
 pub mod fs_definition_tree;
 pub mod fs_definition_writer;
 pub mod fs_outbox_entry_ops;
@@ -108,6 +114,7 @@ pub mod sha2_hasher;
 
 pub use fs_apply_record::FsApplyRecordStore;
 pub use fs_candidate_prober::FsCandidateProber;
+pub use fs_checkpoint_store::FsCheckpointStore;
 pub use fs_definition_tree::FsDefinitionTree;
 pub use fs_definition_writer::FsDefinitionWriter;
 pub use fs_outbox_entry_ops::FsOutboxEntryOps;
