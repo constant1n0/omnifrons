@@ -2297,6 +2297,12 @@ export function AgentPanel() {
    * the workspace pick wait, as the shell would refuse them `run-active`.
    */
   const [switchPreparing, setSwitchPreparing] = useState(false)
+  /**
+   * The loader-table host picked in the switch-check line for the picked
+   * adapter, or `null`: what the switch section's prepare sends as the
+   * host of a target bound to none.
+   */
+  const [switchHost, setSwitchHost] = useState<string | null>(null)
 
   /**
    * True from the Start click until the run ends (its terminal `state`
@@ -4928,6 +4934,7 @@ export function AgentPanel() {
           adapterId={adapterId}
           contextKey={String(definitionGeneration)}
           disabled={runActive}
+          onHostChange={setSwitchHost}
         />
         {selectedAdapter && (
           <p>
@@ -5053,6 +5060,7 @@ export function AgentPanel() {
       <SwitchSection
         key={`switch-${definitionGeneration}`}
         targetAdapterId={adapterId}
+        chosenHost={switchHost}
         approvalId={chosenApprovalId}
         runLive={activeId !== null}
         launching={isSpawning}

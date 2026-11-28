@@ -9,6 +9,7 @@ import {
   switchPrepare,
   type ApprovalId,
   type DefinitionSwitchCheck,
+  type ShellError,
   type ShellErrorCode,
   type SwitchCancel,
   type SwitchConsistency,
@@ -37,6 +38,8 @@ export type SwitchRestartAnswer =
 interface SwitchSectionProps {
   /** The adapter picker's selection: the switch's target. */
   targetAdapterId: string | null
+  /** The host picked in the switch-check line for a target bound to none, or `null`. */
+  chosenHost: string | null
   /** The approval picker's launchable selection, the one Start would use. */
   approvalId: ApprovalId | null
   /** A run is live on the panel: Prepare stops it first, and no restart may start beside it. */
@@ -91,11 +94,15 @@ const ERROR_SENTENCES: Partial<Record<ShellErrorCode, string>> = {
   'prompt-too-large': 'The startup brief and your prompt together exceed 16 KiB. Write a shorter prompt.',
 }
 
-/** After these, the open checkpoint can no longer be started from: it is gone, unreadable or unverified. */
+/**
+ * After these, the open checkpoint can no longer be started from: it is
+ * gone, unreadable, unverified, or its switch already came to an outcome.
+ */
 const CLOSING_CODES: ReadonlySet<ShellErrorCode> = new Set([
   'checkpoint-unknown',
   'checkpoint-unverified',
   'checkpoint-malformed',
+  'checkpoint-concluded',
 ])
 
 const REASON_SENTENCES: Record<SwitchReason, string> = {
@@ -107,6 +114,19 @@ const REASON_SENTENCES: Record<SwitchReason, string> = {
 
 function toError(error: unknown): DefinitionSectionError {
   return isShellError(error) ? error : 'unexpected'
+}
+
+/**
+ * The plain sentence for `error`, or `undefined` to show the shell's own
+ * message. A concluded switch names the outcome it already came to, and
+ * only when the shell sent one.
+ */
+function errorSentence(error: ShellError): string | undefined {
+  if (error.code === 'checkpoint-concluded') {
+    const outcome = error.detail === undefined ? '' : ` (${stripControlCharacters(error.detail.outcome)})`
+    return `This switch already ended${outcome}. Prepare a new switch to continue.`
+  }
+  return ERROR_SENTENCES[error.code]
 }
 
 function formatConsistency(consistency: SwitchConsistency): string {
@@ -135,7 +155,7 @@ function outcomeSentence(restart: SwitchRestart): string {
 
 /** A switch step's error: the code, then its plain sentence, or the shell's own message for any other code. */
 function SwitchErrorLine({ error }: { error: DefinitionSectionError }) {
-  const sentence = error === 'unexpected' ? undefined : ERROR_SENTENCES[error.code]
+  const sentence = error === 'unexpected' ? undefined : errorSentence(error)
   if (error === 'unexpected' || sentence === undefined) return <DefinitionErrorLine error={error} />
   return (
     <>
@@ -262,6 +282,7 @@ function OutcomeView({ concluded }: { concluded: Concluded }) {
  */
 export function SwitchSection({
   targetAdapterId,
+  chosenHost,
   approvalId,
   runLive,
   launching,
@@ -296,6 +317,7 @@ export function SwitchSection({
     if (busyRef.current || targetAdapterId === null) return
     busyRef.current = true
     const target = targetAdapterId
+    const host = chosenHost
     const stoppedRun = runLive
     setStep('preparing')
     setError(null)
@@ -303,7 +325,7 @@ export function SwitchSection({
     setOpen(null)
     onPreparingChange(true)
     try {
-      const prepared = await switchPrepare(target)
+      const prepared = await switchPrepare(target, host ?? undefined)
       if (!mountedRef.current) return
       setOpen({ prepared, target, stoppedRun, review: null, closed: false })
     } catch (prepareError: unknown) {

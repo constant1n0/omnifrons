@@ -20,6 +20,13 @@ interface SwitchCheckLineProps {
   contextKey: string
   /** A run is live or the picker is frozen: the host choice freezes with it. */
   disabled: boolean
+  /**
+   * Told the effective host choice whenever it changes: the host picked
+   * for the current adapter and context, or `null` for none (no picker,
+   * nothing picked, or a choice made for another adapter). Optional: the
+   * line works the same without it.
+   */
+  onHostChange?: (host: string | null) => void
 }
 
 /** What one finished call answered, keyed by the request it answered. */
@@ -39,7 +46,7 @@ const DIGEST_SHOWN = 12
  * adapter or host asks the shell again, and an answer overtaken by a
  * later change is dropped.
  */
-export function SwitchCheckLine({ adapterId, contextKey, disabled }: SwitchCheckLineProps) {
+export function SwitchCheckLine({ adapterId, contextKey, disabled, onHostChange }: SwitchCheckLineProps) {
   const [choice, setChoice] = useState<{ scope: string; host: string } | null>(null)
   const [outcome, setOutcome] = useState<Outcome | null>(null)
   const [hosts, setHosts] = useState<DefinitionHost[] | null>(null)
@@ -53,6 +60,10 @@ export function SwitchCheckLine({ adapterId, contextKey, disabled }: SwitchCheck
   const scope = adapterId === null ? null : `${contextKey}\u0000${adapterId}`
   const host = choice !== null && choice.scope === scope ? choice.host : ''
   const key = scope === null ? null : `${scope}\u0000${host}`
+
+  useEffect(() => {
+    onHostChange?.(host === '' ? null : host)
+  }, [host, onHostChange])
 
   useEffect(() => {
     if (adapterId === null || scope === null || key === null) return
