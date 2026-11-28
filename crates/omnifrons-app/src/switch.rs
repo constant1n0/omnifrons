@@ -32,6 +32,22 @@
 //! An interruption anywhere before [`record_outcome`] leaves the sealed
 //! checkpoint stored with no outcome, which [`restart`] can reopen: a
 //! recoverable state.
+//!
+//! # A terminal outcome
+//!
+//! An outcome, once recorded, is final: the store keeps the first one
+//! ([`CheckpointStore::record_outcome`]). A retry that reports the same
+//! outcome is acknowledged; a different one, such as a cancel after the
+//! target started, is refused with [`SwitchError::CheckpointConcluded`],
+//! and so is a [`restart`] of a concluded switch, before it plans anything
+//! the shell could spawn a second time.
+//!
+//! # The project
+//!
+//! A checkpoint belongs to the project it was taken in, named by the
+//! switch's own identity digest ([`SWITCH_PROJECT_DOMAIN`]) over the
+//! canonical root's bytes as the OS encodes them, so two roots that differ
+//! in any byte, UTF-8 or not, are two projects.
 
 use std::fmt;
 use std::time::{Duration, SystemTime};
@@ -46,7 +62,7 @@ use omnifrons_domain::switch_checkpoint::{
 };
 
 use crate::clock::Clock;
-use crate::content_hasher::{ContentHasher, derive_project_identity};
+use crate::content_hasher::ContentHasher;
 use crate::definition::{DefinitionError, DefinitionPorts};
 use crate::definition_tree::DefinitionTree;
 use crate::harness_adapter::WorkspaceRoot;
@@ -59,6 +75,18 @@ use crate::workspace_inventory::{WorkspaceInventory, WorkspaceInventoryError};
 /// (`omnifrons_domain::switch_brief`, which keeps it private); the switch
 /// tests pin that the two agree.
 pub const WORKSPACE_CHANGED: &str = "workspace-changed";
+
+/// The domain tag of the switch's project identity: the checkpoint's
+/// `project` is `sha256(SWITCH_PROJECT_DOMAIN ‖ the canonical root's
+/// OS-encoded bytes)`.
+///
+/// It is not `crate::content_hasher::derive_project_identity`, which
+/// hashes a lossy UTF-8 rendering of the path, so two roots differing only
+/// in bytes that are not UTF-8 share its digest; publication identities
+/// already persisted depend on that digest, so it stays as it is. The
+/// switch's own digest is never persisted beyond the same device's
+/// checkpoints, which is all it needs to name.
+pub const SWITCH_PROJECT_DOMAIN: &[u8] = b"omnifrons-switch-project-v1";
 
 /// A stored checkpoint's opaque id: 1 to [`Self::MAX_CHARS`] characters of
 /// `[A-Za-z0-9_-]`, the shape of a `RunId`, so a store may use it as a
@@ -154,10 +182,15 @@ pub enum CheckpointStoreError {
     /// The store could not be read or written.
     #[error("the checkpoint store is unavailable")]
     Unavailable,
+    /// The switch already came to this other outcome, which the store
+    /// keeps: an outcome is terminal.
+    #[error("the switch already concluded as `{}`", .0.as_str())]
+    Concluded(SwitchOutcome),
 }
 
 /// Sealed checkpoint texts, held by an opaque [`CheckpointId`], and the
-/// outcome each switch came to.
+/// outcome each switch came to. An outcome is terminal: the first one
+/// recorded for an id is the only one it ever has.
 pub trait CheckpointStore {
     /// Store `sealed` and give it a new id.
     ///
@@ -175,11 +208,26 @@ pub trait CheckpointStore {
     /// when it cannot be read.
     fn load(&self, id: &CheckpointId) -> Result<String, CheckpointStoreError>;
 
-    /// Record what became of the switch `id`.
+    /// The outcome recorded for the switch `id`, or `None` while it has
+    /// none.
     ///
     /// # Errors
     ///
-    /// As [`Self::load`].
+    /// As [`Self::load`]; [`CheckpointStoreError::Unavailable`] as well
+    /// for a recorded outcome that cannot be read as one.
+    fn outcome(&self, id: &CheckpointId) -> Result<Option<SwitchOutcome>, CheckpointStoreError>;
+
+    /// Record what became of the switch `id`, first-wins: with no outcome
+    /// yet, `outcome` is recorded; with `outcome` already recorded, the
+    /// call succeeds and changes nothing, so a compatible retry is
+    /// acknowledged; with another one, nothing changes either. The check
+    /// and the write are one atomic step, so two concurrent calls with
+    /// different outcomes never both succeed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::outcome`], and [`CheckpointStoreError::Concluded`] with
+    /// the outcome already recorded when it is not `outcome`.
     fn record_outcome(
         &self,
         id: &CheckpointId,
@@ -400,10 +448,16 @@ pub enum SwitchError {
     /// The stored text is not a sealed checkpoint this version reads.
     #[error("the stored checkpoint is malformed: {0}")]
     CheckpointMalformed(CheckpointError),
-    /// The workspace is not the project the checkpoint was taken in: the
+    /// The workspace is not the project the checkpoint was taken in, by
+    /// the switch's project identity ([`SWITCH_PROJECT_DOMAIN`]): the
     /// target restarts in the same active project root (step 4).
     #[error("the checkpoint belongs to another project")]
     ProjectMismatch,
+    /// The switch already came to this outcome, which is terminal: a
+    /// restart of it plans nothing, and a different outcome is not
+    /// recorded.
+    #[error("the switch already concluded as `{}`", .0.as_str())]
+    CheckpointConcluded(SwitchOutcome),
     /// The brief and the user's prompt together exceed
     /// [`AgentPrompt::MAX_BYTES`]; a shorter prompt may fit.
     #[error("the startup brief and the prompt together exceed the prompt size cap")]
@@ -418,8 +472,9 @@ pub enum SwitchError {
 /// has stopped.
 ///
 /// Takes the inventory first, then runs the switch check for the target,
-/// whose definition reference the checkpoint carries; the project is its
-/// identity digest and the time is the clock's. The checkpoint's own
+/// whose definition reference the checkpoint carries; the project is the
+/// switch's identity digest of the root ([`SWITCH_PROJECT_DOMAIN`]) and
+/// the time is the clock's. The checkpoint's own
 /// [`PreparedSwitch::state`] says which conditions it proves.
 ///
 /// # Errors
@@ -456,7 +511,7 @@ pub fn prepare(
     .map_err(SwitchError::Definition)?;
     let checkpoint = SwitchCheckpoint::new(CheckpointFacts {
         created_unix_seconds: unix_seconds(ports.clock.now()),
-        project: derive_project_identity(ports.hasher, &workspace).0,
+        project: switch_project_identity(ports.hasher, &workspace),
         outgoing,
         target,
         goal,
@@ -476,9 +531,9 @@ pub fn prepare(
     })
 }
 
-/// Plan the restart of the switch `request.id`: reopen its checkpoint,
-/// re-check the workspace, and compose the target's prompt from the
-/// startup brief and the user's prompt. Spawns nothing.
+/// Plan the restart of the switch `request.id`: refuse it once concluded,
+/// reopen its checkpoint, re-check the workspace, and compose the target's
+/// prompt from the startup brief and the user's prompt. Spawns nothing.
 ///
 /// The plan is [`SwitchState::Ready`] only when the checkpoint is
 /// `prepared` and the workspace is [`Consistency::Consistent`] with it;
@@ -486,14 +541,18 @@ pub fn prepare(
 ///
 /// # Errors
 ///
-/// [`SwitchError::Store`] when the id cannot be loaded,
-/// [`SwitchError::CheckpointUnverified`] when the integrity digest does
-/// not match, [`SwitchError::CheckpointMalformed`] for a text that is not
-/// a sealed checkpoint, [`SwitchError::ProjectMismatch`] for a workspace
-/// of another project, [`SwitchError::Inventory`] when the root cannot be
-/// inventoried, [`SwitchError::PromptTooLarge`] when the brief and the
-/// prompt do not fit together. None of them changes the stored
-/// checkpoint, so the restart can be retried.
+/// [`SwitchError::Store`] when the id or its outcome cannot be read,
+/// [`SwitchError::CheckpointConcluded`] for a switch that already has an
+/// outcome, checked first, so a concluded switch is never planned, and so
+/// never spawned, again; [`SwitchError::CheckpointUnverified`] when the
+/// integrity digest does not match, [`SwitchError::CheckpointMalformed`]
+/// for a text that is not a sealed checkpoint,
+/// [`SwitchError::ProjectMismatch`] for a workspace whose switch project
+/// identity is not the checkpoint's, [`SwitchError::Inventory`] when the
+/// root cannot be inventoried, [`SwitchError::PromptTooLarge`] when the
+/// brief and the prompt do not fit together. None of them changes the
+/// stored checkpoint, so a restart that has no outcome yet can be
+/// retried.
 pub fn restart(
     ports: &SwitchPorts<'_>,
     request: RestartRequest,
@@ -503,6 +562,9 @@ pub fn restart(
         workspace,
         prompt,
     } = request;
+    if let Some(outcome) = ports.store.outcome(&id).map_err(SwitchError::Store)? {
+        return Err(SwitchError::CheckpointConcluded(outcome));
+    }
     let text = ports.store.load(&id).map_err(SwitchError::Store)?;
     let checkpoint = open(&text, ports.hasher).map_err(|error| match error {
         OpenError::IntegrityMismatch => SwitchError::CheckpointUnverified,
@@ -513,7 +575,7 @@ pub fn restart(
     let (body, _) = split_sealed(&text).map_err(SwitchError::CheckpointMalformed)?;
     let sealed_digest = ports.hasher.sha256(body.as_bytes());
     let facts = checkpoint.facts();
-    if derive_project_identity(ports.hasher, &workspace).0 != facts.project {
+    if switch_project_identity(ports.hasher, &workspace) != facts.project {
         return Err(SwitchError::ProjectMismatch);
     }
     let now = opaque_paths(
@@ -547,20 +609,37 @@ pub fn restart(
 /// the outcome: `claimed` comes only from a ready plan whose spawn
 /// succeeded, so Omnifrons cannot render false completion (HTP-001-R15).
 ///
+/// The outcome is terminal: reporting the one already recorded again is
+/// acknowledged with it, and nothing is recorded twice.
+///
 /// # Errors
 ///
-/// [`SwitchError::Store`] when the store cannot record it, an unknown id
-/// included.
+/// [`SwitchError::CheckpointConcluded`] with the outcome already recorded
+/// when it is another one, which stays; [`SwitchError::Store`] when the
+/// store cannot record it, an unknown id included.
 pub fn record_outcome(
     ports: &SwitchPorts<'_>,
     end: RestartEnd<'_>,
 ) -> Result<SwitchOutcome, SwitchError> {
     let outcome = end.outcome();
-    ports
-        .store
-        .record_outcome(end.id(), outcome)
-        .map_err(SwitchError::Store)?;
-    Ok(outcome)
+    match ports.store.record_outcome(end.id(), outcome) {
+        Ok(()) => Ok(outcome),
+        Err(CheckpointStoreError::Concluded(existing)) if existing == outcome => Ok(outcome),
+        Err(CheckpointStoreError::Concluded(existing)) => {
+            Err(SwitchError::CheckpointConcluded(existing))
+        }
+        Err(error) => Err(SwitchError::Store(error)),
+    }
+}
+
+/// The switch's project identity of `workspace`:
+/// `sha256(SWITCH_PROJECT_DOMAIN ‖ the canonical root's OS-encoded
+/// bytes)`. Every byte of the path counts, UTF-8 or not; the encoding is
+/// the platform's own, which a same-device checkpoint never leaves.
+fn switch_project_identity(hasher: &dyn ContentHasher, workspace: &WorkspaceRoot) -> Sha256Digest {
+    let mut preimage = SWITCH_PROJECT_DOMAIN.to_vec();
+    preimage.extend_from_slice(workspace.path().as_os_str().as_encoded_bytes());
+    hasher.sha256(&preimage)
 }
 
 /// The checkpoint's reasons, `inventory-incomplete` for an unproven

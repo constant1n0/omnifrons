@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
 use omnifrons_app::WorkspaceRoot;
-use omnifrons_app::content_hasher::{ContentHasher, derive_project_identity};
+use omnifrons_app::content_hasher::ContentHasher;
 use omnifrons_app::contract::approval_store::FixedClock;
 use omnifrons_app::contract::definition::{InMemoryDefinitionTree, TreeSnapshotBuilder};
 use omnifrons_app::contract::publication::FakeHasher;
@@ -40,7 +40,8 @@ const CREATED: u64 = 1_795_770_799;
 const AGENTS_BYTES: &[u8] = b"# Sample\n\nYou are Sample.\n";
 const GOAL: &str = "Fix the failing test.";
 
-/// Sealed texts by id, and every outcome recorded, in order.
+/// Sealed texts by id, and every outcome recorded, in order: first-wins,
+/// as the port requires, so each id appears at most once.
 #[derive(Default)]
 struct MemoryStore {
     texts: RefCell<Vec<String>>,
@@ -72,14 +73,29 @@ impl CheckpointStore for MemoryStore {
             .ok_or(CheckpointStoreError::NotFound)
     }
 
+    fn outcome(&self, id: &CheckpointId) -> Result<Option<SwitchOutcome>, CheckpointStoreError> {
+        self.load(id)?;
+        Ok(self
+            .outcomes
+            .borrow()
+            .iter()
+            .find(|(recorded, _)| recorded == id)
+            .map(|&(_, outcome)| outcome))
+    }
+
     fn record_outcome(
         &self,
         id: &CheckpointId,
         outcome: SwitchOutcome,
     ) -> Result<(), CheckpointStoreError> {
-        self.load(id)?;
-        self.outcomes.borrow_mut().push((id.clone(), outcome));
-        Ok(())
+        match self.outcome(id)? {
+            None => {
+                self.outcomes.borrow_mut().push((id.clone(), outcome));
+                Ok(())
+            }
+            Some(existing) if existing == outcome => Ok(()),
+            Some(existing) => Err(CheckpointStoreError::Concluded(existing)),
+        }
     }
 }
 
@@ -138,6 +154,15 @@ fn prompt(text: &str) -> AgentPrompt {
     AgentPrompt::new(text).expect("prompt")
 }
 
+/// The switch's own project identity, re-derived from its documented
+/// preimage: `sha256("omnifrons-switch-project-v1" ‖ the canonical path's
+/// OS-encoded bytes)`, never a lossy UTF-8 rendering of them.
+fn switch_identity(workspace: &WorkspaceRoot) -> Sha256Digest {
+    let mut preimage = b"omnifrons-switch-project-v1".to_vec();
+    preimage.extend_from_slice(workspace.path().as_os_str().as_encoded_bytes());
+    FakeHasher.sha256(&preimage)
+}
+
 fn tokens(state: &SwitchState) -> Vec<&'static str> {
     match state {
         SwitchState::Ready => Vec::new(),
@@ -156,6 +181,14 @@ struct Fixture {
 
 impl Fixture {
     fn new(takes: Vec<Result<Inventory, WorkspaceInventoryError>>) -> Self {
+        Self::in_workspace(&workspace(), takes)
+    }
+
+    /// As [`Self::new`], with the definition tree's root at `root`.
+    fn in_workspace(
+        root: &WorkspaceRoot,
+        takes: Vec<Result<Inventory, WorkspaceInventoryError>>,
+    ) -> Self {
         let agents = IdentityFile {
             kind: IdentityKind::Agents,
             bytes: AGENTS_BYTES.to_vec(),
@@ -165,7 +198,7 @@ impl Fixture {
             .directory(".", vec![agents], Vec::new(), Vec::new())
             .build();
         Self {
-            tree: InMemoryDefinitionTree::new().with_snapshot(&workspace(), snapshot),
+            tree: InMemoryDefinitionTree::new().with_snapshot(root, snapshot),
             inventory: ScriptedInventory(RefCell::new(takes.into())),
             clock: FixedClock::new(SystemTime::UNIX_EPOCH + Duration::from_secs(CREATED)),
             store: MemoryStore::default(),
@@ -183,10 +216,18 @@ impl Fixture {
     }
 
     fn try_prepare(&self, outgoing: OutgoingRun) -> Result<PreparedSwitch, SwitchError> {
+        self.try_prepare_in(workspace(), outgoing)
+    }
+
+    fn try_prepare_in(
+        &self,
+        workspace: WorkspaceRoot,
+        outgoing: OutgoingRun,
+    ) -> Result<PreparedSwitch, SwitchError> {
         prepare(
             &self.ports(),
             PrepareRequest {
-                workspace: workspace(),
+                workspace,
                 outgoing,
                 target: AdapterId::stream_json_cli(),
                 chosen_host: None,
@@ -238,10 +279,7 @@ fn prepare_saves_a_sealed_checkpoint_that_open_accepts() {
     assert_eq!(facts.outgoing, stopped());
     assert_eq!(facts.target, AdapterId::stream_json_cli());
     assert_eq!(facts.created_unix_seconds, CREATED);
-    assert_eq!(
-        facts.project,
-        derive_project_identity(&FakeHasher, &workspace()).0
-    );
+    assert_eq!(facts.project, switch_identity(&workspace()));
     assert_eq!(facts.inventory, inventory(&[("src/lib.rs", 1)], true));
     assert_eq!(facts.definition, prepared.switch_check.reference);
     assert_eq!(
@@ -392,6 +430,65 @@ fn a_checkpoint_of_another_project_is_refused() {
     );
 }
 
+/// Two canonical roots whose names differ only in bytes that are not
+/// UTF-8. `derive_project_identity` hashes a lossy rendering of the path,
+/// so it gives both the same identity; the switch's own identity hashes
+/// the path's bytes, so a checkpoint of one is refused in the other.
+#[cfg(unix)]
+#[test]
+fn a_checkpoint_of_a_root_differing_only_in_non_utf8_bytes_is_refused() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    use omnifrons_app::content_hasher::derive_project_identity;
+
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!("omnifrons-switch-lossy-{}", std::process::id()));
+    let _cleanup = RemoveOnDrop(base.clone());
+    let make = |byte: u8| {
+        let dir = base.join(OsStr::from_bytes(&[b'w', byte]));
+        std::fs::create_dir_all(&dir).map(|()| dir)
+    };
+    let (Ok(first), Ok(second)) = (make(0xff), make(0xfe)) else {
+        // A filesystem that refuses names that are not UTF-8 (APFS)
+        // cannot hold the two roots, so the collision cannot arise on it.
+        eprintln!("skipped: this filesystem refuses file names that are not UTF-8");
+        return;
+    };
+    let first = WorkspaceRoot::new(first).expect("first root");
+    let second = WorkspaceRoot::new(second).expect("second root");
+    assert_ne!(first, second);
+    assert_eq!(
+        derive_project_identity(&FakeHasher, &first).0,
+        derive_project_identity(&FakeHasher, &second).0,
+        "the lossy identity collides on these two roots"
+    );
+    assert_ne!(switch_identity(&first), switch_identity(&second));
+
+    // Two takes: the prepare's, and the restart in its own root. The
+    // refused restart takes none.
+    let fixture = Fixture::in_workspace(&first, unchanged(2));
+    let prepared = fixture
+        .try_prepare_in(first.clone(), stopped())
+        .expect("prepare succeeds");
+    assert_eq!(prepared.checkpoint.facts().project, switch_identity(&first));
+
+    assert_eq!(
+        fixture.restart_in(second, &prepared.id, "Go."),
+        Err(SwitchError::ProjectMismatch)
+    );
+    assert!(
+        fixture.restart_in(first, &prepared.id, "Go.").is_ok(),
+        "its own root still restarts"
+    );
+}
+
 #[test]
 fn a_too_long_prompt_is_refused_and_a_shorter_one_then_succeeds() {
     let fixture = Fixture::new(unchanged(3));
@@ -463,6 +560,103 @@ fn the_outcome_is_derived_from_the_plan_and_what_the_shell_did() {
 }
 
 #[test]
+fn the_same_outcome_again_is_acknowledged_and_the_first_is_kept() {
+    let fixture = Fixture::new(unchanged(2));
+    let ports = fixture.ports();
+    let prepared = fixture.prepare(stopped());
+    let plan = fixture.restart(&prepared.id, "Go.").expect("restart");
+    assert_eq!(fixture.store.outcome(&prepared.id), Ok(None));
+
+    assert_eq!(
+        record_outcome(&ports, RestartEnd::Spawned(&plan)),
+        Ok(SwitchOutcome::Claimed)
+    );
+    // A retry of the same report is a compatible retry: acknowledged.
+    assert_eq!(
+        record_outcome(&ports, RestartEnd::Spawned(&plan)),
+        Ok(SwitchOutcome::Claimed)
+    );
+
+    assert_eq!(
+        fixture.store.outcome(&prepared.id),
+        Ok(Some(SwitchOutcome::Claimed))
+    );
+    assert_eq!(
+        *fixture.store.outcomes.borrow(),
+        vec![(prepared.id, SwitchOutcome::Claimed)]
+    );
+}
+
+#[test]
+fn a_conflicting_outcome_is_refused_and_the_first_is_kept() {
+    let fixture = Fixture::new(unchanged(2));
+    let ports = fixture.ports();
+    let prepared = fixture.prepare(stopped());
+    let plan = fixture.restart(&prepared.id, "Go.").expect("restart");
+    assert_eq!(
+        record_outcome(&ports, RestartEnd::Spawned(&plan)),
+        Ok(SwitchOutcome::Claimed)
+    );
+
+    // A cancel after the target started, or a failed spawn reported late,
+    // cannot turn `claimed` into something else.
+    assert_eq!(
+        record_outcome(&ports, RestartEnd::Cancelled(&prepared.id)),
+        Err(SwitchError::CheckpointConcluded(SwitchOutcome::Claimed))
+    );
+    assert_eq!(
+        record_outcome(&ports, RestartEnd::SpawnFailed(&plan)),
+        Err(SwitchError::CheckpointConcluded(SwitchOutcome::Claimed))
+    );
+
+    assert_eq!(
+        fixture.store.outcome(&prepared.id),
+        Ok(Some(SwitchOutcome::Claimed))
+    );
+    assert_eq!(
+        *fixture.store.outcomes.borrow(),
+        vec![(prepared.id, SwitchOutcome::Claimed)]
+    );
+}
+
+/// How a test brings a switch to its outcome.
+#[derive(Debug, Clone, Copy)]
+enum Conclusion {
+    Spawn,
+    FailSpawn,
+    Cancel,
+}
+
+#[test]
+fn a_concluded_checkpoint_is_not_restarted() {
+    for (conclusion, outcome) in [
+        (Conclusion::Spawn, SwitchOutcome::Claimed),
+        (Conclusion::FailSpawn, SwitchOutcome::Uncertain),
+        (Conclusion::Cancel, SwitchOutcome::Aborted),
+    ] {
+        // Two takes: the prepare's and the first restart's. A third take
+        // would panic, so the refusal re-inventories nothing.
+        let fixture = Fixture::new(unchanged(2));
+        let prepared = fixture.prepare(stopped());
+        let plan = fixture.restart(&prepared.id, "Go.").expect("restart");
+        let end = match conclusion {
+            Conclusion::Spawn => RestartEnd::Spawned(&plan),
+            Conclusion::FailSpawn => RestartEnd::SpawnFailed(&plan),
+            Conclusion::Cancel => RestartEnd::Cancelled(&prepared.id),
+        };
+        assert_eq!(record_outcome(&fixture.ports(), end), Ok(outcome));
+
+        // No plan, so nothing the shell could spawn.
+        assert_eq!(
+            fixture.restart(&prepared.id, "Go again."),
+            Err(SwitchError::CheckpointConcluded(outcome)),
+            "{conclusion:?}"
+        );
+        assert_eq!(fixture.store.outcome(&prepared.id), Ok(Some(outcome)));
+    }
+}
+
+#[test]
 fn an_unknown_id_is_a_store_error() {
     let fixture = Fixture::new(Vec::new());
     let unknown = CheckpointId::new("checkpoint-9").expect("valid id");
@@ -474,6 +668,10 @@ fn an_unknown_id_is_a_store_error() {
     assert_eq!(
         record_outcome(&fixture.ports(), RestartEnd::Cancelled(&unknown)),
         Err(SwitchError::Store(CheckpointStoreError::NotFound))
+    );
+    assert_eq!(
+        fixture.store.outcome(&unknown),
+        Err(CheckpointStoreError::NotFound)
     );
     assert!(fixture.store.outcomes.borrow().is_empty());
 }

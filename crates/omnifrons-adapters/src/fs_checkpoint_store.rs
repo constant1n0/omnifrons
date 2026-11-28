@@ -11,10 +11,20 @@
 //! earlier checkpoint, even one a previous process wrote in the same
 //! second. The text then goes to a sibling temporary file, synced, and
 //! renamed over the reservation, and the directory is synced where the
-//! platform allows. The outcome of a switch is its token (`claimed`,
-//! `uncertain` or `aborted`) in the sibling `<id>.outcome`, written the
-//! same way (temporary file, then rename), so a reader sees the old token
-//! or the new one and never a part of either.
+//! platform allows.
+//!
+//! **A terminal outcome.** The outcome of a switch is its token
+//! (`claimed`, `uncertain` or `aborted`) in the sibling `<id>.outcome`,
+//! written once and never replaced: the token goes to a synced temporary
+//! file, which is then hard-linked to the final name. A hard link fails
+//! when the name exists (on Linux, macOS and NTFS alike), so of two
+//! outcomes racing on one switch exactly one is linked, atomically, and a
+//! reader sees a whole token or none. A link that finds the name taken
+//! reads the token there: the same outcome is acknowledged, another is
+//! refused with `Concluded`, and a token that is not one is `Unavailable`
+//! and stays. The temporary file is removed once linked or refused; a
+//! crash before that leaves it, and a later save reclaims it once stale,
+//! as it does every temporary file.
 //!
 //! **Owner-only.** The directory is `0700` and every file `0600` on unix
 //! (Windows keeps the default ACLs of the user's data directory).
@@ -25,8 +35,8 @@
 //! another shape is not ours and is left alone. A load reads at most
 //! [`FsCheckpointStore::MAX_BYTES`].
 //!
-//! No error carries a path: the port's errors are `NotFound` and
-//! `Unavailable`.
+//! No error carries a path: the port's errors are `NotFound`,
+//! `Unavailable` and `Concluded`.
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -48,7 +58,8 @@ const TEMPORARY_PREFIX: &str = ".checkpoint.";
 const TEMPORARY_EXTENSION: &str = "part";
 
 /// How old a temporary file must be before a later save removes it: a
-/// crash between the temporary write and the rename leaves one.
+/// crash between the temporary write and its rename or link, or between
+/// a link and the temporary file's removal, leaves one.
 const STALE_TEMPORARY_AGE: Duration = Duration::from_hours(1);
 
 /// How many names one save tries before giving up.
@@ -56,6 +67,17 @@ const MAX_RESERVATION_ATTEMPTS: u32 = 1_000;
 
 /// The most directory entries one prune looks at.
 const MAX_SCANNED_ENTRIES: usize = 4096;
+
+/// The most bytes an outcome read takes: more than the longest token, so a
+/// longer file is seen as not a token rather than cut to one.
+const MAX_OUTCOME_BYTES: u64 = 16;
+
+/// Every outcome, so its token can be read back.
+const OUTCOMES: [SwitchOutcome; 3] = [
+    SwitchOutcome::Claimed,
+    SwitchOutcome::Uncertain,
+    SwitchOutcome::Aborted,
+];
 
 /// The checkpoint store under one directory. Stateless beyond it: every
 /// call re-reads the directory, which is created owner-only on the first
@@ -173,21 +195,55 @@ impl CheckpointStore for FsCheckpointStore {
         Ok(text)
     }
 
+    fn outcome(&self, id: &CheckpointId) -> Result<Option<SwitchOutcome>, CheckpointStoreError> {
+        std::fs::metadata(self.file(id, Self::EXTENSION)).map_err(|error| not_found_or(&error))?;
+        read_outcome(&self.file(id, Self::OUTCOME_EXTENSION))
+    }
+
     fn record_outcome(
         &self,
         id: &CheckpointId,
         outcome: SwitchOutcome,
     ) -> Result<(), CheckpointStoreError> {
         std::fs::metadata(self.file(id, Self::EXTENSION)).map_err(|error| not_found_or(&error))?;
-        replace_owner_only(
-            &self.dir,
-            &self.file(id, Self::OUTCOME_EXTENSION),
-            outcome.as_str().as_bytes(),
-        )
-        .map_err(|_| CheckpointStoreError::Unavailable)?;
-        sync_dir(&self.dir);
-        Ok(())
+        let target = self.file(id, Self::OUTCOME_EXTENSION);
+        let linked = link_owner_only(&self.dir, &target, outcome.as_str().as_bytes())
+            .map_err(|_| CheckpointStoreError::Unavailable)?;
+        if linked {
+            sync_dir(&self.dir);
+            return Ok(());
+        }
+        match read_outcome(&target)? {
+            Some(existing) if existing == outcome => Ok(()),
+            Some(existing) => Err(CheckpointStoreError::Concluded(existing)),
+            // Taken when linked, gone since: a prune removed it, so what
+            // it held is unknown.
+            None => Err(CheckpointStoreError::Unavailable),
+        }
     }
+}
+
+/// The outcome whose token the file at `path` holds, or `None` with no
+/// file there.
+///
+/// # Errors
+///
+/// `Unavailable` when it cannot be read, or holds anything but a token.
+fn read_outcome(path: &Path) -> Result<Option<SwitchOutcome>, CheckpointStoreError> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(CheckpointStoreError::Unavailable),
+    };
+    let mut token = Vec::new();
+    file.take(MAX_OUTCOME_BYTES)
+        .read_to_end(&mut token)
+        .map_err(|_| CheckpointStoreError::Unavailable)?;
+    OUTCOMES
+        .into_iter()
+        .find(|outcome| outcome.as_str().as_bytes() == token.as_slice())
+        .map(Some)
+        .ok_or(CheckpointStoreError::Unavailable)
 }
 
 /// `NotFound` for a missing file, `Unavailable` for any other failure.
@@ -220,25 +276,48 @@ fn owner_only_options() -> std::fs::OpenOptions {
 }
 
 /// Write `bytes` to a fresh owner-only temporary file in `dir`, sync it,
-/// and rename it over `target`. The temporary file is removed on failure.
-fn replace_owner_only(dir: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// and give back its path: a name [`reclaim_stale_temporaries`] reclaims.
+/// The file is removed when the write fails.
+fn write_temporary(dir: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
     let sequence = PART_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temp = dir.join(format!(
         "{TEMPORARY_PREFIX}{}-{sequence}.{TEMPORARY_EXTENSION}",
         std::process::id()
     ));
     let mut file = owner_only_options().open(&temp)?;
-    let written = file
-        .write_all(bytes)
-        .and_then(|()| file.sync_data())
-        .and_then(|()| {
-            drop(file);
-            std::fs::rename(&temp, target)
-        });
-    if written.is_err() {
+    let written = file.write_all(bytes).and_then(|()| file.sync_data());
+    drop(file);
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(temp)
+}
+
+/// Write `bytes` to a fresh owner-only temporary file in `dir`, sync it,
+/// and rename it over `target`. The temporary file is removed on failure.
+fn replace_owner_only(dir: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temp = write_temporary(dir, bytes)?;
+    let renamed = std::fs::rename(&temp, target);
+    if renamed.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
-    written
+    renamed
+}
+
+/// Write `bytes` to a fresh owner-only temporary file in `dir`, sync it,
+/// and hard-link it to `target`, which a hard link never replaces: `true`
+/// once linked, `false` when `target` already exists. The temporary file
+/// is removed either way; the link keeps the content.
+fn link_owner_only(dir: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    let temp = write_temporary(dir, bytes)?;
+    let linked = match std::fs::hard_link(&temp, target) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    };
+    let _ = std::fs::remove_file(&temp);
+    linked
 }
 
 /// Remove temporary files in `dir` last modified over

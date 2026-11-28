@@ -140,6 +140,7 @@ fn an_unknown_id_is_not_found_for_load_and_for_record_outcome() {
     let unknown = CheckpointId::new("checkpoint-1-999").expect("id");
 
     assert_eq!(store.load(&unknown), Err(CheckpointStoreError::NotFound));
+    assert_eq!(store.outcome(&unknown), Err(CheckpointStoreError::NotFound));
     assert_eq!(
         store.record_outcome(&unknown, SwitchOutcome::Aborted),
         Err(CheckpointStoreError::NotFound)
@@ -161,18 +162,54 @@ fn a_store_whose_directory_does_not_exist_yet_reports_not_found() {
 fn record_outcome_writes_the_token_to_a_sibling_and_leaves_the_checkpoint_untouched() {
     let temp = TempDir::new("outcome");
     let store = temp.store();
-    let id = store.save("sealed text").expect("save");
-    let outcome = outcome_file(&temp.store_dir(), &id);
+    let mut expected = Vec::new();
 
     for (recorded, token) in [
         (SwitchOutcome::Claimed, "claimed"),
         (SwitchOutcome::Uncertain, "uncertain"),
         (SwitchOutcome::Aborted, "aborted"),
     ] {
+        let id = store.save("sealed text").expect("save");
+        assert_eq!(store.outcome(&id), Ok(None), "no outcome before one");
         store.record_outcome(&id, recorded).expect("record");
-        assert_eq!(std::fs::read_to_string(&outcome).expect("outcome"), token);
+        assert_eq!(
+            std::fs::read_to_string(outcome_file(&temp.store_dir(), &id)).expect("outcome"),
+            token
+        );
+        assert_eq!(store.outcome(&id), Ok(Some(recorded)));
+        assert_eq!(store.load(&id).expect("load"), "sealed text");
+        expected.push(format!("{id}.{}", FsCheckpointStore::EXTENSION));
+        expected.push(format!("{id}.{}", FsCheckpointStore::OUTCOME_EXTENSION));
     }
-    assert_eq!(store.load(&id).expect("load"), "sealed text");
+    expected.sort();
+    assert_eq!(
+        names(&temp.store_dir()),
+        expected,
+        "no temporary file remains"
+    );
+}
+
+#[test]
+fn the_same_outcome_again_is_acknowledged_and_a_conflicting_one_keeps_the_first() {
+    let temp = TempDir::new("first-wins");
+    let store = temp.store();
+    let id = store.save("sealed text").expect("save");
+    let file = outcome_file(&temp.store_dir(), &id);
+    store
+        .record_outcome(&id, SwitchOutcome::Claimed)
+        .expect("first");
+
+    assert_eq!(store.record_outcome(&id, SwitchOutcome::Claimed), Ok(()));
+    for conflicting in [SwitchOutcome::Aborted, SwitchOutcome::Uncertain] {
+        assert_eq!(
+            store.record_outcome(&id, conflicting),
+            Err(CheckpointStoreError::Concluded(SwitchOutcome::Claimed)),
+            "{conflicting:?}"
+        );
+    }
+
+    assert_eq!(std::fs::read_to_string(&file).expect("outcome"), "claimed");
+    assert_eq!(store.outcome(&id), Ok(Some(SwitchOutcome::Claimed)));
     let mut expected = vec![
         format!("{id}.{}", FsCheckpointStore::EXTENSION),
         format!("{id}.{}", FsCheckpointStore::OUTCOME_EXTENSION),
@@ -181,8 +218,126 @@ fn record_outcome_writes_the_token_to_a_sibling_and_leaves_the_checkpoint_untouc
     assert_eq!(
         names(&temp.store_dir()),
         expected,
+        "a refused outcome leaves no temporary file"
+    );
+}
+
+/// An outcome file already at the final name, as another process would
+/// have linked it: the link fails with `AlreadyExists`, and the token on
+/// disk decides between an acknowledged retry and a refusal. A token that
+/// is not one is never replaced.
+#[test]
+fn an_outcome_already_on_disk_is_read_and_never_replaced() {
+    let temp = TempDir::new("on-disk");
+    let store = temp.store();
+    let id = store.save("sealed text").expect("save");
+    let file = outcome_file(&temp.store_dir(), &id);
+    std::fs::write(&file, "aborted").expect("seed");
+
+    assert_eq!(store.outcome(&id), Ok(Some(SwitchOutcome::Aborted)));
+    assert_eq!(store.record_outcome(&id, SwitchOutcome::Aborted), Ok(()));
+    assert_eq!(
+        store.record_outcome(&id, SwitchOutcome::Claimed),
+        Err(CheckpointStoreError::Concluded(SwitchOutcome::Aborted))
+    );
+    assert_eq!(std::fs::read_to_string(&file).expect("outcome"), "aborted");
+
+    let garbled = store.save("another").expect("save");
+    let garbled_file = outcome_file(&temp.store_dir(), &garbled);
+    std::fs::write(&garbled_file, "claimed?").expect("seed");
+    assert_eq!(
+        store.outcome(&garbled),
+        Err(CheckpointStoreError::Unavailable)
+    );
+    assert_eq!(
+        store.record_outcome(&garbled, SwitchOutcome::Claimed),
+        Err(CheckpointStoreError::Unavailable)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&garbled_file).expect("outcome"),
+        "claimed?"
+    );
+}
+
+/// Outcomes racing on one checkpoint: exactly one is kept, every caller
+/// that reported it is acknowledged, and every other is refused with it.
+#[test]
+fn racing_outcomes_keep_exactly_one() {
+    let temp = TempDir::new("race");
+    let store = temp.store();
+    let id = store.save("sealed text").expect("save");
+    let reported = [
+        SwitchOutcome::Claimed,
+        SwitchOutcome::Aborted,
+        SwitchOutcome::Uncertain,
+    ]
+    .repeat(3);
+    let barrier = std::sync::Barrier::new(reported.len());
+
+    let results: Vec<(SwitchOutcome, Result<(), CheckpointStoreError>)> =
+        std::thread::scope(|scope| {
+            let racers: Vec<_> = reported
+                .iter()
+                .map(|&outcome| {
+                    let (store, id, barrier) = (&store, &id, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        (outcome, store.record_outcome(id, outcome))
+                    })
+                })
+                .collect();
+            racers
+                .into_iter()
+                .map(|racer| racer.join().expect("racer"))
+                .collect()
+        });
+
+    let kept = store
+        .outcome(&id)
+        .expect("readable")
+        .expect("one outcome is kept");
+    for (outcome, result) in results {
+        let expected = if outcome == kept {
+            Ok(())
+        } else {
+            Err(CheckpointStoreError::Concluded(kept))
+        };
+        assert_eq!(result, expected, "{outcome:?} against {kept:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(outcome_file(&temp.store_dir(), &id)).expect("outcome"),
+        kept.as_str()
+    );
+    assert_eq!(
+        names(&temp.store_dir()).len(),
+        2,
         "no temporary file remains"
     );
+}
+
+/// A crash between an outcome's temporary write and its link leaves a
+/// `.checkpoint.<pid>-<n>.part` file; a later save removes it once stale
+/// and leaves a fresh one, which may belong to a write in progress.
+#[test]
+fn a_temporary_left_by_a_crash_is_reclaimed_once_stale() {
+    let temp = TempDir::new("reclaim");
+    let dir = temp.store_dir();
+    std::fs::create_dir_all(&dir).expect("store dir");
+    let stale = dir.join(".checkpoint.1-0.part");
+    let fresh = dir.join(".checkpoint.1-1.part");
+    std::fs::write(&stale, "claimed").expect("stale");
+    std::fs::write(&fresh, "aborted").expect("fresh");
+    std::fs::File::options()
+        .write(true)
+        .open(&stale)
+        .expect("open")
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(2))
+        .expect("age it");
+
+    temp.store().save("sealed text").expect("save");
+
+    assert!(!stale.exists(), "a stale temporary is reclaimed");
+    assert!(fresh.exists(), "a fresh one is left alone");
 }
 
 #[test]
