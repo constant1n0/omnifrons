@@ -1,0 +1,491 @@
+import { useEffect, useRef, useState } from 'react'
+
+import { stripControlCharacters } from './controlCharacters'
+import { DefinitionErrorLine, type DefinitionSectionError } from './DefinitionErrorLine'
+import { PlainTextLine } from './PlainTextLine'
+import {
+  isShellError,
+  switchCancel,
+  switchPrepare,
+  type ApprovalId,
+  type DefinitionSwitchCheck,
+  type ShellErrorCode,
+  type SwitchCancel,
+  type SwitchConsistency,
+  type SwitchPrepare,
+  type SwitchReason,
+  type SwitchRestart,
+} from './ipc/harness'
+
+/** One restart of an open switch, as the panel's launch steps run it. */
+export interface SwitchRestartRequest {
+  checkpointId: string
+  /** The adapter the checkpoint was prepared for: the run's adapter once it starts. */
+  targetAdapter: string
+  /** The prompt to continue with; the shell puts the startup brief ahead of it. */
+  prompt: string
+  approval: ApprovalId
+  /** Start an `uncertain` plan anyway; the outcome is then never `claimed`. */
+  startAnyway: boolean
+}
+
+/** What a restart settled to: the shell's answer, or the call's rejection. */
+export type SwitchRestartAnswer =
+  | { settled: 'answered'; value: SwitchRestart }
+  | { settled: 'rejected'; error: unknown }
+
+interface SwitchSectionProps {
+  /** The adapter picker's selection: the switch's target. */
+  targetAdapterId: string | null
+  /** The approval picker's launchable selection, the one Start would use. */
+  approvalId: ApprovalId | null
+  /** A run is live on the panel: Prepare stops it first, and no restart may start beside it. */
+  runLive: boolean
+  /** A launch is in flight on the panel (a Start's or a restart's). */
+  launching: boolean
+  /** Told when a prepare starts and ends, so the panel holds Start and the workspace pick meanwhile. */
+  onPreparingChange: (preparing: boolean) => void
+  /**
+   * Runs `switchRestart` through the panel's own launch steps, so a target
+   * the shell starts is the panel's run like any Start's: its transcript,
+   * badge, Stop and candidates. It never rejects.
+   */
+  restart: (request: SwitchRestartRequest) => Promise<SwitchRestartAnswer>
+}
+
+/** The checkpoint `switchPrepare` sealed, while it can still be restarted or cancelled. */
+interface OpenSwitch {
+  prepared: SwitchPrepare
+  target: string
+  /** A run was live when Prepare was clicked, so the shell stopped it first. */
+  stoppedRun: boolean
+  /** The last restart answer that spawned nothing because the plan is uncertain. */
+  review: SwitchRestart | null
+  /** The checkpoint is gone, unreadable or failed its integrity check: nothing may start from it. */
+  closed: boolean
+}
+
+/** How the last switch ended. */
+type Concluded = { kind: 'restarted'; restart: SwitchRestart } | { kind: 'cancelled'; cancel: SwitchCancel }
+
+type Step = 'idle' | 'preparing' | 'restarting' | 'cancelling'
+
+/** The shell's prompt cap; it counts the brief too, so this is only the advisory part a user can see. */
+const PROMPT_MAX_BYTES = 16 * 1024
+
+function promptByteLength(text: string): number {
+  return new TextEncoder().encode(text).length
+}
+
+/** A plain sentence for each code a switch step can return; any other code shows the shell's own message. */
+const ERROR_SENTENCES: Partial<Record<ShellErrorCode, string>> = {
+  'run-active': 'Another run or switch step is in progress. Wait for it to end, then try again.',
+  'no-run-to-switch': 'There is no run to switch from in this workspace. Start a run first.',
+  'checkpoint-unknown': 'This checkpoint is no longer stored. Prepare the switch again.',
+  'checkpoint-store-unavailable': 'The checkpoint store could not be read or written. Try again.',
+  'checkpoint-unverified': 'This checkpoint failed its integrity check. Do not start from it: it needs human review.',
+  'checkpoint-malformed': 'This checkpoint cannot be read by this version. Prepare the switch again.',
+  'project-mismatch': 'The active workspace is not the project this checkpoint was taken in.',
+  'inventory-unavailable':
+    'The workspace could not be inventoried. Check that the folder is readable, then try again.',
+  'prompt-too-large': 'The startup brief and your prompt together exceed 16 KiB. Write a shorter prompt.',
+}
+
+/** After these, the open checkpoint can no longer be started from: it is gone, unreadable or unverified. */
+const CLOSING_CODES: ReadonlySet<ShellErrorCode> = new Set([
+  'checkpoint-unknown',
+  'checkpoint-unverified',
+  'checkpoint-malformed',
+])
+
+const REASON_SENTENCES: Record<SwitchReason, string> = {
+  'run-not-terminal': "The outgoing run's end could not be confirmed.",
+  'descendants-unproven': 'Processes the outgoing run started may still be running.',
+  'inventory-incomplete': 'The workspace was too large to inventory in full, so changes cannot be ruled out.',
+  'workspace-changed': 'The workspace changed after the checkpoint was taken.',
+}
+
+function toError(error: unknown): DefinitionSectionError {
+  return isShellError(error) ? error : 'unexpected'
+}
+
+function formatConsistency(consistency: SwitchConsistency): string {
+  switch (consistency.kind) {
+    case 'consistent':
+      return 'Workspace: unchanged since the checkpoint.'
+    case 'changed':
+      return `Workspace: changed since the checkpoint (${consistency.added} added, ${consistency.removed} removed, ${consistency.modified} modified).`
+    default:
+      return 'Workspace: consistency could not be proven.'
+  }
+}
+
+/** The sentence after a restart's outcome token. `claimed` is the only one that reads as switched (S6). */
+function outcomeSentence(restart: SwitchRestart): string {
+  const { result } = restart
+  if (result.kind === 'spawn-failed') return 'the new run could not start.'
+  if (result.kind === 'started' && result.outcome === 'claimed') {
+    return 'switched. The new run continues from the checkpoint.'
+  }
+  if (result.kind === 'started' && result.outcome === 'uncertain') {
+    return 'the new run started, but the handoff is not proven. Review the workspace before relying on it.'
+  }
+  return 'the switch was not carried through.'
+}
+
+/** A switch step's error: the code, then its plain sentence, or the shell's own message for any other code. */
+function SwitchErrorLine({ error }: { error: DefinitionSectionError }) {
+  const sentence = error === 'unexpected' ? undefined : ERROR_SENTENCES[error.code]
+  if (error === 'unexpected' || sentence === undefined) return <DefinitionErrorLine error={error} />
+  return (
+    <>
+      <strong>{error.code}</strong>
+      {': '}
+      {sentence}
+    </>
+  )
+}
+
+/** Each reason token in `<strong>`, as the panel shows every other state token, with its sentence. */
+function ReasonList({ reasons }: { reasons: SwitchReason[] }) {
+  if (reasons.length === 0) return null
+  return (
+    <ul aria-label="Uncertain reasons">
+      {reasons.map((reason, index) => (
+        <li key={`${index}-${reason}`}>
+          <strong>
+            <PlainTextLine text={reason} />
+          </strong>
+          {': '}
+          {REASON_SENTENCES[reason] ?? 'no description for this reason'}
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+/**
+ * The switch check the checkpoint sealed, in `SwitchCheckLine`'s own
+ * format. Not `SwitchCheckLine` itself: that component asks the shell for
+ * the live check, while the preview must show the verdict the checkpoint
+ * carries. The reference is shown whole, since the resumed run must carry
+ * the same digest (VP-S29).
+ */
+function SealedCheck({ check }: { check: DefinitionSwitchCheck }) {
+  const { verdict, reference } = check
+  return (
+    <>
+      <p aria-label="Checkpoint switch check">
+        <strong>{verdict.kind}</strong>
+        {': '}
+        <PlainTextLine text={verdict.line} />
+        {'claim' in verdict && (
+          <>
+            {' '}
+            <PlainTextLine
+              text={`claim: ${verdict.claim.source} (accessed ${verdict.claim.accessed}, ${verdict.claim.status})`}
+            />
+          </>
+        )}
+      </p>
+      <p aria-label="Definition reference">
+        {reference === null ? (
+          'definition: none at the workspace root'
+        ) : (
+          <PlainTextLine text={`definition ${reference.path}, sha256 ${reference.digest}`} />
+        )}
+      </p>
+    </>
+  )
+}
+
+function ConsistencyLine({ consistency }: { consistency: SwitchConsistency }) {
+  return <p aria-label="Workspace consistency">{formatConsistency(consistency)}</p>
+}
+
+/** The brief exactly as the target receives it, collapsed and labelled untrusted: the brief capture (VP-S29). */
+function BriefBlock({ brief }: { brief: string }) {
+  return (
+    <details>
+      <summary>Untrusted startup brief</summary>
+      <div aria-label="Startup brief">
+        {brief.split(/\r?\n/).map((line, index) => (
+          // An index key is sound: the lines are replaced whole and never reordered.
+          <p key={index}>
+            <PlainTextLine text={line} />
+          </p>
+        ))}
+      </div>
+    </details>
+  )
+}
+
+/** How the last switch ended: its outcome token, never read as switched unless it is `claimed` (S6). */
+function OutcomeView({ concluded }: { concluded: Concluded }) {
+  if (concluded.kind === 'cancelled') {
+    return (
+      <section aria-label="Switch outcome">
+        <p aria-label="Outcome">
+          Outcome: <strong>{concluded.cancel.outcome}</strong> — the switch was cancelled; nothing was started.
+        </p>
+      </section>
+    )
+  }
+  const { restart } = concluded
+  return (
+    <section aria-label="Switch outcome">
+      <p aria-label="Outcome">
+        Outcome: <strong>{restart.result.kind === 'needs-review' ? 'uncertain' : restart.result.outcome}</strong> —{' '}
+        {outcomeSentence(restart)}
+      </p>
+      {restart.result.kind === 'spawn-failed' && (
+        <p role="alert">
+          <DefinitionErrorLine error={restart.result.error} />
+        </p>
+      )}
+      <ReasonList reasons={restart.reasons} />
+      <ConsistencyLine consistency={restart.consistency} />
+      <BriefBlock brief={restart.brief} />
+    </section>
+  )
+}
+
+/**
+ * The same-device model switch (checkpoint-and-restart switching, S2 and
+ * S6): "Prepare switch" asks the shell to stop a live run, inventory the
+ * workspace and seal a checkpoint for the adapter picked above; the
+ * preview states the checkpoint, the sealed switch check and the
+ * definition reference; "Restart" continues with the user's prompt under
+ * the approval picked above. An uncertain plan never starts unless the
+ * user chooses "Start anyway (uncertain)", and an `uncertain` outcome is
+ * never shown as switched.
+ */
+export function SwitchSection({
+  targetAdapterId,
+  approvalId,
+  runLive,
+  launching,
+  onPreparingChange,
+  restart,
+}: SwitchSectionProps) {
+  const [step, setStep] = useState<Step>('idle')
+  const [open, setOpen] = useState<OpenSwitch | null>(null)
+  const [concluded, setConcluded] = useState<Concluded | null>(null)
+  const [error, setError] = useState<DefinitionSectionError | null>(null)
+  const [continuePrompt, setContinuePrompt] = useState('')
+
+  /** One switch step at a time, readable in the tick a second click lands in. */
+  const busyRef = useRef(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  /** The error a refused step returned; a closing code also closes the open checkpoint for starting. */
+  function refuse(failure: DefinitionSectionError, current: OpenSwitch | null) {
+    setError(failure)
+    if (current !== null && failure !== 'unexpected' && CLOSING_CODES.has(failure.code)) {
+      setOpen({ ...current, closed: true })
+    }
+  }
+
+  async function handlePrepare() {
+    if (busyRef.current || targetAdapterId === null) return
+    busyRef.current = true
+    const target = targetAdapterId
+    const stoppedRun = runLive
+    setStep('preparing')
+    setError(null)
+    setConcluded(null)
+    setOpen(null)
+    onPreparingChange(true)
+    try {
+      const prepared = await switchPrepare(target)
+      if (!mountedRef.current) return
+      setOpen({ prepared, target, stoppedRun, review: null, closed: false })
+    } catch (prepareError: unknown) {
+      if (!mountedRef.current) return
+      setError(toError(prepareError))
+    } finally {
+      busyRef.current = false
+      // Whatever became of this instance: the panel must not stay held.
+      onPreparingChange(false)
+      if (mountedRef.current) setStep('idle')
+    }
+  }
+
+  async function handleRestart(startAnyway: boolean) {
+    if (busyRef.current || open === null || open.closed || approvalId === null) return
+    busyRef.current = true
+    const current = open
+    setStep('restarting')
+    setError(null)
+    try {
+      const answer = await restart({
+        checkpointId: current.prepared.checkpointId,
+        targetAdapter: current.target,
+        prompt: continuePrompt,
+        approval: approvalId,
+        startAnyway,
+      })
+      if (!mountedRef.current) return
+      if (answer.settled === 'rejected') {
+        refuse(toError(answer.error), current)
+      } else if (answer.value.result.kind === 'needs-review') {
+        // Nothing was spawned and no outcome recorded: the user decides.
+        setOpen({ ...current, review: answer.value })
+      } else {
+        setOpen(null)
+        setConcluded({ kind: 'restarted', restart: answer.value })
+      }
+    } finally {
+      busyRef.current = false
+      if (mountedRef.current) setStep('idle')
+    }
+  }
+
+  async function handleCancel() {
+    if (busyRef.current || open === null) return
+    busyRef.current = true
+    const current = open
+    setStep('cancelling')
+    setError(null)
+    try {
+      const cancel = await switchCancel(current.prepared.checkpointId)
+      if (!mountedRef.current) return
+      setOpen(null)
+      setConcluded({ kind: 'cancelled', cancel })
+    } catch (cancelError: unknown) {
+      if (!mountedRef.current) return
+      refuse(toError(cancelError), current)
+    } finally {
+      busyRef.current = false
+      if (mountedRef.current) setStep('idle')
+    }
+  }
+
+  const busy = step !== 'idle'
+  const promptTooLarge = promptByteLength(continuePrompt) > PROMPT_MAX_BYTES
+  const planUncertain = open !== null && (open.prepared.state === 'uncertain' || open.review !== null)
+  const prepareNeeds = [
+    ...(targetAdapterId === null ? ['an adapter'] : []),
+    ...(open !== null && !open.closed ? ['the open switch to be restarted or cancelled'] : []),
+    ...(launching ? ['the launch in progress to finish'] : []),
+  ]
+  /** What any start from the open checkpoint needs, "Restart" and "Start anyway" alike. */
+  const startNeeds =
+    open === null
+      ? []
+      : [
+          // The run takes the picker's adapter for its transport display, so the two must agree.
+          ...(targetAdapterId !== open.target ? [`the adapter set to ${stripControlCharacters(open.target)}`] : []),
+          ...(approvalId === null ? ['an approval'] : []),
+          ...(continuePrompt.trim() === '' ? ['a prompt to continue with'] : []),
+          ...(promptTooLarge ? ['a prompt of 16 KiB or less'] : []),
+          ...(runLive || launching ? ['the current run to end'] : []),
+        ]
+  const restartNeeds =
+    open === null
+      ? []
+      : open.closed
+        ? ['a new checkpoint']
+        : [...(planUncertain ? ['a checkpoint with every condition proven'] : []), ...startNeeds]
+  const offerStartAnyway = open !== null && planUncertain && !open.closed
+
+  return (
+    <section aria-label="Model switch">
+      <p>Switch the run to the adapter picked above: a live run is stopped first, then a checkpoint is saved.</p>
+      <button
+        type="button"
+        onClick={() => void handlePrepare()}
+        disabled={busy || prepareNeeds.length > 0}
+        aria-describedby={!busy && prepareNeeds.length > 0 ? 'agent-switch-prepare-needs' : undefined}
+      >
+        Prepare switch
+      </button>
+      {!busy && prepareNeeds.length > 0 && (
+        <p id="agent-switch-prepare-needs">{`Prepare needs: ${prepareNeeds.join(', ')}.`}</p>
+      )}
+      {step === 'preparing' && <p role="status">preparing the switch</p>}
+      {step === 'restarting' && <p role="status">restarting</p>}
+      {step === 'cancelling' && <p role="status">cancelling</p>}
+      {error !== null && (
+        <p role="alert">
+          <SwitchErrorLine error={error} />
+        </p>
+      )}
+
+      {open !== null && (
+        <section aria-label="Switch preview">
+          <p>
+            Target: <PlainTextLine text={open.target} />
+          </p>
+          {open.stoppedRun && <p>The outgoing run was live, so it was stopped first.</p>}
+          <p aria-label="Checkpoint state">
+            Checkpoint: <strong>{open.prepared.state}</strong> —{' '}
+            {open.prepared.state === 'prepared'
+              ? 'every condition was proven.'
+              : 'not every condition could be proven:'}
+          </p>
+          <ReasonList reasons={open.prepared.reasons} />
+          <SealedCheck check={open.prepared.switchCheck} />
+
+          {open.review !== null && (
+            <section aria-label="Restart review">
+              <p>Not started: the restart plan is uncertain.</p>
+              <ReasonList reasons={open.review.reasons} />
+              <ConsistencyLine consistency={open.review.consistency} />
+              <BriefBlock brief={open.review.brief} />
+            </section>
+          )}
+
+          <label htmlFor="agent-switch-prompt">Prompt to continue with</label>
+          <textarea
+            id="agent-switch-prompt"
+            value={continuePrompt}
+            onChange={(event) => setContinuePrompt(event.target.value)}
+            aria-invalid={promptTooLarge}
+          />
+          {promptTooLarge && (
+            <p>{`Prompt exceeds the 16 KiB size limit (${promptByteLength(continuePrompt)} bytes); shorten it.`}</p>
+          )}
+
+          <button
+            type="button"
+            onClick={() => void handleRestart(false)}
+            disabled={busy || restartNeeds.length > 0}
+            aria-describedby={!busy && restartNeeds.length > 0 ? 'agent-switch-restart-needs' : undefined}
+          >
+            Restart
+          </button>
+          {offerStartAnyway && (
+            <button
+              type="button"
+              onClick={() => void handleRestart(true)}
+              disabled={busy || startNeeds.length > 0}
+              aria-describedby={!busy && startNeeds.length > 0 ? 'agent-switch-anyway-needs' : undefined}
+            >
+              Start anyway (uncertain)
+            </button>
+          )}
+          <button type="button" onClick={() => void handleCancel()} disabled={busy}>
+            Cancel switch
+          </button>
+          {!busy && restartNeeds.length > 0 && (
+            <p id="agent-switch-restart-needs">{`Restart needs: ${restartNeeds.join(', ')}.`}</p>
+          )}
+          {offerStartAnyway && !busy && startNeeds.length > 0 && (
+            <p id="agent-switch-anyway-needs">{`Start anyway needs: ${startNeeds.join(', ')}.`}</p>
+          )}
+        </section>
+      )}
+
+      {concluded !== null && <OutcomeView concluded={concluded} />}
+    </section>
+  )
+}
+
+export default SwitchSection

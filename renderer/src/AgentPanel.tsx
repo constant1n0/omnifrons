@@ -28,6 +28,7 @@ import {
   publicationsList,
   recoveryApprove,
   recoveryList,
+  switchRestart,
   workspaceCurrent,
   workspacePick,
   wrongRootScan,
@@ -87,6 +88,18 @@ import {
 import { DefinitionSection } from './DefinitionSection'
 import { PlainTextLine } from './PlainTextLine'
 import { SwitchCheckLine } from './SwitchCheckLine'
+import { SwitchSection, type SwitchRestartAnswer, type SwitchRestartRequest } from './SwitchSection'
+
+/**
+ * What one {@link AgentPanel}'s `launchRun` settled to: the launch call's
+ * answer or its rejection, and whether the launch was still the panel's
+ * own when it settled -- the panel still mounted and no later launch
+ * having replaced its generation. Only a current launch touched the
+ * panel's state after the call settled.
+ */
+type LaunchOutcome<T> =
+  | { settled: 'answered'; value: T; current: boolean }
+  | { settled: 'rejected'; error: unknown; current: boolean }
 
 /**
  * The same four `LaunchGate` denial codes {@link HarnessPanel} renders with
@@ -2278,6 +2291,12 @@ export function AgentPanel() {
   const [badge, setBadge] = useState('idle')
   const [transcript, setTranscript] = useState<TranscriptState>(EMPTY_TRANSCRIPT)
   const [error, setError] = useState<PanelError | null>(null)
+  /**
+   * True while the switch section's prepare is in flight: the shell holds
+   * the launch slot for it and may be stopping the live run, so Start and
+   * the workspace pick wait, as the shell would refuse them `run-active`.
+   */
+  const [switchPreparing, setSwitchPreparing] = useState(false)
 
   /**
    * True from the Start click until the run ends (its terminal `state`
@@ -2332,7 +2351,8 @@ export function AgentPanel() {
    * There are exactly three places a run stops being in flight, and each
    * clears this beside the state update it mirrors: the terminal `state`
    * frame in `handleFrame`, a confirmed stop in `handleStop`, and a
-   * rejected spawn in `handleStart` -- the last two after their generation
+   * rejected spawn in `launchRun` (Start's, or a switch restart's that
+   * spawned nothing) -- the last two after their generation
    * check, so a spawn or a stop a later Start already replaced clears
    * nothing (R3-034's rule, applied to the ref rather than to a flag).
    * `handleStop`'s check was added by the scoped re-review (R3-071b): the
@@ -3403,7 +3423,63 @@ export function AgentPanel() {
     if (adapterId === null || chosenApprovalId === null) return
     if (promptByteLength(prompt) > PROMPT_MAX_BYTES) return
 
+    const runAdapterId = adapterId
+    const approval = chosenApprovalId
     const sentPrompt = prompt
+    const outcome = await launchRun(
+      sentPrompt,
+      runAdapterId,
+      (onFrame) =>
+        harnessSpawn({ type: 'adapter', adapterId: runAdapterId, approvalId: approval, prompt: sentPrompt }, onFrame),
+      (id) => id,
+    )
+    // Only for a launch still current: a spawn a later Start already
+    // replaced raises no banner over the next run.
+    if (outcome.settled === 'rejected' && outcome.current) {
+      setError(isShellError(outcome.error) ? outcome.error : 'unexpected')
+    }
+  }
+
+  /**
+   * Restarts an open model switch (checkpoint-and-restart switching, T6)
+   * through {@link launchRun}, so a target the shell starts is this panel's
+   * run exactly as a Start's is. An answer that spawned nothing -- a plan
+   * held for review, or a spawn the shell reports as failed -- ends the
+   * launch as a rejected spawn does, and the switch section shows why.
+   * Refused while a run is in flight, as Start is (R3-033): a second
+   * launch would replace the live run's generation and strand its process.
+   */
+  function handleSwitchRestart(request: SwitchRestartRequest): Promise<SwitchRestartAnswer> {
+    if (runActiveRef.current) {
+      return Promise.resolve({
+        settled: 'rejected',
+        error: { code: 'run-active', message: 'a run is active on this panel' },
+      })
+    }
+    return launchRun(
+      request.prompt,
+      request.targetAdapter,
+      (onFrame) =>
+        switchRestart(request.checkpointId, request.prompt, request.approval, request.startAnyway, onFrame),
+      (answer) => (answer.result.kind === 'started' ? answer.result.process : null),
+    )
+  }
+
+  /**
+   * The launch steps every run on this panel shares, Start's and a switch
+   * restart's alike: a new generation, the echoed prompt, the run-active
+   * freeze, then `call`, whose answer `spawned` reads for the new process
+   * id. `null` means the call answered without spawning anything, which
+   * ends the launch the way a rejected spawn does. The answer or the
+   * rejection is returned to the caller, flagged with whether this launch
+   * was still current when it settled.
+   */
+  async function launchRun<T>(
+    sentPrompt: string,
+    runAdapterId: string,
+    call: (onFrame: (frame: HarnessFrame) => void) => Promise<T>,
+    spawned: (value: T) => ProcessId | null,
+  ): Promise<LaunchOutcome<T>> {
     // The previous run's candidates table, kept aside so a rejected spawn
     // can put it back (R3-019): the table is cleared below on the premise
     // that a new run replaces it, and a rejection means none did.
@@ -3411,7 +3487,7 @@ export function AgentPanel() {
     const generation = (spawnGenerationRef.current += 1)
     runEndedRef.current = false
     runIdRef.current = null
-    runAdapterIdRef.current = adapterId
+    runAdapterIdRef.current = runAdapterId
     setError(null)
     // The echoed prompt is entered before the spawn is even requested,
     // keyed by generation rather than by id, so a frame that beats the
@@ -3426,25 +3502,8 @@ export function AgentPanel() {
     // pending-spawn count will not be visible to it until the next render.
     runActiveRef.current = true
     setPendingSpawns((pending) => pending + 1)
-    try {
-      const id = await harnessSpawn(
-        { type: 'adapter', adapterId, approvalId: chosenApprovalId, prompt: sentPrompt },
-        (frame) => handleFrame(generation, frame),
-      )
-      if (!mountedRef.current) return
-      if (generation !== spawnGenerationRef.current) return
-      // The id is known from here on for the rest of this generation,
-      // whether or not the run is still going.
-      runIdRef.current = id
-      // The run's terminal `state` frame may already have arrived and
-      // ended it before the id was known: leave it ended, never mark it
-      // active after the fact (R3-002).
-      if (runEndedRef.current) return
-      setActiveId(id)
-      setBadge('running')
-    } catch (spawnError: unknown) {
-      if (!mountedRef.current) return
-      if (generation !== spawnGenerationRef.current) return
+    const isCurrent = () => mountedRef.current && generation === spawnGenerationRef.current
+    const withdraw = () => {
       // No process started, so nothing is in flight any more -- and the
       // retry the banner invites is a Start click that must not be
       // refused by this generation's own freeze (R3-071). After the
@@ -3465,7 +3524,29 @@ export function AgentPanel() {
       // produced a new one, which is kept, like such a frame's transcript
       // entry is (R3-019, R1-012 analogue).
       setCandidates((current) => current ?? previousCandidates)
-      setError(isShellError(spawnError) ? spawnError : 'unexpected')
+    }
+    try {
+      const value = await call((frame) => handleFrame(generation, frame))
+      if (!isCurrent()) return { settled: 'answered', value, current: false }
+      const id = spawned(value)
+      if (id === null) {
+        withdraw()
+        return { settled: 'answered', value, current: true }
+      }
+      // The id is known from here on for the rest of this generation,
+      // whether or not the run is still going.
+      runIdRef.current = id
+      // The run's terminal `state` frame may already have arrived and
+      // ended it before the id was known: leave it ended, never mark it
+      // active after the fact (R3-002).
+      if (runEndedRef.current) return { settled: 'answered', value, current: true }
+      setActiveId(id)
+      setBadge('running')
+      return { settled: 'answered', value, current: true }
+    } catch (launchError: unknown) {
+      if (!isCurrent()) return { settled: 'rejected', error: launchError, current: false }
+      withdraw()
+      return { settled: 'rejected', error: launchError, current: true }
     } finally {
       // This spawn's own share of the count, never the whole flag: a spawn
       // whose generation a later Start replaced must not report that no
@@ -4700,7 +4781,8 @@ export function AgentPanel() {
   const activeApprovals = approvals.filter((approval) => approval.status === 'active')
   const selectedAdapter = adapters.find((adapter) => adapter.id === adapterId) ?? null
   const promptTooLarge = promptByteLength(prompt) > PROMPT_MAX_BYTES
-  const startDisabled = runActive || adapterId === null || chosenApprovalId === null || promptTooLarge
+  const startDisabled =
+    runActive || switchPreparing || adapterId === null || chosenApprovalId === null || promptTooLarge
   /**
    * What Start still needs, named beside it (#183): a disabled Start with
    * no reason read as a hang during VP-S29's first run. Empty while a run is
@@ -4712,6 +4794,7 @@ export function AgentPanel() {
         ...(adapterId === null ? ['an adapter'] : []),
         ...(chosenApprovalId === null ? ['an approval'] : []),
         ...(promptTooLarge ? ['a prompt of 16 KiB or less'] : []),
+        ...(switchPreparing ? ['the switch preparation to finish'] : []),
       ]
 
   return (
@@ -4778,7 +4861,7 @@ export function AgentPanel() {
         <button
           type="button"
           onClick={handlePickWorkspace}
-          disabled={isPickingWorkspace || runActive || remedyBusy}
+          disabled={isPickingWorkspace || runActive || remedyBusy || switchPreparing}
         >
           Pick workspace
         </button>
@@ -4959,6 +5042,23 @@ export function AgentPanel() {
           </fieldset>
         )}
       </div>
+
+      {/*
+        The same-device model switch (checkpoint-and-restart switching,
+        T6): its target and approval are the pickers above, and a run it
+        starts goes through `launchRun` like any Start. Remounted with
+        `DefinitionSection` on a pick, so a checkpoint of one project is
+        never offered under the next.
+      */}
+      <SwitchSection
+        key={`switch-${definitionGeneration}`}
+        targetAdapterId={adapterId}
+        approvalId={chosenApprovalId}
+        runLive={activeId !== null}
+        launching={isSpawning}
+        onPreparingChange={setSwitchPreparing}
+        restart={handleSwitchRestart}
+      />
 
       <p>
         State: <strong>{badge}</strong>

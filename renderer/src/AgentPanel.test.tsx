@@ -258,6 +258,34 @@ describe('AgentPanel', () => {
     expect(screen.getByRole('button', { name: 'Stop' })).toBeTruthy()
   })
 
+  it('leaves the Start flow unchanged beside the switch section: the same harness_spawn arguments, no switch command, and a live run with Stop', async () => {
+    const commands: string[] = []
+    let spawnArgs: Record<string, unknown> | undefined
+    await renderReady((cmd, args) => {
+      commands.push(cmd)
+      if (cmd === 'harness_spawn') {
+        spawnArgs = args
+        return 7
+      }
+      return null
+    })
+    expect(screen.getByRole('region', { name: 'Model switch' })).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+
+    await screen.findByText('running')
+    expect(spawnArgs?.kind).toEqual({
+      type: 'adapter',
+      adapterId: 'claude-code',
+      approvalId: '42',
+      prompt: 'do the thing',
+    })
+    expect(commands.filter((cmd) => cmd.startsWith('switch_'))).toEqual([])
+    expect((screen.getByRole('button', { name: 'Stop' }) as HTMLButtonElement).disabled).toBe(false)
+    expect((screen.getByRole('button', { name: 'Start' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.getByLabelText('Agent transcript').textContent).toContain('do the thing')
+  })
+
   it('renders the switch check line for the picked adapter', async () => {
     await renderReady()
 

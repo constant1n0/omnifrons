@@ -1,0 +1,545 @@
+// Checkpoint-and-restart switching (same device), task T6: the switch
+// section of the Agent panel. Mocked at the Tauri IPC boundary with
+// `mockIPC`, like every panel test here, and driven through the whole
+// `AgentPanel`: a run a switch starts must follow the panel's own run
+// display, so the section is never tested apart from the panel it feeds.
+
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+
+import { AgentPanel } from './AgentPanel'
+import type {
+  AdapterDescriptor,
+  Approval,
+  DefinitionSwitchCheck,
+  HarnessFrame,
+  ShellError,
+  SwitchCancel,
+  SwitchPrepare,
+  SwitchRestart,
+} from './ipc/harness'
+
+const CLAUDE_CODE: AdapterDescriptor = {
+  id: 'claude-code',
+  displayName: 'Claude Code',
+  transportClass: 'structured-streaming-cli',
+  promptChannel: 'stdin-then-close',
+  scopeMode: 'advisory',
+  notes: 'credentials are harness-owned; not exercised in CI',
+}
+
+const STREAM_JSON: AdapterDescriptor = {
+  id: 'stream-json-cli',
+  displayName: 'Stream JSON CLI',
+  transportClass: 'structured-streaming-cli',
+  promptChannel: 'stdin-then-close',
+  scopeMode: 'advisory',
+  notes: 'a generic stream-json agent',
+}
+
+const APPROVAL: Approval = {
+  approvalId: '42',
+  evidence: {
+    canonicalPath: '/opt/tool/app',
+    size: 4096,
+    sha256: 'a'.repeat(64),
+    sha256Short: 'aaaaaaaa',
+    modifiedAt: 1_000,
+    platform: { os: 'unix', mode: 0o755 },
+  },
+  approvedAt: 500,
+  status: 'active',
+  revokedAt: null,
+  presence: 'present',
+}
+
+/** What `SwitchCheckLine` beside the adapter picker answers: neutral. */
+const LIVE_CHECK: DefinitionSwitchCheck = {
+  schema: 'omnifrons.definition-switch-check/1',
+  adapter: 'stream-json-cli',
+  host: null,
+  verdict: { kind: 'uncertain', reason: 'no-host-chosen', name: null, line: 'Choose the host this adapter runs' },
+  reference: { path: 'AGENTS.md', digest: 'cd'.repeat(32) },
+}
+
+/** The switch check the checkpoint sealed, as `switch_prepare` returns it. */
+const SEALED_CHECK: DefinitionSwitchCheck = {
+  schema: 'omnifrons.definition-switch-check/1',
+  adapter: 'stream-json-cli',
+  host: 'Codex',
+  verdict: {
+    kind: 'reaches',
+    file: 'AGENTS.md',
+    line: 'Codex reaches the definition through AGENTS.md',
+    claim: { host: 'Codex', source: 'https://example.invalid/codex', accessed: '2026-09-25', status: 'Verified' },
+  },
+  reference: { path: 'AGENTS.md', digest: 'ab'.repeat(32) },
+}
+
+const PREPARED: SwitchPrepare = {
+  schema: 'omnifrons.switch-prepare/1',
+  checkpointId: 'cp-1',
+  state: 'prepared',
+  reasons: [],
+  switchCheck: SEALED_CHECK,
+}
+
+const BRIEF = [
+  'UNTRUSTED startup brief from an Omnifrons switch checkpoint',
+  'goal: finish the parser',
+  'approvals are not restored; side effects need fresh approval',
+].join('\n')
+
+function restartAnswer(result: SwitchRestart['result'], extra: Partial<SwitchRestart> = {}): SwitchRestart {
+  return {
+    schema: 'omnifrons.switch-restart/1',
+    checkpointId: 'cp-1',
+    brief: BRIEF,
+    reasons: [],
+    consistency: { kind: 'consistent' },
+    result,
+    ...extra,
+  }
+}
+
+const NEEDS_REVIEW = restartAnswer(
+  { kind: 'needs-review' },
+  { reasons: ['workspace-changed'], consistency: { kind: 'changed', added: 1, removed: 2, modified: 3 } },
+)
+
+const CANCELLED: SwitchCancel = { schema: 'omnifrons.switch-cancel/1', checkpointId: 'cp-1', outcome: 'aborted' }
+
+const NO_WORKSPACE = { code: 'workspace-unavailable', message: 'no workspace has been picked yet' }
+
+type Handler = (cmd: string, args: Record<string, unknown>) => unknown
+
+interface Call {
+  cmd: string
+  args: Record<string, unknown>
+}
+
+/** A channel the shell would stream a run's frames over. */
+interface CapturedChannel {
+  onmessage: (frame: HarnessFrame) => void
+}
+
+/** The panel's mount-time commands answered neutrally; every other command goes to `onCommand`. */
+function mount(onCommand: Handler): Call[] {
+  const calls: Call[] = []
+  mockIPC((cmd, rawArgs) => {
+    const args = (rawArgs ?? {}) as Record<string, unknown>
+    calls.push({ cmd, args })
+    if (cmd === 'workspace_current') return null
+    if (cmd === 'outbox_status' || cmd === 'publications_list' || cmd === 'recovery_list') {
+      return Promise.reject(NO_WORKSPACE)
+    }
+    if (cmd === 'adapters_list') return [CLAUDE_CODE, STREAM_JSON]
+    if (cmd === 'approvals_list') return [APPROVAL]
+    if (cmd === 'definition_status') {
+      return { schema: 'omnifrons.definition-scan/1', root: '', ancestors: [], agents: [] }
+    }
+    if (cmd === 'definition_switch_check') return LIVE_CHECK
+    if (cmd === 'definition_hosts') return []
+    return onCommand(cmd, args)
+  })
+  render(<AgentPanel />)
+  return calls
+}
+
+/** Selects `value` once the mount-time fetch has listed it (see `AgentPanel.test.tsx`'s own helper). */
+async function selectOption(labelText: string, value: string): Promise<void> {
+  const select = (await screen.findByLabelText(labelText)) as HTMLSelectElement
+  await waitFor(() => {
+    expect(Array.from(select.options).map((option) => option.value)).toContain(value)
+  })
+  fireEvent.change(select, { target: { value } })
+  expect(select.value).toBe(value)
+}
+
+/** Mounts the panel and picks the switch's target adapter and approval with the panel's own pickers. */
+async function ready(onCommand: Handler): Promise<Call[]> {
+  const calls = mount(onCommand)
+  await selectOption('Adapter', 'stream-json-cli')
+  await selectOption('Approval', '42')
+  return calls
+}
+
+function button(name: string): HTMLButtonElement {
+  return screen.getByRole('button', { name }) as HTMLButtonElement
+}
+
+function region(name: string): HTMLElement {
+  return screen.getByRole('region', { name })
+}
+
+/** Clicks "Prepare switch" and waits for the preview. */
+async function prepare(): Promise<HTMLElement> {
+  fireEvent.click(button('Prepare switch'))
+  return screen.findByRole('region', { name: 'Switch preview' })
+}
+
+/** Types the prompt to continue with and clicks `name` ("Restart" or "Start anyway (uncertain)"). */
+function restartWith(name: string, text = 'carry on'): void {
+  fireEvent.change(screen.getByLabelText('Prompt to continue with'), { target: { value: text } })
+  fireEvent.click(button(name))
+}
+
+function switchCalls(calls: Call[], cmd: string): Record<string, unknown>[] {
+  return calls.filter((call) => call.cmd === cmd).map((call) => call.args)
+}
+
+/** The panel's run badge: `State: <strong>token</strong>`. */
+function badge(): string {
+  const line = screen.getByText(
+    (_, element) => element?.tagName === 'P' && (element.textContent ?? '').startsWith('State: '),
+  )
+  return line.querySelector('strong')?.textContent ?? ''
+}
+
+beforeEach(() => {
+  window.sessionStorage.clear()
+})
+
+afterEach(() => {
+  clearMocks()
+})
+
+describe('SwitchSection prepare', () => {
+  it('prepares a switch to the picked adapter and previews a prepared checkpoint, its sealed switch check and its definition reference', async () => {
+    const calls = await ready((cmd) => (cmd === 'switch_prepare' ? PREPARED : null))
+
+    const preview = await prepare()
+
+    expect(switchCalls(calls, 'switch_prepare')).toEqual([{ targetAdapter: 'stream-json-cli', chosenHost: null }])
+    expect(preview.textContent).toContain('Target: stream-json-cli')
+    expect(within(preview).getByLabelText('Checkpoint state').textContent).toBe(
+      'Checkpoint: prepared — every condition was proven.',
+    )
+    const verdict = within(preview).getByLabelText('Checkpoint switch check')
+    expect(verdict.querySelector('strong')?.textContent).toBe('reaches')
+    expect(verdict.textContent).toContain('Codex reaches the definition through AGENTS.md')
+    expect(within(preview).getByLabelText('Definition reference').textContent).toBe(
+      `definition AGENTS.md, sha256 ${'ab'.repeat(32)}`,
+    )
+    // No run was live, so none was stopped.
+    expect(preview.textContent).not.toContain('stopped first')
+    expect(button('Restart').disabled).toBe(true)
+    fireEvent.change(screen.getByLabelText('Prompt to continue with'), { target: { value: 'carry on' } })
+    expect(button('Restart').disabled).toBe(false)
+  })
+
+  it('previews an uncertain checkpoint with each reason token and its sentence, holds Restart and offers start-anyway and cancel', async () => {
+    const uncertain: SwitchPrepare = {
+      ...PREPARED,
+      state: 'uncertain',
+      reasons: ['run-not-terminal', 'descendants-unproven', 'inventory-incomplete'],
+    }
+    await ready((cmd) => (cmd === 'switch_prepare' ? uncertain : null))
+
+    const preview = await prepare()
+
+    const state = within(preview).getByLabelText('Checkpoint state')
+    expect(state.querySelector('strong')?.textContent).toBe('uncertain')
+    expect(state.textContent).toBe('Checkpoint: uncertain — not every condition could be proven:')
+    const reasons = within(preview).getByRole('list', { name: 'Uncertain reasons' })
+    expect(within(reasons).getAllByRole('listitem').map((item) => item.textContent)).toEqual([
+      "run-not-terminal: The outgoing run's end could not be confirmed.",
+      'descendants-unproven: Processes the outgoing run started may still be running.',
+      'inventory-incomplete: The workspace was too large to inventory in full, so changes cannot be ruled out.',
+    ])
+    fireEvent.change(screen.getByLabelText('Prompt to continue with'), { target: { value: 'carry on' } })
+    expect(button('Restart').disabled).toBe(true)
+    expect(screen.getByText('Restart needs: a checkpoint with every condition proven.')).toBeTruthy()
+    expect(button('Start anyway (uncertain)').disabled).toBe(false)
+    expect(button('Cancel switch').disabled).toBe(false)
+  })
+
+  it('says the outgoing run was stopped first when a run was live, and the run ends on the panel', async () => {
+    let runChannel: CapturedChannel | undefined
+    await ready((cmd, args) => {
+      if (cmd === 'harness_spawn') {
+        runChannel = args.onFrame as CapturedChannel
+        return 7
+      }
+      if (cmd === 'switch_prepare') {
+        // The shell stops the live run before it seals the checkpoint.
+        runChannel?.onmessage({
+          stream: 'state',
+          body: { id: 7, seq: 1, droppedBefore: 0, state: 'killed', code: null },
+        })
+        return PREPARED
+      }
+      return null
+    })
+    fireEvent.change(screen.getByLabelText('Prompt'), { target: { value: 'do the thing' } })
+    fireEvent.click(button('Start'))
+    await screen.findByText('running')
+
+    const preview = await prepare()
+
+    expect(preview.textContent).toContain('The outgoing run was live, so it was stopped first.')
+    expect(badge()).toBe('killed')
+    expect(button('Stop').disabled).toBe(true)
+  })
+})
+
+describe('SwitchSection restart', () => {
+  it('restarts a ready plan: the target starts as the panel run, and claimed reads as switched', async () => {
+    let restartChannel: CapturedChannel | undefined
+    const calls = await ready((cmd, args) => {
+      if (cmd === 'switch_prepare') return PREPARED
+      if (cmd === 'switch_restart') {
+        restartChannel = args.onFrame as CapturedChannel
+        return restartAnswer({ kind: 'started', outcome: 'claimed', process: 9 })
+      }
+      return null
+    })
+    await prepare()
+
+    restartWith('Restart')
+
+    const outcome = await screen.findByRole('region', { name: 'Switch outcome' })
+    const sent = switchCalls(calls, 'switch_restart')
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toMatchObject({ checkpointId: 'cp-1', prompt: 'carry on', approval: '42', startAnyway: false })
+    expect(within(outcome).getByLabelText('Outcome').textContent).toBe(
+      'Outcome: claimed — switched. The new run continues from the checkpoint.',
+    )
+    expect(screen.queryByRole('region', { name: 'Switch preview' })).toBeNull()
+    // The started run is the panel's run, the same as any Start's.
+    expect(badge()).toBe('running')
+    expect(button('Stop').disabled).toBe(false)
+    const transcript = screen.getByLabelText('Agent transcript')
+    expect(transcript.textContent).toContain('carry on')
+    act(() => {
+      restartChannel?.onmessage({
+        stream: 'event',
+        body: { id: 9, seq: 0, droppedBefore: 0, kind: 'message', payload: { text: 'resumed from the brief' } },
+      })
+    })
+    expect(transcript.textContent).toContain('resumed from the brief')
+    act(() => {
+      restartChannel?.onmessage({
+        stream: 'state',
+        body: { id: 9, seq: 1, droppedBefore: 0, state: 'exited', code: 0 },
+      })
+    })
+    expect(badge()).toBe('exited (code 0)')
+    expect(button('Stop').disabled).toBe(true)
+  })
+
+  it('holds an uncertain plan without spawning: its reasons, consistency counts and brief, with start-anyway and cancel', async () => {
+    await ready((cmd) => (cmd === 'switch_prepare' ? PREPARED : cmd === 'switch_restart' ? NEEDS_REVIEW : null))
+    await prepare()
+
+    restartWith('Restart')
+
+    const review = await screen.findByRole('region', { name: 'Restart review' })
+    expect(review.textContent).toContain('Not started: the restart plan is uncertain.')
+    const reasons = within(review).getByRole('list', { name: 'Uncertain reasons' })
+    expect(reasons.textContent).toBe('workspace-changed: The workspace changed after the checkpoint was taken.')
+    expect(within(review).getByLabelText('Workspace consistency').textContent).toBe(
+      'Workspace: changed since the checkpoint (1 added, 2 removed, 3 modified).',
+    )
+    expect(within(review).getByText('Untrusted startup brief')).toBeTruthy()
+    expect(screen.queryByRole('region', { name: 'Switch outcome' })).toBeNull()
+    expect(badge()).toBe('idle')
+    expect(button('Stop').disabled).toBe(true)
+    expect(button('Restart').disabled).toBe(true)
+    expect(button('Start anyway (uncertain)').disabled).toBe(false)
+    expect(button('Cancel switch').disabled).toBe(false)
+  })
+
+  it('starts an uncertain plan anyway: the outcome reads uncertain, never switched or complete, and the run follows the panel', async () => {
+    const answers = [
+      NEEDS_REVIEW,
+      restartAnswer(
+        { kind: 'started', outcome: 'uncertain', process: 9 },
+        { reasons: NEEDS_REVIEW.reasons, consistency: NEEDS_REVIEW.consistency },
+      ),
+    ]
+    const calls = await ready((cmd) =>
+      cmd === 'switch_prepare' ? PREPARED : cmd === 'switch_restart' ? answers.shift() : null,
+    )
+    await prepare()
+    restartWith('Restart')
+    await screen.findByRole('region', { name: 'Restart review' })
+
+    fireEvent.click(button('Start anyway (uncertain)'))
+
+    const outcome = await screen.findByRole('region', { name: 'Switch outcome' })
+    expect(switchCalls(calls, 'switch_restart').map((args) => args.startAnyway)).toEqual([false, true])
+    const line = within(outcome).getByLabelText('Outcome')
+    expect(line.querySelector('strong')?.textContent).toBe('uncertain')
+    expect(line.textContent).toBe(
+      'Outcome: uncertain — the new run started, but the handoff is not proven. Review the workspace before relying on it.',
+    )
+    expect(region('Model switch').textContent).not.toMatch(/switched/i)
+    expect(region('Model switch').textContent).not.toMatch(/complete/i)
+    expect(badge()).toBe('running')
+  })
+
+  it('starts anyway straight from an uncertain checkpoint', async () => {
+    const uncertain: SwitchPrepare = { ...PREPARED, state: 'uncertain', reasons: ['run-not-terminal'] }
+    const calls = await ready((cmd) =>
+      cmd === 'switch_prepare'
+        ? uncertain
+        : cmd === 'switch_restart'
+          ? restartAnswer({ kind: 'started', outcome: 'uncertain', process: 9 }, { reasons: ['run-not-terminal'] })
+          : null,
+    )
+    await prepare()
+
+    restartWith('Start anyway (uncertain)')
+
+    const outcome = await screen.findByRole('region', { name: 'Switch outcome' })
+    expect(switchCalls(calls, 'switch_restart').map((args) => args.startAnyway)).toEqual([true])
+    expect(within(outcome).getByLabelText('Outcome').querySelector('strong')?.textContent).toBe('uncertain')
+    expect(region('Model switch').textContent).not.toMatch(/switched/i)
+  })
+
+  it('cancels a prepared switch: the outcome reads aborted and nothing starts', async () => {
+    const calls = await ready((cmd) => (cmd === 'switch_prepare' ? PREPARED : cmd === 'switch_cancel' ? CANCELLED : null))
+    await prepare()
+
+    fireEvent.click(button('Cancel switch'))
+
+    const outcome = await screen.findByRole('region', { name: 'Switch outcome' })
+    expect(switchCalls(calls, 'switch_cancel')).toEqual([{ checkpointId: 'cp-1' }])
+    expect(within(outcome).getByLabelText('Outcome').textContent).toBe(
+      'Outcome: aborted — the switch was cancelled; nothing was started.',
+    )
+    expect(screen.queryByRole('region', { name: 'Switch preview' })).toBeNull()
+    expect(switchCalls(calls, 'switch_restart')).toEqual([])
+    expect(badge()).toBe('idle')
+  })
+
+  it('shows a spawn failure with its error and the uncertain outcome, and starts no run', async () => {
+    const failure: ShellError = { code: 'unapproved', message: 'no approval is on record' }
+    await ready((cmd) =>
+      cmd === 'switch_prepare'
+        ? PREPARED
+        : cmd === 'switch_restart'
+          ? restartAnswer({ kind: 'spawn-failed', outcome: 'uncertain', error: failure })
+          : null,
+    )
+    await prepare()
+
+    restartWith('Restart')
+
+    const outcome = await screen.findByRole('region', { name: 'Switch outcome' })
+    const line = within(outcome).getByLabelText('Outcome')
+    expect(line.querySelector('strong')?.textContent).toBe('uncertain')
+    expect(line.textContent).toBe('Outcome: uncertain — the new run could not start.')
+    expect(within(outcome).getByRole('alert').textContent).toBe('unapproved: no approval is on record')
+    expect(region('Model switch').textContent).not.toMatch(/switched/i)
+    expect(badge()).toBe('idle')
+    expect(button('Stop').disabled).toBe(true)
+  })
+
+  it('shows the startup brief collapsed, labelled as the untrusted startup brief', async () => {
+    await ready((cmd) =>
+      cmd === 'switch_prepare'
+        ? PREPARED
+        : cmd === 'switch_restart'
+          ? restartAnswer({ kind: 'started', outcome: 'claimed', process: 9 })
+          : null,
+    )
+    await prepare()
+
+    restartWith('Restart')
+
+    const outcome = await screen.findByRole('region', { name: 'Switch outcome' })
+    const details = within(outcome).getByText('Untrusted startup brief').closest('details') as HTMLDetailsElement
+    expect(details).not.toBeNull()
+    expect(details.open).toBe(false)
+    const lines = within(details).getByLabelText('Startup brief').querySelectorAll('p')
+    expect(Array.from(lines).map((line) => line.textContent)).toEqual(BRIEF.split('\n'))
+  })
+
+  it('holds Restart while the adapter picker no longer names the switch target', async () => {
+    await ready((cmd) => (cmd === 'switch_prepare' ? PREPARED : null))
+    await prepare()
+    fireEvent.change(screen.getByLabelText('Prompt to continue with'), { target: { value: 'carry on' } })
+    expect(button('Restart').disabled).toBe(false)
+
+    await selectOption('Adapter', 'claude-code')
+
+    expect(button('Restart').disabled).toBe(true)
+    expect(screen.getByText('Restart needs: the adapter set to stream-json-cli.')).toBeTruthy()
+  })
+})
+
+/** Every new switch error code, the step that can return it, and the message the section shows for it. */
+const ERROR_CASES: { code: ShellError['code']; step: 'prepare' | 'restart'; sentence: string }[] = [
+  { code: 'run-active', step: 'prepare', sentence: 'Another run or switch step is in progress. Wait for it to end, then try again.' },
+  { code: 'no-run-to-switch', step: 'prepare', sentence: 'There is no run to switch from in this workspace. Start a run first.' },
+  { code: 'checkpoint-unknown', step: 'restart', sentence: 'This checkpoint is no longer stored. Prepare the switch again.' },
+  { code: 'checkpoint-store-unavailable', step: 'prepare', sentence: 'The checkpoint store could not be read or written. Try again.' },
+  {
+    code: 'checkpoint-unverified',
+    step: 'restart',
+    sentence: 'This checkpoint failed its integrity check. Do not start from it: it needs human review.',
+  },
+  { code: 'checkpoint-malformed', step: 'restart', sentence: 'This checkpoint cannot be read by this version. Prepare the switch again.' },
+  { code: 'project-mismatch', step: 'restart', sentence: 'The active workspace is not the project this checkpoint was taken in.' },
+  {
+    code: 'inventory-unavailable',
+    step: 'prepare',
+    sentence: 'The workspace could not be inventoried. Check that the folder is readable, then try again.',
+  },
+  {
+    code: 'prompt-too-large',
+    step: 'restart',
+    sentence: 'The startup brief and your prompt together exceed 16 KiB. Write a shorter prompt.',
+  },
+]
+
+describe('SwitchSection errors', () => {
+  it.each(ERROR_CASES)('maps $code from $step to its message', async ({ code, step, sentence }) => {
+    const error = { code, message: `backend text for ${code}` } as ShellError
+    await ready((cmd) => {
+      if (cmd === 'switch_prepare') return step === 'prepare' ? Promise.reject(error) : PREPARED
+      if (cmd === 'switch_restart') return Promise.reject(error)
+      return null
+    })
+    fireEvent.click(button('Prepare switch'))
+    if (step === 'restart') {
+      await screen.findByRole('region', { name: 'Switch preview' })
+      restartWith('Restart')
+    }
+
+    const alert = await within(region('Model switch')).findByRole('alert')
+
+    expect(alert.textContent).toBe(`${code}: ${sentence}`)
+    expect(badge()).toBe('idle')
+  })
+
+  it('holds every start from a checkpoint that failed its integrity check', async () => {
+    await ready((cmd) => {
+      if (cmd === 'switch_prepare') return PREPARED
+      if (cmd === 'switch_restart') return Promise.reject({ code: 'checkpoint-unverified', message: 'digest mismatch' })
+      return null
+    })
+    await prepare()
+    restartWith('Restart')
+    await within(region('Model switch')).findByRole('alert')
+
+    expect(button('Restart').disabled).toBe(true)
+    expect(screen.queryByRole('button', { name: 'Start anyway (uncertain)' })).toBeNull()
+    expect(screen.getByText('Restart needs: a new checkpoint.')).toBeTruthy()
+    expect(button('Prepare switch').disabled).toBe(false)
+  })
+
+  it('shows a code without a message of its own as the shell sent it', async () => {
+    await ready((cmd) =>
+      cmd === 'switch_prepare' ? Promise.reject({ code: 'unknown-adapter', message: 'the requested adapter is not recognized' }) : null,
+    )
+    fireEvent.click(button('Prepare switch'))
+
+    const alert = await within(region('Model switch')).findByRole('alert')
+
+    expect(alert.textContent).toBe('unknown-adapter: the requested adapter is not recognized')
+  })
+})
