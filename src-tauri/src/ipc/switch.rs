@@ -245,10 +245,15 @@ pub(crate) fn switch_error(error: SwitchError) -> ShellError {
             ShellErrorCode::ProjectMismatch,
             "the checkpoint belongs to another project",
         ),
-        SwitchError::PromptTooLarge => (
-            ShellErrorCode::PromptTooLarge,
-            "the startup brief and the prompt together exceed the 16 KiB prompt cap",
-        ),
+        SwitchError::PromptTooLarge => {
+            return ShellError::new(
+                ShellErrorCode::PromptTooLarge,
+                &format!(
+                    "the startup brief and the prompt together exceed the {} KiB prompt cap",
+                    AgentPrompt::MAX_BYTES / 1024
+                ),
+            );
+        }
         SwitchError::PromptContainsNul => (
             ShellErrorCode::InvalidRequest,
             "the composed prompt contains a NUL byte",
@@ -709,6 +714,7 @@ mod tests {
     use super::{
         RunningProcesses, SwitchBounds, SwitchRequest, begin_step, cancel_switch, conclude_restart,
         parse_checkpoint_id, plan_restart, prepare_switch, record_off_thread, record_spawn,
+        switch_error,
     };
     use crate::adapter_state::{LaunchOrigin, RunTracker, SlotRefusal, TrackedRun};
     use crate::ipc::dto::{
@@ -1429,6 +1435,11 @@ mod tests {
 
     /// A prepared checkpoint switched from a finished run: `prepared`.
     fn prepare_from_finished(fixture: &Fixture) -> String {
+        prepared_from_finished(fixture).checkpoint_id
+    }
+
+    /// The payload of [`prepare_from_finished`]'s prepare.
+    fn prepared_from_finished(fixture: &Fixture) -> crate::ipc::dto::SwitchPrepareDto {
         let log: Log = Log::default();
         let tracker = RunTracker::default();
         tracker.record_live(outgoing_run(fixture));
@@ -1447,7 +1458,7 @@ mod tests {
         )
         .expect("prepared");
         assert_eq!(prepared.state, SwitchCheckpointStateTag::Prepared);
-        prepared.checkpoint_id
+        prepared
     }
 
     fn restart_request(fixture: &Fixture, id: &str, prompt: &str) -> RestartRequest {
@@ -1872,6 +1883,73 @@ mod tests {
         );
         assert_eq!(fixture.outcome(&id), None, "no outcome is recorded");
         assert!(tracker.begin_switch().is_ok(), "the slot is free");
+    }
+
+    /// The prepare says how many bytes the startup brief adds ahead of the
+    /// prompt: over an unchanged workspace the restart's composed prompt
+    /// is exactly that plus the prompt's own bytes, so a prompt filling the
+    /// rest of the cap is the largest the restart accepts.
+    #[test]
+    fn the_prepare_reports_the_bytes_the_brief_adds_ahead_of_the_prompt() {
+        let fixture = Fixture::new("brief-bytes");
+        let prepared = prepared_from_finished(&fixture);
+        let brief_bytes = prepared
+            .brief_bytes
+            .expect("a prepare that opens a checkpoint says it");
+        let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+        let ports = fixture.ports(&inventory);
+        let id = &prepared.checkpoint_id;
+        let plan =
+            |prompt: &str| plan_restart(&Idle, &ports, restart_request(&fixture, id, prompt));
+
+        let sample = "now add tests, then the docs: déjà vu";
+        let composed = plan(sample).expect("plan");
+        assert_eq!(composed.prompt().as_str().len(), brief_bytes + sample.len());
+
+        let room = AgentPrompt::MAX_BYTES - brief_bytes;
+        assert!(plan(&"a".repeat(room)).is_ok(), "the rest of the cap fits");
+        assert_eq!(
+            plan(&"a".repeat(room + 1)).expect_err("one byte more").code,
+            ShellErrorCode::PromptTooLarge
+        );
+        assert_eq!(fixture.outcome(id), None, "planning records nothing");
+    }
+
+    /// `briefBytes` is optional on the wire: a number when known, and left
+    /// out, never `null`, when not, which is what a renderer falling back
+    /// to the prompt-only check reads.
+    #[test]
+    fn brief_bytes_is_left_out_of_the_wire_when_unknown() {
+        let fixture = Fixture::new("brief-bytes-wire");
+        let prepared = prepared_from_finished(&fixture);
+        let brief_bytes = prepared.brief_bytes.expect("known");
+
+        let known = serde_json::to_value(&prepared).expect("serializes");
+        let unknown = serde_json::to_value(crate::ipc::dto::SwitchPrepareDto {
+            brief_bytes: None,
+            ..prepared
+        })
+        .expect("serializes");
+
+        assert_eq!(known["briefBytes"], serde_json::json!(brief_bytes));
+        assert!(unknown.get("briefBytes").is_none(), "{unknown}");
+        assert!(
+            unknown.get("checkpointId").is_some(),
+            "the rest is unchanged"
+        );
+    }
+
+    /// The message for a brief and prompt over the cap names the cap
+    /// `AgentPrompt::MAX_BYTES` sets, in KiB.
+    #[test]
+    fn a_brief_and_prompt_over_the_cap_name_the_cap_in_kib() {
+        let error = switch_error(omnifrons_app::switch::SwitchError::PromptTooLarge);
+
+        assert_eq!(error.code, ShellErrorCode::PromptTooLarge);
+        assert_eq!(
+            error.message,
+            "the startup brief and the prompt together exceed the 16 KiB prompt cap"
+        );
     }
 
     #[test]

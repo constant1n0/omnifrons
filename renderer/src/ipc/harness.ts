@@ -2665,6 +2665,14 @@ export interface SwitchPrepare {
   reasons: SwitchReason[]
   /** The switch check for the target adapter: its verdict, `line` included, and the definition reference. */
   switchCheck: DefinitionSwitchCheck
+  /**
+   * The UTF-8 bytes the startup brief adds ahead of the prompt at a restart
+   * over an unchanged workspace: the target's prompt is this plus the
+   * prompt's own bytes. A changed workspace can grow the brief, so the
+   * shell's own check at the restart stays the authority. Absent from a
+   * shell that does not send it.
+   */
+  briefBytes?: number
 }
 
 /** `dto.rs`'s `SwitchConsistencyDto` tags. */

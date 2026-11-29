@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { stripControlCharacters } from './controlCharacters'
 import { DefinitionErrorLine, type DefinitionSectionError } from './DefinitionErrorLine'
 import { PlainTextLine } from './PlainTextLine'
+import { PROMPT_MAX_BYTES, promptByteLength } from './promptLimits'
 import {
   isShellError,
   switchCancel,
@@ -72,13 +73,6 @@ interface OpenSwitch {
 type Concluded = { kind: 'restarted'; restart: SwitchRestart } | { kind: 'cancelled'; cancel: SwitchCancel }
 
 type Step = 'idle' | 'preparing' | 'restarting' | 'cancelling'
-
-/** The shell's prompt cap; it counts the brief too, so this is only the advisory part a user can see. */
-const PROMPT_MAX_BYTES = 16 * 1024
-
-function promptByteLength(text: string): number {
-  return new TextEncoder().encode(text).length
-}
 
 /** A plain sentence for each code a switch step can return; any other code shows the shell's own message. */
 const ERROR_SENTENCES: Partial<Record<ShellErrorCode, string>> = {
@@ -390,7 +384,16 @@ export function SwitchSection({
   }
 
   const busy = step !== 'idle'
-  const promptTooLarge = promptByteLength(continuePrompt) > PROMPT_MAX_BYTES
+  const promptBytes = promptByteLength(continuePrompt)
+  const promptTooLarge = promptBytes > PROMPT_MAX_BYTES
+  const briefBytes = open?.prepared.briefBytes
+  /**
+   * The bytes the startup brief uses when, beside it, a prompt within the
+   * cap alone no longer fits; `null` otherwise. A shell that does not say
+   * leaves only the cap on the prompt.
+   */
+  const crowdingBrief =
+    !promptTooLarge && briefBytes !== undefined && briefBytes + promptBytes > PROMPT_MAX_BYTES ? briefBytes : null
   const planUncertain = open !== null && (open.prepared.state === 'uncertain' || open.review !== null)
   const prepareNeeds = [
     ...(targetAdapterId === null ? ['an adapter'] : []),
@@ -407,6 +410,7 @@ export function SwitchSection({
           ...(approvalId === null ? ['an approval'] : []),
           ...(continuePrompt.trim() === '' ? ['a prompt to continue with'] : []),
           ...(promptTooLarge ? ['a prompt of 16 KiB or less'] : []),
+          ...(crowdingBrief !== null ? ['a prompt that fits in 16 KiB with the startup brief'] : []),
           ...(runLive || launching ? ['the current run to end'] : []),
         ]
   const restartNeeds =
@@ -469,10 +473,13 @@ export function SwitchSection({
             id="agent-switch-prompt"
             value={continuePrompt}
             onChange={(event) => setContinuePrompt(event.target.value)}
-            aria-invalid={promptTooLarge}
+            aria-invalid={promptTooLarge || crowdingBrief !== null}
           />
-          {promptTooLarge && (
-            <p>{`Prompt exceeds the 16 KiB size limit (${promptByteLength(continuePrompt)} bytes); shorten it.`}</p>
+          {promptTooLarge && <p>{`Prompt exceeds the 16 KiB size limit (${promptBytes} bytes); shorten it.`}</p>}
+          {crowdingBrief !== null && (
+            <p>
+              {`The prompt and the startup brief together must fit in 16 KiB: the brief uses ${crowdingBrief} bytes, so the prompt may use ${Math.max(PROMPT_MAX_BYTES - crowdingBrief, 0)} (it uses ${promptBytes}); shorten it.`}
+            </p>
           )}
 
           <button

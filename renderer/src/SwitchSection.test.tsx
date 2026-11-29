@@ -20,6 +20,7 @@ import type {
   SwitchPrepare,
   SwitchRestart,
 } from './ipc/harness'
+import { PROMPT_MAX_BYTES } from './promptLimits'
 
 const CLAUDE_CODE: AdapterDescriptor = {
   id: 'claude-code',
@@ -496,6 +497,70 @@ describe('SwitchSection restart', () => {
 
     expect(button('Restart').disabled).toBe(true)
     expect(screen.getByText('Restart needs: the adapter set to stream-json-cli.')).toBeTruthy()
+  })
+})
+
+describe('SwitchSection prompt budget', () => {
+  /** 100 bytes under the cap: a prompt that fits on its own. */
+  const PROMPT = 'a'.repeat(PROMPT_MAX_BYTES - 100)
+
+  function typePrompt(text: string): void {
+    fireEvent.change(screen.getByLabelText('Prompt to continue with'), { target: { value: text } })
+  }
+
+  it('holds Restart for a prompt that fits alone but not beside the startup brief, and says how much the brief uses', async () => {
+    await ready((cmd) => (cmd === 'switch_prepare' ? { ...PREPARED, briefBytes: 101 } : null))
+    await prepare()
+
+    typePrompt(PROMPT)
+
+    expect(button('Restart').disabled).toBe(true)
+    expect(screen.getByText('Restart needs: a prompt that fits in 16 KiB with the startup brief.')).toBeTruthy()
+    expect(
+      screen.getByText(
+        'The prompt and the startup brief together must fit in 16 KiB: the brief uses 101 bytes, so the prompt may use 16283 (it uses 16284); shorten it.',
+      ),
+    ).toBeTruthy()
+    expect((screen.getByLabelText('Prompt to continue with') as HTMLTextAreaElement).getAttribute('aria-invalid')).toBe(
+      'true',
+    )
+  })
+
+  it('allows Restart for the same prompt beside a smaller brief, the two filling the cap exactly', async () => {
+    await ready((cmd) => (cmd === 'switch_prepare' ? { ...PREPARED, briefBytes: 100 } : null))
+    await prepare()
+
+    typePrompt(PROMPT)
+
+    expect(button('Restart').disabled).toBe(false)
+    expect(screen.queryByText(/must fit in 16 KiB/)).toBeNull()
+  })
+
+  it('holds Start anyway beside a brief that leaves the prompt no room, as Restart', async () => {
+    const uncertain: SwitchPrepare = { ...PREPARED, state: 'uncertain', reasons: ['run-not-terminal'], briefBytes: 101 }
+    await ready((cmd) => (cmd === 'switch_prepare' ? uncertain : null))
+    await prepare()
+
+    typePrompt(PROMPT)
+
+    expect(button('Start anyway (uncertain)').disabled).toBe(true)
+    expect(
+      screen.getByText('Start anyway needs: a prompt that fits in 16 KiB with the startup brief.'),
+    ).toBeTruthy()
+  })
+
+  it('without the brief size, checks the prompt alone against 16 KiB, as before', async () => {
+    await ready((cmd) => (cmd === 'switch_prepare' ? PREPARED : null))
+    await prepare()
+
+    typePrompt(PROMPT)
+    expect(button('Restart').disabled).toBe(false)
+
+    typePrompt('a'.repeat(PROMPT_MAX_BYTES + 1))
+    expect(button('Restart').disabled).toBe(true)
+    expect(screen.getByText('Restart needs: a prompt of 16 KiB or less.')).toBeTruthy()
+    expect(screen.getByText('Prompt exceeds the 16 KiB size limit (16385 bytes); shorten it.')).toBeTruthy()
+    expect(screen.queryByText(/must fit in 16 KiB/)).toBeNull()
   })
 })
 

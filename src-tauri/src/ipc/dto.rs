@@ -1718,7 +1718,8 @@ pub enum ShellErrorCode {
     /// `harness_spawn`'s `kind: "adapter"` named an `adapterId` outside
     /// the closed, built-in adapter set (spike slice 3).
     UnknownAdapter,
-    /// An adapter launch's prompt exceeds the 16 KiB size cap.
+    /// An adapter launch's prompt exceeds the size cap,
+    /// [`AgentPrompt::MAX_BYTES`](omnifrons_domain::adapter::AgentPrompt::MAX_BYTES).
     PromptTooLarge,
     /// An adapter launch was requested with no active workspace picked
     /// (`workspace_pick`), or an adapter's own `build_launch` reported the
@@ -3432,6 +3433,13 @@ pub struct SwitchPrepareDto {
     /// The switch check for the target adapter, with its verdict's `line`
     /// and the definition reference the checkpoint carries.
     pub switch_check: DefinitionSwitchCheckDto,
+    /// The UTF-8 bytes the startup brief adds ahead of the user's prompt
+    /// at a restart over an unchanged workspace: for any prompt `p`, the
+    /// target's prompt is this plus `p`'s own bytes long. A workspace
+    /// changed by then can grow the brief, so the restart's own check
+    /// stays the authority. Omitted from the wire when `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brief_bytes: Option<usize>,
 }
 
 impl SwitchPrepareDto {
@@ -3455,8 +3463,29 @@ impl SwitchPrepareDto {
                 &prepared.checkpoint.facts().target,
                 &prepared.switch_check,
             ),
+            brief_bytes: brief_bytes(prepared),
         }
     }
+}
+
+/// What [`SwitchPrepareDto::brief_bytes`] holds: the brief a restart over
+/// an unchanged workspace renders -- its inventory compared with itself,
+/// as the restart compares it with the one it takes -- composed with an
+/// empty prompt by the restart's own `compose_prompt`, so the separator
+/// counts too. `None` only if that composition is refused.
+fn brief_bytes(prepared: &omnifrons_app::switch::PreparedSwitch) -> Option<usize> {
+    use omnifrons_domain::adapter::AgentPrompt;
+    use omnifrons_domain::switch_brief::{compose_prompt, render_brief};
+    let inventory = &prepared.checkpoint.facts().inventory;
+    let brief = render_brief(
+        &prepared.checkpoint,
+        &prepared.sealed_digest,
+        &inventory.compare(inventory),
+    );
+    let empty = AgentPrompt::new(String::new()).ok()?;
+    compose_prompt(&brief, &empty)
+        .ok()
+        .map(|composed| composed.as_str().len())
 }
 
 /// How the workspace compares with the checkpoint's inventory. Counts

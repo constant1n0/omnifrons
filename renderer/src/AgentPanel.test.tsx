@@ -41,6 +41,7 @@ import type {
   WrongRootReason,
   WrongRootStatus,
 } from './ipc/harness'
+import { PROMPT_MAX_BYTES } from './promptLimits'
 
 // The jsdom crypto polyfill and React Testing Library's `cleanup()` are
 // installed once for every test file by `testSupport/setup.ts` -- not
@@ -1588,8 +1589,6 @@ describe('AgentPanel catalogue codes with fixed copy (R3-013)', () => {
     expect(banner.textContent).not.toContain('bbbbbbbb')
   })
 })
-
-const PROMPT_MAX_BYTES = 16 * 1024
 
 describe('AgentPanel prompt byte cap (R3-004)', () => {
   it('keeps Start enabled at exactly 16384 bytes and the spawn payload carries the full prompt', async () => {

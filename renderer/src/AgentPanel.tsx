@@ -87,6 +87,7 @@ import {
 } from './ipc/harness'
 import { DefinitionSection } from './DefinitionSection'
 import { PlainTextLine } from './PlainTextLine'
+import { PROMPT_MAX_BYTES, promptByteLength } from './promptLimits'
 import { SwitchCheckLine } from './SwitchCheckLine'
 import { SwitchSection, type SwitchRestartAnswer, type SwitchRestartRequest } from './SwitchSection'
 
@@ -116,21 +117,6 @@ const DENIAL_CODES: ReadonlySet<ShellErrorCode> = new Set([
   'shadowed-path',
   'revoked',
 ])
-
-/**
- * Advisory-only 16 KiB prompt cap, mirroring
- * `omnifrons_domain::adapter::AgentPrompt::MAX_BYTES`. A client-side hint
- * to disable Start early and explain why -- `AgentPrompt::new` on the Rust
- * side is the sole authority on what it accepts, and validates again
- * regardless of what this panel lets through (mirrors `HarnessPanel`'s own
- * `MIN_RATE_HZ`/`MAX_RATE_HZ` advisory-bounds comment, R3-006).
- */
-const PROMPT_MAX_BYTES = 16 * 1024
-
-/** UTF-8 byte length of `text` -- what the 16 KiB cap is actually measured in, not `text.length`. */
-function promptByteLength(text: string): number {
-  return new TextEncoder().encode(text).length
-}
 
 /** Deadline this panel asks `harness_stop` to honor, mirroring `HarnessPanel`'s own fixed default. */
 const STOP_DEADLINE_MS = 2000

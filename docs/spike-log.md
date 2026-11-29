@@ -2059,9 +2059,12 @@ Three commands and eight error codes. No payload carries a device path: the seal
   "checkpointId": "…",
   "state": "uncertain",                    // or "prepared"
   "reasons": ["inventory-incomplete"],     // empty when "prepared"
-  "switchCheck": { "schema": "omnifrons.definition-switch-check/1", … }
+  "switchCheck": { "schema": "omnifrons.definition-switch-check/1", … },
+  "briefBytes": 1187                       // optional; omitted, never null, when unknown
 }
 ```
+
+`briefBytes` is the UTF-8 bytes the startup brief adds ahead of the user's prompt at a restart over an unchanged workspace, the separator included: for any prompt `p`, the target's prompt is `briefBytes` plus `p`'s own bytes long. The shell computes it with the restart's own `render_brief` and `compose_prompt`, the checkpoint's inventory compared with itself. The renderer holds Restart and "Start anyway" while `briefBytes` plus the prompt's bytes exceed the 16 KiB cap, and says how much the brief uses; without the field it checks the prompt alone, as before. It is advisory: a workspace changed by the restart lists the changed paths and can grow the brief, and the restart's own `prompt-too-large` stays the authority.
 
 A reason is one of the domain's tokens `run-not-terminal`, `descendants-unproven` and `inventory-incomplete`, plus `workspace-changed` at restart. `switch_restart` verifies the checkpoint's seal, re-inventories the workspace, compares it with the checkpoint's inventory and renders the startup brief; it never restores an approval: `approval` is the target's own.
 
