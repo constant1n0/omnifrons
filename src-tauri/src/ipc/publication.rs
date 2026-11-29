@@ -61,7 +61,7 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager as _};
 
 use crate::executable_state::SystemClock;
-use crate::ipc::commands::active_workspace;
+use crate::ipc::commands::{active_workspace, run_blocking, task_panicked};
 use crate::ipc::dto::{
     ArtifactApprovalDto, ArtifactStateFrame, AvailabilityTag, PublicationDto, ShellError,
     ShellErrorCode, ShellErrorDetail,
@@ -1118,8 +1118,9 @@ pub fn publications_for(
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`approve_candidate`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`approve_candidate`]'s errors, and [`ShellErrorCode::WorkAreaInvalid`]
+/// when its blocking task panicked.
 #[tauri::command]
 pub async fn artifact_approve(
     app: AppHandle,
@@ -1128,25 +1129,30 @@ pub async fn artifact_approve(
     sha256: String,
 ) -> Result<ArtifactApprovalDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let outbox = app.state::<OutboxState>();
-        let publication = app.state::<PublicationState>();
-        let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
-        approve_candidate(
-            &outbox,
-            &workspace,
-            &publication,
-            &supervisor,
-            SystemTime::now(),
-            &ApproveRequest {
-                run_id,
-                name,
-                sha256,
-            },
-        )
-    })
-    .await
-    .expect("the blocking artifact-approve task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::WorkAreaInvalid,
+            "the artifact could not be approved",
+        ),
+        move || {
+            let outbox = app.state::<OutboxState>();
+            let publication = app.state::<PublicationState>();
+            let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
+            approve_candidate(
+                &outbox,
+                &workspace,
+                &publication,
+                &supervisor,
+                SystemTime::now(),
+                &ApproveRequest {
+                    run_id,
+                    name,
+                    sha256,
+                },
+            )
+        },
+    )
+    .await?
 }
 
 /// Publish an approved candidate (HAP-001 § Publication transaction),
@@ -1154,8 +1160,9 @@ pub async fn artifact_approve(
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`publish_approved`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`publish_approved`]'s errors, and
+/// [`ShellErrorCode::CatalogUnavailable`] when its blocking task panicked.
 #[tauri::command]
 pub async fn artifact_publish(
     app: AppHandle,
@@ -1163,25 +1170,30 @@ pub async fn artifact_publish(
     on_state: Channel<ArtifactStateFrame>,
 ) -> Result<PublicationDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let outbox = app.state::<OutboxState>();
-        let publication = app.state::<PublicationState>();
-        let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
-        publish_approved(
-            &outbox,
-            &workspace,
-            &publication,
-            &supervisor,
-            &approval_id,
-            &mut |frame| {
-                // A renderer that went away is not a publication failure:
-                // the transaction and its journal are the record.
-                let _ = on_state.send(frame);
-            },
-        )
-    })
-    .await
-    .expect("the blocking artifact-publish task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::CatalogUnavailable,
+            "the artifact could not be published",
+        ),
+        move || {
+            let outbox = app.state::<OutboxState>();
+            let publication = app.state::<PublicationState>();
+            let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
+            publish_approved(
+                &outbox,
+                &workspace,
+                &publication,
+                &supervisor,
+                &approval_id,
+                &mut |frame| {
+                    // A renderer that went away is not a publication failure:
+                    // the transaction and its journal are the record.
+                    let _ = on_state.send(frame);
+                },
+            )
+        },
+    )
+    .await?
 }
 
 /// Every publication of the active project, after the restart replay
@@ -1189,18 +1201,24 @@ pub async fn artifact_publish(
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`publications_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`publications_for`]'s errors, and
+/// [`ShellErrorCode::CatalogUnavailable`] when its blocking task panicked.
 #[tauri::command]
 pub async fn publications_list(app: AppHandle) -> Result<Vec<PublicationDto>, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let outbox = app.state::<OutboxState>();
-        let publication = app.state::<PublicationState>();
-        publications_for(&outbox, &workspace, &publication)
-    })
-    .await
-    .expect("the blocking publications-list task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::CatalogUnavailable,
+            "the publications could not be listed",
+        ),
+        move || {
+            let outbox = app.state::<OutboxState>();
+            let publication = app.state::<PublicationState>();
+            publications_for(&outbox, &workspace, &publication)
+        },
+    )
+    .await?
 }
 
 #[cfg(test)]

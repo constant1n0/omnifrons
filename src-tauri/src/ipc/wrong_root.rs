@@ -52,7 +52,7 @@ use omnifrons_supervisor::TokioProcessSupervisor;
 use tauri::{AppHandle, Manager as _};
 
 use crate::adapter_state::AdapterState;
-use crate::ipc::commands::active_workspace;
+use crate::ipc::commands::{active_workspace, run_blocking, task_panicked};
 use crate::ipc::dto::{
     MisplacedDto, MisplacedRemedyDto, MisplacedScanDto, RemedyOutcomeTag, RemedyTag, ShellError,
     ShellErrorCode, WrongRootStatusDto,
@@ -591,19 +591,25 @@ fn active_project(app: &AppHandle) -> Option<ProjectIdentity> {
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`wrong_root_scan_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`wrong_root_scan_for`]'s errors, and [`ShellErrorCode::ScanFailed`]
+/// when its blocking task panicked.
 #[tauri::command]
 pub async fn wrongroot_scan(app: AppHandle) -> Result<MisplacedScanDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let outbox = app.state::<OutboxState>();
-        let publication = app.state::<PublicationState>();
-        let wrong_root = app.state::<Arc<WrongRootState>>();
-        wrong_root_scan_for(&outbox, &workspace, &publication, &wrong_root)
-    })
-    .await
-    .expect("the blocking wrong-root scan task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::ScanFailed,
+            "the wrong-root scan could not finish",
+        ),
+        move || {
+            let outbox = app.state::<OutboxState>();
+            let publication = app.state::<PublicationState>();
+            let wrong_root = app.state::<Arc<WrongRootState>>();
+            wrong_root_scan_for(&outbox, &workspace, &publication, &wrong_root)
+        },
+    )
+    .await?
 }
 
 /// Every finding the last scan left standing.
@@ -625,8 +631,10 @@ pub async fn misplaced_list(app: AppHandle) -> Result<Vec<MisplacedDto>, ShellEr
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`misplaced_remedy_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`misplaced_remedy_for`]'s errors, and
+/// [`ShellErrorCode::QuarantineUnavailable`] when its blocking task
+/// panicked.
 #[tauri::command]
 pub async fn misplaced_remedy(
     app: AppHandle,
@@ -635,27 +643,32 @@ pub async fn misplaced_remedy(
     remedy: RemedyTag,
 ) -> Result<MisplacedRemedyDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let outbox = app.state::<OutboxState>();
-        let publication = app.state::<PublicationState>();
-        let wrong_root = app.state::<Arc<WrongRootState>>();
-        let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
-        misplaced_remedy_for(
-            &outbox,
-            &workspace,
-            &publication,
-            &wrong_root,
-            &supervisor,
-            SystemTime::now(),
-            &RemedyRequest {
-                name,
-                sha256,
-                remedy,
-            },
-        )
-    })
-    .await
-    .expect("the blocking wrong-root remedy task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::QuarantineUnavailable,
+            "the remedy could not be completed",
+        ),
+        move || {
+            let outbox = app.state::<OutboxState>();
+            let publication = app.state::<PublicationState>();
+            let wrong_root = app.state::<Arc<WrongRootState>>();
+            let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
+            misplaced_remedy_for(
+                &outbox,
+                &workspace,
+                &publication,
+                &wrong_root,
+                &supervisor,
+                SystemTime::now(),
+                &RemedyRequest {
+                    name,
+                    sha256,
+                    remedy,
+                },
+            )
+        },
+    )
+    .await?
 }
 
 #[cfg(test)]

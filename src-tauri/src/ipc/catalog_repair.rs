@@ -31,7 +31,7 @@ use omnifrons_app::work_area::WorkAreaRoot;
 use omnifrons_domain::outbox::ContentDigest;
 use tauri::{AppHandle, Manager as _};
 
-use crate::ipc::commands::active_workspace;
+use crate::ipc::commands::{active_workspace, run_blocking, task_panicked};
 use crate::ipc::dto::{
     CatalogRepairDropDto, CatalogRepairPreviewDto, CatalogRepairRefusalDto, CatalogRepairedDto,
     ShellError, ShellErrorCode,
@@ -169,44 +169,56 @@ pub fn catalog_repair_for(
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`catalog_repair_preview_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`catalog_repair_preview_for`]'s errors, and
+/// [`ShellErrorCode::CatalogUnavailable`] when its blocking task panicked.
 #[tauri::command]
 pub async fn catalog_repair_preview(app: AppHandle) -> Result<CatalogRepairPreviewDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let publication = app.state::<PublicationState>();
-        catalog_repair_preview_for(&workspace, &publication)
-    })
-    .await
-    .expect("the blocking catalog-repair-preview task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::CatalogUnavailable,
+            "the catalog repair could not be previewed",
+        ),
+        move || {
+            let publication = app.state::<PublicationState>();
+            catalog_repair_preview_for(&workspace, &publication)
+        },
+    )
+    .await?
 }
 
 /// Apply that repair to the bytes `sha256` names.
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`catalog_repair_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`catalog_repair_for`]'s errors, and
+/// [`ShellErrorCode::CatalogUnavailable`] when its blocking task panicked.
 #[tauri::command]
 pub async fn catalog_repair(
     app: AppHandle,
     sha256: String,
 ) -> Result<CatalogRepairedDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let publication = app.state::<PublicationState>();
-        let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
-        catalog_repair_for(
-            &workspace,
-            &publication,
-            &supervisor,
-            &sha256,
-            SystemTime::now(),
-        )
-    })
-    .await
-    .expect("the blocking catalog-repair task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::CatalogUnavailable,
+            "the catalog could not be repaired",
+        ),
+        move || {
+            let publication = app.state::<PublicationState>();
+            let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
+            catalog_repair_for(
+                &workspace,
+                &publication,
+                &supervisor,
+                &sha256,
+                SystemTime::now(),
+            )
+        },
+    )
+    .await?
 }
 
 #[cfg(test)]

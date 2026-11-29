@@ -85,7 +85,8 @@ use crate::adapter_state::{
 };
 use crate::executable_state::SystemClock;
 use crate::ipc::commands::{
-    ORPHAN_STOP_DEADLINE, active_workspace, spawn_harness, with_supervisor,
+    ORPHAN_STOP_DEADLINE, active_workspace, run_blocking, spawn_harness, task_panicked,
+    with_supervisor,
 };
 use crate::ipc::dto::{
     ApprovalIdDto, HarnessFrame, HarnessKindDto, ProcessIdDto, ShellError, ShellErrorCode,
@@ -164,12 +165,15 @@ pub(crate) enum SlotClaim {
     Launch,
     /// One switch step ([`begin_step`]).
     SwitchStep,
+    /// One workspace pick (`crate::ipc::commands::pick_workspace`).
+    WorkspaceChange,
 }
 
 /// The `run-active` refusal of `claim` for a launch slot that is taken.
-/// A launch is refused only while a switch step holds the slot
-/// (`RunTracker::begin_launch`), so only that refusal has a launch's own
-/// wording.
+/// A launch and a workspace pick are refused only while a switch step
+/// holds the slot (`RunTracker::begin_launch`,
+/// `RunTracker::begin_workspace_change`), so only that refusal has their
+/// own wording.
 pub(crate) fn slot_refused(claim: SlotClaim, refusal: SlotRefusal) -> ShellError {
     let message = match (refusal, claim) {
         (SlotRefusal::SwitchInProgress, SlotClaim::Launch) => {
@@ -177,6 +181,9 @@ pub(crate) fn slot_refused(claim: SlotClaim, refusal: SlotRefusal) -> ShellError
         }
         (SlotRefusal::SwitchInProgress, SlotClaim::SwitchStep) => {
             "a model switch is already in progress"
+        }
+        (SlotRefusal::SwitchInProgress, SlotClaim::WorkspaceChange) => {
+            "a model switch is in progress; pick a workspace once it has finished"
         }
         (SlotRefusal::LaunchInFlight, _) => "a run is being launched; switch once it has started",
         (SlotRefusal::WorkspaceChanging, _) => {
@@ -485,14 +492,14 @@ async fn record_off_thread<Record>(record: Record) -> Result<SwitchOutcome, Shel
 where
     Record: FnOnce() -> Result<SwitchOutcome, ShellError> + Send + 'static,
 {
-    tauri::async_runtime::spawn_blocking(record)
-        .await
-        .unwrap_or_else(|_join_error| {
-            Err(ShellError::new(
-                ShellErrorCode::CheckpointStoreUnavailable,
-                "the switch outcome could not be recorded",
-            ))
-        })
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::CheckpointStoreUnavailable,
+            "the switch outcome could not be recorded",
+        ),
+        record,
+    )
+    .await?
 }
 
 /// Cancel the switch `id` before any spawn: take the slot and record
@@ -560,7 +567,8 @@ fn host_is_malformed(host: &str) -> bool {
 /// `invalid-request` for a host with a control character;
 /// `workspace-unavailable` with no active workspace; the outbox policy's
 /// error when it cannot be loaded (before anything is stopped);
-/// [`prepare_switch`]'s errors.
+/// [`prepare_switch`]'s errors; `checkpoint-store-unavailable` when its
+/// blocking task panicked, with the slot it held released.
 #[tauri::command]
 pub async fn switch_prepare(
     app: AppHandle,
@@ -581,23 +589,30 @@ pub async fn switch_prepare(
     }
     let (tracker, slot) = take_slot(&app)?;
     let (workspace, outbox, store) = switch_context(&app)?;
-    with_supervisor(app, move |supervisor| {
-        let real = RealPorts::new(outbox, store);
-        let request = SwitchRequest {
-            workspace,
-            target,
-            chosen_host,
-        };
-        prepare_switch(
-            supervisor,
-            &slot,
-            &tracker,
-            &real.ports(),
-            request,
-            SWITCH_BOUNDS,
-        )
-    })
-    .await
+    with_supervisor(
+        app,
+        task_panicked(
+            ShellErrorCode::CheckpointStoreUnavailable,
+            "the switch could not be prepared",
+        ),
+        move |supervisor| {
+            let real = RealPorts::new(outbox, store);
+            let request = SwitchRequest {
+                workspace,
+                target,
+                chosen_host,
+            };
+            prepare_switch(
+                supervisor,
+                &slot,
+                &tracker,
+                &real.ports(),
+                request,
+                SWITCH_BOUNDS,
+            )
+        },
+    )
+    .await?
 }
 
 /// Restart a prepared switch: plan it, then, unless it is uncertain and
@@ -610,8 +625,10 @@ pub async fn switch_prepare(
 /// `invalid-request` for a malformed id; the prompt's own errors;
 /// `workspace-unavailable`; the outbox policy's error; `run-active` while
 /// the slot is taken or a process runs; [`plan_restart`]'s errors,
-/// `checkpoint-concluded` among them, with nothing spawned. A spawn that
-/// fails is not an error: the payload carries it, `uncertain`.
+/// `checkpoint-concluded` among them, with nothing spawned;
+/// `checkpoint-store-unavailable` when the plan's blocking task panicked,
+/// with nothing spawned. A spawn that fails is not an error: the payload
+/// carries it, `uncertain`.
 #[tauri::command]
 pub async fn switch_restart(
     app: AppHandle,
@@ -628,16 +645,23 @@ pub async fn switch_restart(
     let (_tracker, slot) = take_slot(&app)?;
     let (workspace, outbox, store) = switch_context(&app)?;
     let (plan_outbox, plan_store) = (outbox.clone(), store.clone());
-    let plan = with_supervisor(app.clone(), move |supervisor| {
-        let real = RealPorts::new(plan_outbox, plan_store);
-        let request = RestartRequest {
-            id,
-            workspace,
-            prompt,
-        };
-        plan_restart(supervisor, &real.ports(), request)
-    })
-    .await?;
+    let plan = with_supervisor(
+        app.clone(),
+        task_panicked(
+            ShellErrorCode::CheckpointStoreUnavailable,
+            "the switch restart could not be planned",
+        ),
+        move |supervisor| {
+            let real = RealPorts::new(plan_outbox, plan_store);
+            let request = RestartRequest {
+                id,
+                workspace,
+                prompt,
+            };
+            plan_restart(supervisor, &real.ports(), request)
+        },
+    )
+    .await??;
     let dto = conclude_restart(
         plan,
         start_anyway,
@@ -669,7 +693,7 @@ pub async fn switch_restart(
 ///
 /// # Errors
 ///
-/// [`cancel_switch`]'s errors.
+/// [`cancel_switch`]'s errors, and [`cancel_off_thread`]'s.
 #[tauri::command]
 pub async fn switch_cancel(
     app: AppHandle,
@@ -677,14 +701,34 @@ pub async fn switch_cancel(
 ) -> Result<SwitchCancelDto, ShellError> {
     let tracker = app.state::<AdapterState>().runs.clone();
     let store = app.state::<SwitchCheckpoints>().0.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    cancel_off_thread(move || {
         // Recording an outcome reads no inventory, so the outbox it would
         // exclude does not matter.
         let real = RealPorts::new(OutboxPath::default_path(), store);
         cancel_switch(&tracker, &real.ports(), &checkpoint_id)
     })
     .await
-    .expect("the blocking switch-cancel task panicked")
+}
+
+/// Run `cancel` on the blocking pool, as `switch_cancel` cancels.
+///
+/// # Errors
+///
+/// `cancel`'s own errors; `checkpoint-store-unavailable` when its task
+/// panicked or was cancelled, with the slot it took released as it
+/// unwound.
+async fn cancel_off_thread<Cancel>(cancel: Cancel) -> Result<SwitchCancelDto, ShellError>
+where
+    Cancel: FnOnce() -> Result<SwitchCancelDto, ShellError> + Send + 'static,
+{
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::CheckpointStoreUnavailable,
+            "the switch could not be cancelled",
+        ),
+        cancel,
+    )
+    .await?
 }
 
 #[cfg(test)]
@@ -714,9 +758,9 @@ mod tests {
     use omnifrons_domain::switch_checkpoint::Inventory;
 
     use super::{
-        RunningProcesses, SwitchBounds, SwitchRequest, begin_step, cancel_switch, conclude_restart,
-        parse_checkpoint_id, plan_restart, prepare_switch, record_off_thread, record_spawn,
-        switch_error,
+        RunningProcesses, SlotClaim, SwitchBounds, SwitchRequest, begin_step, cancel_off_thread,
+        cancel_switch, conclude_restart, parse_checkpoint_id, plan_restart, prepare_switch,
+        record_off_thread, record_spawn, slot_refused, switch_error,
     };
     use crate::adapter_state::{LaunchOrigin, RunTracker, SlotRefusal, TrackedRun};
     use crate::ipc::dto::{
@@ -2106,6 +2150,60 @@ mod tests {
             cancel_switch(&tracker, &fixture.ports(&inventory), &id).expect("acknowledged");
         assert_eq!(retried.outcome, SwitchOutcomeTag::Aborted);
         assert_eq!(fixture.outcome(&id).as_deref(), Some("aborted"));
+    }
+
+    /// A panic in `switch_cancel`'s blocking task (here, while recording
+    /// `aborted`) settles the command with `checkpoint-store-unavailable`:
+    /// nothing is recorded and the slot the cancel took is free again.
+    /// Re-panicking instead would leave the command's promise unsettled.
+    #[test]
+    fn a_panic_in_the_cancel_task_settles_the_cancel_with_a_store_error() {
+        let fixture = Fixture::new("panic-cancel-task");
+        let id = prepare_from_finished(&fixture);
+        let tracker = RunTracker::default();
+        let task_tracker = tracker.clone();
+        let store = PanicsOnRecord(fixture.store.clone());
+        let task_id = id.clone();
+
+        let error = tauri::async_runtime::block_on(cancel_off_thread(move || {
+            let tree = FsDefinitionTree::new(None);
+            let hasher = Sha2Hasher::new();
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+            let ports = SwitchPorts {
+                tree: &tree,
+                hasher: &hasher,
+                inventory: &inventory,
+                clock: &FixedClock,
+                store: &store,
+            };
+            cancel_switch(&task_tracker, &ports, &task_id)
+        }))
+        .expect_err("a panicked cancel is an error");
+
+        assert_eq!(error.code, ShellErrorCode::CheckpointStoreUnavailable);
+        assert_eq!(error.message, "the switch could not be cancelled");
+        assert_eq!(fixture.outcome(&id), None, "no outcome is recorded");
+        assert!(tracker.begin_switch().is_ok(), "the slot is free");
+    }
+
+    /// A workspace pick is refused only while a switch step holds the
+    /// slot, with its own wording; the launch's and the step's own stay.
+    #[test]
+    fn a_refused_workspace_pick_keeps_its_own_wording() {
+        let pick = slot_refused(SlotClaim::WorkspaceChange, SlotRefusal::SwitchInProgress);
+        assert_eq!(pick.code, ShellErrorCode::RunActive);
+        assert_eq!(
+            pick.message,
+            "a model switch is in progress; pick a workspace once it has finished"
+        );
+        assert_eq!(
+            slot_refused(SlotClaim::Launch, SlotRefusal::SwitchInProgress).message,
+            "a model switch is in progress; start once it has finished"
+        );
+        assert_eq!(
+            slot_refused(SlotClaim::SwitchStep, SlotRefusal::SwitchInProgress).message,
+            "a model switch is already in progress"
+        );
     }
 
     #[test]

@@ -311,6 +311,38 @@ fn validate_deadline_ms(deadline_ms: u64) -> Result<Duration, ShellError> {
     }
 }
 
+/// Run `work` on the blocking pool, as every command that blocks does, and
+/// answer its value.
+///
+/// # Errors
+///
+/// `panicked()` when the task panicked (or was cancelled): the calling
+/// command's own error, as pathless as its others. Re-panicking instead
+/// would leave the command's promise unsettled, since Tauri never settles
+/// an async command whose future panics.
+pub(crate) async fn run_blocking<T, E, Work, Panicked>(
+    panicked: Panicked,
+    work: Work,
+) -> Result<T, E>
+where
+    Work: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+    Panicked: FnOnce() -> E,
+{
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|_join_error| panicked())
+}
+
+/// The answer [`run_blocking`] gives for a panicked task: `code`, one the
+/// command already answers, with `message` naming what was not done.
+pub(crate) fn task_panicked(
+    code: ShellErrorCode,
+    message: &'static str,
+) -> impl FnOnce() -> ShellError {
+    move || ShellError::new(code, message)
+}
+
 /// Run `f` against a cloned handle to the managed supervisor, on a blocking
 /// thread, so a blocking `ProcessSupervisor` call (`spawn`/`stop`/
 /// `subscribe`) never stalls the async executor.
@@ -330,20 +362,25 @@ fn validate_deadline_ms(deadline_ms: u64) -> Result<Duration, ShellError> {
 /// another thread (Tauri's state-management docs: "if you need to move
 /// the state into a thread where using an `AppHandle` is easier").
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the blocking task itself panics.
-pub(crate) async fn with_supervisor<T, F>(app: AppHandle, f: F) -> T
+/// `panicked()`, the calling command's own error, when the blocking task
+/// panicked ([`run_blocking`]).
+pub(crate) async fn with_supervisor<T, E, F, Panicked>(
+    app: AppHandle,
+    panicked: Panicked,
+    f: F,
+) -> Result<T, E>
 where
     F: FnOnce(&mut TokioProcessSupervisor) -> T + Send + 'static,
     T: Send + 'static,
+    Panicked: FnOnce() -> E,
 {
-    tauri::async_runtime::spawn_blocking(move || {
+    run_blocking(panicked, move || {
         let mut supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
         f(&mut supervisor)
     })
     .await
-    .expect("the blocking supervisor task panicked")
 }
 
 /// Start a detached forwarder thread that relays every captured frame from
@@ -1274,9 +1311,13 @@ fn stop_orphaned_launch(app: &AppHandle, id: ProcessId) {
     tauri::async_runtime::spawn(async move {
         let outcome = tokio::time::timeout(
             ORPHAN_STOP_TIMEOUT,
-            with_supervisor(app, move |supervisor| {
-                supervisor.stop(id, ORPHAN_STOP_DEADLINE)
-            }),
+            // Nobody awaits this stop but the log below, so a panicked task
+            // needs no error of its own.
+            with_supervisor(
+                app,
+                || (),
+                move |supervisor| supervisor.stop(id, ORPHAN_STOP_DEADLINE),
+            ),
         )
         .await;
         match outcome {
@@ -1285,16 +1326,21 @@ fn stop_orphaned_launch(app: &AppHandle, id: ProcessId) {
                 "the supervisor did not answer a stop for a harness process whose launch had \
                  already been answered; it may still be running with no panel attached"
             ),
-            Ok(Ok(state)) => tracing::warn!(
+            Ok(Ok(Ok(state))) => tracing::warn!(
                 process_id = ?id,
                 state = ?state,
                 "stopped a harness process whose launch had already been answered"
             ),
-            Ok(Err(error)) => tracing::error!(
+            Ok(Ok(Err(error))) => tracing::error!(
                 process_id = ?id,
                 error = ?error,
                 "could not stop a harness process whose launch had already been answered; \
                  it may still be running with no panel attached"
+            ),
+            Ok(Err(())) => tracing::error!(
+                process_id = ?id,
+                "the supervisor task panicked stopping a harness process whose launch had \
+                 already been answered; it may still be running with no panel attached"
             ),
         }
     });
@@ -1373,14 +1419,18 @@ async fn spawn_demo_harness(
 
     progress.reach("spawn");
     let launch_progress = progress.clone();
-    let (id, receiver) = with_supervisor(app, move |supervisor| {
-        let id = supervisor.spawn_harness(&request)?;
-        launch_progress.spawned(id);
-        launch_progress.reach("subscribe");
-        let receiver = supervisor.subscribe(id)?;
-        Ok::<_, SupervisorError>((id, receiver))
-    })
-    .await?;
+    let (id, receiver) = with_supervisor(
+        app,
+        || progress.failed("panicked"),
+        move |supervisor| {
+            let id = supervisor.spawn_harness(&request)?;
+            launch_progress.spawned(id);
+            launch_progress.reach("subscribe");
+            let receiver = supervisor.subscribe(id)?;
+            Ok::<_, SupervisorError>((id, receiver))
+        },
+    )
+    .await??;
 
     progress.reach("forwarder");
     forward_output(id, receiver, on_frame);
@@ -1412,7 +1462,12 @@ async fn spawn_approved_harness(
     progress: &LaunchProgress,
 ) -> Result<ProcessIdDto, ShellError> {
     progress.reach("gate");
-    let decision = with_gate(app.clone(), move |gate| gate.decide(approval_id)).await;
+    let decision = with_gate(
+        app.clone(),
+        || progress.failed("panicked"),
+        move |gate| gate.decide(approval_id),
+    )
+    .await?;
     let executable = match decision {
         GateDecision::Allowed { executable, .. } => executable,
         GateDecision::Denied(reason) => return Err(ShellError::from(reason)),
@@ -1423,14 +1478,18 @@ async fn spawn_approved_harness(
     let plan = default_approved_plan()?;
     progress.reach("spawn");
     let launch_progress = progress.clone();
-    let (id, receiver) = with_supervisor(app, move |supervisor| {
-        let id = supervisor.spawn_approved(executable.handle, display_path, &plan)?;
-        launch_progress.spawned(id);
-        launch_progress.reach("subscribe");
-        let receiver = supervisor.subscribe(id)?;
-        Ok::<_, SupervisorError>((id, receiver))
-    })
-    .await?;
+    let (id, receiver) = with_supervisor(
+        app,
+        || progress.failed("panicked"),
+        move |supervisor| {
+            let id = supervisor.spawn_approved(executable.handle, display_path, &plan)?;
+            launch_progress.spawned(id);
+            launch_progress.reach("subscribe");
+            let receiver = supervisor.subscribe(id)?;
+            Ok::<_, SupervisorError>((id, receiver))
+        },
+    )
+    .await??;
 
     progress.reach("forwarder");
     forward_output(id, receiver, on_frame);
@@ -1539,7 +1598,12 @@ async fn spawn_adapter_harness(
     let run_workspace = workspace.clone();
 
     progress.reach("gate");
-    let decision = with_gate(app.clone(), move |gate| gate.decide(approval_id)).await;
+    let decision = with_gate(
+        app.clone(),
+        || progress.failed("panicked"),
+        move |gate| gate.decide(approval_id),
+    )
+    .await?;
     let executable = match decision {
         GateDecision::Allowed { executable, .. } => executable,
         GateDecision::Denied(reason) => return Err(ShellError::from(reason)),
@@ -1576,19 +1640,29 @@ async fn spawn_adapter_harness(
     let display_path = executable.identity.canonical_path.clone();
     progress.reach("run-preparation");
     let launch_progress = progress.clone();
-    let (launched, receiver) = with_supervisor(app.clone(), move |supervisor| {
-        let launched =
-            launch_with_run_subdirectory(&store, &preparer, &workspace, &run_id, plan, |plan| {
-                launch_progress.reach("spawn");
-                let id = supervisor.spawn_approved(executable.handle, display_path, plan)?;
-                launch_progress.spawned(id);
-                Ok::<_, SupervisorError>(id)
-            })?;
-        launch_progress.reach("subscribe");
-        let receiver = supervisor.subscribe(launched.id)?;
-        Ok::<_, ShellError>((launched, receiver))
-    })
-    .await?;
+    let (launched, receiver) = with_supervisor(
+        app.clone(),
+        || progress.failed("panicked"),
+        move |supervisor| {
+            let launched = launch_with_run_subdirectory(
+                &store,
+                &preparer,
+                &workspace,
+                &run_id,
+                plan,
+                |plan| {
+                    launch_progress.reach("spawn");
+                    let id = supervisor.spawn_approved(executable.handle, display_path, plan)?;
+                    launch_progress.spawned(id);
+                    Ok::<_, SupervisorError>(id)
+                },
+            )?;
+            launch_progress.reach("subscribe");
+            let receiver = supervisor.subscribe(launched.id)?;
+            Ok::<_, ShellError>((launched, receiver))
+        },
+    )
+    .await??;
 
     let id = launched.id;
     // The record keeps the launch's provenance -- the adapter and the
@@ -1902,14 +1976,14 @@ pub(crate) fn active_workspace(app: &AppHandle) -> Result<WorkspaceRoot, ShellEr
 pub async fn outbox_status(app: AppHandle) -> Result<OutboxStatusDto, ShellError> {
     let workspace = active_workspace(&app)?;
     let store = app.state::<OutboxState>().policy_store;
-    tauri::async_runtime::spawn_blocking(move || outbox_status_for(&workspace, store))
-        .await
-        .map_err(|_| {
-            ShellError::new(
-                ShellErrorCode::OutboxUnavailable,
-                "the outbox status could not be computed",
-            )
-        })
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::OutboxUnavailable,
+            "the outbox status could not be computed",
+        ),
+        move || outbox_status_for(&workspace, store),
+    )
+    .await
 }
 
 /// The candidate entries of one run (`run_id` given: the inventory taken
@@ -1949,16 +2023,14 @@ pub async fn candidates_list(
                     outbox_state.inventory,
                 )
             };
-            tauri::async_runtime::spawn_blocking(move || {
-                inventory_whole_outbox(&workspace, store, preparer, inventory)
-            })
-            .await
-            .map_err(|_| {
-                ShellError::new(
+            run_blocking(
+                task_panicked(
                     ShellErrorCode::OutboxUnavailable,
                     "the outbox could not be listed",
-                )
-            })?
+                ),
+                move || inventory_whole_outbox(&workspace, store, preparer, inventory),
+            )
+            .await?
         }
     }
 }
@@ -1968,16 +2040,18 @@ pub async fn candidates_list(
 /// `approve_candidate`/`revoke` (which touch the approval store) never
 /// stall the async executor.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the blocking task itself panics, or if the gate's mutex was
-/// poisoned by a prior panic while held.
-async fn with_gate<T, F>(app: AppHandle, f: F) -> T
+/// `panicked()`, the calling command's own error, when the blocking task
+/// panicked ([`run_blocking`]): `f` itself did, or the gate's mutex was
+/// poisoned by a prior panic while held, which every later call meets.
+async fn with_gate<T, E, F, Panicked>(app: AppHandle, panicked: Panicked, f: F) -> Result<T, E>
 where
     F: FnOnce(&mut ShellLaunchGate) -> T + Send + 'static,
     T: Send + 'static,
+    Panicked: FnOnce() -> E,
 {
-    tauri::async_runtime::spawn_blocking(move || {
+    run_blocking(panicked, move || {
         let state = app.state::<ExecutableState>();
         let mut gate = state
             .gate
@@ -1986,7 +2060,15 @@ where
         f(&mut gate)
     })
     .await
-    .expect("the blocking launch-gate task panicked")
+}
+
+/// The answer of an approval-store command whose blocking task panicked:
+/// the store's own catalogue error, as whether it was written is unknown.
+fn approval_store_panicked() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::ApprovalStoreUnavailable,
+        "the approval store is unavailable",
+    )
 }
 
 /// Look up `candidate_id` in `candidates`, or the catalogue `no-candidate`
@@ -2019,16 +2101,21 @@ fn find_candidate(
 /// # Errors
 ///
 /// Returns [`ShellError`] with [`ShellErrorCode::NoCandidate`] if no file
-/// was selected or its path could not be resolved, or the mapped
+/// was selected or its path could not be resolved;
+/// [`ShellErrorCode::ProbeFailed`] if the picker's or the probe's blocking
+/// task panicked (a real error, unlike a canceled dialog); or the mapped
 /// [`ProbeOutcome`] failure otherwise.
 #[tauri::command]
 pub async fn executable_pick_and_probe(app: AppHandle) -> Result<ProbeResultDto, ShellError> {
     let dialog_app = app.clone();
-    let picked = tauri::async_runtime::spawn_blocking(move || {
-        dialog_app.dialog().file().blocking_pick_file()
-    })
-    .await
-    .expect("the blocking file-picker task panicked");
+    let picked = run_blocking(
+        task_panicked(
+            ShellErrorCode::ProbeFailed,
+            "the file picker could not be shown",
+        ),
+        move || dialog_app.dialog().file().blocking_pick_file(),
+    )
+    .await?;
 
     let Some(picked) = picked else {
         return Err(ShellError::new(
@@ -2043,11 +2130,14 @@ pub async fn executable_pick_and_probe(app: AppHandle) -> Result<ProbeResultDto,
         )
     })?;
 
-    let outcome = tauri::async_runtime::spawn_blocking(move || {
-        omnifrons_adapters::FsExecutableProber::new().probe(&candidate_path)
-    })
-    .await
-    .expect("the blocking probe task panicked");
+    let outcome = run_blocking(
+        task_panicked(
+            ShellErrorCode::ProbeFailed,
+            "the executable could not be probed",
+        ),
+        move || omnifrons_adapters::FsExecutableProber::new().probe(&candidate_path),
+    )
+    .await?;
 
     match outcome {
         omnifrons_app::ProbeOutcome::Identity(executable) => {
@@ -2081,8 +2171,10 @@ pub async fn executable_pick_and_probe(app: AppHandle) -> Result<ProbeResultDto,
 /// # Errors
 ///
 /// Returns [`ShellError`] with [`ShellErrorCode::NoCandidate`] if
-/// `candidate_id` is not known, or the mapped [`ApprovalStoreError`] if
-/// the approval could not be recorded.
+/// `candidate_id` is not known, the mapped [`ApprovalStoreError`] if the
+/// approval could not be recorded, or
+/// [`ShellErrorCode::ApprovalStoreUnavailable`] if its blocking task
+/// panicked.
 #[tauri::command]
 pub async fn executable_approve(
     app: AppHandle,
@@ -2097,11 +2189,11 @@ pub async fn executable_approve(
         find_candidate(&candidates, candidate_id)?
     };
 
-    let approval = with_gate(app, move |gate| {
+    let approval = with_gate(app, approval_store_panicked, move |gate| {
         gate.approve_candidate(identity)
             .map(|record| approval_dto(&record))
     })
-    .await
+    .await?
     .map_err(ShellError::from)?;
 
     Ok(approval)
@@ -2131,15 +2223,18 @@ fn approval_dto(record: &omnifrons_domain::executable::ApprovalRecord) -> Approv
 /// # Errors
 ///
 /// Returns the mapped [`ApprovalStoreError`] if the revocation could not
-/// be written.
+/// be written, or [`ShellErrorCode::ApprovalStoreUnavailable`] if its
+/// blocking task panicked.
 #[tauri::command]
 pub async fn executable_revoke(
     app: AppHandle,
     approval_id: crate::ipc::dto::ApprovalIdDto,
 ) -> Result<(), ShellError> {
-    with_gate(app, move |gate| gate.revoke(approval_id.into()))
-        .await
-        .map_err(ShellError::from)
+    with_gate(app, approval_store_panicked, move |gate| {
+        gate.revoke(approval_id.into())
+    })
+    .await?
+    .map_err(ShellError::from)
 }
 
 /// List every approval on record.
@@ -2147,17 +2242,17 @@ pub async fn executable_revoke(
 /// # Errors
 ///
 /// Returns the mapped [`ApprovalStoreError`] if the store could not be
-/// read.
+/// read, or [`ShellErrorCode::ApprovalStoreUnavailable`] if its blocking
+/// task panicked.
 #[tauri::command]
 pub async fn approvals_list(app: AppHandle) -> Result<Vec<ApprovalDto>, ShellError> {
-    tauri::async_runtime::spawn_blocking(move || {
+    run_blocking(approval_store_panicked, move || {
         let state = app.state::<ExecutableState>();
         let store = state.open_store()?;
         let records = ApprovalStore::list(&store)?;
         Ok::<_, ApprovalStoreError>(records.iter().map(approval_dto).collect())
     })
-    .await
-    .expect("the blocking approvals-list task panicked")
+    .await?
     .map_err(ShellError::from)
 }
 
@@ -2173,17 +2268,22 @@ pub async fn approvals_list(app: AppHandle) -> Result<Vec<ApprovalDto>, ShellErr
 /// # Errors
 ///
 /// Returns [`ShellError`] with [`ShellErrorCode::NoWorkspace`] if no
-/// folder was selected (canceled), or if the selected path could not be
-/// resolved into a valid, existing directory; [`pick_workspace`]'s
+/// folder was selected (canceled) or if the selected path could not be
+/// resolved into a valid, existing directory;
+/// [`ShellErrorCode::WorkspaceUnavailable`] if the picker's blocking task
+/// panicked (a real error, unlike a canceled dialog); [`pick_workspace`]'s
 /// [`ShellErrorCode::RunActive`] while a model switch step is in progress.
 #[tauri::command]
 pub async fn workspace_pick(app: AppHandle) -> Result<WorkspaceDto, ShellError> {
     let dialog_app = app.clone();
-    let picked = tauri::async_runtime::spawn_blocking(move || {
-        dialog_app.dialog().file().blocking_pick_folder()
-    })
-    .await
-    .expect("the blocking folder-picker task panicked");
+    let picked = run_blocking(
+        task_panicked(
+            ShellErrorCode::WorkspaceUnavailable,
+            "the folder picker could not be shown",
+        ),
+        move || dialog_app.dialog().file().blocking_pick_folder(),
+    )
+    .await?;
 
     let no_workspace = || ShellError::new(ShellErrorCode::NoWorkspace, "no folder was selected");
 
@@ -2218,12 +2318,10 @@ pub(crate) fn pick_workspace(
     wrong_root_state: &crate::wrong_root_state::WrongRootState,
     workspace: WorkspaceRoot,
 ) -> Result<WorkspaceDto, ShellError> {
-    let _change = adapter_state.runs.begin_workspace_change().map_err(|_| {
-        ShellError::new(
-            ShellErrorCode::RunActive,
-            "a model switch is in progress; pick a workspace once it has finished",
-        )
-    })?;
+    let _change = adapter_state
+        .runs
+        .begin_workspace_change()
+        .map_err(|refusal| slot_refused(SlotClaim::WorkspaceChange, refusal))?;
     Ok(activate_workspace(
         adapter_state,
         outbox_state,
@@ -2336,9 +2434,10 @@ pub fn adapters_list(app: AppHandle) -> Vec<AdapterDescriptorDto> {
 /// # Errors
 ///
 /// Returns [`ShellError`] with [`ShellErrorCode::InvalidRequest`] if
-/// `deadline_ms` is `0` or exceeds `30_000`, or with
+/// `deadline_ms` is `0` or exceeds `30_000`, with
 /// [`ShellErrorCode::UnknownProcess`] if `id` is not known to the
-/// supervisor.
+/// supervisor, or with [`ShellErrorCode::LaunchPanicked`] if the blocking
+/// stop task panicked, which leaves the process's state unknown.
 #[tauri::command]
 pub async fn harness_stop(
     app: AppHandle,
@@ -2346,13 +2445,20 @@ pub async fn harness_stop(
     deadline_ms: u64,
 ) -> Result<ProcessTerminalStateDto, ShellError> {
     let deadline = validate_deadline_ms(deadline_ms)?;
-    with_supervisor(app, move |supervisor| {
-        supervisor
-            .stop(id.into(), deadline)
-            .map(ProcessTerminalStateDto::from)
-            .map_err(ShellError::from)
-    })
-    .await
+    with_supervisor(
+        app,
+        task_panicked(
+            ShellErrorCode::LaunchPanicked,
+            "the process could not be stopped",
+        ),
+        move |supervisor| {
+            supervisor
+                .stop(id.into(), deadline)
+                .map(ProcessTerminalStateDto::from)
+                .map_err(ShellError::from)
+        },
+    )
+    .await?
 }
 
 /// Send one line or one key to the pseudo-terminal of the live run `id`, so
@@ -2375,8 +2481,9 @@ pub async fn harness_stop(
 /// bytes, [`ShellErrorCode::UnknownProcess`] if `id` is not known to the
 /// supervisor, [`ShellErrorCode::InputUnavailable`] if the run is terminal,
 /// has no pseudo-terminal, or its terminal is already closed, and
-/// [`ShellErrorCode::InputWriteFailed`] if the write failed or did not
-/// finish within the bounded wait. Nothing is written in any refused case.
+/// [`ShellErrorCode::InputWriteFailed`] if the write failed, did not
+/// finish within the bounded wait, or its blocking task panicked. Nothing
+/// is written in any refused case.
 #[tauri::command]
 pub async fn harness_send_input(
     app: AppHandle,
@@ -2384,10 +2491,14 @@ pub async fn harness_send_input(
     input: TerminalInputDto,
 ) -> Result<(), ShellError> {
     forward_terminal_input(input, |input| async move {
-        with_supervisor(app, move |supervisor| {
-            supervisor.send_input(id.into(), &input)
-        })
-        .await
+        // A panicked call may have reached the terminal before it died:
+        // that is `input-write-failed`'s own case.
+        with_supervisor(
+            app,
+            || SendInputError::WriteFailed,
+            move |supervisor| supervisor.send_input(id.into(), &input),
+        )
+        .await?
         .await
     })
     .await
@@ -2410,19 +2521,28 @@ where
 /// # Errors
 ///
 /// Returns [`ShellError`] with [`ShellErrorCode::UnknownProcess`] if `id`
-/// is not known to the supervisor.
+/// is not known to the supervisor, or with
+/// [`ShellErrorCode::LaunchPanicked`] if the blocking observe task
+/// panicked.
 #[tauri::command]
 pub async fn harness_observe(
     app: AppHandle,
     id: ProcessIdDto,
 ) -> Result<ProcessStatusDto, ShellError> {
-    with_supervisor(app, move |supervisor| {
-        supervisor
-            .observe(id.into())
-            .map(ProcessStatusDto::from)
-            .ok_or_else(|| ShellError::from(SupervisorError::UnknownProcess))
-    })
-    .await
+    with_supervisor(
+        app,
+        task_panicked(
+            ShellErrorCode::LaunchPanicked,
+            "the process could not be observed",
+        ),
+        move |supervisor| {
+            supervisor
+                .observe(id.into())
+                .map(ProcessStatusDto::from)
+                .ok_or_else(|| ShellError::from(SupervisorError::UnknownProcess))
+        },
+    )
+    .await?
 }
 
 /// How long `harness_spawn` may run before it answers with
@@ -2476,6 +2596,16 @@ impl LaunchProgress {
     /// The last step recorded.
     fn last(&self) -> &'static str {
         self.marker().step
+    }
+
+    /// The `launch-panicked` answer for a launch whose task `cause`
+    /// (`panicked`, `was cancelled`), or one of whose blocking tasks
+    /// panicked, naming the last step recorded.
+    fn failed(&self, cause: &str) -> ShellError {
+        ShellError::new(
+            ShellErrorCode::LaunchPanicked,
+            &format!("the launch {cause} after reaching step `{}`", self.last()),
+        )
     }
 
     /// Hands out the recorded child once, so it is stopped exactly once.
@@ -2611,13 +2741,7 @@ where
             if let Some(id) = progress.take_process() {
                 stop(id);
             }
-            Err(ShellError::new(
-                ShellErrorCode::LaunchPanicked,
-                &format!(
-                    "the launch {cause} after reaching step `{}`",
-                    progress.last()
-                ),
-            ))
+            Err(progress.failed(cause))
         }
         Err(_elapsed) => {
             // Close first, then look once more: an outcome sent in the
@@ -2734,6 +2858,91 @@ mod tests {
     /// Stands in for a launch step that panics while producing a value.
     fn explode(message: &str) -> u32 {
         panic!("{message}")
+    }
+
+    /// A blocking task that panics answers the caller's own error instead
+    /// of re-panicking the awaiting command, which Tauri would never
+    /// settle.
+    #[test]
+    fn a_panicking_blocking_task_answers_the_callers_error() {
+        let error = tauri::async_runtime::block_on(super::run_blocking(
+            || ShellError::new(ShellErrorCode::ScanFailed, "the scan could not finish"),
+            || explode("the blocking work panicked"),
+        ))
+        .expect_err("a panicked task is an error");
+
+        assert_eq!(
+            error,
+            ShellError::new(ShellErrorCode::ScanFailed, "the scan could not finish")
+        );
+    }
+
+    /// A blocking task that finishes passes its value through, whatever
+    /// it is, and the caller's error is never built.
+    #[test]
+    fn a_finished_blocking_task_passes_its_value_through() {
+        let answer: Result<Result<u32, ShellError>, ShellError> =
+            tauri::async_runtime::block_on(super::run_blocking(
+                || panic!("a finished task answers no error of its own"),
+                || {
+                    Err(ShellError::new(
+                        ShellErrorCode::UnknownProcess,
+                        "no process with that id is known",
+                    ))
+                },
+            ));
+        assert_eq!(
+            answer,
+            Ok(Err(ShellError::new(
+                ShellErrorCode::UnknownProcess,
+                "no process with that id is known",
+            )))
+        );
+
+        let value: Result<u32, ShellError> = tauri::async_runtime::block_on(super::run_blocking(
+            || panic!("a finished task answers no error of its own"),
+            || 7,
+        ));
+        assert_eq!(value, Ok(7));
+    }
+
+    /// A panic while a blocking task holds a lock poisons it, as one in
+    /// `with_gate`'s `f` poisons the launch gate: every later task that
+    /// takes the lock with `expect` panics too, and each still settles with
+    /// its caller's error instead of re-panicking.
+    #[test]
+    fn a_task_meeting_a_lock_a_prior_panic_poisoned_still_settles() {
+        let gate = std::sync::Arc::new(std::sync::Mutex::new(0_u32));
+        let held = std::sync::Arc::clone(&gate);
+        let first = tauri::async_runtime::block_on(super::run_blocking(
+            || ShellError::new(ShellErrorCode::ApprovalStoreUnavailable, "first"),
+            move || {
+                let _guard = held.lock().expect("not poisoned yet");
+                explode("panicked while holding the lock")
+            },
+        ));
+        assert_eq!(
+            first.map_err(|error| error.code),
+            Err(ShellErrorCode::ApprovalStoreUnavailable)
+        );
+        assert!(gate.is_poisoned(), "the panic poisoned the lock");
+
+        let taken = std::sync::Arc::clone(&gate);
+        let second = tauri::async_runtime::block_on(super::run_blocking(
+            || ShellError::new(ShellErrorCode::ApprovalStoreUnavailable, "second"),
+            move || {
+                *taken
+                    .lock()
+                    .expect("launch gate mutex poisoned by a prior panic")
+            },
+        ));
+        assert_eq!(
+            second,
+            Err(ShellError::new(
+                ShellErrorCode::ApprovalStoreUnavailable,
+                "second"
+            ))
+        );
     }
 
     /// A launch that panics answers `launch-panicked` naming the last step.

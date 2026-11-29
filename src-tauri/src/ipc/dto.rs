@@ -1685,6 +1685,11 @@ pub struct CatalogRepairedDto {
 
 /// The closed set of error codes a failed IPC command reports. Fixed and
 /// exhaustive: every value the renderer can compare against structurally.
+///
+/// A command whose blocking task panics answers with one of its own codes,
+/// named in its `# Errors` doc, instead of leaving the call unsettled. A
+/// code's promise that nothing was changed does not cover that case: the
+/// task may have stopped partway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ShellErrorCode {
@@ -1876,6 +1881,8 @@ pub enum ShellErrorCode {
     /// forked before the panic (the `spawn`, `subscribe` and `forwarder`
     /// steps) is stopped through the supervisor, and the stop's result is
     /// logged with its id, at error level when the stop fails (#185).
+    /// `harness_stop` and `harness_observe` answer it too when their
+    /// supervisor task panics; their message names the call, not a step.
     LaunchPanicked,
     /// `harness_spawn`'s launch did not finish within its budget; the
     /// message names the budget and the last step it reached. A process

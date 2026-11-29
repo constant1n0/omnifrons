@@ -82,7 +82,7 @@ use omnifrons_domain::publication::{
 use omnifrons_supervisor::TokioProcessSupervisor;
 use tauri::{AppHandle, Manager as _};
 
-use crate::ipc::commands::active_workspace;
+use crate::ipc::commands::{active_workspace, run_blocking, task_panicked};
 use crate::ipc::dto::{
     ArtifactApprovalDto, RecoveryEntryDto, ShellError, ShellErrorCode, system_time_to_millis,
 };
@@ -434,18 +434,24 @@ fn recovered_display_name(
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`recovery_list_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`recovery_list_for`]'s errors, and [`ShellErrorCode::WorkAreaInvalid`]
+/// when its blocking task panicked.
 #[tauri::command]
 pub async fn recovery_list(app: AppHandle) -> Result<Vec<RecoveryEntryDto>, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let outbox = app.state::<OutboxState>();
-        let publication = app.state::<PublicationState>();
-        recovery_list_for(&outbox, &workspace, &publication)
-    })
-    .await
-    .expect("the blocking recovery-list task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::WorkAreaInvalid,
+            "the recovery entries could not be listed",
+        ),
+        move || {
+            let outbox = app.state::<OutboxState>();
+            let publication = app.state::<PublicationState>();
+            recovery_list_for(&outbox, &workspace, &publication)
+        },
+    )
+    .await?
 }
 
 /// Approve one for re-publication through the existing `artifact_publish`
@@ -458,29 +464,35 @@ pub async fn recovery_list(app: AppHandle) -> Result<Vec<RecoveryEntryDto>, Shel
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`recovery_approve_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`recovery_approve_for`]'s errors, and
+/// [`ShellErrorCode::WorkAreaInvalid`] when its blocking task panicked.
 #[tauri::command]
 pub async fn recovery_approve(
     app: AppHandle,
     digest: String,
 ) -> Result<ArtifactApprovalDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let outbox = app.state::<OutboxState>();
-        let publication = app.state::<PublicationState>();
-        let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
-        recovery_approve_for(
-            &outbox,
-            &workspace,
-            &publication,
-            &supervisor,
-            &digest,
-            SystemTime::now(),
-        )
-    })
-    .await
-    .expect("the blocking recovery-approve task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::WorkAreaInvalid,
+            "the recovery entry could not be approved",
+        ),
+        move || {
+            let outbox = app.state::<OutboxState>();
+            let publication = app.state::<PublicationState>();
+            let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
+            recovery_approve_for(
+                &outbox,
+                &workspace,
+                &publication,
+                &supervisor,
+                &digest,
+                SystemTime::now(),
+            )
+        },
+    )
+    .await?
 }
 
 #[cfg(test)]

@@ -44,7 +44,7 @@ use omnifrons_supervisor::TokioProcessSupervisor;
 use tauri::{AppHandle, Manager as _};
 
 use crate::executable_state::SystemClock;
-use crate::ipc::commands::active_workspace;
+use crate::ipc::commands::{active_workspace, run_blocking, task_panicked};
 use crate::ipc::dto::{
     DefinitionApplyDto, DefinitionCreateApplyDto, DefinitionCreatePreviewDto, DefinitionFieldDto,
     DefinitionHostDto, DefinitionPreviewDto, DefinitionStatusDto, DefinitionSwitchCheckDto,
@@ -567,14 +567,20 @@ pub fn definition_create_apply_for(
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`definition_status_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`definition_status_for`]'s errors, and [`ShellErrorCode::ScanFailed`]
+/// when its blocking task panicked.
 #[tauri::command]
 pub async fn definition_status(app: AppHandle) -> Result<DefinitionStatusDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || definition_status_for(&workspace))
-        .await
-        .expect("the blocking definition-status task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::ScanFailed,
+            "the agent definition could not be scanned",
+        ),
+        move || definition_status_for(&workspace),
+    )
+    .await?
 }
 
 /// Whether the named adapter's host reaches the active workspace's
@@ -582,8 +588,9 @@ pub async fn definition_status(app: AppHandle) -> Result<DefinitionStatusDto, Sh
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`definition_switch_check_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`definition_switch_check_for`]'s errors, and
+/// [`ShellErrorCode::ScanFailed`] when its blocking task panicked.
 #[tauri::command]
 pub async fn definition_switch_check(
     app: AppHandle,
@@ -591,11 +598,14 @@ pub async fn definition_switch_check(
     host: Option<String>,
 ) -> Result<DefinitionSwitchCheckDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        definition_switch_check_for(&workspace, &adapter_id, host.as_deref())
-    })
-    .await
-    .expect("the blocking definition-switch-check task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::ScanFailed,
+            "the agent definition could not be checked",
+        ),
+        move || definition_switch_check_for(&workspace, &adapter_id, host.as_deref()),
+    )
+    .await?
 }
 
 /// The canonical-definition verification of the active workspace's
@@ -603,19 +613,23 @@ pub async fn definition_switch_check(
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`definition_verify_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`definition_verify_for`]'s errors, and [`ShellErrorCode::ScanFailed`]
+/// when its blocking task panicked.
 #[tauri::command]
 pub async fn definition_verify(
     app: AppHandle,
     agent: Option<String>,
 ) -> Result<DefinitionVerifyDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        definition_verify_for(&workspace, agent.as_deref())
-    })
-    .await
-    .expect("the blocking definition-verify task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::ScanFailed,
+            "the agent definition could not be verified",
+        ),
+        move || definition_verify_for(&workspace, agent.as_deref()),
+    )
+    .await?
 }
 
 /// The proposal for the active workspace's root, or for `agent`, a
@@ -623,8 +637,9 @@ pub async fn definition_verify(
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`definition_preview_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`definition_preview_for`]'s errors, and [`ShellErrorCode::ScanFailed`]
+/// when its blocking task panicked.
 #[tauri::command]
 pub async fn definition_preview(
     app: AppHandle,
@@ -634,27 +649,33 @@ pub async fn definition_preview(
     with_gemini: bool,
 ) -> Result<DefinitionPreviewDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        definition_preview_for(
-            &workspace,
-            &DefinitionPlanRequest {
-                agent,
-                nested_consent,
-                canonical_from,
-                with_gemini,
-            },
-        )
-    })
-    .await
-    .expect("the blocking definition-preview task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::ScanFailed,
+            "the agent definition could not be previewed",
+        ),
+        move || {
+            definition_preview_for(
+                &workspace,
+                &DefinitionPlanRequest {
+                    agent,
+                    nested_consent,
+                    canonical_from,
+                    with_gemini,
+                },
+            )
+        },
+    )
+    .await?
 }
 
 /// The approved write, bound to `planId`.
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`definition_apply_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`definition_apply_for`]'s errors, and
+/// [`ShellErrorCode::DefinitionInvalid`] when its blocking task panicked.
 #[tauri::command]
 pub async fn definition_apply(
     app: AppHandle,
@@ -665,24 +686,29 @@ pub async fn definition_apply(
     plan_id: String,
 ) -> Result<DefinitionApplyDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let publication = app.state::<PublicationState>();
-        let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
-        definition_apply_for(
-            &workspace,
-            &publication,
-            &supervisor,
-            &DefinitionPlanRequest {
-                agent,
-                nested_consent,
-                canonical_from,
-                with_gemini,
-            },
-            &plan_id,
-        )
-    })
-    .await
-    .expect("the blocking definition-apply task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::DefinitionInvalid,
+            "the agent definition could not be applied",
+        ),
+        move || {
+            let publication = app.state::<PublicationState>();
+            let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
+            definition_apply_for(
+                &workspace,
+                &publication,
+                &supervisor,
+                &DefinitionPlanRequest {
+                    agent,
+                    nested_consent,
+                    canonical_from,
+                    with_gemini,
+                },
+                &plan_id,
+            )
+        },
+    )
+    .await?
 }
 
 /// The proposal for a new agent in the active workspace's root, or in
@@ -691,8 +717,9 @@ pub async fn definition_apply(
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`definition_create_preview_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`definition_create_preview_for`]'s errors, and
+/// [`ShellErrorCode::ScanFailed`] when its blocking task panicked.
 #[tauri::command]
 pub async fn definition_create_preview(
     app: AppHandle,
@@ -702,27 +729,33 @@ pub async fn definition_create_preview(
     answers: serde_json::Value,
 ) -> Result<DefinitionCreatePreviewDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        definition_create_preview_for(
-            &workspace,
-            &DefinitionCreateRequest {
-                agent,
-                nested_consent,
-                with_gemini,
-            },
-            &answers,
-        )
-    })
-    .await
-    .expect("the blocking definition-create-preview task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::ScanFailed,
+            "the agent definition could not be previewed",
+        ),
+        move || {
+            definition_create_preview_for(
+                &workspace,
+                &DefinitionCreateRequest {
+                    agent,
+                    nested_consent,
+                    with_gemini,
+                },
+                &answers,
+            )
+        },
+    )
+    .await?
 }
 
 /// The approved create, bound to `planId`.
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`definition_create_apply_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`definition_create_apply_for`]'s errors, and
+/// [`ShellErrorCode::DefinitionInvalid`] when its blocking task panicked.
 #[tauri::command]
 pub async fn definition_create_apply(
     app: AppHandle,
@@ -733,24 +766,29 @@ pub async fn definition_create_apply(
     plan_id: String,
 ) -> Result<DefinitionCreateApplyDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let publication = app.state::<PublicationState>();
-        let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
-        definition_create_apply_for(
-            &workspace,
-            &publication,
-            &supervisor,
-            &DefinitionCreateRequest {
-                agent,
-                nested_consent,
-                with_gemini,
-            },
-            &answers,
-            &plan_id,
-        )
-    })
-    .await
-    .expect("the blocking definition-create-apply task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::DefinitionInvalid,
+            "the agent definition could not be created",
+        ),
+        move || {
+            let publication = app.state::<PublicationState>();
+            let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
+            definition_create_apply_for(
+                &workspace,
+                &publication,
+                &supervisor,
+                &DefinitionCreateRequest {
+                    agent,
+                    nested_consent,
+                    with_gemini,
+                },
+                &answers,
+                &plan_id,
+            )
+        },
+    )
+    .await?
 }
 
 #[cfg(test)]

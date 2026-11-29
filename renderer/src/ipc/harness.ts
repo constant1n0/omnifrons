@@ -463,6 +463,8 @@ export type ShellErrorCode =
   /**
    * `harness_spawn`'s launch panicked before it answered. The message names
    * the last launch step reached; nothing is known to have been spawned.
+   * `harness_stop` and `harness_observe` answer it too when their shell task
+   * panics; their message names the call instead.
    */
   | 'launch-panicked'
   /**

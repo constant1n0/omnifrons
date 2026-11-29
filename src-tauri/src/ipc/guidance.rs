@@ -34,7 +34,7 @@ use omnifrons_supervisor::TokioProcessSupervisor;
 use tauri::{AppHandle, Manager as _};
 
 use crate::executable_state::SystemClock;
-use crate::ipc::commands::active_workspace;
+use crate::ipc::commands::{active_workspace, run_blocking, task_panicked};
 use crate::ipc::dto::{
     GuidanceActionTag, GuidanceAppliedDto, GuidancePreviewDto, GuidanceStatusDto,
     ManagedFileKindDto, ShellError, ShellErrorCode, SnapshotDto,
@@ -478,8 +478,9 @@ pub fn guidance_restore_for(
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`guidance_status_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`guidance_status_for`]'s errors, and
+/// [`ShellErrorCode::GuidanceFileInvalid`] when its blocking task panicked.
 #[tauri::command]
 pub async fn guidance_status(
     app: AppHandle,
@@ -487,29 +488,35 @@ pub async fn guidance_status(
     file: Option<String>,
 ) -> Result<GuidanceStatusDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let outbox = app.state::<OutboxState>();
-        let publication = app.state::<PublicationState>();
-        guidance_status_for(
-            &outbox,
-            &workspace,
-            &publication,
-            &GuidanceRequest {
-                kind: kind.into(),
-                file,
-            },
-        )
-    })
-    .await
-    .expect("the blocking guidance-status task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::GuidanceFileInvalid,
+            "the managed file's state could not be read",
+        ),
+        move || {
+            let outbox = app.state::<OutboxState>();
+            let publication = app.state::<PublicationState>();
+            guidance_status_for(
+                &outbox,
+                &workspace,
+                &publication,
+                &GuidanceRequest {
+                    kind: kind.into(),
+                    file,
+                },
+            )
+        },
+    )
+    .await?
 }
 
 /// The proposal: what `guidance_apply` would write (HAP-001 D18).
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`guidance_preview_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`guidance_preview_for`]'s errors, and
+/// [`ShellErrorCode::GuidanceFileInvalid`] when its blocking task panicked.
 #[tauri::command]
 pub async fn guidance_preview(
     app: AppHandle,
@@ -517,29 +524,35 @@ pub async fn guidance_preview(
     file: Option<String>,
 ) -> Result<GuidancePreviewDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let outbox = app.state::<OutboxState>();
-        let publication = app.state::<PublicationState>();
-        guidance_preview_for(
-            &outbox,
-            &workspace,
-            &publication,
-            &GuidanceRequest {
-                kind: kind.into(),
-                file,
-            },
-        )
-    })
-    .await
-    .expect("the blocking guidance-preview task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::GuidanceFileInvalid,
+            "the managed file's change could not be previewed",
+        ),
+        move || {
+            let outbox = app.state::<OutboxState>();
+            let publication = app.state::<PublicationState>();
+            guidance_preview_for(
+                &outbox,
+                &workspace,
+                &publication,
+                &GuidanceRequest {
+                    kind: kind.into(),
+                    file,
+                },
+            )
+        },
+    )
+    .await?
 }
 
 /// The approved write (HAP-001 D18, R42), bound to `fileSha256`.
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`guidance_apply_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`guidance_apply_for`]'s errors, and
+/// [`ShellErrorCode::GuidanceFileInvalid`] when its blocking task panicked.
 #[tauri::command]
 pub async fn guidance_apply(
     app: AppHandle,
@@ -548,32 +561,38 @@ pub async fn guidance_apply(
     file_sha256: Option<String>,
 ) -> Result<GuidanceAppliedDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let outbox = app.state::<OutboxState>();
-        let publication = app.state::<PublicationState>();
-        let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
-        guidance_apply_for(
-            &outbox,
-            &workspace,
-            &publication,
-            &supervisor,
-            &GuidanceRequest {
-                kind: kind.into(),
-                file,
-            },
-            file_sha256.as_deref(),
-        )
-    })
-    .await
-    .expect("the blocking guidance-apply task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::GuidanceFileInvalid,
+            "the managed block could not be applied",
+        ),
+        move || {
+            let outbox = app.state::<OutboxState>();
+            let publication = app.state::<PublicationState>();
+            let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
+            guidance_apply_for(
+                &outbox,
+                &workspace,
+                &publication,
+                &supervisor,
+                &GuidanceRequest {
+                    kind: kind.into(),
+                    file,
+                },
+                file_sha256.as_deref(),
+            )
+        },
+    )
+    .await?
 }
 
 /// The removal of the lines Omnifrons owns, bound to `fileSha256`.
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`guidance_remove_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`guidance_remove_for`]'s errors, and
+/// [`ShellErrorCode::GuidanceFileInvalid`] when its blocking task panicked.
 #[tauri::command]
 pub async fn guidance_remove(
     app: AppHandle,
@@ -582,50 +601,62 @@ pub async fn guidance_remove(
     file_sha256: Option<String>,
 ) -> Result<GuidanceAppliedDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let publication = app.state::<PublicationState>();
-        let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
-        guidance_remove_for(
-            &workspace,
-            &publication,
-            &supervisor,
-            &GuidanceRequest {
-                kind: kind.into(),
-                file,
-            },
-            file_sha256.as_deref(),
-        )
-    })
-    .await
-    .expect("the blocking guidance-remove task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::GuidanceFileInvalid,
+            "the managed block could not be removed",
+        ),
+        move || {
+            let publication = app.state::<PublicationState>();
+            let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
+            guidance_remove_for(
+                &workspace,
+                &publication,
+                &supervisor,
+                &GuidanceRequest {
+                    kind: kind.into(),
+                    file,
+                },
+                file_sha256.as_deref(),
+            )
+        },
+    )
+    .await?
 }
 
 /// Every snapshot of `kind` for the active project, newest first.
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`guidance_snapshots_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`guidance_snapshots_for`]'s errors, and
+/// [`ShellErrorCode::SnapshotUnavailable`] when its blocking task panicked.
 #[tauri::command]
 pub async fn guidance_snapshots(
     app: AppHandle,
     kind: ManagedFileKindDto,
 ) -> Result<Vec<SnapshotDto>, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let publication = app.state::<PublicationState>();
-        guidance_snapshots_for(&workspace, &publication, kind.into())
-    })
-    .await
-    .expect("the blocking guidance-snapshots task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::SnapshotUnavailable,
+            "the snapshots could not be listed",
+        ),
+        move || {
+            let publication = app.state::<PublicationState>();
+            guidance_snapshots_for(&workspace, &publication, kind.into())
+        },
+    )
+    .await?
 }
 
 /// Pin or unpin a snapshot.
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`guidance_pin_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`guidance_pin_for`]'s errors, and
+/// [`ShellErrorCode::SnapshotUnavailable`] when its blocking task panicked.
 #[tauri::command]
 pub async fn guidance_pin(
     app: AppHandle,
@@ -633,20 +664,26 @@ pub async fn guidance_pin(
     pinned: bool,
 ) -> Result<SnapshotDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let publication = app.state::<PublicationState>();
-        guidance_pin_for(&workspace, &publication, &id, pinned)
-    })
-    .await
-    .expect("the blocking guidance-pin task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::SnapshotUnavailable,
+            "the snapshot could not be pinned",
+        ),
+        move || {
+            let publication = app.state::<PublicationState>();
+            guidance_pin_for(&workspace, &publication, &id, pinned)
+        },
+    )
+    .await?
 }
 
 /// Restore a snapshot, bound to `fileSha256`.
 ///
 /// # Errors
 ///
-/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active, and
-/// [`guidance_restore_for`]'s errors.
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active,
+/// [`guidance_restore_for`]'s errors, and
+/// [`ShellErrorCode::GuidanceFileInvalid`] when its blocking task panicked.
 #[tauri::command]
 pub async fn guidance_restore(
     app: AppHandle,
@@ -654,19 +691,24 @@ pub async fn guidance_restore(
     file_sha256: Option<String>,
 ) -> Result<GuidanceAppliedDto, ShellError> {
     let workspace = active_workspace(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let publication = app.state::<PublicationState>();
-        let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
-        guidance_restore_for(
-            &workspace,
-            &publication,
-            &supervisor,
-            &id,
-            file_sha256.as_deref(),
-        )
-    })
-    .await
-    .expect("the blocking guidance-restore task panicked")
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::GuidanceFileInvalid,
+            "the snapshot could not be restored",
+        ),
+        move || {
+            let publication = app.state::<PublicationState>();
+            let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
+            guidance_restore_for(
+                &workspace,
+                &publication,
+                &supervisor,
+                &id,
+                file_sha256.as_deref(),
+            )
+        },
+    )
+    .await?
 }
 
 #[cfg(test)]
