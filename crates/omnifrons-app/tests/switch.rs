@@ -696,9 +696,12 @@ fn a_checkpoint_id_is_a_bounded_token() {
 
 #[test]
 fn a_secret_shaped_file_name_gets_an_opaque_name_and_still_compares() {
+    // Under its own name the secret-shaped path sorts after `src/lib.rs`;
+    // its opaque `redacted/<sha>` name sorts ahead of it, so the inventory
+    // must be ordered again after the renaming.
     let named = || {
         Ok(inventory(
-            &[("keys/sk-ant-abcdefgh1234.txt", 7), ("src/lib.rs", 1)],
+            &[("src/lib.rs", 1), ("z/sk-ant-abcdefgh1234.txt", 7)],
             true,
         ))
     };
@@ -708,7 +711,7 @@ fn a_secret_shaped_file_name_gets_an_opaque_name_and_still_compares() {
     assert!(!stored.contains("sk-ant"), "{stored}");
     let opaque = format!(
         "redacted/{}",
-        FakeHasher.sha256(b"keys/sk-ant-abcdefgh1234.txt").to_hex()
+        FakeHasher.sha256(b"z/sk-ant-abcdefgh1234.txt").to_hex()
     );
     let paths: Vec<&str> = prepared
         .checkpoint

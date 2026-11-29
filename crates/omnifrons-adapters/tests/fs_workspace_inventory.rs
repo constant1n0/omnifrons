@@ -219,6 +219,42 @@ fn a_symlink_is_recorded_by_its_target_and_never_followed() {
 }
 
 #[test]
+fn a_fifo_is_skipped_never_opened_and_the_inventory_stays_complete() {
+    let dir = TempDir::new("fifo");
+    dir.write("a.txt", b"abc");
+    dir.write("sub/z.txt", b"");
+    for fifo in ["pipe", "sub/pipe"] {
+        nix::unistd::mkfifo(&dir.path().join(fifo), nix::sys::stat::Mode::S_IRWXU)
+            .expect("fixture fifo");
+    }
+    // The walk runs on its own thread: opening a FIFO with no writer would
+    // block, and the test must then fail rather than hang.
+    let root = dir.path().to_path_buf();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let workspace = WorkspaceRoot::new(&root).expect("valid workspace");
+        let _ = sender.send(default_inventory().take(&workspace));
+    });
+    let inventory = receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("a FIFO is never opened, so the walk does not block")
+        .expect("a readable root yields an inventory");
+
+    assert!(
+        inventory.is_complete(),
+        "a FIFO is not workspace content, and skipping it is not a gap"
+    );
+    assert_eq!(
+        paths(&inventory),
+        ["a.txt", "sub/z.txt"],
+        "the regular files around the FIFOs are all listed; the FIFOs are not"
+    );
+    let entries = inventory.entries();
+    assert_eq!(entries[0].digest, digest(ABC_SHA256));
+    assert_eq!(entries[1].digest, digest(EMPTY_SHA256));
+}
+
+#[test]
 fn more_entries_than_the_cap_leave_the_inventory_incomplete() {
     let dir = TempDir::new("entry-cap");
     for name in ["a", "b", "c"] {
