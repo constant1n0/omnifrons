@@ -10,8 +10,8 @@ use omnifrons_domain::scope::ProcessTerminalState;
 use omnifrons_domain::switch_check::DefinitionReference;
 use omnifrons_domain::switch_checkpoint::{
     CheckpointError, CheckpointFacts, CheckpointState, Consistency, Inventory, InventoryEntry,
-    InventoryError, OutgoingRun, PathError, RootRelativePath, SwitchCheckpoint, Unproven,
-    integrity_record, split_sealed,
+    InventoryError, InventoryGap, InventoryGapKind, OutgoingRun, PathError, RootRelativePath,
+    SwitchCheckpoint, Unproven, integrity_record, split_sealed,
 };
 
 fn path(text: &str) -> RootRelativePath {
@@ -386,5 +386,76 @@ fn a_secret_shaped_path_is_refused() {
     assert_eq!(
         SwitchCheckpoint::new(definition).map(|_| ()),
         Err(CheckpointError::SecretShapedPath)
+    );
+}
+
+#[test]
+fn an_incomplete_inventory_with_a_gap_encodes_exactly_as_one_without() {
+    let entries = || vec![entry("AGENTS.md", 1, 120)];
+    let gap = InventoryGap {
+        kind: InventoryGapKind::DirectoryUnreadable,
+        path: Some(path("src/locked")),
+    };
+    let with_gap = Inventory::incomplete(entries(), gap.clone()).expect("inventory");
+    assert!(!with_gap.is_complete());
+    assert_eq!(with_gap.gap(), Some(&gap));
+    let checkpoint = |inventory| {
+        let mut capped = facts(EXITED);
+        capped.inventory = inventory;
+        SwitchCheckpoint::new(capped).expect("checkpoint")
+    };
+    let reported = checkpoint(with_gap);
+    let unknown = checkpoint(Inventory::new(entries(), false).expect("inventory"));
+
+    let body = reported.encode_body();
+    assert_eq!(body, unknown.encode_body(), "the gap is never encoded");
+    assert!(body.contains("inventory=6:capped\n"), "{body}");
+    assert!(!body.contains("src/locked"), "{body}");
+    assert_eq!(
+        reported.state(),
+        CheckpointState::Uncertain(vec![Unproven::InventoryIncomplete])
+    );
+    assert_eq!(
+        reported.facts().inventory.gap(),
+        None,
+        "the checkpoint keeps no gap, so it equals what it stores"
+    );
+    let decoded = SwitchCheckpoint::decode_body(&body).expect("a capped checkpoint decodes");
+    assert!(!decoded.facts().inventory.is_complete());
+    assert_eq!(
+        decoded.facts().inventory.gap(),
+        None,
+        "its cause is unknown"
+    );
+    assert_eq!(decoded, reported);
+}
+
+#[test]
+fn a_gap_leaves_completeness_and_comparison_as_they_were() {
+    let complete = inventory(vec![entry("a", 1, 1)]);
+    assert_eq!(complete.gap(), None);
+    let gap = InventoryGap {
+        kind: InventoryGapKind::ByteBudgetReached,
+        path: None,
+    };
+    let reported = Inventory::incomplete(vec![entry("a", 1, 1)], gap).expect("inventory");
+    let unknown = Inventory::new(vec![entry("a", 1, 1)], false).expect("inventory");
+    assert_eq!(unknown.gap(), None);
+    for capped in [&reported, &unknown] {
+        assert!(!capped.is_complete());
+        assert_eq!(capped.entries(), complete.entries());
+        assert_eq!(complete.compare(capped), Consistency::Unproven);
+        assert_eq!(capped.compare(&complete), Consistency::Unproven);
+    }
+    assert_eq!(
+        Inventory::incomplete(
+            vec![entry("a", 1, 1), entry("a", 2, 1)],
+            InventoryGap {
+                kind: InventoryGapKind::EntryCapReached,
+                path: None,
+            },
+        )
+        .map(|_| ()),
+        Err(InventoryError::DuplicatePath("a".to_string()))
     );
 }

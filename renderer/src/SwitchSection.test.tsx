@@ -18,6 +18,7 @@ import type {
   HarnessFrame,
   ShellError,
   SwitchCancel,
+  SwitchInventoryGap,
   SwitchPrepare,
   SwitchRestart,
 } from './ipc/harness'
@@ -392,6 +393,66 @@ describe('SwitchSection prepare', () => {
     expect(preview.textContent).toContain('The outgoing run was live, so it was stopped first.')
     expect(badge()).toBe('killed')
     expect(button('Stop').disabled).toBe(true)
+  })
+})
+
+describe('SwitchSection inventory gap', () => {
+  const LEAD = 'inventory-incomplete: The workspace inventory is incomplete: '
+
+  /** The prepare's reason items for an inventory reported incomplete with `gap`. */
+  async function reasonsFor(gap: SwitchInventoryGap): Promise<string[]> {
+    const capped: SwitchPrepare = {
+      ...PREPARED,
+      state: 'uncertain',
+      reasons: ['run-not-terminal', 'inventory-incomplete'],
+      inventoryGap: gap,
+    }
+    await ready((cmd) => (cmd === 'switch_prepare' ? capped : null))
+    const preview = await prepare()
+    const reasons = within(preview).getByRole('list', { name: 'Uncertain reasons' })
+    return within(reasons)
+      .getAllByRole('listitem')
+      .map((item) => item.textContent ?? '')
+  }
+
+  it.each<[SwitchInventoryGap, string]>([
+    [{ kind: 'directory-unreadable', path: 'src/x' }, 'the directory src/x could not be read.'],
+    [{ kind: 'directory-unreadable' }, 'the top of the workspace could not be read in full.'],
+    [{ kind: 'entry-unreadable', path: 'src/x/a.bin' }, 'src/x/a.bin could not be read.'],
+    [
+      { kind: 'name-not-utf8', path: 'src/x' },
+      'a name in the directory src/x is not valid UTF-8, so it cannot be shown.',
+    ],
+    [{ kind: 'name-not-utf8' }, 'a name at the top of the workspace is not valid UTF-8, so it cannot be shown.'],
+    [
+      { kind: 'name-refused', path: 'docs' },
+      'a name in the directory docs is not a valid workspace path, so it is not shown.',
+    ],
+    [{ kind: 'name-refused' }, 'a name at the top of the workspace is not a valid workspace path, so it is not shown.'],
+    [{ kind: 'entry-cap-reached' }, 'the workspace holds more files than one inventory lists.'],
+    [{ kind: 'byte-budget-reached' }, "the workspace's files hold more bytes than one inventory reads."],
+    [{ kind: 'examined-bound-reached' }, 'the workspace holds more names than one inventory examines.'],
+  ])('names the cause %o next to the uncertain verdict', async (gap, cause) => {
+    const items = await reasonsFor(gap)
+
+    expect(items).toEqual(["run-not-terminal: The outgoing run's end could not be confirmed.", `${LEAD}${cause}`])
+  })
+
+  it('shows the path as code, the opaque name of a secret-shaped one as it came', async () => {
+    const opaque = `redacted/${'5a'.repeat(32)}`
+    await reasonsFor({ kind: 'entry-unreadable', path: opaque })
+
+    const code = screen.getByText(opaque)
+    expect(code.closest('code')).not.toBeNull()
+    expect(code.closest('li')?.textContent).toBe(`${LEAD}${opaque} could not be read.`)
+  })
+
+  it('keeps the inventory sentence for a gap kind this version does not know', async () => {
+    const items = await reasonsFor({ kind: 'from-a-newer-shell', path: 'src' } as unknown as SwitchInventoryGap)
+
+    expect(items[1]).toBe(
+      'inventory-incomplete: The workspace was too large to inventory in full, so changes cannot be ruled out.',
+    )
   })
 })
 

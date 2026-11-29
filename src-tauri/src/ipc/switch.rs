@@ -702,7 +702,9 @@ mod tests {
         CheckpointId, CheckpointStore, CheckpointStoreError, RestartRequest, SwitchOutcome,
         SwitchPorts,
     };
-    use omnifrons_app::workspace_inventory::{WorkspaceInventory, WorkspaceInventoryError};
+    use omnifrons_app::workspace_inventory::{
+        InventoryBounds, WorkspaceInventory, WorkspaceInventoryError,
+    };
     use omnifrons_app::{
         Clock, ProcessId, ProcessSpec, ProcessStatus, ProcessSupervisor, ProcessTerminalState,
         SupervisorError, WorkspaceRoot,
@@ -1440,6 +1442,18 @@ mod tests {
 
     /// The payload of [`prepare_from_finished`]'s prepare.
     fn prepared_from_finished(fixture: &Fixture) -> crate::ipc::dto::SwitchPrepareDto {
+        let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+        let prepared = prepared_with(fixture, &inventory);
+        assert_eq!(prepared.state, SwitchCheckpointStateTag::Prepared);
+        prepared
+    }
+
+    /// The payload of a prepare switched from a finished run whose
+    /// workspace `inventory` takes.
+    fn prepared_with(
+        fixture: &Fixture,
+        inventory: &dyn WorkspaceInventory,
+    ) -> crate::ipc::dto::SwitchPrepareDto {
         let log: Log = Log::default();
         let tracker = RunTracker::default();
         tracker.record_live(outgoing_run(fixture));
@@ -1448,17 +1462,14 @@ mod tests {
             Some(ProcessTerminalState::Killed),
         );
         let mut supervisor = FakeSupervisor::new(&log, &tracker, fixture);
-        let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
-        let prepared = prepare(
+        prepare(
             &mut supervisor,
             &tracker,
-            &fixture.ports(&inventory),
+            &fixture.ports(inventory),
             request(fixture),
             BOUNDS,
         )
-        .expect("prepared");
-        assert_eq!(prepared.state, SwitchCheckpointStateTag::Prepared);
-        prepared
+        .expect("prepared")
     }
 
     fn restart_request(fixture: &Fixture, id: &str, prompt: &str) -> RestartRequest {
@@ -1937,6 +1948,54 @@ mod tests {
             unknown.get("checkpointId").is_some(),
             "the rest is unchanged"
         );
+    }
+
+    /// `inventoryGap` names the first gap of an incomplete inventory, its
+    /// `path` left out for a kind that has none, and the key itself is left
+    /// out, never `null`, for a complete inventory.
+    #[test]
+    fn the_prepare_names_the_inventory_gap_and_omits_it_when_complete() {
+        let fixture = Fixture::new("gap-wire");
+        let complete = serde_json::to_value(prepared_from_finished(&fixture)).expect("serializes");
+        assert!(complete.get("inventoryGap").is_none(), "{complete}");
+
+        let capped = FsWorkspaceInventory::with_bounds(
+            OutboxPath::default_path(),
+            InventoryBounds {
+                max_entries: 1,
+                ..InventoryBounds::DEFAULT
+            },
+        );
+        let wire = serde_json::to_value(prepared_with(&fixture, &capped)).expect("serializes");
+
+        assert_eq!(wire["state"], serde_json::json!("uncertain"));
+        assert_eq!(wire["reasons"], serde_json::json!(["inventory-incomplete"]));
+        assert_eq!(
+            wire["inventoryGap"],
+            serde_json::json!({ "kind": "entry-cap-reached" })
+        );
+    }
+
+    /// A gap's path is the root-relative directory of a name the walk
+    /// cannot carry, never the name, nor any absolute path.
+    #[cfg(unix)]
+    #[test]
+    fn the_inventory_gap_names_the_root_relative_directory_of_a_refused_name() {
+        let fixture = Fixture::new("gap-path");
+        let docs = fixture.workspace_path().join("docs");
+        std::fs::create_dir_all(&docs).expect("docs");
+        std::fs::write(docs.join("back\\slash"), "x").expect("a name a path refuses");
+        let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+
+        let wire = serde_json::to_value(prepared_with(&fixture, &inventory)).expect("serializes");
+
+        assert_eq!(
+            wire["inventoryGap"],
+            serde_json::json!({ "kind": "name-refused", "path": "docs" })
+        );
+        let text = wire.to_string();
+        assert!(!text.contains("slash"), "{text}");
+        assert!(!text.contains(&*fixture.root.to_string_lossy()), "{text}");
     }
 
     /// The message for a brief and prompt over the cap names the cap

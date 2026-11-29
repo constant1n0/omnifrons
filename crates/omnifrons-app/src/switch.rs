@@ -58,7 +58,7 @@ use omnifrons_domain::redaction::scrub_secrets;
 use omnifrons_domain::switch_brief::{compose_prompt, render_brief};
 use omnifrons_domain::switch_checkpoint::{
     CheckpointError, CheckpointFacts, CheckpointState, Consistency, Inventory, InventoryEntry,
-    OutgoingRun, RootRelativePath, SwitchCheckpoint, Unproven, split_sealed,
+    InventoryGap, OutgoingRun, RootRelativePath, SwitchCheckpoint, Unproven, split_sealed,
 };
 
 use crate::clock::Clock;
@@ -285,6 +285,11 @@ pub struct PreparedSwitch {
     /// The switch check for the target: the verdict the preview shows and
     /// the definition reference the checkpoint carries.
     pub switch_check: SwitchCheck,
+    /// Why the checkpoint's inventory is incomplete: the first gap the
+    /// walk reported, its path under the opaque name the checkpoint gives
+    /// a secret-shaped path. `None` for a complete inventory and for a walk
+    /// that did not say. Never stored.
+    pub inventory_gap: Option<InventoryGap>,
 }
 
 impl PreparedSwitch {
@@ -475,7 +480,9 @@ pub enum SwitchError {
 /// whose definition reference the checkpoint carries; the project is the
 /// switch's identity digest of the root ([`SWITCH_PROJECT_DOMAIN`]) and
 /// the time is the clock's. The checkpoint's own
-/// [`PreparedSwitch::state`] says which conditions it proves.
+/// [`PreparedSwitch::state`] says which conditions it proves, and
+/// [`PreparedSwitch::inventory_gap`] why the inventory is incomplete, when
+/// the walk said.
 ///
 /// # Errors
 ///
@@ -495,13 +502,15 @@ pub fn prepare(
         chosen_host,
         goal,
     } = request;
-    let inventory = opaque_paths(
-        &ports
-            .inventory
-            .take(&workspace)
-            .map_err(SwitchError::Inventory)?,
-        ports.hasher,
-    )?;
+    let taken = ports
+        .inventory
+        .take(&workspace)
+        .map_err(SwitchError::Inventory)?;
+    let inventory_gap = taken
+        .gap()
+        .map(|gap| opaque_gap(gap, ports.hasher))
+        .transpose()?;
+    let inventory = opaque_paths(&taken, ports.hasher)?;
     let switch_check = switch_check(
         &ports.definition(),
         &workspace,
@@ -528,6 +537,7 @@ pub fn prepare(
         checkpoint,
         sealed_digest,
         switch_check,
+        inventory_gap,
     })
 }
 
@@ -686,20 +696,12 @@ fn opaque_paths(
     hasher: &dyn ContentHasher,
 ) -> Result<Inventory, SwitchError> {
     let complete = inventory.is_complete();
-    // `redacted/` and 64 hex digits is always a valid root-relative path, so
-    // this error cannot occur; it is mapped rather than unwrapped.
-    let invalid = |_| SwitchError::Inventory(WorkspaceInventoryError::RootUnreadable);
     let entries = inventory
         .entries()
         .iter()
         .map(|entry| {
-            let path = entry.path.as_str();
-            if scrub_secrets(path) == path {
-                return Ok(entry.clone());
-            }
-            let opaque = format!("redacted/{}", hasher.sha256(path.as_bytes()).to_hex());
             Ok(InventoryEntry {
-                path: RootRelativePath::new(opaque).map_err(invalid)?,
+                path: opaque_path(&entry.path, hasher)?,
                 digest: entry.digest,
                 size: entry.size,
             })
@@ -707,4 +709,33 @@ fn opaque_paths(
         .collect::<Result<Vec<_>, SwitchError>>()?;
     Inventory::new(entries, complete)
         .map_err(|error| SwitchError::Inventory(WorkspaceInventoryError::Invalid(error)))
+}
+
+/// `gap` with its path, if any, under the name [`opaque_paths`] gives it.
+fn opaque_gap(gap: &InventoryGap, hasher: &dyn ContentHasher) -> Result<InventoryGap, SwitchError> {
+    Ok(InventoryGap {
+        kind: gap.kind,
+        path: gap
+            .path
+            .as_ref()
+            .map(|path| opaque_path(path, hasher))
+            .transpose()?,
+    })
+}
+
+/// `path` itself, or `redacted/<sha256 of the path>` when it is
+/// secret-shaped.
+fn opaque_path(
+    path: &RootRelativePath,
+    hasher: &dyn ContentHasher,
+) -> Result<RootRelativePath, SwitchError> {
+    let text = path.as_str();
+    if scrub_secrets(text) == text {
+        return Ok(path.clone());
+    }
+    let opaque = format!("redacted/{}", hasher.sha256(text.as_bytes()).to_hex());
+    // `redacted/` and 64 hex digits is always a valid root-relative path, so
+    // this error cannot occur; it is mapped rather than unwrapped.
+    RootRelativePath::new(opaque)
+        .map_err(|_| SwitchError::Inventory(WorkspaceInventoryError::RootUnreadable))
 }

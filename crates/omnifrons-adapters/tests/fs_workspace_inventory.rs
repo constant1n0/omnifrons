@@ -24,7 +24,9 @@ use omnifrons_app::workspace_inventory::{
 };
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::outbox::OutboxPath;
-use omnifrons_domain::switch_checkpoint::{Consistency, Inventory, RootRelativePath};
+use omnifrons_domain::switch_checkpoint::{
+    Consistency, Inventory, InventoryGap, InventoryGapKind, RootRelativePath,
+};
 
 /// `sha256("abc")`, FIPS 180-2's own example.
 const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -113,6 +115,14 @@ fn paths(inventory: &Inventory) -> Vec<&str> {
         .collect()
 }
 
+/// The gap of `kind` at the root-relative `path`, or with no path.
+fn gap(kind: InventoryGapKind, path: Option<&str>) -> InventoryGap {
+    InventoryGap {
+        kind,
+        path: path.map(|text| RootRelativePath::new(text).expect("valid path")),
+    }
+}
+
 fn digest(hex: &str) -> Sha256Digest {
     Sha256Digest::from_hex(hex).expect("a 64-character hex digest")
 }
@@ -130,6 +140,7 @@ fn regular_files_are_listed_with_their_real_sha256_and_size() {
     let inventory = take(&default_inventory(), &dir);
 
     assert!(inventory.is_complete(), "a small readable tree is complete");
+    assert_eq!(inventory.gap(), None, "a complete inventory has no gap");
     let entries = inventory.entries();
     assert_eq!(entries.len(), 2, "one entry per regular file: {entries:?}");
     assert_eq!(entries[0].path.as_str(), "a.txt");
@@ -273,6 +284,10 @@ fn more_entries_than_the_cap_leave_the_inventory_incomplete() {
         "one entry past the cap stops the walk and marks it incomplete"
     );
     assert!(over_cap.entries().len() <= 3, "the cap is never exceeded");
+    assert_eq!(
+        over_cap.gap(),
+        Some(&gap(InventoryGapKind::EntryCapReached, None))
+    );
 }
 
 #[test]
@@ -297,6 +312,10 @@ fn more_bytes_than_the_budget_leave_the_inventory_incomplete() {
     );
     let hashed: u64 = over_budget.entries().iter().map(|entry| entry.size).sum();
     assert!(hashed <= 10, "the budget is never exceeded: {hashed} bytes");
+    assert_eq!(
+        over_budget.gap(),
+        Some(&gap(InventoryGapKind::ByteBudgetReached, None))
+    );
 }
 
 #[test]
@@ -311,9 +330,14 @@ fn a_tree_of_empty_directories_past_the_examined_bound_is_incomplete() {
         "exactly the examined bound is still complete"
     );
     std::fs::create_dir(dir.path().join("e")).expect("empty dir");
+    let over = take(&bounded(usize::MAX, u64::MAX, 4), &dir);
     assert!(
-        !take(&bounded(usize::MAX, u64::MAX, 4), &dir).is_complete(),
+        !over.is_complete(),
         "names the entry cap never counts still bound the walk"
+    );
+    assert_eq!(
+        over.gap(),
+        Some(&gap(InventoryGapKind::ExaminedBoundReached, None))
     );
 }
 
@@ -337,6 +361,10 @@ fn an_unreadable_file_leaves_the_inventory_incomplete() {
         ["readable.txt"],
         "the walk goes on past the unreadable file and never lists it"
     );
+    assert_eq!(
+        inventory.gap(),
+        Some(&gap(InventoryGapKind::EntryUnreadable, Some("locked.txt")))
+    );
 }
 
 #[test]
@@ -358,6 +386,10 @@ fn an_unreadable_directory_leaves_the_inventory_incomplete() {
         "a directory it cannot list is a gap"
     );
     assert_eq!(paths(&inventory), ["readable.txt"]);
+    assert_eq!(
+        inventory.gap(),
+        Some(&gap(InventoryGapKind::DirectoryUnreadable, Some("locked")))
+    );
 }
 
 #[test]
@@ -375,6 +407,34 @@ fn a_name_that_is_not_utf8_leaves_the_inventory_incomplete() {
 
     assert!(!inventory.is_complete(), "a name it cannot carry is a gap");
     assert_eq!(paths(&inventory), ["good.txt"]);
+    assert_eq!(
+        inventory.gap(),
+        Some(&gap(InventoryGapKind::NameNotUtf8, None)),
+        "named by its directory, the root here, never by itself"
+    );
+}
+
+#[test]
+fn a_name_that_is_not_utf8_below_the_root_is_named_by_its_directory() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = TempDir::new("not-utf8-nested");
+    dir.write("src/good.txt", b"abc");
+    let bad = dir
+        .path()
+        .join("src")
+        .join(std::ffi::OsStr::from_bytes(b"bad-\xff"));
+    if std::fs::write(&bad, b"abc").is_err() {
+        return;
+    }
+
+    let inventory = take(&default_inventory(), &dir);
+
+    assert!(!inventory.is_complete(), "a name it cannot carry is a gap");
+    assert_eq!(paths(&inventory), ["src/good.txt"]);
+    assert_eq!(
+        inventory.gap(),
+        Some(&gap(InventoryGapKind::NameNotUtf8, Some("src")))
+    );
 }
 
 #[test]
@@ -390,6 +450,46 @@ fn a_name_the_root_relative_path_refuses_leaves_the_inventory_incomplete() {
 
     assert!(!inventory.is_complete(), "a name it cannot carry is a gap");
     assert_eq!(paths(&inventory), ["good.txt"]);
+    assert_eq!(
+        inventory.gap(),
+        Some(&gap(InventoryGapKind::NameRefused, None)),
+        "both names sit at the root, so either one is the root's gap"
+    );
+}
+
+#[test]
+fn a_drive_relative_name_at_the_root_is_a_refused_name_of_the_root() {
+    let dir = TempDir::new("refused-drive");
+    dir.write("good.txt", b"abc");
+    // A plain file name on unix; at the root it reads as the
+    // drive-relative `C:foo`, which `RootRelativePath` refuses.
+    dir.write("C:foo", b"abc");
+
+    let inventory = take(&default_inventory(), &dir);
+
+    assert!(!inventory.is_complete(), "a name it cannot carry is a gap");
+    assert_eq!(paths(&inventory), ["good.txt"]);
+    assert_eq!(
+        inventory.gap(),
+        Some(&gap(InventoryGapKind::NameRefused, None))
+    );
+}
+
+#[test]
+fn a_refused_name_below_the_root_is_named_by_its_directory() {
+    let dir = TempDir::new("refused-nested");
+    dir.write("docs/good.txt", b"abc");
+    dir.write("docs/sub/back\\slash", b"abc");
+
+    let inventory = take(&default_inventory(), &dir);
+
+    assert!(!inventory.is_complete(), "a name it cannot carry is a gap");
+    assert_eq!(paths(&inventory), ["docs/good.txt"]);
+    assert_eq!(
+        inventory.gap(),
+        Some(&gap(InventoryGapKind::NameRefused, Some("docs/sub"))),
+        "the directory is named, never the name it refused"
+    );
 }
 
 #[test]

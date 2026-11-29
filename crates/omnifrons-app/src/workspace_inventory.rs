@@ -47,6 +47,12 @@
 //! `Inventory::compare` answers `Consistency::Unproven`, and the switch is
 //! `uncertain`.
 //!
+//! An implementation that knows why reports the first gap it met
+//! (`Inventory::incomplete`), so the switch can name the cause; the
+//! checkpoint never stores it. A name that is not UTF-8 or that
+//! [`RootRelativePath`] refuses is never carried in it: the gap names the
+//! name's directory instead.
+//!
 //! [`RootRelativePath`]: omnifrons_domain::switch_checkpoint::RootRelativePath
 
 use std::path::{Component, Path};

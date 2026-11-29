@@ -49,6 +49,12 @@
 //! character), each make the inventory incomplete and the walk goes on
 //! with the next name; a refused directory name skips its whole subtree,
 //! since nothing below it could be named either.
+//!
+//! **The first gap is reported.** The inventory carries the first gap the
+//! walk met as an `InventoryGap`: its kind, and the root-relative path of
+//! the entry or directory concerned where it has one. A name that is not
+//! UTF-8 or that `RootRelativePath` refuses is never carried: the gap names
+//! its directory instead. The checkpoint never stores the gap.
 
 use std::fs::{DirEntry, File, ReadDir};
 use std::io::Read as _;
@@ -60,7 +66,9 @@ use omnifrons_app::workspace_inventory::{
     InventoryBounds, WorkspaceInventory, WorkspaceInventoryError, is_excluded, link_entry_digest,
 };
 use omnifrons_domain::outbox::OutboxPath;
-use omnifrons_domain::switch_checkpoint::{Inventory, InventoryEntry, RootRelativePath};
+use omnifrons_domain::switch_checkpoint::{
+    Inventory, InventoryEntry, InventoryGap, InventoryGapKind, RootRelativePath,
+};
 
 use crate::sha2_hasher::Sha2Hasher;
 
@@ -101,16 +109,20 @@ impl WorkspaceInventory for FsWorkspaceInventory {
         let listing =
             std::fs::read_dir(root.path()).map_err(|_| WorkspaceInventoryError::RootUnreadable)?;
         let mut walk = Walk::new(self);
-        let mut current = Some((listing, String::new()));
-        'walk: while let Some((listing, relative)) = current.take() {
+        let mut current = Some((listing, None));
+        'walk: while let Some((listing, directory)) = current.take() {
             for item in listing {
-                if walk.visit(item, &relative) == Step::Stop {
+                if walk.visit(item, directory.as_ref()) == Step::Stop {
                     break 'walk;
                 }
             }
             current = walk.next_listing();
         }
-        Inventory::new(walk.entries, walk.complete).map_err(WorkspaceInventoryError::Invalid)
+        match walk.gap {
+            None => Inventory::new(walk.entries, true),
+            Some(gap) => Inventory::incomplete(walk.entries, gap),
+        }
+        .map_err(WorkspaceInventoryError::Invalid)
     }
 }
 
@@ -127,11 +139,12 @@ enum Step {
 struct Walk<'a> {
     inventory: &'a FsWorkspaceInventory,
     entries: Vec<InventoryEntry>,
-    /// Directories still to list: their path and their root-relative text.
-    pending: Vec<(PathBuf, String)>,
+    /// Directories still to list: their path and their root-relative name.
+    pending: Vec<(PathBuf, RootRelativePath)>,
     examined: usize,
     hashed: u64,
-    complete: bool,
+    /// The first gap met; the inventory is complete while there is none.
+    gap: Option<InventoryGap>,
 }
 
 impl<'a> Walk<'a> {
@@ -142,68 +155,81 @@ impl<'a> Walk<'a> {
             pending: Vec::new(),
             examined: 0,
             hashed: 0,
-            complete: true,
+            gap: None,
+        }
+    }
+
+    /// Record the first gap: the gap of `kind` at `path`, unless the walk
+    /// already met one.
+    fn note(&mut self, kind: InventoryGapKind, path: Option<&RootRelativePath>) {
+        if self.gap.is_none() {
+            self.gap = Some(InventoryGap {
+                kind,
+                path: path.cloned(),
+            });
         }
     }
 
     /// Record a gap the walk goes on past.
-    fn gap(&mut self) -> Step {
-        self.complete = false;
+    fn gap(&mut self, kind: InventoryGapKind, path: Option<&RootRelativePath>) -> Step {
+        self.note(kind, path);
         Step::Continue
     }
 
     /// Record a bound reached, which ends the walk.
-    fn stop(&mut self) -> Step {
-        self.complete = false;
+    fn stop(&mut self, kind: InventoryGapKind) -> Step {
+        self.note(kind, None);
         Step::Stop
     }
 
     /// The next pending directory's listing; one that cannot be listed is a
     /// gap, and the walk moves on to the one after it.
-    fn next_listing(&mut self) -> Option<(ReadDir, String)> {
+    fn next_listing(&mut self) -> Option<(ReadDir, Option<RootRelativePath>)> {
         while let Some((path, relative)) = self.pending.pop() {
             match std::fs::read_dir(&path) {
-                Ok(listing) => return Some((listing, relative)),
+                Ok(listing) => return Some((listing, Some(relative))),
                 Err(_) => {
-                    self.gap();
+                    self.gap(InventoryGapKind::DirectoryUnreadable, Some(&relative));
                 }
             }
         }
         None
     }
 
-    /// Examine one listed name below the directory named `parent`
-    /// (`""` for the root).
-    fn visit(&mut self, item: std::io::Result<DirEntry>, parent: &str) -> Step {
+    /// Examine one listed name below `directory` (`None` for the root).
+    fn visit(
+        &mut self,
+        item: std::io::Result<DirEntry>,
+        directory: Option<&RootRelativePath>,
+    ) -> Step {
         self.examined = self.examined.saturating_add(1);
         if self.examined > self.inventory.bounds.max_examined {
-            return self.stop();
+            return self.stop(InventoryGapKind::ExaminedBoundReached);
         }
         let Ok(entry) = item else {
-            return self.gap();
+            return self.gap(InventoryGapKind::DirectoryUnreadable, directory);
         };
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
-            return self.gap();
+            return self.gap(InventoryGapKind::NameNotUtf8, directory);
         };
-        let relative = if parent.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{parent}/{name}")
+        let relative = match directory {
+            None => name.to_owned(),
+            Some(parent) => format!("{parent}/{name}"),
         };
         if is_excluded(Path::new(&relative), &self.inventory.outbox) {
             return Step::Continue;
         }
-        let Ok(path) = RootRelativePath::new(relative.as_str()) else {
-            return self.gap();
+        let Ok(path) = RootRelativePath::new(relative) else {
+            return self.gap(InventoryGapKind::NameRefused, directory);
         };
         let Ok(file_type) = entry.file_type() else {
-            return self.gap();
+            return self.gap(InventoryGapKind::EntryUnreadable, Some(&path));
         };
         if file_type.is_symlink() {
             self.record_link(&entry.path(), path)
         } else if file_type.is_dir() {
-            self.pending.push((entry.path(), relative));
+            self.pending.push((entry.path(), path));
             Step::Continue
         } else if file_type.is_file() {
             self.record_file(&entry.path(), path)
@@ -217,10 +243,10 @@ impl<'a> Walk<'a> {
     /// Record the link at `absolute` by its target's bytes.
     fn record_link(&mut self, absolute: &Path, path: RootRelativePath) -> Step {
         if self.entries.len() >= self.inventory.bounds.entry_cap() {
-            return self.stop();
+            return self.stop(InventoryGapKind::EntryCapReached);
         }
         let Ok(target) = std::fs::read_link(absolute) else {
-            return self.gap();
+            return self.gap(InventoryGapKind::EntryUnreadable, Some(&path));
         };
         let digest = link_entry_digest(
             &self.inventory.hasher,
@@ -238,21 +264,21 @@ impl<'a> Walk<'a> {
     /// within what the byte budget has left.
     fn record_file(&mut self, absolute: &Path, path: RootRelativePath) -> Step {
         if self.entries.len() >= self.inventory.bounds.entry_cap() {
-            return self.stop();
+            return self.stop(InventoryGapKind::EntryCapReached);
         }
         let Ok((mut file, length)) = open_regular_no_follow(absolute) else {
-            return self.gap();
+            return self.gap(InventoryGapKind::EntryUnreadable, Some(&path));
         };
         let left = self.inventory.bounds.max_bytes.saturating_sub(self.hashed);
         if length > left {
-            return self.stop();
+            return self.stop(InventoryGapKind::ByteBudgetReached);
         }
         let mut bounded = (&mut file).take(left.saturating_add(1));
         let Ok((digest, size)) = self.inventory.hasher.digest_reader(&mut bounded) else {
-            return self.gap();
+            return self.gap(InventoryGapKind::EntryUnreadable, Some(&path));
         };
         if size > left {
-            return self.stop();
+            return self.stop(InventoryGapKind::ByteBudgetReached);
         }
         self.hashed = self.hashed.saturating_add(size);
         self.entries.push(InventoryEntry { path, digest, size });

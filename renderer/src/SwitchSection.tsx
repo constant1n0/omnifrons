@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 
 import { stripControlCharacters } from './controlCharacters'
 import { DefinitionErrorLine, type DefinitionSectionError } from './DefinitionErrorLine'
@@ -14,6 +14,7 @@ import {
   type ShellErrorCode,
   type SwitchCancel,
   type SwitchConsistency,
+  type SwitchInventoryGap,
   type SwitchOutcome,
   type SwitchPrepare,
   type SwitchReason,
@@ -117,6 +118,59 @@ const REASON_SENTENCES: Record<SwitchReason, string> = {
   'workspace-changed': 'The workspace changed after the checkpoint was taken.',
 }
 
+/**
+ * What follows "The workspace inventory is incomplete: " for `gap`, its
+ * path as code, or `undefined` for a kind this version does not know,
+ * which keeps the reason's own sentence. A name that cannot be shown
+ * comes with its directory's path, or none for the top of the workspace.
+ */
+function gapCause(gap: SwitchInventoryGap): ReactNode {
+  const path =
+    gap.path === undefined ? undefined : (
+      <code>
+        <PlainTextLine text={gap.path} />
+      </code>
+    )
+  switch (gap.kind) {
+    case 'directory-unreadable':
+      return path === undefined ? (
+        'the top of the workspace could not be read in full.'
+      ) : (
+        <>the directory {path} could not be read.</>
+      )
+    case 'entry-unreadable':
+      return path === undefined ? 'an entry could not be read.' : <>{path} could not be read.</>
+    case 'name-not-utf8':
+      return (
+        <>
+          a name {path === undefined ? 'at the top of the workspace' : <>in the directory {path}</>} is not valid
+          UTF-8, so it cannot be shown.
+        </>
+      )
+    case 'name-refused':
+      return (
+        <>
+          a name {path === undefined ? 'at the top of the workspace' : <>in the directory {path}</>} is not a valid
+          workspace path, so it is not shown.
+        </>
+      )
+    case 'entry-cap-reached':
+      return 'the workspace holds more files than one inventory lists.'
+    case 'byte-budget-reached':
+      return "the workspace's files hold more bytes than one inventory reads."
+    case 'examined-bound-reached':
+      return 'the workspace holds more names than one inventory examines.'
+    default:
+      return unknownGapKind(gap.kind)
+  }
+}
+
+/** The default arm of {@link gapCause}: a new kind fails typecheck, and one from a newer shell keeps today's text. */
+function unknownGapKind(kind: never): undefined {
+  void kind
+  return undefined
+}
+
 function toError(error: unknown): DefinitionSectionError {
   return isShellError(error) ? error : 'unexpected'
 }
@@ -199,9 +253,14 @@ function SwitchErrorLine({ error }: { error: DefinitionSectionError }) {
   )
 }
 
-/** Each reason token in `<strong>`, as the panel shows every other state token, with its sentence. */
-function ReasonList({ reasons }: { reasons: SwitchReason[] }) {
+/**
+ * Each reason token in `<strong>`, as the panel shows every other state
+ * token, with its sentence; `inventory-incomplete` names `inventoryGap`'s
+ * cause instead when the shell sent one this version knows.
+ */
+function ReasonList({ reasons, inventoryGap }: { reasons: SwitchReason[]; inventoryGap?: SwitchInventoryGap }) {
   if (reasons.length === 0) return null
+  const cause = inventoryGap === undefined ? undefined : gapCause(inventoryGap)
   return (
     <ul aria-label="Uncertain reasons">
       {reasons.map((reason, index) => (
@@ -210,7 +269,11 @@ function ReasonList({ reasons }: { reasons: SwitchReason[] }) {
             <PlainTextLine text={reason} />
           </strong>
           {': '}
-          {REASON_SENTENCES[reason] ?? 'no description for this reason'}
+          {reason === 'inventory-incomplete' && cause !== undefined ? (
+            <>The workspace inventory is incomplete: {cause}</>
+          ) : (
+            (REASON_SENTENCES[reason] ?? 'no description for this reason')
+          )}
         </li>
       ))}
     </ul>
@@ -497,7 +560,7 @@ export function SwitchSection({
               ? 'every condition was proven.'
               : 'not every condition could be proven:'}
           </p>
-          <ReasonList reasons={open.prepared.reasons} />
+          <ReasonList reasons={open.prepared.reasons} inventoryGap={open.prepared.inventoryGap} />
           <SealedCheck check={open.prepared.switchCheck} />
 
           {open.review !== null && (

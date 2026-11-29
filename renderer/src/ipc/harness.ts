@@ -2655,6 +2655,27 @@ export type SwitchCheckpointState = 'prepared' | 'uncertain'
 /** `dto.rs`'s `SwitchOutcomeTag`: what became of a switch, as an HTP-001-R1 state. */
 export type SwitchOutcome = 'claimed' | 'uncertain' | 'aborted'
 
+/** `dto.rs`'s `SwitchInventoryGapKindTag`: where the workspace walk could not see part of the tree. */
+export type SwitchInventoryGapKind =
+  | 'directory-unreadable'
+  | 'entry-unreadable'
+  | 'name-not-utf8'
+  | 'name-refused'
+  | 'entry-cap-reached'
+  | 'byte-budget-reached'
+  | 'examined-bound-reached'
+
+/** `dto.rs`'s `SwitchInventoryGapDto`: why a prepare's inventory is incomplete, the first gap the walk met. */
+export interface SwitchInventoryGap {
+  kind: SwitchInventoryGapKind
+  /**
+   * The root-relative entry or directory concerned (`redacted/<sha256>`
+   * for a secret-shaped one); for a name that cannot be shown, its
+   * directory. Absent for a kind without one, and for the workspace root.
+   */
+  path?: string
+}
+
 /** `switchPrepare`'s payload, schema `"omnifrons.switch-prepare/1"`. */
 export interface SwitchPrepare {
   schema: string
@@ -2673,6 +2694,8 @@ export interface SwitchPrepare {
    * shell that does not send it.
    */
   briefBytes?: number
+  /** Why the inventory is incomplete, when the walk said. Absent for a complete inventory or an unknown cause. */
+  inventoryGap?: SwitchInventoryGap
 }
 
 /** `dto.rs`'s `SwitchConsistencyDto` tags. */

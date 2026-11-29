@@ -32,8 +32,8 @@ use omnifrons_domain::scope::ProcessTerminalState;
 use omnifrons_domain::switch_brief::render_brief;
 use omnifrons_domain::switch_check::DefinitionReference;
 use omnifrons_domain::switch_checkpoint::{
-    CheckpointState, Consistency, Inventory, InventoryEntry, OutgoingRun, RootRelativePath,
-    Unproven, split_sealed,
+    CheckpointState, Consistency, Inventory, InventoryEntry, InventoryGap, InventoryGapKind,
+    OutgoingRun, RootRelativePath, Unproven, split_sealed,
 };
 
 const CREATED: u64 = 1_795_770_799;
@@ -287,6 +287,10 @@ fn prepare_saves_a_sealed_checkpoint_that_open_accepts() {
         Some("AGENTS.md")
     );
     assert_eq!(prepared.state(), CheckpointState::Prepared);
+    assert_eq!(
+        prepared.inventory_gap, None,
+        "a complete inventory has no gap"
+    );
 }
 
 #[test]
@@ -727,4 +731,85 @@ fn a_secret_shaped_file_name_gets_an_opaque_name_and_still_compares() {
         .expect("restart succeeds");
     assert_eq!(plan.consistency(), &Consistency::Consistent);
     assert_eq!(plan.state(), &SwitchState::Ready);
+}
+
+/// An incomplete inventory of `files` whose walk reported a gap of `kind`
+/// at `path`.
+fn with_gap(files: &[(&str, u8)], kind: InventoryGapKind, path: Option<&str>) -> Inventory {
+    let complete = inventory(files, true);
+    Inventory::incomplete(complete.entries().to_vec(), gap(kind, path)).expect("inventory")
+}
+
+fn gap(kind: InventoryGapKind, path: Option<&str>) -> InventoryGap {
+    InventoryGap {
+        kind,
+        path: path.map(|text| RootRelativePath::new(text).expect("root-relative path")),
+    }
+}
+
+#[test]
+fn the_prepare_reports_the_inventory_gap_and_never_stores_it() {
+    let files = [("src/lib.rs", 1)];
+    let fixture = Fixture::new(vec![Ok(with_gap(
+        &files,
+        InventoryGapKind::DirectoryUnreadable,
+        Some("src/locked"),
+    ))]);
+    let prepared = fixture.prepare(stopped());
+
+    assert_eq!(
+        prepared.inventory_gap,
+        Some(gap(
+            InventoryGapKind::DirectoryUnreadable,
+            Some("src/locked")
+        ))
+    );
+    assert_eq!(
+        prepared.state(),
+        CheckpointState::Uncertain(vec![Unproven::InventoryIncomplete])
+    );
+    let stored = fixture.store.texts.borrow()[0].clone();
+    assert!(!stored.contains("src/locked"), "{stored}");
+    assert!(stored.contains("inventory=6:capped\n"), "{stored}");
+    assert_eq!(open(&stored, &FakeHasher), Ok(prepared.checkpoint.clone()));
+    assert_eq!(
+        prepared.checkpoint.facts().inventory,
+        inventory(&files, false)
+    );
+    assert_eq!(prepared.checkpoint.facts().inventory.gap(), None);
+}
+
+#[test]
+fn a_gap_without_a_path_is_reported_as_it_came() {
+    let fixture = Fixture::new(vec![Ok(with_gap(
+        &[("src/lib.rs", 1)],
+        InventoryGapKind::EntryCapReached,
+        None,
+    ))]);
+    let prepared = fixture.prepare(stopped());
+
+    assert_eq!(
+        prepared.inventory_gap,
+        Some(gap(InventoryGapKind::EntryCapReached, None))
+    );
+}
+
+#[test]
+fn a_secret_shaped_gap_path_is_reported_by_its_opaque_name() {
+    let secret = "z/sk-ant-abcdefgh1234.txt";
+    let fixture = Fixture::new(vec![Ok(with_gap(
+        &[("src/lib.rs", 1)],
+        InventoryGapKind::EntryUnreadable,
+        Some(secret),
+    ))]);
+    let prepared = fixture.prepare(stopped());
+
+    let opaque = format!("redacted/{}", FakeHasher.sha256(secret.as_bytes()).to_hex());
+    assert_eq!(
+        prepared.inventory_gap,
+        Some(gap(InventoryGapKind::EntryUnreadable, Some(&opaque))),
+        "the name the checkpoint would give the entry, never the secret"
+    );
+    let stored = fixture.store.texts.borrow()[0].clone();
+    assert!(!stored.contains("sk-ant"), "{stored}");
 }

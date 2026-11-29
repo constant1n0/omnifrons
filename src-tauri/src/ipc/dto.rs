@@ -3390,6 +3390,57 @@ impl From<omnifrons_app::switch::SwitchReason> for SwitchReasonTag {
     }
 }
 
+/// Where the workspace walk could not see part of the tree
+/// (`omnifrons_domain::switch_checkpoint::InventoryGapKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SwitchInventoryGapKindTag {
+    DirectoryUnreadable,
+    EntryUnreadable,
+    NameNotUtf8,
+    NameRefused,
+    EntryCapReached,
+    ByteBudgetReached,
+    ExaminedBoundReached,
+}
+
+impl From<omnifrons_domain::switch_checkpoint::InventoryGapKind> for SwitchInventoryGapKindTag {
+    fn from(kind: omnifrons_domain::switch_checkpoint::InventoryGapKind) -> Self {
+        use omnifrons_domain::switch_checkpoint::InventoryGapKind;
+        match kind {
+            InventoryGapKind::DirectoryUnreadable => Self::DirectoryUnreadable,
+            InventoryGapKind::EntryUnreadable => Self::EntryUnreadable,
+            InventoryGapKind::NameNotUtf8 => Self::NameNotUtf8,
+            InventoryGapKind::NameRefused => Self::NameRefused,
+            InventoryGapKind::EntryCapReached => Self::EntryCapReached,
+            InventoryGapKind::ByteBudgetReached => Self::ByteBudgetReached,
+            InventoryGapKind::ExaminedBoundReached => Self::ExaminedBoundReached,
+        }
+    }
+}
+
+/// Why a prepare's inventory is incomplete: the first gap the walk met.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchInventoryGapDto {
+    pub kind: SwitchInventoryGapKindTag,
+    /// The root-relative entry or directory concerned, under the opaque
+    /// `redacted/<sha256>` name the checkpoint gives a secret-shaped path;
+    /// a directory for a name that cannot be shown. Never absolute.
+    /// Omitted from the wire when the kind has none, or for the root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl From<&omnifrons_domain::switch_checkpoint::InventoryGap> for SwitchInventoryGapDto {
+    fn from(gap: &omnifrons_domain::switch_checkpoint::InventoryGap) -> Self {
+        Self {
+            kind: gap.kind.into(),
+            path: gap.path.as_ref().map(|path| path.as_str().to_string()),
+        }
+    }
+}
+
 /// A checkpoint's HTP-001-R1 handoff state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -3440,6 +3491,11 @@ pub struct SwitchPrepareDto {
     /// stays the authority. Omitted from the wire when `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brief_bytes: Option<usize>,
+    /// Why the checkpoint's inventory is incomplete, when the walk said:
+    /// the first gap it met. Reported, never stored. Omitted from the wire
+    /// when `None`: a complete inventory, or a cause not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inventory_gap: Option<SwitchInventoryGapDto>,
 }
 
 impl SwitchPrepareDto {
@@ -3464,6 +3520,10 @@ impl SwitchPrepareDto {
                 &prepared.switch_check,
             ),
             brief_bytes: brief_bytes(prepared),
+            inventory_gap: prepared
+                .inventory_gap
+                .as_ref()
+                .map(SwitchInventoryGapDto::from),
         }
     }
 }

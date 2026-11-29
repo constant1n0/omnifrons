@@ -145,6 +145,45 @@ pub enum InventoryError {
     TooManyEntries,
 }
 
+/// Where a workspace walk could not see part of the tree: one kind per
+/// point at which the walk leaves an [`Inventory`] incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InventoryGapKind {
+    /// A directory could not be listed, or its listing failed partway.
+    /// The path is the directory's, `None` for the workspace root.
+    DirectoryUnreadable,
+    /// A listed entry could not be classified, opened or read. The path is
+    /// the entry's.
+    EntryUnreadable,
+    /// A name is not valid UTF-8. The path is its directory's, `None` for
+    /// the workspace root: the name itself is never carried.
+    NameNotUtf8,
+    /// A name [`RootRelativePath`] refuses (a backslash, a control
+    /// character, a drive prefix). The path is its directory's, `None` for
+    /// the workspace root: the name itself is never carried.
+    NameRefused,
+    /// One more entry would pass the entry cap. No path.
+    EntryCapReached,
+    /// One more file would pass the byte budget. No path.
+    ByteBudgetReached,
+    /// One more name would pass the bound on names examined. No path.
+    ExaminedBoundReached,
+}
+
+/// Why an [`Inventory`] is incomplete: the first gap its walk met, and the
+/// entry or directory concerned where its kind has one.
+///
+/// The walk reports it; nothing stores it. A checkpoint encodes every
+/// incomplete inventory as `capped`, so a decoded one has no gap: its
+/// cause is unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InventoryGap {
+    /// Which point of the walk it is.
+    pub kind: InventoryGapKind,
+    /// The entry or directory concerned, as [`InventoryGapKind`] says.
+    pub path: Option<RootRelativePath>,
+}
+
 /// The files of the workspace at one moment, sorted by path. A capped
 /// inventory (`complete == false`) lists only part of the workspace, so
 /// nothing can be proven from it.
@@ -152,10 +191,14 @@ pub enum InventoryError {
 pub struct Inventory {
     entries: Vec<InventoryEntry>,
     complete: bool,
+    /// The walk's first gap, only ever for an incomplete inventory; never
+    /// encoded.
+    gap: Option<InventoryGap>,
 }
 
 impl Inventory {
-    /// An inventory of `entries`, sorted by path.
+    /// An inventory of `entries`, sorted by path. An incomplete one has no
+    /// [`Self::gap`]: its cause is unknown.
     ///
     /// # Errors
     ///
@@ -168,7 +211,33 @@ impl Inventory {
         if let Some(pair) = entries.windows(2).find(|pair| pair[0].path == pair[1].path) {
             return Err(InventoryError::DuplicatePath(pair[0].path.0.clone()));
         }
-        Ok(Self { entries, complete })
+        Ok(Self {
+            entries,
+            complete,
+            gap: None,
+        })
+    }
+
+    /// An incomplete inventory of `entries`, sorted by path, whose walk
+    /// reported `gap` as the first part of the workspace it could not see.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    pub fn incomplete(
+        entries: Vec<InventoryEntry>,
+        gap: InventoryGap,
+    ) -> Result<Self, InventoryError> {
+        let mut inventory = Self::new(entries, false)?;
+        inventory.gap = Some(gap);
+        Ok(inventory)
+    }
+
+    /// Why this inventory is incomplete, when its walk said; `None` for a
+    /// complete one and for one decoded from a checkpoint.
+    #[must_use]
+    pub const fn gap(&self) -> Option<&InventoryGap> {
+        self.gap.as_ref()
     }
 
     /// The entries, sorted by path.
@@ -388,7 +457,8 @@ impl SwitchCheckpoint {
     /// A checkpoint of `facts`, at [`MINOR`]. The goal is stored with its
     /// secret-shaped values redacted (TM-001-R6): a goal the scrub cannot
     /// keep within [`AgentPrompt::MAX_BYTES`] is cut at a character
-    /// boundary.
+    /// boundary. The inventory's [`Inventory::gap`] is dropped: it is never
+    /// stored.
     ///
     /// # Errors
     ///
@@ -419,6 +489,9 @@ impl SwitchCheckpoint {
             return Err(CheckpointError::SecretShapedPath);
         }
         facts.goal = facts.goal.and_then(|goal| scrubbed_goal(&goal));
+        // The walk's gap is a report, not a fact: the encoding has no room
+        // for it, so the checkpoint keeps none and equals what it stores.
+        facts.inventory.gap = None;
         Ok(Self {
             facts,
             minor: MINOR,
