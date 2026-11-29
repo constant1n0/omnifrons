@@ -31,9 +31,10 @@
 //!
 //! **Bounded.** Only the newest [`FsCheckpointStore::RETAINED`]
 //! checkpoints are kept: each save prunes the oldest, ordered by the
-//! numeric parts of their ids, with their outcome files. A name of
-//! another shape is not ours and is left alone. A load reads at most
-//! [`FsCheckpointStore::MAX_BYTES`].
+//! numeric parts of their ids, with their outcome files, but never the
+//! checkpoint it has just written, which sorts oldest once the clock was
+//! set back. A name of another shape is not ours and is left alone. A load
+//! reads at most [`FsCheckpointStore::MAX_BYTES`].
 //!
 //! No error carries a path: the port's errors are `NotFound`,
 //! `Unavailable` and `Concluded`.
@@ -145,15 +146,17 @@ impl FsCheckpointStore {
             return Err(error);
         }
         sync_dir(&self.dir);
-        self.prune();
+        self.prune(&id);
         reclaim_stale_temporaries(&self.dir);
         Ok(id)
     }
 
     /// Delete the oldest checkpoints beyond [`Self::RETAINED`], with their
-    /// outcome files. Best effort: a file that cannot be deleted is left
-    /// for the next save.
-    fn prune(&self) {
+    /// outcome files, never `fresh`: the one this save has just written
+    /// sorts oldest when the clock was set back, and the oldest other is
+    /// deleted in its place. Best effort: a file that cannot be deleted is
+    /// left for the next save.
+    fn prune(&self, fresh: &CheckpointId) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
         };
@@ -168,7 +171,10 @@ impl FsCheckpointStore {
             .collect();
         checkpoints.sort();
         let excess = checkpoints.len().saturating_sub(Self::RETAINED);
-        for (_, stem) in checkpoints.into_iter().take(excess) {
+        let others = checkpoints
+            .into_iter()
+            .filter(|(_, stem)| stem.as_str() != fresh.as_str());
+        for (_, stem) in others.take(excess) {
             let _ = std::fs::remove_file(self.dir.join(format!("{stem}.{}", Self::EXTENSION)));
             let _ =
                 std::fs::remove_file(self.dir.join(format!("{stem}.{}", Self::OUTCOME_EXTENSION)));
