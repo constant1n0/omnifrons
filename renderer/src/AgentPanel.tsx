@@ -808,6 +808,69 @@ function appendTranscriptEntry(previous: TranscriptState, entry: TranscriptItem)
 }
 
 /**
+ * The transcript entry one frame of a run adds, or `null` for a frame that
+ * adds none. The one reducer every run's frames go through: the current
+ * run's on screen, and the outgoing run's while a launch that would
+ * replace its transcript is pending ({@link OutgoingTranscript}).
+ */
+function frameTranscriptEntry(frame: HarnessFrame): TranscriptItem | null {
+  if (frame.stream === 'state') {
+    return {
+      type: 'terminal-state',
+      key: `${frame.body.id}-${frame.body.seq}`,
+      droppedBefore: frame.body.droppedBefore,
+      token: formatTerminalToken(frame.body),
+    }
+  }
+  if (frame.stream === 'event') {
+    // An empty `terminal-text` with nothing dropped before it carries
+    // nothing to show: no entry, so it neither occupies a transcript row
+    // nor a slot under the cap (slice 4 review, R3-006). One riding a
+    // nonzero `droppedBefore` is kept for its degraded marker alone.
+    if (
+      frame.body.kind === 'terminal-text' &&
+      frame.body.payload.text === '' &&
+      frame.body.droppedBefore === 0
+    ) {
+      return null
+    }
+    return {
+      type: 'agent-event',
+      key: `${frame.body.id}-${frame.body.seq}`,
+      droppedBefore: frame.body.droppedBefore,
+      event: frame.body,
+    }
+  }
+  // stdout/stderr raw frames are never emitted for an adapter launch
+  // (`docs/spike-log.md` § Slice 3) -- ignored defensively rather than
+  // asserted unreachable, so a future protocol change fails safe (no
+  // rendering) instead of throwing.
+  return null
+}
+
+/**
+ * The run a transcript belongs to: the launch generation whose channel
+ * feeds it, and the run's id once known (`null` while it is not).
+ */
+interface TranscriptRun {
+  generation: number
+  runId: ProcessId | null
+}
+
+/**
+ * The outgoing run's transcript, kept aside while a launch that replaced
+ * it on screen is pending (S13): taken from the latest write when the
+ * launch began, not from the click's render, which can be a frame behind,
+ * and still appended to by that run's own frames, which the stale-channel
+ * guard keeps off the screen. A launch that starts nothing puts back this
+ * transcript as it stands at the refusal.
+ */
+interface OutgoingTranscript {
+  run: TranscriptRun
+  transcript: TranscriptState
+}
+
+/**
  * The banner's error state: a typed `ShellError`, or the sentinel
  * `'unexpected'` for any rejection that isn't `ShellError`-shaped --
  * mirrors `HarnessPanel`/`ApprovalSurface`'s own `PanelError` (R3-012).
@@ -2275,7 +2338,26 @@ export function AgentPanel() {
   const [pendingSpawns, setPendingSpawns] = useState(0)
   const isSpawning = pendingSpawns > 0
   const [badge, setBadge] = useState('idle')
-  const [transcript, setTranscript] = useState<TranscriptState>(EMPTY_TRANSCRIPT)
+  const [transcript, setTranscriptState] = useState<TranscriptState>(EMPTY_TRANSCRIPT)
+  /**
+   * The transcript as every write so far has left it, ahead of the render
+   * that shows it (S13): a launch keeps the outgoing run's transcript from
+   * here, since its click's render can be a frame behind one queued in the
+   * same tick. Written only by {@link updateTranscript}, beside the state
+   * it mirrors.
+   */
+  const transcriptRef = useRef<TranscriptState>(EMPTY_TRANSCRIPT)
+  /**
+   * Every transcript write: `update` gets the latest transcript, queued
+   * writes included, and its result is both rendered and mirrored in
+   * {@link transcriptRef}. Writes keep the order they are made in, as the
+   * state updaters they replace did.
+   */
+  const updateTranscript = useCallback((update: (current: TranscriptState) => TranscriptState) => {
+    const next = update(transcriptRef.current)
+    transcriptRef.current = next
+    setTranscriptState(next)
+  }, [])
   const [error, setError] = useState<PanelError | null>(null)
   /**
    * True while the switch section's prepare is in flight: the shell holds
@@ -3126,6 +3208,23 @@ export function AgentPanel() {
   const spawnGenerationRef = useRef(0)
 
   /**
+   * The outgoing run's transcript while a launch is pending, or `null`
+   * (S13): set when the launch begins, appended to by that run's frames,
+   * and cleared when the launch is accepted, which discards it, or when it
+   * starts nothing, which puts it back on screen.
+   */
+  const outgoingTranscriptRef = useRef<OutgoingTranscript | null>(null)
+
+  /**
+   * The run whose transcript a launch that started nothing put back on
+   * screen, or `null` when the transcript on screen is the current
+   * generation's own (S13). The next launch's outgoing run: after a
+   * restart held for review, "Start anyway" replaces that run's
+   * transcript, not the held launch's.
+   */
+  const restoredRunRef = useRef<TranscriptRun | null>(null)
+
+  /**
    * True once the current generation's run has ended: its terminal `state`
    * frame was applied, or a stop succeeded. A terminal frame can arrive
    * before `harnessSpawn` itself resolves (an instantly exiting process),
@@ -3205,8 +3304,21 @@ export function AgentPanel() {
     // earlier run's channel can still arrive after a new run has started
     // -- even before the new run's id is known. Only the current
     // generation's frames are applied; every other channel's are dropped
-    // outright -- never appended, never allowed to move the badge.
-    if (generation !== spawnGenerationRef.current) return
+    // outright -- never appended on screen, never allowed to move the badge.
+    if (generation !== spawnGenerationRef.current) {
+      // Except the outgoing run's own while a launch that replaced its
+      // transcript is pending (S13): kept aside with that transcript, so a
+      // launch that starts nothing puts back what the run printed up to
+      // the refusal. Its transcript alone: the badge, the run's end and
+      // its fetches belong to the generation on screen. The same id check
+      // as below holds for that run's channel.
+      const outgoing = outgoingTranscriptRef.current
+      if (outgoing === null || generation !== outgoing.run.generation) return
+      if (outgoing.run.runId !== null && frame.body.id !== outgoing.run.runId) return
+      const entry = frameTranscriptEntry(frame)
+      if (entry !== null) outgoing.transcript = appendTranscriptEntry(outgoing.transcript, entry)
+      return
+    }
     // Belt and braces once the id is known: a frame on the current channel
     // carrying another run's id is dropped too, for the rest of this
     // generation -- after the run has ended as much as while it runs.
@@ -3225,30 +3337,8 @@ export function AgentPanel() {
       // the run it named has already left.
       runActiveRef.current = false
       setActiveId(null)
-      const token = formatTerminalToken(frame.body)
-      setBadge(token)
-      setTranscript((previous) =>
-        appendTranscriptEntry(previous, {
-          type: 'terminal-state',
-          key: `${frame.body.id}-${frame.body.seq}`,
-          droppedBefore: frame.body.droppedBefore,
-          token,
-        }),
-      )
-      return
-    }
-    if (frame.stream === 'event') {
-      // An empty `terminal-text` with nothing dropped before it carries
-      // nothing to show: no entry, so it neither occupies a transcript row
-      // nor a slot under the cap (slice 4 review, R3-006). One riding a
-      // nonzero `droppedBefore` is kept for its degraded marker alone.
-      if (
-        frame.body.kind === 'terminal-text' &&
-        frame.body.payload.text === '' &&
-        frame.body.droppedBefore === 0
-      ) {
-        return
-      }
+      setBadge(formatTerminalToken(frame.body))
+    } else if (frame.stream === 'event') {
       if (frame.body.kind === 'candidates') {
         // The run's subdirectory has been inventoried: fetch the rows behind
         // the summary, by the run id the shell minted (never a path).
@@ -3286,21 +3376,10 @@ export function AgentPanel() {
         // carry their own workspace-generation and sequence guards.
         refreshWrongRoot()
       }
-      setTranscript((previous) =>
-        appendTranscriptEntry(previous, {
-          type: 'agent-event',
-          key: `${frame.body.id}-${frame.body.seq}`,
-          droppedBefore: frame.body.droppedBefore,
-          event: frame.body,
-        }),
-      )
-      return
     }
-    // stdout/stderr raw frames are never emitted for an adapter launch
-    // (`docs/spike-log.md` § Slice 3) -- ignored defensively rather than
-    // asserted unreachable, so a future protocol change fails safe (no
-    // rendering) instead of throwing.
-  }, [refreshWrongRoot])
+    const entry = frameTranscriptEntry(frame)
+    if (entry !== null) updateTranscript((previous) => appendTranscriptEntry(previous, entry))
+  }, [refreshWrongRoot, updateTranscript])
 
   async function handlePickWorkspace() {
     // Belt and braces with the button's own `disabled`: never move the
@@ -3478,7 +3557,18 @@ export function AgentPanel() {
     // refusal, or an answer that spawned nothing, means none did. The
     // user then still sees the outgoing run's output while deciding what
     // to do next ("Start anyway" on a switch held for review included).
-    const previousTranscript = transcript
+    // The transcript is the outgoing run's as it stands at the refusal
+    // (S13): the latest write, not this click's render, plus the frames
+    // that run's channel delivers while the launch is pending. The
+    // outgoing run is the one whose transcript is on screen: the current
+    // generation's, or the run an earlier launch that started nothing put
+    // back.
+    const outgoing: OutgoingTranscript = {
+      run: restoredRunRef.current ?? { generation: spawnGenerationRef.current, runId: runIdRef.current },
+      transcript: transcriptRef.current,
+    }
+    outgoingTranscriptRef.current = outgoing
+    restoredRunRef.current = null
     const previousCandidates = candidates
     const generation = (spawnGenerationRef.current += 1)
     runEndedRef.current = false
@@ -3488,10 +3578,10 @@ export function AgentPanel() {
     // The echoed prompt is entered before the spawn is even requested,
     // keyed by generation rather than by id, so a frame that beats the
     // spawn promise still lands after it in the transcript.
-    setTranscript({
+    updateTranscript(() => ({
       entries: [{ type: 'prompt', key: `prompt-${generation}`, text: sentPrompt }],
       trimmedCount: 0,
-    })
+    }))
     setCandidates(null)
     // Synchronously, beside the state update it mirrors: a remedy click
     // batched into this same tick must see the run as active, and the
@@ -3499,6 +3589,10 @@ export function AgentPanel() {
     runActiveRef.current = true
     setPendingSpawns((pending) => pending + 1)
     const isCurrent = () => mountedRef.current && generation === spawnGenerationRef.current
+    /** Stops keeping the outgoing run's frames aside, unless a later launch keeps its own by now. */
+    const releaseOutgoing = () => {
+      if (outgoingTranscriptRef.current === outgoing) outgoingTranscriptRef.current = null
+    }
     const withdraw = () => {
       // No process started, so nothing is in flight any more -- and the
       // retry the banner invites is a Start click that must not be
@@ -3510,13 +3604,17 @@ export function AgentPanel() {
       // generation's own echoed prompt -- only that entry, so a frame that
       // already reached the current channel before the rejection is kept
       // rather than wiped (R1-012/R3-012). With no such frame, no run
-      // replaced the previous run's transcript, so it comes back whole;
-      // every frame of another generation was dropped, so nothing else
-      // can be in the transcript by then.
-      setTranscript((current) => {
-        const entries = current.entries.filter((entry) => entry.key !== `prompt-${generation}`)
-        return entries.length === 0 ? previousTranscript : { ...current, entries }
-      })
+      // replaced the previous run's transcript, so it comes back as it
+      // stands now, with the frames its channel delivered meanwhile; every
+      // other generation's frame was kept off the screen, so nothing else
+      // can be in the transcript by then. That run stays the one on
+      // screen, so the next launch keeps its frames aside in turn.
+      releaseOutgoing()
+      const current = transcriptRef.current
+      const entries = current.entries.filter((entry) => entry.key !== `prompt-${generation}`)
+      const restored = entries.length === 0
+      restoredRunRef.current = restored ? outgoing.run : null
+      updateTranscript(() => (restored ? outgoing.transcript : { ...current, entries }))
       // Likewise the candidates table: no run replaced the previous run's
       // inventory, so the table this Start cleared comes back -- unless a
       // frame that reached the current channel before the rejection already
@@ -3532,6 +3630,9 @@ export function AgentPanel() {
         withdraw()
         return { settled: 'answered', value, current: true }
       }
+      // A run replaced the outgoing one: what that run printed meanwhile
+      // has no screen to come back to.
+      releaseOutgoing()
       // The id is known from here on for the rest of this generation,
       // whether or not the run is still going.
       runIdRef.current = id
@@ -4168,7 +4269,7 @@ export function AgentPanel() {
         if (!mountedRef.current) return
         if (generation !== spawnGenerationRef.current) return
         const seq = (publicationLineSeqRef.current += 1)
-        setTranscript((previous) =>
+        updateTranscript((previous) =>
           appendTranscriptEntry(previous, {
             type: 'publication-state',
             key: `publication-${seq}`,

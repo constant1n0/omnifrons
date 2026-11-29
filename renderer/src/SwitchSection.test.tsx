@@ -677,6 +677,133 @@ describe("SwitchSection and the outgoing run's transcript", () => {
     await within(region('Model switch')).findByRole('alert')
     expect(transcriptText()).toBe(left)
   })
+
+  interface HeldRestart {
+    resolve: (answer: SwitchRestart) => void
+    reject: (reason: unknown) => void
+  }
+
+  /** Each answer a restart can give that starts nothing, and what the section shows for it. */
+  const NOTHING_STARTED: { answer: string; settle: (held: HeldRestart) => void; shown: () => Promise<HTMLElement> }[] = [
+    {
+      answer: 'needs-review',
+      settle: (held) => held.resolve(NEEDS_REVIEW),
+      shown: () => screen.findByRole('region', { name: 'Restart review' }),
+    },
+    {
+      answer: 'refused',
+      settle: (held) => held.reject({ code: 'checkpoint-store-unavailable', message: 'the checkpoint store is unavailable' }),
+      shown: () => within(region('Model switch')).findByRole('alert'),
+    },
+    {
+      answer: 'spawn-failed',
+      settle: (held) =>
+        held.resolve(
+          restartAnswer({
+            kind: 'spawn-failed',
+            outcome: 'uncertain',
+            error: { code: 'unapproved', message: 'no approval is on record' },
+          }),
+        ),
+      shown: () => screen.findByRole('region', { name: 'Switch outcome' }),
+    },
+  ]
+
+  it.each(NOTHING_STARTED)(
+    "keeps the outgoing run's frames queued in the click's tick and those arriving after it when the restart answers $answer",
+    async ({ settle, shown }) => {
+      let held: HeldRestart | undefined
+      const outgoing = outgoingThen(
+        () =>
+          new Promise<SwitchRestart>((resolve, reject) => {
+            held = { resolve, reject }
+          }),
+      )
+      await ready(outgoing.handler)
+      const left = await runOutgoing(outgoing.channel)
+      await prepare()
+      const channel = outgoing.channel()
+      if (!channel) throw new Error('harness_spawn was not called')
+      fireEvent.change(screen.getByLabelText('Prompt to continue with'), { target: { value: 'carry on' } })
+      const restart = button('Restart')
+      expect(restart.disabled).toBe(false)
+
+      // One tick: a line of the outgoing run is queued, not yet rendered,
+      // when the click lands.
+      act(() => {
+        channel.onmessage({
+          stream: 'event',
+          body: { id: 7, seq: 3, droppedBefore: 0, kind: 'message', payload: { text: 'queued outgoing output' } },
+        })
+        restart.click()
+      })
+      await screen.findByText('restarting')
+      // Then, while the restart is in flight, another one.
+      act(() => {
+        channel.onmessage({
+          stream: 'event',
+          body: { id: 7, seq: 4, droppedBefore: 0, kind: 'message', payload: { text: 'late outgoing output' } },
+        })
+      })
+      // Neither shows under the launch in flight.
+      expect(transcriptText()).toBe('you: carry on')
+
+      if (!held) throw new Error('switch_restart was not called')
+      const answer = held
+      await act(async () => {
+        settle(answer)
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0)
+        })
+      })
+      await shown()
+
+      expect(transcriptText()).toBe(`${left}queued outgoing outputlate outgoing output`)
+      expect(badge()).toBe('exited (code 0)')
+    },
+  )
+
+  it("keeps the outgoing run's frames that arrive after a Start anyway click following a review, when that start is refused too", async () => {
+    let restarts = 0
+    let refuse: (reason: unknown) => void = () => {}
+    const outgoing = outgoingThen(() => {
+      restarts += 1
+      if (restarts === 1) return NEEDS_REVIEW
+      return new Promise<SwitchRestart>((_resolve, reject) => {
+        refuse = reject
+      })
+    })
+    await ready(outgoing.handler)
+    const left = await runOutgoing(outgoing.channel)
+    await prepare()
+    const channel = outgoing.channel()
+    if (!channel) throw new Error('harness_spawn was not called')
+    restartWith('Restart')
+    await screen.findByRole('region', { name: 'Restart review' })
+    expect(transcriptText()).toBe(left)
+
+    // The transcript on screen is still the outgoing run's, so the second
+    // launch from the same checkpoint keeps that run's frames aside too.
+    restartWith('Start anyway (uncertain)')
+    await screen.findByText('restarting')
+    act(() => {
+      channel.onmessage({
+        stream: 'event',
+        body: { id: 7, seq: 3, droppedBefore: 0, kind: 'message', payload: { text: 'late outgoing output' } },
+      })
+    })
+    expect(transcriptText()).toBe('you: carry on')
+    await act(async () => {
+      refuse({ code: 'checkpoint-store-unavailable', message: 'the checkpoint store is unavailable' })
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+    await within(region('Model switch')).findByRole('alert')
+
+    expect(restarts).toBe(2)
+    expect(transcriptText()).toBe(`${left}late outgoing output`)
+  })
 })
 
 describe("SwitchSection beside the panel's own launches", () => {
@@ -807,6 +934,58 @@ describe('SwitchSection prompt budget', () => {
     expect(screen.getByText('Prompt exceeds the 16 KiB size limit (16385 bytes); shorten it.')).toBeTruthy()
     expect(screen.queryByText(/must fit in 16 KiB/)).toBeNull()
   })
+
+  /** A start from a prepare that names no brief size, by the button that sends it. */
+  const NO_BRIEF_SIZE_CASES: { name: string; needs: string; prepared: SwitchPrepare; startAnyway: boolean }[] = [
+    { name: 'Restart', needs: 'Restart needs: a prompt of 16 KiB or less.', prepared: PREPARED, startAnyway: false },
+    {
+      name: 'Start anyway (uncertain)',
+      needs: 'Start anyway needs: a prompt of 16 KiB or less.',
+      prepared: { ...PREPARED, state: 'uncertain', reasons: ['run-not-terminal'] },
+      startAnyway: true,
+    },
+  ]
+
+  it.each(NO_BRIEF_SIZE_CASES)(
+    "without the brief size, holds $name by the 16 KiB cap alone and leaves the brief to the shell's prompt-too-large",
+    async ({ name, needs, prepared, startAnyway }) => {
+      expect(prepared.briefBytes).toBeUndefined()
+      const tooLarge = { code: 'prompt-too-large', message: 'the startup brief and the prompt exceed the cap' }
+      const calls = await ready((cmd) => {
+        if (cmd === 'switch_prepare') return prepared
+        if (cmd === 'switch_restart') return Promise.reject(tooLarge)
+        return null
+      })
+      await prepare()
+
+      // One byte over the cap: held, and by the cap alone.
+      typePrompt('a'.repeat(PROMPT_MAX_BYTES + 1))
+      expect(button(name).disabled).toBe(true)
+      expect(screen.getByText(needs)).toBeTruthy()
+      expect(screen.queryByText(/fits in 16 KiB with the startup brief/)).toBeNull()
+
+      // Exactly the cap: any brief at all would take the two past it, but
+      // with no size to check against nothing on this side holds the start.
+      const fullPrompt = 'a'.repeat(PROMPT_MAX_BYTES)
+      typePrompt(fullPrompt)
+      expect(button(name).disabled).toBe(false)
+      expect(screen.queryByText(/needs: .*16 KiB/)).toBeNull()
+      expect(screen.queryByText(/must fit in 16 KiB/)).toBeNull()
+
+      fireEvent.click(button(name))
+
+      // The shell's own check is the authority: the restart is sent, and
+      // its refusal is what the section shows.
+      const alert = await within(region('Model switch')).findByRole('alert')
+      expect(alert.textContent).toBe(
+        'prompt-too-large: The startup brief and your prompt together exceed 16 KiB. Write a shorter prompt.',
+      )
+      expect(switchCalls(calls, 'switch_restart')).toEqual([
+        expect.objectContaining({ checkpointId: 'cp-1', prompt: fullPrompt, startAnyway }),
+      ])
+      expect(badge()).toBe('idle')
+    },
+  )
 })
 
 /** Every new switch error code, the step that can return it, and the message the section shows for it. */

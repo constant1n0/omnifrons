@@ -1538,6 +1538,108 @@ describe('AgentPanel rejected spawn and the echoed prompt (R1-012 / R3-012)', ()
     expect(transcript.textContent).not.toContain('you: try again')
   })
 
+  /**
+   * Runs one run (id 7) to a confirmed Stop, its channel kept open, with a
+   * second `harness_spawn` held until the test rejects it. Returns the
+   * stopped run's channel, the transcript it left, and the rejection.
+   */
+  async function stopRunThenHoldNextSpawn(): Promise<{
+    channel: LiveChannel
+    left: string
+    rejectNext: (reason: unknown) => void
+  }> {
+    const channels: LiveChannel[] = []
+    let rejectNext: (reason: unknown) => void = () => {}
+    await renderReady((cmd, args) => {
+      if (cmd === 'harness_spawn') {
+        channels.push((args as { onFrame: LiveChannel }).onFrame)
+        if (channels.length === 1) return 7
+        return new Promise<number>((_resolve, reject) => {
+          rejectNext = reject
+        })
+      }
+      if (cmd === 'harness_stop') return { state: 'killed', code: null }
+      throw new Error(`unexpected command: ${cmd}`)
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    const channel = channels[0]
+    if (!channel) throw new Error('harness_spawn was not called')
+    act(() => {
+      channel.onmessage({
+        stream: 'event',
+        body: { id: 7, seq: 0, droppedBefore: 0, kind: 'message', payload: { text: 'previous output' } },
+      })
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    await screen.findByText('killed')
+    const left = screen.getByLabelText('Agent transcript').textContent ?? ''
+    expect(left).toBe('you: do the thingprevious output')
+    fireEvent.change(screen.getByLabelText('Prompt'), { target: { value: 'try again' } })
+    return { channel, left, rejectNext: (reason) => rejectNext(reason) }
+  }
+
+  /** The stopped run's trailing line and its own terminal frame, which a Stop's answer can beat. */
+  function deliverStoppedRunTail(channel: LiveChannel, text: string): void {
+    channel.onmessage({
+      stream: 'event',
+      body: { id: 7, seq: 1, droppedBefore: 0, kind: 'message', payload: { text } },
+    })
+    channel.onmessage({
+      stream: 'state',
+      body: { id: 7, seq: 2, droppedBefore: 0, state: 'killed', code: null },
+    })
+  }
+
+  async function rejectHeldSpawn(rejectNext: (reason: unknown) => void): Promise<void> {
+    await act(async () => {
+      rejectNext(SPAWN_FAILED)
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+    await screen.findByRole('alert')
+  }
+
+  it("keeps the previous run's frames queued in the click's own tick when the next Start is refused", async () => {
+    const { channel, left, rejectNext } = await stopRunThenHoldNextSpawn()
+    const start = screen.getByRole('button', { name: 'Start' }) as HTMLButtonElement
+    expect(start.disabled).toBe(false)
+
+    // One tick: the stopped run's tail is queued, not yet rendered, when
+    // the click lands, so the click's own render does not hold it.
+    act(() => {
+      deliverStoppedRunTail(channel, 'queued output')
+      start.click()
+    })
+    await rejectHeldSpawn(rejectNext)
+
+    expect(screen.getByLabelText('Agent transcript').textContent).toBe(
+      `${left}queued outputstate: killed`,
+    )
+  })
+
+  it("keeps the previous run's frames that arrive after the click when the next Start is refused, never showing them under the launch in flight", async () => {
+    const { channel, left, rejectNext } = await stopRunThenHoldNextSpawn()
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    const transcript = screen.getByLabelText('Agent transcript')
+    expect(transcript.textContent).toBe('you: try again')
+
+    act(() => {
+      deliverStoppedRunTail(channel, 'late output')
+    })
+    // The launch in flight shows only its own echoed prompt; the badge
+    // still names the stopped run's end.
+    expect(transcript.textContent).toBe('you: try again')
+    expect(screen.getByText('killed')).toBeTruthy()
+
+    await rejectHeldSpawn(rejectNext)
+
+    expect(transcript.textContent).toBe(`${left}late outputstate: killed`)
+    expect(screen.getByText('killed')).toBeTruthy()
+    expect((screen.getByRole('button', { name: 'Start' }) as HTMLButtonElement).disabled).toBe(false)
+  })
+
   it('keeps a frame that arrived on the current channel before the rejection, withdrawing only the echoed prompt', async () => {
     let channelRef: LiveChannel | undefined
     let rejectSpawn: (reason: unknown) => void = () => {}
