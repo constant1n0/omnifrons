@@ -7,8 +7,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
-  EXPECTED_VERSIONS, SWITCH_LEG, findSecrets, formatRecord, observeHarnessLogs, observeLeg, observeSwitch, overallResult, parseHarnessLog,
-  redact,
+  EXPECTED_VERSIONS, SWITCH_LEG, escapeRegex, findSecrets, formatRecord, observeHarnessLogs, observeLeg, observeSwitch, overallResult,
+  parseHarnessLog, redact,
 } from './vp-s29-observations.mjs';
 
 const OPTIONS = { definitionName: 'Orbit Scribe', skillName: 'release-notes', home: '/home/op' };
@@ -554,6 +554,78 @@ test('bearer counts only as a whole word, and any whitespace may precede its tok
     assert.deepEqual(findSecrets(expected), [], JSON.stringify(expected));
   }
   assert.ok(findSecrets('ébearer xyz').length > 0);
+});
+
+// The same cases as `crates/omnifrons-domain/tests/redaction.rs`, so the two
+// sides give the same output: whitespace after the label is kept, line breaks
+// included, and the value runs to the end of the line it starts on, past a
+// lone `\r`.
+test('the authorization value is what either the observer or the Rust scrub redacted', () => {
+  for (const [text, expected] of [
+    ['authorization:\nnext', 'authorization:\n<redacted>'],
+    ['authorization: a\rb', 'authorization: <redacted>'],
+    ['authorization:\u00a0tok', 'authorization:\u00a0<redacted>'],
+    ['authorization:\r\n\r\nnext\r\nkept', 'authorization:\r\n\r\n<redacted>\r\nkept'],
+    ['Authorization:  \n', 'Authorization:  \n<redacted>'],
+    ['AUTHORIZATION:\ufefftok', 'AUTHORIZATION:\ufeff<redacted>'],
+    ['authorization:\u2028tok\u2028more', 'authorization:\u2028<redacted>'],
+    ['authorization:\u0085tok', 'authorization:<redacted>'],
+    ['x authorization: a\rauthorization: b\nc', 'x authorization: <redacted>\nc'],
+    ['authorization:\nauthorization: b\nc', 'authorization:\n<redacted>\nc'],
+    ['authorization: a\rauthorization:\r\nnext', 'authorization: <redacted>\r\n<redacted>'],
+    ['authorization: a authorization:\nnext\nkept', 'authorization: <redacted>\n<redacted>\nkept'],
+    ['authorization: a\rauthorization:', 'authorization: <redacted>'],
+    ['authorization: \rx authorization: \r', 'authorization: \r<redacted>\r'],
+  ]) {
+    assert.equal(redact(text, ''), expected, JSON.stringify(text));
+    assert.equal(redact(expected, ''), expected, JSON.stringify(expected));
+    assert.deepEqual(findSecrets(expected), [], JSON.stringify(expected));
+  }
+  assert.ok(findSecrets('authorization: a\rb').length > 0);
+  assert.ok(findSecrets('authorization:\nnext').length > 0);
+});
+
+test('the authorization value still ends at its line end', () => {
+  for (const [text, expected] of [
+    ['Authorization: x\r\nnext', 'Authorization: <redacted>\r\nnext'],
+    ['authorization: a\r\r\nb', 'authorization: <redacted>\r\r\nb'],
+    ['authorization:', 'authorization:<redacted>'],
+    ['line one\nauthorization:\ttok\nline three', 'line one\nauthorization:\t<redacted>\nline three'],
+  ]) {
+    assert.equal(redact(text, ''), expected, JSON.stringify(text));
+    assert.deepEqual(findSecrets(expected), [], JSON.stringify(expected));
+  }
+});
+
+// The same cases as `a_prefixed_token_after_punctuation_is_redacted` in
+// `crates/omnifrons-domain/tests/redaction.rs`: a key prefix counts at a run
+// start or right after `-` or `_`, never after a letter or digit.
+test('a prefixed token after a dash or an underscore is redacted, as the Rust scrub does', () => {
+  for (const [text, expected] of [
+    ['flag --sk-ant-abcdefgh1234 end', 'flag --<redacted> end'],
+    ['x_ghp_abcdefgh1', 'x_<redacted>'],
+    ['name-sk-short', 'name-sk-short'],
+    ['keys/sk-ant-abcdefgh1234.txt', 'keys/<redacted>.txt'],
+    ['a1sk-ant-abcdefgh1234', 'a1sk-ant-abcdefgh1234'],
+  ]) {
+    assert.equal(redact(text, ''), expected, text);
+    assert.deepEqual(findSecrets(expected), [], expected);
+  }
+  assert.ok(findSecrets('x_ghp_abcdefgh1').length > 0);
+});
+
+test('escapeRegex escapes every regex metacharacter, so a pattern built from a name matches only that name', () => {
+  assert.equal(escapeRegex('.*+?^${}()|[]\\'), '\\.\\*\\+\\?\\^\\$\\{\\}\\(\\)\\|\\[\\]\\\\');
+  assert.equal(escapeRegex('release-notes/SKILL_v2'), 'release-notes/SKILL_v2');
+  assert.equal(escapeRegex(''), '');
+  for (const name of ['.*+?^${}()|[]\\', 'notes (v1.2)', 'a+b', '[x]', 'C:\\skills\\SKILL.md', 'release-notes']) {
+    const exact = new RegExp(`^${escapeRegex(name)}$`);
+    assert.ok(new RegExp(escapeRegex(name)).test(name), name);
+    assert.ok(exact.test(name), name);
+  }
+  assert.equal(new RegExp(`^${escapeRegex('a.b')}$`).test('axb'), false);
+  assert.equal(new RegExp(`^${escapeRegex('a+')}$`).test('aa'), false);
+  assert.equal(new RegExp(`^${escapeRegex('(a|b)')}$`).test('a'), false);
 });
 
 test('redact with an empty or slash-only HOME prefix never splits the text', () => {

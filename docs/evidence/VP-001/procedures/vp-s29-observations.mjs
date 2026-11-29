@@ -94,19 +94,56 @@ export function normalizeText(text) {
 const SHA256_DIGEST = /^[0-9a-f]{64}$/;
 const LONG_RUN = /[A-Za-z0-9+=_-]{40,}/g;
 
+const AUTHORIZATION_LABEL = /authorization:/gi;
+const LEADING_SPACE = /\s*/y;
+
+/** `text` with the value after each `authorization:` label (any case) and any
+ * whitespace redacted. The whitespace is kept, line breaks included, so a value
+ * on a later line is caught; the value runs to the next `\n` or the end of the
+ * text, past a lone `\r`, and leaves the `\r`s that end its line. A label inside
+ * another's value is part of that value, unless the whitespace after it crosses
+ * a line break: its own value is then on a later line, as the earlier
+ * `[^\r\n]*` rule read a label after a lone `\r`.
+ * `crates/omnifrons-domain/src/redaction.rs` has the same rule. */
+function redactAuthorization(text) {
+  let out = '';
+  let copied = 0;
+  let value = null; // the value waiting to be redacted, as [start, end)
+  const pushRedacted = () => {
+    out += `${text.slice(copied, value[0])}<redacted>`;
+    copied = value[1];
+  };
+  AUTHORIZATION_LABEL.lastIndex = 0;
+  for (let found = AUTHORIZATION_LABEL.exec(text); found; found = AUTHORIZATION_LABEL.exec(text)) {
+    const labelEnd = AUTHORIZATION_LABEL.lastIndex;
+    LEADING_SPACE.lastIndex = labelEnd;
+    LEADING_SPACE.exec(text);
+    const start = LEADING_SPACE.lastIndex;
+    if (value && found.index < value[1] && !text.slice(labelEnd, start).includes('\n')) continue;
+    const newline = text.indexOf('\n', start);
+    let end = newline < 0 ? text.length : newline;
+    while (end > start && text[end - 1] === '\r') end -= 1;
+    if (value) pushRedacted();
+    value = [start, end];
+  }
+  if (value) pushRedacted();
+  return out + text.slice(copied);
+}
+
 const SECRET_REDACTIONS = [
-  [/(authorization:\s*)[^\r\n]*/gi, '$1<redacted>'],
   [/\b(bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1<redacted>'],
-  [/\b(?:sk-ant-|sk-|ghp_|gho_|xoxb-|AIza)[A-Za-z0-9_-]{8,}/g, '<redacted>'],
+  // A key prefix at a run start or right after `-` or `_`, never after a letter
+  // or digit, as in the Rust scrub.
+  [/(?<![A-Za-z0-9])(?:sk-ant-|sk-|ghp_|gho_|xoxb-|AIza)[A-Za-z0-9_-]{8,}/g, '<redacted>'],
   [/[A-Za-z0-9+=_-]{40,}/g, (run) => (SHA256_DIGEST.test(run) ? run : '<redacted>')],
 ];
 
-// What `findSecrets` reports: the redaction patterns again, plus material that
+// What `findSecrets` reports: the redaction rules again, plus material that
 // is never scrubbed automatically (a private key block) and so needs a person.
 const SECRET_DETECTORS = [
   /authorization:\s*(?!<redacted>)\S/i,
   /\bbearer\s+(?!<redacted>)[A-Za-z0-9._~+/=-]+/i,
-  /\b(?:sk-ant-|sk-|ghp_|gho_|xoxb-|AIza)[A-Za-z0-9_-]{8,}/,
+  /(?<![A-Za-z0-9])(?:sk-ant-|sk-|ghp_|gho_|xoxb-|AIza)[A-Za-z0-9_-]{8,}/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
 ];
 
@@ -124,6 +161,7 @@ export function redact(text, home) {
   const prefix = home ? home.replace(/\/+$/, '') : '';
   if (prefix) out = out.split(prefix).join('<home>');
   out = out.replace(/\/(?:home|Users)\/[^/\s"'\\]+/g, '<home>');
+  out = redactAuthorization(out);
   for (const [pattern, replacement] of SECRET_REDACTIONS) out = out.replace(pattern, replacement);
   return out;
 }
@@ -143,7 +181,8 @@ function parseJsonLine(line) {
   }
 }
 
-const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** `text` with every regex metacharacter escaped, for a pattern that matches it literally. */
+export const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** Whether a material line is a `command_execution` tool_use that did not
  * succeed: a `status` other than `completed` when one is present, or a

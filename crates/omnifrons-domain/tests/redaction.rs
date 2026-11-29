@@ -107,3 +107,77 @@ fn any_whitespace_the_observer_accepts_may_precede_the_bearer_token() {
         "bearer\u{85}TOKENabc"
     );
 }
+
+/// The union of the observer's `authorization:\s*` rule and the scrub's
+/// line rule: whitespace after the label is kept, line breaks included, and
+/// the value runs to the end of the line it starts on, past a lone `\r`.
+#[test]
+fn the_authorization_value_is_what_either_side_redacted() {
+    for (text, expected) in [
+        ("authorization:\nnext", "authorization:\n<redacted>"),
+        ("authorization: a\rb", "authorization: <redacted>"),
+        ("authorization:\u{a0}tok", "authorization:\u{a0}<redacted>"),
+        (
+            "authorization:\r\n\r\nnext\r\nkept",
+            "authorization:\r\n\r\n<redacted>\r\nkept",
+        ),
+        ("Authorization:  \n", "Authorization:  \n<redacted>"),
+        (
+            "AUTHORIZATION:\u{feff}tok",
+            "AUTHORIZATION:\u{feff}<redacted>",
+        ),
+        (
+            "authorization:\u{2028}tok\u{2028}more",
+            "authorization:\u{2028}<redacted>",
+        ),
+        ("authorization:\u{85}tok", "authorization:<redacted>"),
+        (
+            "x authorization: a\rauthorization: b\nc",
+            "x authorization: <redacted>\nc",
+        ),
+        (
+            "authorization:\nauthorization: b\nc",
+            "authorization:\n<redacted>\nc",
+        ),
+        (
+            "authorization: a\rauthorization:\r\nnext",
+            "authorization: <redacted>\r\n<redacted>",
+        ),
+        (
+            "authorization: a authorization:\nnext\nkept",
+            "authorization: <redacted>\n<redacted>\nkept",
+        ),
+        (
+            "authorization: a\rauthorization:",
+            "authorization: <redacted>",
+        ),
+        (
+            "authorization: \rx authorization: \r",
+            "authorization: \r<redacted>\r",
+        ),
+    ] {
+        assert_eq!(scrub_secrets(text), expected, "{text:?}");
+        assert_eq!(scrub_secrets(expected), expected, "{expected:?}");
+    }
+}
+
+#[test]
+fn the_authorization_value_still_ends_at_its_line_end() {
+    for (text, expected) in [
+        (
+            "Authorization: x\r\nnext",
+            "Authorization: <redacted>\r\nnext",
+        ),
+        (
+            "authorization: a\r\r\nb",
+            "authorization: <redacted>\r\r\nb",
+        ),
+        ("authorization:", "authorization:<redacted>"),
+        (
+            "line one\nauthorization:\ttok\nline three",
+            "line one\nauthorization:\t<redacted>\nline three",
+        ),
+    ] {
+        assert_eq!(scrub_secrets(text), expected, "{text:?}");
+    }
+}

@@ -5,7 +5,8 @@
 //! The rules mirror the VP-S29 observer's redaction
 //! (`docs/evidence/VP-001/procedures/vp-s29-observations.mjs`), so the two
 //! agree on what a secret looks like:
-//! - the rest of a line after `authorization:` (any case);
+//! - the value after `authorization:` (any case) and any whitespace, line
+//!   breaks included: the rest of the line it starts on, past a lone `\r`;
 //! - the token after the word `bearer` (not inside a longer word) and
 //!   whitespace (any case);
 //! - a token that starts with a known key prefix, at a run start or right
@@ -73,24 +74,50 @@ fn is_sha256_hex(run: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// The observer's `authorization:\s*` and the value after it, any case.
+/// The whitespace after the label is kept, line breaks included, so a
+/// value on a later line is caught. The value runs to the next `\n` or the
+/// end of the text, past a lone `\r`, and leaves the `\r`s that end its
+/// line.
+///
+/// A label inside another's value is part of that value, unless the
+/// whitespace after it crosses a line break: its own value is then on a
+/// later line, as the observer's earlier rule read a label after a lone
+/// `\r`.
 fn redact_authorization(text: &str) -> String {
     const LABEL: &str = "authorization:";
+    // ASCII lowercasing keeps every byte offset of `text`.
+    let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let body = line.trim_end_matches(['\n', '\r']);
-        let ending = &line[body.len()..];
-        match body.to_ascii_lowercase().find(LABEL) {
-            Some(at) => {
-                let after = at + LABEL.len();
-                let value = &body[after..];
-                let spaces = value.len() - value.trim_start_matches([' ', '\t']).len();
-                out.push_str(&body[..after + spaces]);
-                out.push_str(REDACTED);
-            }
-            None => out.push_str(body),
+    let mut copied = 0;
+    // The value waiting to be redacted, as a byte range of `text`.
+    let mut value: Option<(usize, usize)> = None;
+    let mut search = 0;
+    while let Some(found) = lower[search..].find(LABEL) {
+        let label_start = search + found;
+        search = label_start + LABEL.len();
+        let after = &text[search..];
+        let start = search + (after.len() - after.trim_start_matches(is_observer_space).len());
+        if let Some((_, end)) = value
+            && label_start < end
+            && !text[search..start].contains('\n')
+        {
+            continue;
         }
-        out.push_str(ending);
+        let line_end = text[start..].find('\n').map_or(text.len(), |at| start + at);
+        let end = start + text[start..line_end].trim_end_matches('\r').len();
+        if let Some((from, to)) = value.replace((start, end)) {
+            out.push_str(&text[copied..from]);
+            out.push_str(REDACTED);
+            copied = to;
+        }
     }
+    if let Some((from, to)) = value {
+        out.push_str(&text[copied..from]);
+        out.push_str(REDACTED);
+        copied = to;
+    }
+    out.push_str(&text[copied..]);
     out
 }
 
