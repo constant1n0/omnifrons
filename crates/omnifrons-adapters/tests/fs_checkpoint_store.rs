@@ -266,7 +266,17 @@ fn an_outcome_already_on_disk_is_read_and_never_replaced() {
 fn an_empty_or_half_written_outcome_file_is_unavailable() {
     let temp = TempDir::new("half-written");
     let store = temp.store();
-    for partial in ["", "c", "clai", "claime", "un", "abort"] {
+    for partial in [
+        "",
+        "c",
+        "clai",
+        "claime",
+        "un",
+        "abort",
+        "claimedX",
+        "Claimed",
+        "claimed\n",
+    ] {
         let id = store.save("sealed text").expect("save");
         let file = outcome_file(&temp.store_dir(), &id);
         std::fs::write(&file, partial).expect("seed");

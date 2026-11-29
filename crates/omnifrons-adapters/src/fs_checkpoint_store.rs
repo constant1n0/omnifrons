@@ -25,13 +25,17 @@
 //! exclusively (`create_new`) and writing the token into it: the first
 //! outcome still wins, but a reader may briefly see a half-written token,
 //! which is not one and so reads as `Unavailable`, failing closed. A write
-//! that fails there removes the file, and nothing is recorded. A link or
-//! create that finds the name taken reads the token there: the same
-//! outcome is acknowledged, another is refused with `Concluded`, and a
-//! token that is not one is `Unavailable` and stays. The temporary file is
-//! removed once linked, created or refused; a crash before that leaves it,
-//! and a later save reclaims it once stale, as it does every temporary
-//! file.
+//! that fails there removes the file, and nothing is recorded; a sync that
+//! fails after a whole write keeps it, since another recorder may already
+//! have been answered from it, and only tells this recorder `Unavailable`.
+//! A crash during that write, or on Windows a reader holding the file open
+//! when a failed write removes it, leaves a partial token, which reads as
+//! `Unavailable` until the checkpoint is pruned. A link or create that
+//! finds the name taken reads the token there: the same outcome is
+//! acknowledged, another is refused with `Concluded`, and a token that is
+//! not one is `Unavailable` and stays. The temporary file is removed once
+//! linked, created or refused; a crash before that leaves it, and a later
+//! save reclaims it once stale, as it does every temporary file.
 //!
 //! **Owner-only.** The directory is `0700` and every file `0600` on unix
 //! (Windows keeps the default ACLs of the user's data directory).
@@ -218,27 +222,45 @@ impl CheckpointStore for FsCheckpointStore {
         id: &CheckpointId,
         outcome: SwitchOutcome,
     ) -> Result<(), CheckpointStoreError> {
-        self.record_outcome_linking(id, outcome, |original, link| {
-            std::fs::hard_link(original, link)
-        })
+        self.record_outcome_with(id, outcome, OutcomeSteps::REAL)
     }
 }
 
-/// The step that hard-links a temporary file to its final name: the real
-/// `std::fs::hard_link`, or a stand-in a unit test injects.
+/// The step that hard-links a temporary file to its final name.
 type Link = fn(&Path, &Path) -> std::io::Result<()>;
+/// The step that writes the token into the final name the fallback created.
+type WriteStep = fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>;
+/// The step that syncs the final name the fallback created.
+type SyncStep = fn(&std::fs::File) -> std::io::Result<()>;
+
+/// The filesystem steps an outcome record takes: the real ones, or
+/// stand-ins a unit test injects.
+#[derive(Clone, Copy)]
+struct OutcomeSteps {
+    link: Link,
+    write: WriteStep,
+    sync: SyncStep,
+}
+
+impl OutcomeSteps {
+    const REAL: Self = Self {
+        link: |original, link| std::fs::hard_link(original, link),
+        write: |file, bytes| file.write_all(bytes),
+        sync: |file| file.sync_all(),
+    };
+}
 
 impl FsCheckpointStore {
-    /// [`CheckpointStore::record_outcome`] with `link` as the link step.
-    fn record_outcome_linking(
+    /// [`CheckpointStore::record_outcome`] through `steps`.
+    fn record_outcome_with(
         &self,
         id: &CheckpointId,
         outcome: SwitchOutcome,
-        link: Link,
+        steps: OutcomeSteps,
     ) -> Result<(), CheckpointStoreError> {
         std::fs::metadata(self.file(id, Self::EXTENSION)).map_err(|error| not_found_or(&error))?;
         let target = self.file(id, Self::OUTCOME_EXTENSION);
-        let linked = link_owner_only(&self.dir, &target, outcome.as_str().as_bytes(), link)
+        let linked = link_owner_only(&self.dir, &target, outcome.as_str().as_bytes(), steps)
             .map_err(|_| CheckpointStoreError::Unavailable)?;
         if linked {
             sync_dir(&self.dir);
@@ -344,33 +366,43 @@ fn replace_owner_only(dir: &Path, target: &Path, bytes: &[u8]) -> std::io::Resul
 /// network or FUSE mounts) falls back to [`create_owner_only`], exclusive
 /// too. The temporary file is removed on every path; the link keeps the
 /// content.
-fn link_owner_only(dir: &Path, target: &Path, bytes: &[u8], link: Link) -> std::io::Result<bool> {
+fn link_owner_only(
+    dir: &Path,
+    target: &Path,
+    bytes: &[u8],
+    steps: OutcomeSteps,
+) -> std::io::Result<bool> {
     let temp = write_temporary(dir, bytes)?;
-    let linked = match link(&temp, target) {
+    let linked = match (steps.link)(&temp, target) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(_) => create_owner_only(target, bytes),
+        Err(_) => create_owner_only(target, bytes, steps),
     };
     let _ = std::fs::remove_file(&temp);
     linked
 }
 
 /// Create `target` exclusively, owner-only, write `bytes` to it and sync
-/// it: `true` once written, `false` when `target` already exists. Until
-/// the write ends a reader sees a partial token, which is not a token. A
-/// file whose write fails is removed, so nothing is recorded.
-fn create_owner_only(target: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+/// it: `true` once written and synced, `false` when `target` already
+/// exists. Until the write ends a reader sees a partial token, which is not
+/// a token (none is a prefix of another), so no recorder can be answered
+/// from it: a file whose write fails is removed, and nothing is recorded.
+/// Once the token is whole another recorder may have read it and been
+/// answered, so a sync that fails then keeps the file and is an error: the
+/// recorder does not know the outcome is durable, and no one is
+/// contradicted.
+fn create_owner_only(target: &Path, bytes: &[u8], steps: OutcomeSteps) -> std::io::Result<bool> {
     let mut file = match owner_only_options().open(target) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
         Err(error) => return Err(error),
     };
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(error) = written {
+    if let Err(error) = (steps.write)(&mut file, bytes) {
+        drop(file);
         let _ = std::fs::remove_file(target);
         return Err(error);
     }
+    (steps.sync)(&file)?;
     Ok(true)
 }
 
@@ -412,14 +444,15 @@ fn sync_dir(dir: &Path) {
 
 #[cfg(test)]
 mod tests {
-    //! The outcome record on a filesystem without hard links, through the
-    //! injected link step: the integration tests reach only the real one.
+    //! The outcome record on a filesystem without hard links, and its
+    //! fallback's failing write or sync, through injected steps: the
+    //! integration tests reach only the real ones.
 
     use std::io::ErrorKind;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{CheckpointStore as _, CheckpointStoreError, FsCheckpointStore, Path, PathBuf};
-    use super::{Link, SwitchOutcome};
+    use super::{Link, OutcomeSteps, SwitchOutcome};
 
     /// A drop-guard temp directory, outside the worktree.
     struct TempDir(PathBuf);
@@ -463,6 +496,14 @@ mod tests {
         ("unsupported", unsupported),
     ];
 
+    /// The real steps but `link`.
+    fn linking(link: Link) -> OutcomeSteps {
+        OutcomeSteps {
+            link,
+            ..OutcomeSteps::REAL
+        }
+    }
+
     /// The names in `store`'s directory: the checkpoint and its outcome,
     /// and any temporary file left over.
     fn names(store: &FsCheckpointStore) -> Vec<String> {
@@ -488,18 +529,18 @@ mod tests {
             let id = store.save("sealed").expect("save");
 
             assert_eq!(
-                store.record_outcome_linking(&id, SwitchOutcome::Claimed, link),
+                store.record_outcome_with(&id, SwitchOutcome::Claimed, linking(link)),
                 Ok(()),
                 "{label}: a link that fails falls back to an exclusive create"
             );
             assert_eq!(store.outcome(&id), Ok(Some(SwitchOutcome::Claimed)));
             assert_eq!(
-                store.record_outcome_linking(&id, SwitchOutcome::Claimed, link),
+                store.record_outcome_with(&id, SwitchOutcome::Claimed, linking(link)),
                 Ok(()),
                 "{label}: the same outcome again is acknowledged"
             );
             assert_eq!(
-                store.record_outcome_linking(&id, SwitchOutcome::Aborted, link),
+                store.record_outcome_with(&id, SwitchOutcome::Aborted, linking(link)),
                 Err(CheckpointStoreError::Concluded(SwitchOutcome::Claimed)),
                 "{label}: another outcome is refused with the first"
             );
@@ -538,7 +579,10 @@ mod tests {
                             let (store, id, barrier) = (&store, &id, &barrier);
                             scope.spawn(move || {
                                 barrier.wait();
-                                (outcome, store.record_outcome_linking(id, outcome, link))
+                                (
+                                    outcome,
+                                    store.record_outcome_with(id, outcome, linking(link)),
+                                )
                             })
                         })
                         .collect();
@@ -575,6 +619,90 @@ mod tests {
                 kept.as_str()
             );
             assert_eq!(names(&store).len(), 2, "{label}: no temporary file remains");
+        }
+    }
+
+    /// A sync that fails after the whole token was written.
+    fn failing_sync(_: &std::fs::File) -> std::io::Result<()> {
+        Err(ErrorKind::Other.into())
+    }
+
+    /// A write that fails after its first two bytes.
+    fn failing_write(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+        std::io::Write::write_all(file, &bytes[..2])?;
+        Err(ErrorKind::WriteZero.into())
+    }
+
+    /// Once the token is whole another recorder may have read it and been
+    /// answered from it, so a sync that fails then keeps the file: the
+    /// recorder is told `Unavailable`, and the outcome still stands.
+    #[test]
+    fn a_sync_that_fails_after_a_whole_write_keeps_the_outcome() {
+        let temp = TempDir::new("sync-fails");
+        let store = temp.store();
+        let id = store.save("sealed").expect("save");
+        let steps = OutcomeSteps {
+            sync: failing_sync,
+            ..linking(permission_denied)
+        };
+
+        assert_eq!(
+            store.record_outcome_with(&id, SwitchOutcome::Claimed, steps),
+            Err(CheckpointStoreError::Unavailable),
+            "the recorder does not know its outcome is durable"
+        );
+        let outcome_file = store.file(&id, FsCheckpointStore::OUTCOME_EXTENSION);
+        assert_eq!(
+            std::fs::read_to_string(outcome_file).expect("the file is kept"),
+            "claimed"
+        );
+        assert_eq!(store.outcome(&id), Ok(Some(SwitchOutcome::Claimed)));
+        assert_eq!(
+            store.record_outcome_with(&id, SwitchOutcome::Aborted, linking(permission_denied)),
+            Err(CheckpointStoreError::Concluded(SwitchOutcome::Claimed)),
+            "a later different outcome is refused with the kept one"
+        );
+        assert_eq!(
+            store.record_outcome_with(&id, SwitchOutcome::Claimed, linking(permission_denied)),
+            Ok(())
+        );
+        assert_eq!(names(&store).len(), 2, "no temporary file remains");
+    }
+
+    /// A partial token is not a token, so no recorder can have been
+    /// answered from it: a write that fails removes the file, nothing is
+    /// recorded, and a later record of any outcome is the first.
+    #[test]
+    fn a_write_that_fails_part_way_removes_the_file_and_records_nothing() {
+        for later in [
+            SwitchOutcome::Claimed,
+            SwitchOutcome::Uncertain,
+            SwitchOutcome::Aborted,
+        ] {
+            let temp = TempDir::new("write-fails");
+            let store = temp.store();
+            let id = store.save("sealed").expect("save");
+            let steps = OutcomeSteps {
+                write: failing_write,
+                ..linking(permission_denied)
+            };
+
+            assert_eq!(
+                store.record_outcome_with(&id, SwitchOutcome::Claimed, steps),
+                Err(CheckpointStoreError::Unavailable)
+            );
+            assert_eq!(
+                names(&store),
+                [format!("{id}.{}", FsCheckpointStore::EXTENSION)],
+                "no outcome file and no temporary file remain"
+            );
+            assert_eq!(store.outcome(&id), Ok(None), "nothing is recorded");
+            assert_eq!(
+                store.record_outcome_with(&id, later, linking(permission_denied)),
+                Ok(()),
+                "{later:?} is recorded after the failed write"
+            );
+            assert_eq!(store.outcome(&id), Ok(Some(later)));
         }
     }
 }
