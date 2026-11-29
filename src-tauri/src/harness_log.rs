@@ -108,13 +108,7 @@ impl HarnessLogDir {
     /// its mode cannot be set.
     pub fn open(base: &Path) -> Result<Self, HarnessLogError> {
         let path = base.join(DIR_NAME);
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&path)?;
-        #[cfg(unix)]
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        create_owner_only_dir(&path)?;
         Ok(Self { path })
     }
 
@@ -127,6 +121,40 @@ impl HarnessLogDir {
     fn file_for(&self, run_id: &RunId) -> PathBuf {
         self.path.join(format!("{}.jsonl", run_id.as_str()))
     }
+}
+
+/// Create `path` and its missing parents, and make `path` mode `0700` on
+/// Unix, also when it already existed with a wider mode. Windows keeps the
+/// default ACLs of the parent. Shared with the device log
+/// (`crate::device_log`).
+///
+/// # Errors
+///
+/// Returns the I/O error if the directory cannot be created or its mode
+/// cannot be set.
+pub(crate) fn create_owner_only_dir(path: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(())
+}
+
+/// Create the file at `path` for writing, failing if it exists, with mode
+/// `0600` on Unix. Shared with the device log (`crate::device_log`).
+///
+/// # Errors
+///
+/// Returns the I/O error if the file exists or cannot be created.
+pub(crate) fn create_owner_only_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
 }
 
 /// The managed state commands read: the log directory as opened at
@@ -166,14 +194,29 @@ fn run_order_key(file_name: &str) -> Option<(u64, u64, u64)> {
 /// age out. A delete that fails is counted and logged by error kind at
 /// debug level, never returned as an error.
 pub fn prune(dir: &HarnessLogDir, keep: usize) -> PruneReport {
-    let Ok(entries) = std::fs::read_dir(&dir.path) else {
+    prune_oldest(&dir.path, keep, run_order_key, "a harness log")
+}
+
+/// Delete the entries of `dir` with the lowest `order_key` beyond `keep`.
+/// Only names `order_key` maps to `Some` are counted or deleted, at most
+/// [`MAX_SCANNED_ENTRIES`] entries are read, and a delete that fails is
+/// counted and logged at debug level by error kind as "`what` could not be
+/// pruned", never returned as an error. Shared with the device log
+/// (`crate::device_log`).
+pub(crate) fn prune_oldest<K: Ord>(
+    dir: &Path,
+    keep: usize,
+    order_key: impl Fn(&str) -> Option<K>,
+    what: &str,
+) -> PruneReport {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return PruneReport::default();
     };
-    let mut logs: Vec<((u64, u64, u64), std::ffi::OsString)> = entries
+    let mut logs: Vec<(K, std::ffi::OsString)> = entries
         .take(MAX_SCANNED_ENTRIES)
         .filter_map(Result::ok)
         .map(|entry| entry.file_name())
-        .filter_map(|name| Some((run_order_key(name.to_str()?)?, name)))
+        .filter_map(|name| Some((order_key(name.to_str()?)?, name)))
         .collect();
     logs.sort();
     let mut report = PruneReport {
@@ -182,11 +225,11 @@ pub fn prune(dir: &HarnessLogDir, keep: usize) -> PruneReport {
     };
     let excess = logs.len().saturating_sub(keep);
     for (_, name) in logs.into_iter().take(excess) {
-        match std::fs::remove_file(dir.path.join(&name)) {
+        match std::fs::remove_file(dir.join(&name)) {
             Ok(()) => report.deleted += 1,
             Err(error) => {
                 report.failed += 1;
-                tracing::debug!(kind = ?error.kind(), "a harness log could not be pruned");
+                tracing::debug!(kind = ?error.kind(), "{what} could not be pruned");
             }
         }
     }
@@ -260,11 +303,7 @@ impl HarnessLog {
         now: SystemTime,
         cap: u64,
     ) -> Result<Self, HarnessLogError> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(dir.file_for(run_id))?;
+        let file = create_owner_only_file(&dir.file_for(run_id))?;
         Self::from_writer(Box::new(file), run_id, adapter, now, cap)
     }
 

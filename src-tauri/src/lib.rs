@@ -6,6 +6,7 @@
 //! (docs/repository-layout.md § Crate map).
 
 mod adapter_state;
+mod device_log;
 mod executable_state;
 mod harness_log;
 mod health;
@@ -39,6 +40,7 @@ use ipc::wrong_root::{misplaced_list, misplaced_remedy, wrongroot_scan, wrongroo
 use omnifrons_supervisor::TokioProcessSupervisor;
 use outbox_state::OutboxState;
 use publication_state::PublicationState;
+use std::io::Write as _;
 use tauri::Manager as _;
 use wrong_root_state::WrongRootState;
 
@@ -94,6 +96,17 @@ pub fn run() {
             // no-path-leak rule governs, but there is still no reason to
             // print it any louder than that.
             let store_dir = app.path().app_local_data_dir()?;
+            // The device log (`crate::device_log`) is installed as soon as
+            // its directory is known. Events emitted before this point (the
+            // panic hook's report of a panic before `setup` runs, anything
+            // logged while the builder starts) have no subscriber and are
+            // dropped, and records sent through the `log` crate, as Tauri
+            // and its dependencies send theirs, are never bridged into it.
+            // A log that cannot be opened leaves the app running without
+            // one; the reason, which names no path, goes to stderr.
+            if let Err(error) = device_log::install(&store_dir) {
+                let _ = writeln!(std::io::stderr(), "omnifrons: no device log: {error}");
+            }
             tracing::debug!(store_dir = %store_dir.display(), "opening the approval store");
             // The publication surface's device paths -- the product work
             // area and the asset roots -- sit under the same directory

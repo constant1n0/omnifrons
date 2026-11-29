@@ -17,6 +17,7 @@ tauri-plugin-dialog = "2.7.3"
 thiserror = "2.0.20"
 tokio = "1.53.1"
 tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false }
 
 [workspace.lints.clippy]
 all = "deny"
