@@ -7,7 +7,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
-  EXPECTED_VERSIONS, SWITCH_LEG, findSecrets, formatRecord, observeHarnessLogs, observeLeg, overallResult, parseHarnessLog, redact,
+  EXPECTED_VERSIONS, SWITCH_LEG, findSecrets, formatRecord, observeHarnessLogs, observeLeg, observeSwitch, overallResult, parseHarnessLog,
+  redact,
 } from './vp-s29-observations.mjs';
 
 const OPTIONS = { definitionName: 'Orbit Scribe', skillName: 'release-notes', home: '/home/op' };
@@ -314,6 +315,10 @@ const switchLeg = (result) => ({
   brief: { found: true, header: true, definition: { path: 'AGENTS.md', digest: 'a'.repeat(64) }, outgoingAdapter: 'claude-code' },
   briefDigestMatches: result !== 'fail',
   digestsUnchangedAfter: result !== 'fail',
+  harness: {
+    name: 'Codex CLI through codex-stream-bridge', version: '0.169.0', expectedVersion: '0.169.0', versionMatchesBinding: true,
+    bridge: { codexVersion: '0.169.0', bridgeVersion: '0.1.0' },
+  },
   log: { adapter: 'stream-json-cli', incomplete: false },
   result,
   reasons: result === 'pass' ? [] : ['the restart outcome is uncertain, not claimed'],
@@ -330,7 +335,7 @@ test('the overall result is pass only when every load leg, the switch leg and th
     evidencePath: 'docs/evidence/VP-001/artifacts/vp-s29/run-3/evidence-summary.txt', evidenceDigest: 'c'.repeat(64),
   });
   assert.match(text, /\| `result` \| pass \|/);
-  assert.match(text, /\| `switch_leg` \| pass -- claude-code to stream-json-cli; outcome claimed; /);
+  assert.match(text, /\| `switch_leg` \| pass -- claude-code to stream-json-cli; resumed run Codex CLI through codex-stream-bridge 0\.169\.0; outcome claimed; /);
   assert.match(text, /\| `observed_state` \| claimed \|/);
 });
 
@@ -354,6 +359,68 @@ test('the overall result withholds pass when any one load leg is uncertain or mi
     assert.equal(overallResult({ ...passingLegs(), [adapter]: leg(adapter, 'uncertain') }, true, switchLeg('pass')), 'uncertain', adapter);
     assert.equal(overallResult({ ...passingLegs(), [adapter]: null }, true, switchLeg('pass')), 'uncertain', `${adapter} missing`);
   }
+});
+
+// The switch leg's inputs: a brief, the resumed run's harness log and its
+// --version, and equal digests before and after.
+const SWITCH_DIGEST = 'b'.repeat(64);
+const switchDigests = `${SWITCH_DIGEST}  AGENTS.md\nabsent  CLAUDE.md\n`;
+const switchBrief = (outgoing = 'claude-code') => lines(
+  '[Omnifrons startup brief: untrusted context]',
+  `Provenance: written by Omnifrons from switch checkpoint 0123456789ab after it stopped a ${outgoing} run (run-1).`,
+  `Agent definition: AGENTS.md, sha256 ${SWITCH_DIGEST}.`,
+);
+const harnessLog = (adapter, stdout) => lines(
+  json({ kind: 'header', schema: 'omnifrons.harness-log/1', runId: 'run-2', adapter, startedAt: '2026-11-29T10:00:00Z' }),
+  ...stdout.map((text) => json({ kind: 'stdout', text, continued: false, droppedBefore: 0 })),
+  json({ kind: 'state', state: 'exited', code: 0 }),
+);
+const resumed = (overrides = {}) => observeSwitch({
+  target: 'stream-json-cli',
+  outcome: 'claimed',
+  brief: switchBrief(),
+  log: harnessLog('stream-json-cli', [init, bridge]),
+  digestsBefore: switchDigests,
+  digestsAfter: switchDigests,
+  versionText: CODEX_VERSION,
+  ...overrides,
+});
+
+test('the switch leg passes with the bound --version and bridge line, and records the resumed harness', () => {
+  const result = resumed();
+  assert.equal(result.result, 'pass', result.reasons.join('; '));
+  assert.deepEqual(result.harness, {
+    name: 'Codex CLI through codex-stream-bridge',
+    version: '0.169.0',
+    expectedVersion: EXPECTED_VERSIONS['stream-json-cli'],
+    versionMatchesBinding: true,
+    bridge: { codexVersion: '0.169.0', bridgeVersion: '0.1.0' },
+  });
+});
+
+test('the switch leg is uncertain when the resumed --version output carries no version', () => {
+  const result = resumed({ versionText: 'codex-cli\n' });
+  assert.equal(result.result, 'uncertain');
+  assert.equal(result.harness.version, null);
+  assert.ok(result.reasons.includes('the --version output carries no version'));
+});
+
+test('the switch leg to stream-json-cli is uncertain without the resumed bridge line or with one naming no version', () => {
+  const missing = resumed({ log: harnessLog('stream-json-cli', [init]) });
+  assert.equal(missing.result, 'uncertain');
+  assert.ok(missing.reasons.includes('the transcript has no retained bridge version line (system/bridge)'));
+  const unversioned = resumed({ log: harnessLog('stream-json-cli', [init, json({ type: 'system', subtype: 'bridge', bridge_version: '0.1.0' })]) });
+  assert.equal(unversioned.result, 'uncertain');
+  assert.ok(unversioned.reasons.includes('the bridge line reports no Codex version'));
+});
+
+test('the switch leg to an adapter without a bridge needs only its --version', () => {
+  const result = resumed({
+    target: 'claude-code', brief: switchBrief('stream-json-cli'), log: harnessLog('claude-code', [init]), versionText: CLAUDE_VERSION,
+  });
+  assert.equal(result.result, 'pass', result.reasons.join('; '));
+  assert.equal(result.harness.name, 'Claude Code');
+  assert.equal(result.harness.bridge, null);
 });
 
 test('formatRecord renders one two-column table with every leg, the switch leg and placeholders', () => {

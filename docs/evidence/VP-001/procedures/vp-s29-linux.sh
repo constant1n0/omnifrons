@@ -13,8 +13,8 @@
 #        vp-s29-linux.sh compare <digests-a> <digests-b>
 #        vp-s29-linux.sh observe <adapter> <harness-log>... <version-file>
 #        vp-s29-linux.sh observe-switch <target-adapter> <claimed|uncertain|aborted>
-#          (reads brief-switch.txt, log-switch-1.jsonl, digests-before.txt and
-#          digests-after-switch.txt in the run folder; a missing one is missing evidence)
+#          (reads brief-switch.txt, log-switch-1.jsonl, version-switch.txt, digests-before.txt
+#          and digests-after-switch.txt in the run folder; a missing one is missing evidence)
 #        vp-s29-linux.sh record --run-date <YYYY-MM-DD> [--record-id <id>]
 #          [--baseline-id <id>] [--build-channel <channel, default packaged-ci>]
 #          [--build-channel-digest <sha256> --exercised-artifact-digest <sha256>]
@@ -163,8 +163,9 @@ mode_observe() {
 }
 
 # The switch leg: the restart's startup brief capture, the resumed run's
-# harness log and the digests before the switch and after the resumed run,
-# all at fixed names in the run folder, plus the outcome token the panel showed.
+# harness log and `--version` output, and the digests before the switch and
+# after the resumed run, all at fixed names in the run folder, plus the
+# outcome token the panel showed.
 mode_observe_switch() {
   [[ $# -eq 2 ]] || die_usage "observe-switch needs <target-adapter> <outcome>"
   local target="$1" outcome="$2" dir
@@ -178,7 +179,7 @@ mode_observe_switch() {
   local outputs=("${dir}/observation-switch.json" "${dir}/brief-switch-redacted.txt" "${dir}/transcript-switch.txt" "${dir}/log-summary-switch.json")
   rm -f "${outputs[@]}"
   node "${procedures_dir}/vp-s29-observations.mjs" switch --target "${target}" --outcome "${outcome}" \
-    --brief "${dir}/brief-switch.txt" --log "${dir}/log-switch-1.jsonl" \
+    --brief "${dir}/brief-switch.txt" --log "${dir}/log-switch-1.jsonl" --version-file "${dir}/version-switch.txt" \
     --digests-before "${dir}/digests-before.txt" --digests-after "${dir}/digests-after-switch.txt" \
     ${manifest[@]+"${manifest[@]}"} ${home[@]+"${home[@]}"} \
     --brief-out "${dir}/brief-switch-redacted.txt" --redacted-out "${dir}/transcript-switch.txt" \

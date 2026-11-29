@@ -12,8 +12,9 @@ restart outcome is `claimed`, the startup brief capture names the definition
 rendered from the checkpoint after its seal is verified, so it names the
 checkpoint's definition path and digest), the brief's provenance line parses,
 names an outgoing adapter, and that adapter differs from the target, the
-digests are unchanged after the resumed run, and the resumed run's harness log
-names the target adapter. Any
+digests are unchanged after the resumed run, the resumed run's harness log
+names the target adapter, and the resumed run's harness version is the bound
+one (its `--version` output and, for `stream-json-cli`, the bridge line). Any
 other outcome, or any missing evidence, is `uncertain`; a changed digest, the
 brief's included, is `fail`. The run's overall `result` is `pass`, and the run
 discharges the ADR-0005 gate, only when every load leg and the switch leg are
@@ -209,11 +210,16 @@ the prompt.
    records `uncertain`.
 5. When the resumed run ends, immediately
    `procedures/vp-s29-linux.sh digests after-switch`.
-6. Copy the restart's startup brief, shown collapsed under "Untrusted startup
+6. Right after it, save the target harness's version into the run folder:
+   `codex --version > <run dir>/version-switch.txt` (the target's own CLI, as
+   in step 1.2). A version other than the bound one, or a missing file,
+   leaves the leg `uncertain`; for `stream-json-cli` the resumed log's bridge
+   line must report the bound Codex version too.
+7. Copy the restart's startup brief, shown collapsed under "Untrusted startup
    brief", into the run folder as `brief-switch.txt`, exactly as shown.
-7. Copy the resumed run's harness log (its first event names it, as for the
+8. Copy the resumed run's harness log (its first event names it, as for the
    per-adapter runs) into the run folder as `log-switch-1.jsonl`.
-8. Note the outcome token the panel shows after "Outcome:" (`claimed`,
+9. Note the outcome token the panel shows after "Outcome:" (`claimed`,
    `uncertain` or `aborted`); §5 step 3 takes it.
 
 The brief quotes the outgoing run's prompt as its goal, so it may hold
@@ -236,10 +242,11 @@ commit it: `observe-switch` writes the redacted copy that is retained.
    header, final state, truncation and dropped-frame counts).
 3. The switch leg: `procedures/vp-s29-linux.sh observe-switch stream-json-cli <outcome>`
    with the target adapter and the outcome token noted in §4 ("Switch leg",
-   step 8). It reads
-   `brief-switch.txt`, `log-switch-1.jsonl`, `digests-before.txt` and
-   `digests-after-switch.txt` from the run folder (a missing one leaves the
-   leg `uncertain`) and writes `observation-switch.json`, the redacted brief
+   step 9). It reads
+   `brief-switch.txt`, `log-switch-1.jsonl`, `version-switch.txt`,
+   `digests-before.txt` and `digests-after-switch.txt` from the run folder (a
+   missing one leaves the leg `uncertain`) and writes `observation-switch.json`
+   (with the resumed run's harness name and version), the redacted brief
    `brief-switch-redacted.txt`, the resumed run's redacted
    `transcript-switch.txt` and `log-summary-switch.json`. Like `observe`, it
    exits 1 and keeps none of them when a secret-shaped value remains after
@@ -261,6 +268,7 @@ commit it: `observe-switch` writes the redacted copy that is retained.
    every leg is, which no load leg can be yet, else `uncertain` (or `fail`);
    per-leg results stay in the narrative rows.
 6. Commit `observation-*.json`, `transcript-*.txt`, `log-summary-*.json`, `digests-*.txt`,
+   the `--version` outputs (`<cli>-version.txt`, `version-switch.txt`),
    `brief-switch-redacted.txt`, `evidence-summary.txt` and `record.md`. Never
    commit the `private/` folder, the raw `log-*.jsonl` logs, the copied
    `brief-switch.txt`, credentials or a path under a home directory.

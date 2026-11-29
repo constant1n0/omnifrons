@@ -35,14 +35,16 @@
 // the checkpoint after its seal is verified, so its definition line is the
 // checkpoint's reference), the brief's provenance line parses, names an
 // outgoing adapter, and that adapter differs from the target, the digests
-// after the resumed run equal those before, and the resumed run's harness log
-// names the target adapter and is complete. A changed digest, the brief's
-// included, is `fail`; any other outcome or missing evidence is `uncertain`.
+// after the resumed run equal those before, the resumed run's harness log
+// names the target adapter and is complete, and the resumed run's harness
+// version is the bound one (its `--version` output and, for `stream-json-cli`,
+// the bridge line). A changed digest, the brief's included, is `fail`; any
+// other outcome or missing evidence is `uncertain`.
 //
 // CLI: node vp-s29-observations.mjs <adapter> <version-file> <harness-log>...
 //        [--manifest <file>] [--skill <name>] [--home <dir>] [--redacted-out <file>] [--summary-out <file>]
 //      node vp-s29-observations.mjs switch --target <adapter> --outcome <claimed|uncertain|aborted>
-//        --brief <file> --log <file> --digests-before <file> --digests-after <file>
+//        --brief <file> --log <file> --version-file <file> --digests-before <file> --digests-after <file>
 //        [--manifest <file>] [--home <dir>] [--brief-out <file>] [--redacted-out <file>] [--summary-out <file>]
 //        (a missing input file is missing evidence, never an error)
 //      node vp-s29-observations.mjs record --run-dir <dir> --run-id <id> --run-date <date>
@@ -201,6 +203,51 @@ function findLines(lines, pattern) {
   return lines.filter((line) => pattern.test(line));
 }
 
+/** A transcript's non-empty lines, control characters stripped and trimmed. */
+function transcriptLines(transcript) {
+  return normalizeText(transcript).split('\n').map((line) => line.trim()).filter((line) => line !== '');
+}
+
+/**
+ * A harness's identity from its `--version` output and, for the bridge
+ * (`stream-json-cli`), the transcript's retained `system/bridge` line, with
+ * the reasons it is not the bound one. Shared by the load legs and the switch
+ * leg's resumed run. A null `versionText` (no output captured) and a null
+ * `parsed` (no transcript) add no reason of their own: the caller names them.
+ */
+function harnessIdentity(adapter, versionText, parsed) {
+  const reasons = [];
+  const version = versionText === null ? null : SEMVER.exec(versionText)?.[0] ?? null;
+  const expectedVersion = EXPECTED_VERSIONS[adapter];
+  let versionMatchesBinding = version === expectedVersion;
+  if (versionText !== null) {
+    if (version === null) reasons.push('the --version output carries no version');
+    else if (!versionMatchesBinding) reasons.push(`the harness version ${version} is not the bound ${expectedVersion}`);
+  }
+  let bridge = null;
+  if (adapter === 'stream-json-cli' && parsed !== null) {
+    const bridgeLine = parsed.find((value) => value && value.type === 'system' && value.subtype === 'bridge');
+    if (bridgeLine) {
+      bridge = {
+        codexVersion: SEMVER.exec(String(bridgeLine.codex_version ?? ''))?.[0] ?? null,
+        bridgeVersion: typeof bridgeLine.bridge_version === 'string' ? bridgeLine.bridge_version : null,
+      };
+      if (bridge.codexVersion !== null && bridge.codexVersion !== expectedVersion) {
+        versionMatchesBinding = false;
+        reasons.push(`the bridge reports Codex ${bridge.codexVersion}, not the bound ${expectedVersion}`);
+      }
+    } else {
+      reasons.push('the transcript has no retained bridge version line (system/bridge)');
+    }
+  }
+  return {
+    harness: {
+      name: HARNESS_NAMES[adapter], version, expectedVersion, versionMatchesBinding, bridge,
+    },
+    reasons,
+  };
+}
+
 /**
  * Derives one leg's observation.
  * @param {{adapter: string, transcript: string, versionText: string,
@@ -217,32 +264,16 @@ export function observeLeg({
 }) {
   if (!Object.hasOwn(EXPECTED_VERSIONS, adapter)) throw new Error(`unknown adapter: ${adapter}`);
   const reasons = [];
-  const lines = normalizeText(transcript).split('\n').map((line) => line.trim()).filter((line) => line !== '');
+  const lines = transcriptLines(transcript);
   if (lines.length === 0) reasons.push('the transcript is empty');
   const parsed = lines.map(parseJsonLine);
 
   // Harness identity.
-  const version = SEMVER.exec(versionText)?.[0] ?? null;
-  const expectedVersion = EXPECTED_VERSIONS[adapter];
-  let versionMatchesBinding = version === expectedVersion;
-  if (version === null) reasons.push('the --version output carries no version');
-  else if (!versionMatchesBinding) reasons.push(`the harness version ${version} is not the bound ${expectedVersion}`);
-  let bridge = null;
-  if (adapter === 'stream-json-cli') {
-    const bridgeLine = parsed.find((value) => value && value.type === 'system' && value.subtype === 'bridge');
-    if (bridgeLine) {
-      bridge = {
-        codexVersion: SEMVER.exec(String(bridgeLine.codex_version ?? ''))?.[0] ?? null,
-        bridgeVersion: typeof bridgeLine.bridge_version === 'string' ? bridgeLine.bridge_version : null,
-      };
-      if (bridge.codexVersion !== null && bridge.codexVersion !== expectedVersion) {
-        versionMatchesBinding = false;
-        reasons.push(`the bridge reports Codex ${bridge.codexVersion}, not the bound ${expectedVersion}`);
-      }
-    } else {
-      reasons.push('the transcript has no retained bridge version line (system/bridge)');
-    }
-  }
+  const identity = harnessIdentity(adapter, versionText ?? '', parsed);
+  reasons.push(...identity.reasons);
+  const {
+    version, expectedVersion, versionMatchesBinding, bridge,
+  } = identity.harness;
 
   // Material that comes from the harness, not the model's prose: `system`
   // lines and `tool_use` blocks (a read names its file in its input), without
@@ -457,11 +488,13 @@ export function definitionDigest(digestsText) {
  * Derives the switch leg's observation. Every input text is null when its
  * file is missing, which is missing evidence (`uncertain`), never an error.
  * @param {{target: string, outcome: string, brief: string|null, log: string|null,
- *   digestsBefore: string|null, digestsAfter: string|null, home?: string}} input
+ *   versionText: string|null, digestsBefore: string|null, digestsAfter: string|null, home?: string}} input
  *   `log` is the resumed run's harness log; it throws when it is not one.
+ *   `versionText` is the target harness's `--version` output, captured right
+ *   after the resumed run.
  */
 export function observeSwitch({
-  target, outcome, brief = null, log = null, digestsBefore = null, digestsAfter = null, home = '',
+  target, outcome, brief = null, log = null, versionText = null, digestsBefore = null, digestsAfter = null, home = '',
 }) {
   if (!Object.hasOwn(EXPECTED_VERSIONS, target)) throw new Error(`unknown adapter: ${target}`);
   if (!SWITCH_OUTCOMES.includes(outcome)) throw new Error(`unknown switch outcome: ${outcome}`);
@@ -514,9 +547,11 @@ export function observeSwitch({
   }
 
   let summary = null;
+  let resumedLines = null;
   if (log === null) unproven('no harness log of the resumed run (log-switch-1.jsonl)');
   else {
     const parsed = parseHarnessLog(log);
+    resumedLines = transcriptLines(parsed.stdoutLines.join('\n')).map(parseJsonLine);
     summary = { ...logSummary(parsed), incomplete: false };
     if (parsed.header.adapter !== target) {
       unproven(`the resumed run's log header names the adapter ${parsed.header.adapter}, not the target ${target}`);
@@ -535,6 +570,16 @@ export function observeSwitch({
     }
   }
 
+  // The resumed run is a run: its harness must be the bound version, by its
+  // `--version` output and, for the bridge, the resumed log's bridge line.
+  const identity = harnessIdentity(target, versionText, resumedLines);
+  if (versionText === null) unproven('no --version output of the resumed run (version-switch.txt)');
+  for (const reason of identity.reasons) unproven(reason);
+  if (!identity.harness.versionMatchesBinding) proven = false;
+  if (identity.harness.bridge !== null && identity.harness.bridge.codexVersion === null) {
+    unproven('the bridge line reports no Codex version');
+  }
+
   let result = 'uncertain';
   if (changed) result = 'fail';
   else if (proven) result = 'pass';
@@ -542,6 +587,7 @@ export function observeSwitch({
     leg: 'switch',
     targetAdapter: target,
     outcome,
+    harness: identity.harness,
     brief: facts === null ? { found: false } : {
       found: true,
       header: facts.header,
@@ -584,6 +630,7 @@ function switchCell(observation) {
   if (!observation) return `${SWITCH_LEG.result} -- ${SWITCH_LEG.reason}`;
   const facts = [
     `${observation.brief.outgoingAdapter ?? 'unknown adapter'} to ${observation.targetAdapter}`,
+    `resumed run ${observation.harness?.name ?? 'unknown harness'} ${observation.harness?.version ?? 'unknown version'}`,
     `outcome ${observation.outcome}`,
     `brief definition digest matches ${observation.briefDigestMatches ?? 'unknown'}`,
     `digests unchanged after the resumed run ${observation.digestsUnchangedAfter ?? 'unknown'}`,
@@ -728,6 +775,7 @@ function switchMain(args) {
     outcome: argValue(args, '--outcome'),
     brief,
     log,
+    versionText: readOptional(argValue(args, '--version-file')),
     digestsBefore: readOptional(argValue(args, '--digests-before')),
     digestsAfter: readOptional(argValue(args, '--digests-after')),
     home,

@@ -426,7 +426,7 @@ const briefText = (digest, path = 'AGENTS.md', provenance = PROVENANCE) => `${[
 /** One switch leg's artifacts in a prepared run folder, then `observe-switch`. */
 function observedSwitch(dir, {
   outcome = 'claimed', brief = true, briefDigest = null, logAdapter = 'stream-json-cli', changeAfter = false, briefExtra = '',
-  provenance = PROVENANCE,
+  provenance = PROVENANCE, version = 'codex-cli 0.169.0\n', bridgeLine = BRIDGE_VERSION,
 } = {}) {
   const run = prepared(dir);
   writeFileSync(join(run.root, 'AGENTS.md'), 'canonical\n');
@@ -435,7 +435,10 @@ function observedSwitch(dir, {
   if (changeAfter) writeFileSync(join(run.root, 'AGENTS.md'), 'changed by the resumed run\n');
   assert.equal(sh(['digests', 'after-switch'], run.env).status, 0);
   if (brief) writeFileSync(join(run.runDir, 'brief-switch.txt'), briefText(briefDigest ?? before, 'AGENTS.md', provenance) + briefExtra);
-  writeLog(join(run.runDir, 'log-switch-1.jsonl'), logAdapter, [BRIDGE_INIT, BRIDGE_VERSION, bridgeReads('skills/release-notes/SKILL.md')]);
+  const bridgeLines = bridgeLine === null ? [] : [bridgeLine];
+  writeLog(join(run.runDir, 'log-switch-1.jsonl'), logAdapter, [BRIDGE_INIT, ...bridgeLines, bridgeReads('skills/release-notes/SKILL.md')]);
+  // The resumed run's `--version`, captured right after it (operator §4, "Switch leg").
+  if (version !== null) writeFileSync(join(run.runDir, 'version-switch.txt'), version);
   const result = sh(['observe-switch', 'stream-json-cli', outcome], run.env);
   const file = join(run.runDir, 'observation-switch.json');
   return { ...run, before, result, observation: existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null };
@@ -452,12 +455,17 @@ test('observe-switch: a claimed restart whose brief carries the before digest pa
     assert.equal(observation.briefDigestMatches, true);
     assert.equal(observation.digestsUnchangedAfter, true);
     assert.equal(observation.log.adapter, 'stream-json-cli');
+    // The bound version passes: the resumed run's --version and its bridge line.
+    assert.equal(observation.harness.name, 'Codex CLI through codex-stream-bridge');
+    assert.equal(observation.harness.version, '0.169.0');
+    assert.equal(observation.harness.versionMatchesBinding, true);
+    assert.equal(observation.harness.bridge.codexVersion, '0.169.0');
     for (const name of ['brief-switch-redacted.txt', 'transcript-switch.txt', 'log-summary-switch.json']) {
       assert.ok(existsSync(join(runDir, name)), name);
     }
     assert.equal(sh(['record', '--run-date', '2026-11-29'], env).status, 0);
     const record = readFileSync(join(runDir, 'record.md'), 'utf8');
-    assert.match(record, /\| `switch_leg` \| pass -- claude-code to stream-json-cli; outcome claimed; brief definition digest matches true; /);
+    assert.match(record, /\| `switch_leg` \| pass -- claude-code to stream-json-cli; resumed run Codex CLI through codex-stream-bridge 0\.169\.0; outcome claimed; brief definition digest matches true; /);
     assert.match(record, /\| `observed_state` \| claimed \|/);
     // No load leg can pass yet (no harness emits a loaded-file notice), so the run stays uncertain.
     assert.match(record, /\| `result` \| uncertain \|/);
@@ -532,6 +540,38 @@ test('observe-switch: a brief with no parsable provenance records the leg uncert
     assert.equal(observation.result, 'uncertain');
     assert.equal(observation.brief.outgoingAdapter, null);
     assert.ok(observation.reasons.includes('the brief has no parsable provenance line naming the outgoing adapter'));
+  });
+});
+
+test('observe-switch: a resumed-run --version other than the bound one records the leg uncertain', LINUX_ONLY, () => {
+  withDir((dir) => {
+    const { result, observation } = observedSwitch(dir, { version: 'codex-cli 0.170.0\n' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(observation.result, 'uncertain');
+    assert.equal(observation.harness.version, '0.170.0');
+    assert.equal(observation.harness.versionMatchesBinding, false);
+    assert.ok(observation.reasons.includes('the harness version 0.170.0 is not the bound 0.169.0'));
+  });
+});
+
+test('observe-switch: a missing version-switch.txt records the leg uncertain', LINUX_ONLY, () => {
+  withDir((dir) => {
+    const { result, observation } = observedSwitch(dir, { version: null });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(observation.result, 'uncertain');
+    assert.equal(observation.harness.version, null);
+    assert.ok(observation.reasons.includes('no --version output of the resumed run (version-switch.txt)'));
+  });
+});
+
+test('observe-switch: a resumed bridge line reporting another Codex version records the leg uncertain', LINUX_ONLY, () => {
+  withDir((dir) => {
+    const bridgeLine = BRIDGE_VERSION.replace('codex-cli 0.169.0', 'codex-cli 0.170.0');
+    const { result, observation } = observedSwitch(dir, { bridgeLine });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(observation.result, 'uncertain');
+    assert.equal(observation.harness.bridge.codexVersion, '0.170.0');
+    assert.ok(observation.reasons.includes('the bridge reports Codex 0.170.0, not the bound 0.169.0'));
   });
 });
 
