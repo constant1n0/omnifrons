@@ -2036,3 +2036,69 @@ Three stacked-to-main pull requests (#169 the domain verdict, #170 the applicati
 ### Debt and open questions
 
 Stale rows against a host version; the startup brief's assembly and the VP scenario's "same definition digest" (slice 5); a switch check for a nested root rather than the workspace root.
+
+## Checkpoint-and-restart switching (same device)
+
+Domain, application, shell and renderer: `crates/omnifrons-domain/src/{switch_checkpoint.rs, switch_brief.rs}`, `crates/omnifrons-app/src/switch.rs`, the store `crates/omnifrons-adapters/src/fs_checkpoint_store.rs`, `src-tauri/src/ipc/switch.rs` and `renderer/src/SwitchSection.tsx`, the Agent panel's "Model switch" section. A model change is a checkpoint-and-restart handoff (target-architecture.md § Model and harness switching), never a transfer of a vendor session; on one device the memory and Git planes are not transferred.
+
+### IPC shapes
+
+Three commands and eight error codes. No payload carries a device path: the sealed checkpoint stays in `<app local data dir>/switch-checkpoints` and crosses the wire only as its opaque id (1 to 64 characters of `[A-Za-z0-9_-]`; any other token is `invalid-request`).
+
+| Command | Params | Returns |
+| --- | --- | --- |
+| `switch_prepare` | `targetAdapter: string`, `chosenHost: string \| null` | `SwitchPrepareDto` |
+| `switch_restart` | `checkpointId: string`, `prompt: string`, `approval: ApprovalIdDto`, `startAnyway: boolean`, `onFrame: Channel<HarnessFrame>` | `SwitchRestartDto` |
+| `switch_cancel` | `checkpointId: string` | `SwitchCancelDto` |
+
+`switch_prepare` stops first: the active workspace's latest live adapter run is stopped through the supervisor exactly as `harness_stop` stops one, and its forwarder's end is awaited for a bounded time; with no live run, the workspace's last finished run of this app instance is the outgoing run. It then inventories the workspace (bounded), runs the switch check for the target (`chosenHost` names the loader-table host for a target bound to none, as `definition_switch_check`'s `host` does) and seals the checkpoint:
+
+```jsonc
+{
+  "schema": "omnifrons.switch-prepare/1",
+  "checkpointId": "…",
+  "state": "uncertain",                    // or "prepared"
+  "reasons": ["inventory-incomplete"],     // empty when "prepared"
+  "switchCheck": { "schema": "omnifrons.definition-switch-check/1", … }
+}
+```
+
+A reason is one of the domain's tokens `run-not-terminal`, `descendants-unproven` and `inventory-incomplete`, plus `workspace-changed` at restart. `switch_restart` verifies the checkpoint's seal, re-inventories the workspace, compares it with the checkpoint's inventory and renders the startup brief; it never restores an approval: `approval` is the target's own.
+
+```jsonc
+{
+  "schema": "omnifrons.switch-restart/1",
+  "checkpointId": "…",
+  "brief": "[Omnifrons startup brief: untrusted context]\n…",
+  "reasons": [],
+  "consistency": { "kind": "consistent" },   // or { "kind": "changed", "added", "removed", "modified" }, { "kind": "unproven" }
+  "result": { "kind": "started", "outcome": "claimed", "process": 4242 }
+}
+```
+
+`brief` is the brief exactly as the target receives it ahead of the prompt, untrusted context naming the definition by root-relative path and digest: the VP-S29 "startup brief capture". `result` is `{ "kind": "needs-review" }` when the plan is `uncertain` and `startAnyway` is false (nothing spawned, no outcome recorded, so the switch can still be started anyway or cancelled); `{ "kind": "started", outcome, process }` when the target was spawned through `harness_spawn`'s own launch path, its frames streaming over `onFrame` like any run and its goal the user's prompt alone; or `{ "kind": "spawn-failed", outcome, error }`, recorded `uncertain`. The outcome is an HTP-001-R1 state: `claimed` only when the plan was ready and the spawn succeeded, `uncertain` otherwise. `switch_cancel` records `aborted` and answers `{ "schema": "omnifrons.switch-cancel/1", "checkpointId", "outcome": "aborted" }`. An outcome is terminal: a later restart or cancel of the same switch is refused with `checkpoint-concluded`, except a cancel of an `aborted` switch, which is acknowledged.
+
+```jsonc
+{"code": "no-run-to-switch", "message": "no run to switch from"}
+{"code": "checkpoint-unknown", "message": "no checkpoint is stored under that id"}
+{"code": "checkpoint-store-unavailable", "message": "the checkpoint store is unavailable"}
+{"code": "checkpoint-unverified", "message": "the checkpoint's integrity could not be verified"}
+{"code": "checkpoint-malformed", "message": "the stored checkpoint is malformed"}
+{"code": "project-mismatch", "message": "the checkpoint belongs to another project"}
+{"code": "inventory-unavailable", "message": "the workspace could not be inventoried"}
+{"code": "checkpoint-concluded", "message": "the switch has already concluded", "detail": {"outcome": "claimed"}}
+// every switch step holds the shell's launch slot for its whole run, and is refused at once:
+{"code": "run-active", "message": "a model switch is already in progress"}
+{"code": "run-active", "message": "a run is being launched; switch once it has started"}
+{"code": "run-active", "message": "the active workspace is changing; switch once it is picked"}
+{"code": "run-active", "message": "a run is still active; stop it before switching"}
+// while a switch step holds the slot, every other launch and every workspace pick is refused at once:
+{"code": "run-active", "message": "a model switch is in progress; start once it has finished"}                  // harness_spawn
+{"code": "run-active", "message": "a model switch is in progress; pick a workspace once it has finished"}       // workspace_pick
+```
+
+`ShellErrorCode` gains exactly eight values: `no-run-to-switch`, `checkpoint-unknown`, `checkpoint-store-unavailable`, `checkpoint-unverified`, `checkpoint-malformed`, `project-mismatch`, `inventory-unavailable`, `checkpoint-concluded`. `ShellErrorDetail` gains `{outcome}` for `checkpoint-concluded`, the outcome the switch already came to. The switch steps also answer existing codes: `unknown-adapter` for a target outside the built-in set, `invalid-request` for a host holding a control character or a malformed checkpoint id, `workspace-unavailable`, the outbox policy's errors, and `prompt-too-large` when the brief and the prompt together exceed the 16 KiB prompt cap. `run-active` gains the refusals above, and two commands now give it: `harness_spawn` (every launch but the switch step's own target) and `workspace_pick`, each with nothing done, and each answering exactly as before when no switch step holds the slot. Nothing waits on the slot.
+
+### Relationship to VP-001
+
+[VP-S29](desktop-stack-verification-plan.md#scenario-catalog)'s switch leg runs through these commands from the Agent panel: the restart's `brief` is its startup brief capture and the outcome token its restart outcome ([the operator procedure](evidence/VP-001/procedures/vp-s29-operator.md), § 4 "Switch leg").
