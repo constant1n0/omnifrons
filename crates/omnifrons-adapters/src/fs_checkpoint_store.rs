@@ -19,12 +19,19 @@
 //! file, which is then hard-linked to the final name. A hard link fails
 //! when the name exists (on Linux, macOS and NTFS alike), so of two
 //! outcomes racing on one switch exactly one is linked, atomically, and a
-//! reader sees a whole token or none. A link that finds the name taken
-//! reads the token there: the same outcome is acknowledged, another is
-//! refused with `Concluded`, and a token that is not one is `Unavailable`
-//! and stays. The temporary file is removed once linked or refused; a
-//! crash before that leaves it, and a later save reclaims it once stale,
-//! as it does every temporary file.
+//! reader sees a whole token or none. On a filesystem without hard links
+//! (FAT, exFAT, some network or FUSE mounts) a link that fails for any
+//! reason but a taken name falls back to creating the final name
+//! exclusively (`create_new`) and writing the token into it: the first
+//! outcome still wins, but a reader may briefly see a half-written token,
+//! which is not one and so reads as `Unavailable`, failing closed. A write
+//! that fails there removes the file, and nothing is recorded. A link or
+//! create that finds the name taken reads the token there: the same
+//! outcome is acknowledged, another is refused with `Concluded`, and a
+//! token that is not one is `Unavailable` and stays. The temporary file is
+//! removed once linked, created or refused; a crash before that leaves it,
+//! and a later save reclaims it once stale, as it does every temporary
+//! file.
 //!
 //! **Owner-only.** The directory is `0700` and every file `0600` on unix
 //! (Windows keeps the default ACLs of the user's data directory).
@@ -211,9 +218,27 @@ impl CheckpointStore for FsCheckpointStore {
         id: &CheckpointId,
         outcome: SwitchOutcome,
     ) -> Result<(), CheckpointStoreError> {
+        self.record_outcome_linking(id, outcome, |original, link| {
+            std::fs::hard_link(original, link)
+        })
+    }
+}
+
+/// The step that hard-links a temporary file to its final name: the real
+/// `std::fs::hard_link`, or a stand-in a unit test injects.
+type Link = fn(&Path, &Path) -> std::io::Result<()>;
+
+impl FsCheckpointStore {
+    /// [`CheckpointStore::record_outcome`] with `link` as the link step.
+    fn record_outcome_linking(
+        &self,
+        id: &CheckpointId,
+        outcome: SwitchOutcome,
+        link: Link,
+    ) -> Result<(), CheckpointStoreError> {
         std::fs::metadata(self.file(id, Self::EXTENSION)).map_err(|error| not_found_or(&error))?;
         let target = self.file(id, Self::OUTCOME_EXTENSION);
-        let linked = link_owner_only(&self.dir, &target, outcome.as_str().as_bytes())
+        let linked = link_owner_only(&self.dir, &target, outcome.as_str().as_bytes(), link)
             .map_err(|_| CheckpointStoreError::Unavailable)?;
         if linked {
             sync_dir(&self.dir);
@@ -222,8 +247,9 @@ impl CheckpointStore for FsCheckpointStore {
         match read_outcome(&target)? {
             Some(existing) if existing == outcome => Ok(()),
             Some(existing) => Err(CheckpointStoreError::Concluded(existing)),
-            // Taken when linked, gone since: a prune removed it, so what
-            // it held is unknown.
+            // Taken when linked or created, gone since: a prune, or a
+            // fallback create whose write failed, removed it, so what it
+            // held is unknown.
             None => Err(CheckpointStoreError::Unavailable),
         }
     }
@@ -313,17 +339,39 @@ fn replace_owner_only(dir: &Path, target: &Path, bytes: &[u8]) -> std::io::Resul
 
 /// Write `bytes` to a fresh owner-only temporary file in `dir`, sync it,
 /// and hard-link it to `target`, which a hard link never replaces: `true`
-/// once linked, `false` when `target` already exists. The temporary file
-/// is removed either way; the link keeps the content.
-fn link_owner_only(dir: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+/// once linked, `false` when `target` already exists. A link that fails
+/// for another reason (a filesystem without hard links: FAT, exFAT, some
+/// network or FUSE mounts) falls back to [`create_owner_only`], exclusive
+/// too. The temporary file is removed on every path; the link keeps the
+/// content.
+fn link_owner_only(dir: &Path, target: &Path, bytes: &[u8], link: Link) -> std::io::Result<bool> {
     let temp = write_temporary(dir, bytes)?;
-    let linked = match std::fs::hard_link(&temp, target) {
+    let linked = match link(&temp, target) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => Err(error),
+        Err(_) => create_owner_only(target, bytes),
     };
     let _ = std::fs::remove_file(&temp);
     linked
+}
+
+/// Create `target` exclusively, owner-only, write `bytes` to it and sync
+/// it: `true` once written, `false` when `target` already exists. Until
+/// the write ends a reader sees a partial token, which is not a token. A
+/// file whose write fails is removed, so nothing is recorded.
+fn create_owner_only(target: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+    let mut file = match owner_only_options().open(target) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(target);
+        return Err(error);
+    }
+    Ok(true)
 }
 
 /// Remove temporary files in `dir` last modified over
@@ -360,4 +408,173 @@ fn sync_dir(dir: &Path) {
     }
     #[cfg(not(unix))]
     let _ = dir;
+}
+
+#[cfg(test)]
+mod tests {
+    //! The outcome record on a filesystem without hard links, through the
+    //! injected link step: the integration tests reach only the real one.
+
+    use std::io::ErrorKind;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{CheckpointStore as _, CheckpointStoreError, FsCheckpointStore, Path, PathBuf};
+    use super::{Link, SwitchOutcome};
+
+    /// A drop-guard temp directory, outside the worktree.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "omnifrons-checkpoint-store-unit-{}-{label}-{n}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("fixture dir");
+            Self(dir)
+        }
+
+        fn store(&self) -> FsCheckpointStore {
+            FsCheckpointStore::under(&self.0)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The link step of a Linux FAT or exFAT mount: the VFS refuses a link
+    /// on a filesystem without one with `EPERM`.
+    fn permission_denied(_: &Path, _: &Path) -> std::io::Result<()> {
+        Err(ErrorKind::PermissionDenied.into())
+    }
+
+    /// The link step of a macOS FAT mount, which answers `ENOTSUP`.
+    fn unsupported(_: &Path, _: &Path) -> std::io::Result<()> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
+    const FAILING_LINKS: [(&str, Link); 2] = [
+        ("permission-denied", permission_denied),
+        ("unsupported", unsupported),
+    ];
+
+    /// The names in `store`'s directory: the checkpoint and its outcome,
+    /// and any temporary file left over.
+    fn names(store: &FsCheckpointStore) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(store.dir())
+            .expect("list the store")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn without_hard_links_the_first_outcome_is_created_exclusively_and_still_wins() {
+        for (label, link) in FAILING_LINKS {
+            let temp = TempDir::new(label);
+            let store = temp.store();
+            let id = store.save("sealed").expect("save");
+
+            assert_eq!(
+                store.record_outcome_linking(&id, SwitchOutcome::Claimed, link),
+                Ok(()),
+                "{label}: a link that fails falls back to an exclusive create"
+            );
+            assert_eq!(store.outcome(&id), Ok(Some(SwitchOutcome::Claimed)));
+            assert_eq!(
+                store.record_outcome_linking(&id, SwitchOutcome::Claimed, link),
+                Ok(()),
+                "{label}: the same outcome again is acknowledged"
+            );
+            assert_eq!(
+                store.record_outcome_linking(&id, SwitchOutcome::Aborted, link),
+                Err(CheckpointStoreError::Concluded(SwitchOutcome::Claimed)),
+                "{label}: another outcome is refused with the first"
+            );
+            let outcome_file = store.file(&id, FsCheckpointStore::OUTCOME_EXTENSION);
+            assert_eq!(
+                std::fs::read_to_string(outcome_file).expect("outcome"),
+                "claimed"
+            );
+            assert_eq!(names(&store).len(), 2, "{label}: no temporary file remains");
+        }
+    }
+
+    /// Outcomes racing on one checkpoint without hard links: exactly one is
+    /// kept whole, and no caller is told another outcome won. A caller that
+    /// reads the winner's file before its token is whole sees `Unavailable`
+    /// and fails closed.
+    #[test]
+    fn without_hard_links_racing_outcomes_keep_exactly_one() {
+        for (label, link) in FAILING_LINKS {
+            let temp = TempDir::new(&format!("race-{label}"));
+            let store = temp.store();
+            let id = store.save("sealed").expect("save");
+            let reported = [
+                SwitchOutcome::Claimed,
+                SwitchOutcome::Aborted,
+                SwitchOutcome::Uncertain,
+            ]
+            .repeat(3);
+            let barrier = std::sync::Barrier::new(reported.len());
+
+            let results: Vec<(SwitchOutcome, Result<(), CheckpointStoreError>)> =
+                std::thread::scope(|scope| {
+                    let racers: Vec<_> = reported
+                        .iter()
+                        .map(|&outcome| {
+                            let (store, id, barrier) = (&store, &id, &barrier);
+                            scope.spawn(move || {
+                                barrier.wait();
+                                (outcome, store.record_outcome_linking(id, outcome, link))
+                            })
+                        })
+                        .collect();
+                    racers
+                        .into_iter()
+                        .map(|racer| racer.join().expect("racer"))
+                        .collect()
+                });
+
+            let kept = store
+                .outcome(&id)
+                .expect("readable")
+                .expect("one outcome is kept");
+            for (outcome, result) in &results {
+                match result {
+                    Ok(()) => assert_eq!(*outcome, kept, "{label}: only the kept one is Ok"),
+                    Err(CheckpointStoreError::Concluded(existing)) => {
+                        assert_ne!(*outcome, kept, "{label}");
+                        assert_eq!(*existing, kept, "{label}: refused with the kept one");
+                    }
+                    Err(CheckpointStoreError::Unavailable) => {}
+                    Err(other) => panic!("{label}: {outcome:?} got {other:?}"),
+                }
+            }
+            assert!(
+                results
+                    .iter()
+                    .any(|(outcome, result)| *outcome == kept && result.is_ok()),
+                "{label}: the caller whose outcome was kept is acknowledged"
+            );
+            let outcome_file = store.file(&id, FsCheckpointStore::OUTCOME_EXTENSION);
+            assert_eq!(
+                std::fs::read_to_string(outcome_file).expect("outcome"),
+                kept.as_str()
+            );
+            assert_eq!(names(&store).len(), 2, "{label}: no temporary file remains");
+        }
+    }
 }

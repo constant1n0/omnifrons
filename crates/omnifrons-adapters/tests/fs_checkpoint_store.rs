@@ -259,6 +259,38 @@ fn an_outcome_already_on_disk_is_read_and_never_replaced() {
     );
 }
 
+/// Without hard links an outcome file exists before its token is whole: an
+/// empty or half-written one reads as `Unavailable`, never as no outcome
+/// or as another one, and is never replaced.
+#[test]
+fn an_empty_or_half_written_outcome_file_is_unavailable() {
+    let temp = TempDir::new("half-written");
+    let store = temp.store();
+    for partial in ["", "c", "clai", "claime", "un", "abort"] {
+        let id = store.save("sealed text").expect("save");
+        let file = outcome_file(&temp.store_dir(), &id);
+        std::fs::write(&file, partial).expect("seed");
+
+        assert_eq!(
+            store.outcome(&id),
+            Err(CheckpointStoreError::Unavailable),
+            "{partial:?}"
+        );
+        for outcome in [
+            SwitchOutcome::Claimed,
+            SwitchOutcome::Uncertain,
+            SwitchOutcome::Aborted,
+        ] {
+            assert_eq!(
+                store.record_outcome(&id, outcome),
+                Err(CheckpointStoreError::Unavailable),
+                "{partial:?} against {outcome:?}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&file).expect("outcome"), partial);
+    }
+}
+
 /// Outcomes racing on one checkpoint: exactly one is kept, every caller
 /// that reported it is acknowledged, and every other is refused with it.
 #[test]
