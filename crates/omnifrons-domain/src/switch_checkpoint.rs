@@ -958,14 +958,28 @@ impl SwitchCheckpoint {
 /// `goal` with its secret-shaped values redacted, cut to
 /// [`AgentPrompt::MAX_BYTES`] at a character boundary. `None` only if the
 /// result is not a valid prompt, which never keeps the unscrubbed text.
+///
+/// A cut can leave a fragment the scrub reads as secret-shaped: part of a
+/// 64-hex digest, or an `authorization:` label without its whole
+/// `<redacted>`. The cut text is scrubbed again, and while that grows it
+/// past the cap the cut moves back one character, so the stored goal is
+/// one the scrub keeps and a decode re-reads unchanged.
 fn scrubbed_goal(goal: &AgentPrompt) -> Option<AgentPrompt> {
-    let mut text = scrub_secrets(goal.as_str());
-    if text.len() > AgentPrompt::MAX_BYTES {
-        let mut end = AgentPrompt::MAX_BYTES;
+    let text = scrub_secrets(goal.as_str());
+    if text.len() <= AgentPrompt::MAX_BYTES {
+        return AgentPrompt::new(text).ok();
+    }
+    let mut end = AgentPrompt::MAX_BYTES;
+    loop {
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        text.truncate(end);
+        let kept = scrub_secrets(&text[..end]);
+        if kept.len() <= AgentPrompt::MAX_BYTES {
+            return AgentPrompt::new(kept).ok();
+        }
+        // The scrub only grows a cut text by a `<redacted>` at its end, so
+        // a few characters back it fits; the empty text always does.
+        end -= 1;
     }
-    AgentPrompt::new(text).ok()
 }

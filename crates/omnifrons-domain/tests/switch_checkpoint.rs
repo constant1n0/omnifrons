@@ -370,6 +370,82 @@ fn a_goal_that_redaction_grows_past_the_cap_is_cut_at_a_character_boundary() {
     assert!(!checkpoint.encode_body().contains("bearer a"));
 }
 
+/// The goal a checkpoint built from `goal` stores, after checking it is a
+/// fixpoint of the scrub, within the cap, free of a long run the scrub
+/// would redact, and the same after encode then decode.
+fn stored_goal(goal: String) -> String {
+    let mut long = facts(EXITED);
+    long.goal = Some(AgentPrompt::new(goal).expect("prompt within the cap"));
+    let checkpoint = SwitchCheckpoint::new(long).expect("checkpoint");
+    let stored = checkpoint
+        .facts()
+        .goal
+        .as_ref()
+        .map(AgentPrompt::as_str)
+        .expect("a cut goal is kept")
+        .to_string();
+    assert!(
+        stored.len() <= AgentPrompt::MAX_BYTES,
+        "{} bytes",
+        stored.len()
+    );
+    assert_eq!(scrub_secrets(&stored), stored, "a fixpoint of the scrub");
+    let long_run = stored
+        .split(|c: char| !(c.is_ascii_alphanumeric() || "+=_-".contains(c)))
+        .find(|run| {
+            let digest = run.len() == 64
+                && run
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+            run.len() >= 40 && !digest
+        });
+    assert_eq!(long_run, None, "no run the long-run rule redacts");
+    let decoded = SwitchCheckpoint::decode_body(&checkpoint.encode_body()).expect("decodes");
+    assert_eq!(
+        decoded.facts().goal.as_ref().map(AgentPrompt::as_str),
+        Some(stored.as_str()),
+        "encode then decode keeps the goal"
+    );
+    stored
+}
+
+#[test]
+fn a_cut_goal_leaves_no_fragment_the_scrub_would_change() {
+    // Each `bearer a` grows by nine bytes when scrubbed, so the scrubbed
+    // goal passes the cap and is cut.
+    let grown = "bearer a\n".repeat(2);
+    let scrubbed_head = "bearer <redacted>\n".repeat(2);
+    // The cut keeps 55 characters of a 64-hex digest, a run the long-run
+    // rule redacts: the stored goal ends in its redaction instead.
+    let digest = "ab".repeat(32);
+    let spaces = " ".repeat(16_293);
+    let goal = format!("{grown}{spaces}{digest}");
+    assert_eq!(goal.len(), AgentPrompt::MAX_BYTES - 9);
+    assert_eq!(
+        stored_goal(goal),
+        format!("{scrubbed_head}{spaces}<redacted>")
+    );
+    // The cut falls inside the `<redacted>` of an authorization value: the
+    // stored goal stops before the label's colon, where a scrub changes
+    // nothing.
+    let spaces = " ".repeat(16_327);
+    let goal = format!("{grown}{spaces}\nauthorization: x");
+    assert_eq!(
+        stored_goal(goal),
+        format!("{scrubbed_head}{spaces}\nauthorization")
+    );
+}
+
+#[test]
+fn a_goal_the_scrub_keeps_within_the_cap_is_stored_whole() {
+    let goal = format!(
+        "{}{}",
+        " ".repeat(AgentPrompt::MAX_BYTES - 64),
+        "ab".repeat(32)
+    );
+    assert_eq!(stored_goal(goal.clone()), goal);
+}
+
 #[test]
 fn a_secret_shaped_path_is_refused() {
     let mut named = facts(EXITED);
