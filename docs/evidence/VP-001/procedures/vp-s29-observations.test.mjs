@@ -537,6 +537,25 @@ test('redact scrubs secret-shaped values and findSecrets reports what is left', 
   assert.ok(findSecrets(`raw ${key}`).length > 0);
 });
 
+test('bearer counts only as a whole word, and any whitespace may precede its token', () => {
+  for (const text of ['pallbearer duties', '_bearer abc', 'Xbearer abc', '9bearer abc']) {
+    assert.equal(redact(text, ''), text, text);
+    assert.deepEqual(findSecrets(text), [], text);
+  }
+  for (const [text, expected] of [
+    ['ébearer xyz', 'ébearer <redacted>'],
+    ['bearer-bearer tok', 'bearer-bearer <redacted>'],
+    ['(bearer tok)', '(bearer <redacted>)'],
+    ['Bearer\nTOKENabc', 'Bearer\n<redacted>'],
+    ['bearer\u00a0TOKENabc', 'bearer\u00a0<redacted>'],
+    ['bearer\u0085TOKENabc', 'bearer\u0085TOKENabc'],
+  ]) {
+    assert.equal(redact(text, ''), expected, JSON.stringify(text));
+    assert.deepEqual(findSecrets(expected), [], JSON.stringify(expected));
+  }
+  assert.ok(findSecrets('ébearer xyz').length > 0);
+});
+
 test('redact with an empty or slash-only HOME prefix never splits the text', () => {
   assert.equal(redact('abc', '/'), 'abc');
   assert.equal(redact('abc', '//'), 'abc');

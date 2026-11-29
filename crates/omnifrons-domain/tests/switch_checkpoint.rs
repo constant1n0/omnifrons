@@ -5,6 +5,7 @@
 use omnifrons_domain::adapter::{AdapterId, AgentPrompt};
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::outbox::RunId;
+use omnifrons_domain::redaction::scrub_secrets;
 use omnifrons_domain::scope::ProcessTerminalState;
 use omnifrons_domain::switch_check::DefinitionReference;
 use omnifrons_domain::switch_checkpoint::{
@@ -265,6 +266,8 @@ fn root_relative_paths_refuse_anything_that_could_name_a_raw_location() {
         ("", PathError::Empty),
         ("/etc/passwd", PathError::Absolute),
         ("C:/Users/x", PathError::Absolute),
+        ("C:foo/bar", PathError::Absolute),
+        ("z:", PathError::Absolute),
         ("a\\b", PathError::Backslash),
         ("a/../b", PathError::DotComponent),
         ("./a", PathError::DotComponent),
@@ -279,6 +282,9 @@ fn root_relative_paths_refuse_anything_that_could_name_a_raw_location() {
         path("skills/release-notes/SKILL.md").as_str(),
         "skills/release-notes/SKILL.md"
     );
+    for kept in ["ab:c", "1:x", "a/C:foo", ":x"] {
+        assert_eq!(path(kept).as_str(), kept);
+    }
 }
 
 #[test]
@@ -341,6 +347,27 @@ fn a_secret_in_the_goal_is_redacted_before_it_is_stored() {
         Some("deploy with bearer <redacted> please")
     );
     assert!(!checkpoint.encode_body().contains("abc123XYZ"));
+}
+
+#[test]
+fn a_goal_that_redaction_grows_past_the_cap_is_cut_at_a_character_boundary() {
+    let text = format!("bearer a{}", "\u{e9}".repeat(8_188));
+    assert_eq!(text.len(), AgentPrompt::MAX_BYTES);
+    let mut long = facts(EXITED);
+    long.goal = Some(AgentPrompt::new(text).expect("prompt at the cap"));
+    let checkpoint = SwitchCheckpoint::new(long).expect("checkpoint");
+    let goal = checkpoint
+        .facts()
+        .goal
+        .as_ref()
+        .map(AgentPrompt::as_str)
+        .expect("a cut goal is kept");
+    assert!(goal.len() <= AgentPrompt::MAX_BYTES, "{} bytes", goal.len());
+    assert!(AgentPrompt::new(goal).is_ok());
+    assert!(goal.starts_with("bearer <redacted>"));
+    assert!(!goal.contains("bearer a"));
+    assert_eq!(scrub_secrets(goal), goal);
+    assert!(!checkpoint.encode_body().contains("bearer a"));
 }
 
 #[test]

@@ -6,7 +6,8 @@
 //! (`docs/evidence/VP-001/procedures/vp-s29-observations.mjs`), so the two
 //! agree on what a secret looks like:
 //! - the rest of a line after `authorization:` (any case);
-//! - the token after `bearer` and spaces (any case);
+//! - the token after the word `bearer` (not inside a longer word) and
+//!   whitespace (any case);
 //! - a token that starts with a known key prefix, at a run start or right
 //!   after `-` or `_`, and has at least eight
 //!   more characters;
@@ -93,28 +94,61 @@ fn redact_authorization(text: &str) -> String {
     out
 }
 
+/// A word character of JavaScript's `\b` without the `u` flag: ASCII only,
+/// so a non-ASCII letter before `bearer` is a word boundary.
+const fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// A character of JavaScript's `\s`, which is not Rust's
+/// [`char::is_whitespace`]: it adds U+FEFF and leaves out U+0085.
+const fn is_observer_space(c: char) -> bool {
+    // `\t` to `\r`, and the spaces U+2000 to U+200A.
+    let ranges = matches!(c, '\t'..='\r' | '\u{2000}'..='\u{200a}');
+    let singles = matches!(
+        c,
+        ' ' | '\u{a0}'
+            | '\u{1680}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+    );
+    ranges || singles || c == '\u{feff}'
+}
+
+/// The observer's `\bbearer\s+` followed by a token, any case: the word
+/// `bearer` not inside a longer word, then whitespace, then the token.
 fn redact_bearer(text: &str) -> String {
     const WORD: &str = "bearer";
+    // ASCII lowercasing keeps every byte offset of `text`.
     let lower = text.to_ascii_lowercase();
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let (mut copied, mut search) = (0, 0);
     while let Some(found) = lower[search..].find(WORD) {
-        let mut pos = search + found + WORD.len();
-        let spaces_start = pos;
-        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
-            pos += 1;
+        let start = search + found;
+        let word_end = start + WORD.len();
+        // A miss resumes right after the word, as the observer's scan
+        // does, so `bearer-bearer x` still finds its second `bearer`.
+        search = word_end;
+        if start > 0 && is_word_byte(bytes[start - 1]) {
+            continue;
         }
-        let token_start = pos;
-        while pos < bytes.len() && is_bearer_class(bytes[pos]) {
-            pos += 1;
-        }
-        if token_start > spaces_start && pos > token_start {
+        let after = &text[word_end..];
+        let token_start =
+            word_end + (after.len() - after.trim_start_matches(is_observer_space).len());
+        let token_len = bytes[token_start..]
+            .iter()
+            .take_while(|&&byte| is_bearer_class(byte))
+            .count();
+        if token_start > word_end && token_len > 0 {
             out.push_str(&text[copied..token_start]);
             out.push_str(REDACTED);
-            copied = pos;
+            copied = token_start + token_len;
+            search = copied;
         }
-        search = pos;
     }
     out.push_str(&text[copied..]);
     out

@@ -76,8 +76,9 @@ impl RootRelativePath {
     ///
     /// # Errors
     ///
-    /// [`PathError`] for an empty, absolute or drive-prefixed path, a
-    /// backslash, a `.` or `..` or empty component, or a control character.
+    /// [`PathError`] for an empty, absolute or drive-prefixed (`C:/x` or
+    /// `C:x`) path, a backslash, a `.` or `..` or empty component, or a
+    /// control character.
     pub fn new(text: impl Into<String>) -> Result<Self, PathError> {
         let text = text.into();
         if text.is_empty() {
@@ -92,14 +93,13 @@ impl RootRelativePath {
         if text.contains('\\') {
             return Err(PathError::Backslash);
         }
-        let mut components = text.split('/');
-        let first = components.next().unwrap_or_default();
-        let drive =
-            first.len() == 2 && first.ends_with(':') && first.as_bytes()[0].is_ascii_alphabetic();
-        if drive {
+        // A drive prefix, `C:/x` or the drive-relative `C:x`.
+        if let [letter, b':', ..] = text.as_bytes()
+            && letter.is_ascii_alphabetic()
+        {
             return Err(PathError::Absolute);
         }
-        for component in std::iter::once(first).chain(components) {
+        for component in text.split('/') {
             match component {
                 "" => return Err(PathError::EmptyComponent),
                 "." | ".." => return Err(PathError::DotComponent),
