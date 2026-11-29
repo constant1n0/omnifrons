@@ -42,6 +42,17 @@
 //! through `Read::take` one byte past what the budget has left, so a file
 //! that grows while it is hashed still cannot carry the total past it.
 //!
+//! **In name order, whatever order the platform lists in.** A directory's
+//! listing is read before any of its names is visited, then visited in
+//! name order: by the name's bytes, which for a UTF-8 name is the order
+//! `Inventory` sorts its paths in. Its subdirectories are listed in name
+//! order too, each walked whole before the next. So the entries a stopping
+//! bound keeps, and the first gap, do not depend on `read_dir` order. Every
+//! name read counts toward the examined bound, so a listing is read at most
+//! one name past what the bound has left, and one with more names than
+//! that stops the walk before any of them is visited: which of them the
+//! platform listed first must not decide what is kept.
+//!
 //! **What is incomplete and what is an error.** The root's own listing
 //! failing is `WorkspaceInventoryError::RootUnreadable`. Below it, an entry
 //! the walk cannot list, classify, open or read, and a name that is not
@@ -56,6 +67,7 @@
 //! UTF-8 or that `RootRelativePath` refuses is never carried: the gap names
 //! its directory instead. The checkpoint never stores the gap.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::{DirEntry, File, ReadDir};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -110,11 +122,9 @@ impl WorkspaceInventory for FsWorkspaceInventory {
             std::fs::read_dir(root.path()).map_err(|_| WorkspaceInventoryError::RootUnreadable)?;
         let mut walk = Walk::new(self);
         let mut current = Some((listing, None));
-        'walk: while let Some((listing, directory)) = current.take() {
-            for item in listing {
-                if walk.visit(item, directory.as_ref()) == Step::Stop {
-                    break 'walk;
-                }
+        while let Some((listing, directory)) = current.take() {
+            if walk.visit_listing(listing, directory.as_ref()) == Step::Stop {
+                break;
             }
             current = walk.next_listing();
         }
@@ -140,6 +150,7 @@ struct Walk<'a> {
     inventory: &'a FsWorkspaceInventory,
     entries: Vec<InventoryEntry>,
     /// Directories still to list: their path and their root-relative name.
+    /// A stack, the next to list last.
     pending: Vec<(PathBuf, RootRelativePath)>,
     examined: usize,
     hashed: u64,
@@ -196,20 +207,57 @@ impl<'a> Walk<'a> {
         None
     }
 
+    /// Read `listing`, the names of `directory` (`None` for the root), and
+    /// examine them in name order, then queue its subdirectories so they
+    /// are listed in name order too.
+    ///
+    /// Each name read counts toward the examined bound before any is
+    /// examined, so the listing is read at most one name past what the
+    /// bound has left; that name stops the walk before any name of this
+    /// listing is examined. A listing that fails partway is a gap of its
+    /// directory, noted before its names are examined, and the names it
+    /// did give are still examined.
+    fn visit_listing(&mut self, listing: ReadDir, directory: Option<&RootRelativePath>) -> Step {
+        let left = self
+            .inventory
+            .bounds
+            .max_examined
+            .saturating_sub(self.examined);
+        let mut names: Vec<(OsString, DirEntry)> = Vec::new();
+        let mut failed_partway = false;
+        for item in listing.take(left.saturating_add(1)) {
+            self.examined = self.examined.saturating_add(1);
+            if self.examined > self.inventory.bounds.max_examined {
+                return self.stop(InventoryGapKind::ExaminedBoundReached);
+            }
+            match item {
+                Ok(entry) => names.push((entry.file_name(), entry)),
+                Err(_) => failed_partway = true,
+            }
+        }
+        if failed_partway {
+            self.note(InventoryGapKind::DirectoryUnreadable, directory);
+        }
+        // One directory never lists a name twice, so no two names tie.
+        names.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        let queued = self.pending.len();
+        for (name, entry) in &names {
+            if self.visit(name, entry, directory) == Step::Stop {
+                return Step::Stop;
+            }
+        }
+        // Pushed in name order; the stack pops the last pushed first.
+        self.pending[queued..].reverse();
+        Step::Continue
+    }
+
     /// Examine one listed name below `directory` (`None` for the root).
     fn visit(
         &mut self,
-        item: std::io::Result<DirEntry>,
+        name: &OsStr,
+        entry: &DirEntry,
         directory: Option<&RootRelativePath>,
     ) -> Step {
-        self.examined = self.examined.saturating_add(1);
-        if self.examined > self.inventory.bounds.max_examined {
-            return self.stop(InventoryGapKind::ExaminedBoundReached);
-        }
-        let Ok(entry) = item else {
-            return self.gap(InventoryGapKind::DirectoryUnreadable, directory);
-        };
-        let name = entry.file_name();
         let Some(name) = name.to_str() else {
             return self.gap(InventoryGapKind::NameNotUtf8, directory);
         };

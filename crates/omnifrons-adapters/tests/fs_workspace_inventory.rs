@@ -341,6 +341,223 @@ fn a_tree_of_empty_directories_past_the_examined_bound_is_incomplete() {
     );
 }
 
+/// Take the inventory of `dir` twice: two walks of one unchanged tree give
+/// the same entries, completeness and gap.
+fn take_twice(inventory: &FsWorkspaceInventory, dir: &TempDir) -> Inventory {
+    let first = take(inventory, dir);
+    assert_eq!(take(inventory, dir), first, "two walks of one tree agree");
+    first
+}
+
+/// `0..count` in an order that is neither ascending nor descending: the
+/// order a fixture creates its names in, so that a listing in creation
+/// order, or in its reverse, is not name order either.
+fn scrambled(count: usize) -> Vec<usize> {
+    // 37 is prime: coprime with every count that is not a multiple of it.
+    assert!(
+        !count.is_multiple_of(37),
+        "37 must be coprime with the count"
+    );
+    (0..count).map(|n| n * 37 % count).collect()
+}
+
+/// The same flat tree built twice, in two creation orders: each file
+/// `f00`.. holds its own name.
+fn flat_trees(label: &str, count: usize) -> [TempDir; 2] {
+    let ascending = TempDir::new(&format!("{label}-ascending"));
+    for n in 0..count {
+        let name = format!("f{n:02}");
+        ascending.write(&name, name.as_bytes());
+    }
+    let scrambled_tree = TempDir::new(&format!("{label}-scrambled"));
+    for n in scrambled(count) {
+        let name = format!("f{n:02}");
+        scrambled_tree.write(&name, name.as_bytes());
+    }
+    [ascending, scrambled_tree]
+}
+
+/// `f00`.. up to `f<count - 1>`.
+fn flat_names(count: usize) -> Vec<String> {
+    (0..count).map(|n| format!("f{n:02}")).collect()
+}
+
+#[test]
+fn an_entry_cap_keeps_the_first_names_in_name_order_whatever_the_listing_order() {
+    let trees = flat_trees("cap-order", 64);
+    let inventory = bounded(10, u64::MAX, usize::MAX);
+
+    for tree in &trees {
+        let capped = take_twice(&inventory, tree);
+        assert!(!capped.is_complete());
+        assert_eq!(
+            paths(&capped),
+            flat_names(10),
+            "a directory's names are visited in name order"
+        );
+        assert_eq!(
+            capped.gap(),
+            Some(&gap(InventoryGapKind::EntryCapReached, None))
+        );
+    }
+    assert_eq!(take(&inventory, &trees[0]), take(&inventory, &trees[1]));
+}
+
+#[test]
+fn a_byte_budget_keeps_the_first_files_in_name_order_whatever_the_listing_order() {
+    let trees = flat_trees("budget-order", 32);
+    // Each file holds its three-byte name: the budget fits seven of them
+    // and part of an eighth.
+    let inventory = bounded(usize::MAX, 23, usize::MAX);
+
+    for tree in &trees {
+        let cut = take_twice(&inventory, tree);
+        assert!(!cut.is_complete());
+        assert_eq!(paths(&cut), flat_names(7));
+        let hashed: u64 = cut.entries().iter().map(|entry| entry.size).sum();
+        assert_eq!(hashed, 21, "the budget is never exceeded");
+        assert_eq!(
+            cut.gap(),
+            Some(&gap(InventoryGapKind::ByteBudgetReached, None))
+        );
+    }
+}
+
+#[test]
+fn subdirectories_are_walked_in_name_order_whatever_the_listing_order() {
+    let count = 20;
+    let ascending = TempDir::new("dir-order-ascending");
+    for n in 0..count {
+        ascending.write(&format!("d{n:02}/x"), b"abc");
+    }
+    let scrambled_tree = TempDir::new("dir-order-scrambled");
+    for n in scrambled(count) {
+        scrambled_tree.write(&format!("d{n:02}/x"), b"abc");
+    }
+    let inventory = bounded(5, u64::MAX, usize::MAX);
+
+    for tree in [&ascending, &scrambled_tree] {
+        let capped = take_twice(&inventory, tree);
+        assert_eq!(
+            paths(&capped),
+            ["d00/x", "d01/x", "d02/x", "d03/x", "d04/x"],
+            "the pending directories are listed in name order"
+        );
+        assert_eq!(
+            capped.gap(),
+            Some(&gap(InventoryGapKind::EntryCapReached, None))
+        );
+    }
+}
+
+#[test]
+fn a_directory_is_walked_whole_before_its_next_sibling() {
+    let dir = TempDir::new("depth-order");
+    dir.write("a/b/deep.txt", b"abc");
+    dir.write("a/c.txt", b"abc");
+    dir.write("b/d.txt", b"abc");
+    dir.write("z.txt", b"abc");
+
+    // The root's files first, then `a` and everything below it, then `b`.
+    for (cap, kept) in [
+        (1, vec!["z.txt"]),
+        (2, vec!["a/c.txt", "z.txt"]),
+        (3, vec!["a/b/deep.txt", "a/c.txt", "z.txt"]),
+    ] {
+        let capped = take_twice(&bounded(cap, u64::MAX, usize::MAX), &dir);
+        assert_eq!(paths(&capped), kept, "cap {cap}");
+        assert_eq!(
+            capped.gap(),
+            Some(&gap(InventoryGapKind::EntryCapReached, None))
+        );
+    }
+    assert!(take(&bounded(4, u64::MAX, usize::MAX), &dir).is_complete());
+}
+
+#[test]
+fn the_first_gap_is_the_first_in_name_order_whatever_the_listing_order() {
+    let count = 10;
+    let ascending = TempDir::new("gap-order-ascending");
+    for n in 0..count {
+        ascending.write(&format!("d{n:02}/back\\slash"), b"abc");
+        ascending.write(&format!("d{n:02}/good.txt"), b"abc");
+    }
+    let scrambled_tree = TempDir::new("gap-order-scrambled");
+    for n in scrambled(count) {
+        scrambled_tree.write(&format!("d{n:02}/back\\slash"), b"abc");
+        scrambled_tree.write(&format!("d{n:02}/good.txt"), b"abc");
+    }
+
+    for tree in [&ascending, &scrambled_tree] {
+        let inventory = take_twice(&default_inventory(), tree);
+        assert!(!inventory.is_complete());
+        assert_eq!(inventory.entries().len(), count, "every good file");
+        assert_eq!(
+            inventory.gap(),
+            Some(&gap(InventoryGapKind::NameRefused, Some("d00"))),
+            "the refused name of the first directory in name order"
+        );
+    }
+}
+
+/// The examined bound counts every name read, a listing being read whole
+/// before its first name is visited. A listing with more names than the
+/// bound has left stops the walk before any of them is visited: which of
+/// them the platform listed first could not decide what is kept.
+#[test]
+fn an_examined_bound_that_cuts_a_listing_keeps_none_of_its_names() {
+    let ascending = TempDir::new("examined-cut-ascending");
+    let scrambled_tree = TempDir::new("examined-cut-scrambled");
+    for tree in [&ascending, &scrambled_tree] {
+        tree.write("z.txt", b"abc");
+    }
+    for n in 0..10 {
+        ascending.write(&format!("a/f{n:02}"), b"abc");
+    }
+    for n in scrambled(10) {
+        scrambled_tree.write(&format!("a/f{n:02}"), b"abc");
+    }
+
+    for tree in [&ascending, &scrambled_tree] {
+        // The root's two names, then all ten of `a`'s.
+        let whole = take_twice(&bounded(usize::MAX, u64::MAX, 12), tree);
+        assert!(whole.is_complete(), "exactly the bound is still complete");
+        assert_eq!(whole.entries().len(), 11);
+        for bound in [3, 7, 11] {
+            let cut = take_twice(&bounded(usize::MAX, u64::MAX, bound), tree);
+            assert!(!cut.is_complete(), "bound {bound}");
+            assert_eq!(paths(&cut), ["z.txt"], "bound {bound}");
+            assert_eq!(
+                cut.gap(),
+                Some(&gap(InventoryGapKind::ExaminedBoundReached, None))
+            );
+        }
+    }
+}
+
+/// The examined bound counts the names of every directory listed, and an
+/// excluded name too, though nothing below it is listed.
+#[test]
+fn the_examined_bound_counts_names_across_directories_and_excluded_ones() {
+    let dir = TempDir::new("examined-across");
+    dir.write(".git/HEAD", b"ref: refs/heads/main\n");
+    dir.write(".git/objects/ab/cdef", b"object");
+    dir.write("a/x", b"abc");
+    dir.write("b", b"abc");
+
+    // `.git`, `a`, `b`, then `a/x`: four names.
+    let whole = take(&bounded(usize::MAX, u64::MAX, 4), &dir);
+    assert!(whole.is_complete());
+    assert_eq!(paths(&whole), ["a/x", "b"]);
+    let over = take(&bounded(usize::MAX, u64::MAX, 3), &dir);
+    assert!(!over.is_complete());
+    assert_eq!(paths(&over), ["b"]);
+    assert_eq!(
+        over.gap(),
+        Some(&gap(InventoryGapKind::ExaminedBoundReached, None))
+    );
+}
+
 #[test]
 fn an_unreadable_file_leaves_the_inventory_incomplete() {
     if is_root_user() {
