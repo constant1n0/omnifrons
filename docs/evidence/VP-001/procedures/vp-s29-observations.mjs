@@ -460,6 +460,8 @@ const BRIEF_DEFINITION = /^Agent definition: (.+), sha256 ([0-9a-f]{64})\.$/;
 const BRIEF_PROVENANCE = /^Provenance: written by Omnifrons from switch checkpoint ([0-9a-f]+) after it stopped an? (\S+) run /;
 const BRIEF_STATE = /^Switch state: (prepared|uncertain)$/;
 const CANONICAL_DEFINITION = 'AGENTS.md';
+// The canonical definition's line in a `digests` file: `<sha256>  AGENTS.md`.
+const DEFINITION_DIGEST_LINE = new RegExp(`^([0-9a-f]{64}) {2}${escapeRegex(CANONICAL_DEFINITION)}$`, 'm');
 
 /** The facts a startup brief capture states: its header, every definition
  * line (path and digest), the switch state, and the provenance's checkpoint
@@ -479,9 +481,10 @@ export function parseBrief(text) {
   };
 }
 
-/** The `AGENTS.md` digest of a `digests` file, or null when it is absent. */
+/** The digest of the canonical definition (`AGENTS.md`) in a `digests` file,
+ * or null when it is absent. */
 export function definitionDigest(digestsText) {
-  return /^([0-9a-f]{64}) {2}AGENTS\.md$/m.exec(digestsText)?.[1] ?? null;
+  return DEFINITION_DIGEST_LINE.exec(digestsText)?.[1] ?? null;
 }
 
 /**
@@ -510,7 +513,7 @@ export function observeSwitch({
 
   const before = digestsBefore === null ? null : definitionDigest(digestsBefore);
   if (digestsBefore === null) unproven('no digests were taken before the switch (digests-before.txt)');
-  else if (before === null) unproven('the digests before the switch hold no AGENTS.md digest');
+  else if (before === null) unproven(`the digests before the switch hold no ${CANONICAL_DEFINITION} digest`);
 
   const facts = brief === null ? null : parseBrief(brief);
   let briefDigestMatches = null;
@@ -524,7 +527,7 @@ export function observeSwitch({
     briefDigestMatches = facts.definitions[0].digest === before;
     if (!briefDigestMatches) {
       changed = true;
-      reasons.push('the brief\'s definition digest differs from the AGENTS.md digest taken before the switch');
+      reasons.push(`the brief's definition digest differs from the ${CANONICAL_DEFINITION} digest taken before the switch`);
     }
   }
   // VP-S29 switches to a different built-in adapter: the brief's provenance
