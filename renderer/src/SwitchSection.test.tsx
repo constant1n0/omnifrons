@@ -12,6 +12,7 @@ import { AgentPanel } from './AgentPanel'
 import type {
   AdapterDescriptor,
   Approval,
+  Candidate,
   DefinitionHost,
   DefinitionSwitchCheck,
   HarnessFrame,
@@ -112,6 +113,32 @@ const NEEDS_REVIEW = restartAnswer(
 
 const CANCELLED: SwitchCancel = { schema: 'omnifrons.switch-cancel/1', checkpointId: 'cp-1', outcome: 'aborted' }
 
+/** The run a switch leaves: its inventory summary, and the one row `candidates_list` lists for it. */
+const OUTGOING_RUN_ID = 'run-1790000000-000000000-0'
+
+const OUTGOING_SUMMARY = {
+  runId: OUTGOING_RUN_ID,
+  total: 1,
+  candidate: 0,
+  outboxEscape: 0,
+  outboxLinked: 1,
+  attributed: 0,
+  unattributed: 1,
+  unreadable: 0,
+  unmatchedProposals: 0,
+}
+
+const OUTGOING_CANDIDATE: Candidate = {
+  name: `${OUTGOING_RUN_ID}/linked.bin`,
+  size: null,
+  sha256: null,
+  sha256Short: null,
+  detectedType: null,
+  class: null,
+  attribution: { kind: 'unattributed' },
+  state: 'outbox-linked',
+}
+
 const NO_WORKSPACE = { code: 'workspace-unavailable', message: 'no workspace has been picked yet' }
 
 type Handler = (cmd: string, args: Record<string, unknown>) => unknown
@@ -197,6 +224,61 @@ function badge(): string {
     (_, element) => element?.tagName === 'P' && (element.textContent ?? '').startsWith('State: '),
   )
   return line.querySelector('strong')?.textContent ?? ''
+}
+
+function transcriptText(): string {
+  return screen.getByLabelText('Agent transcript').textContent ?? ''
+}
+
+/**
+ * A handler for a panel whose Start runs the outgoing run (id 7, its
+ * candidates listed as {@link OUTGOING_CANDIDATE}), whose prepare answers
+ * {@link PREPARED}, and whose `switch_restart` answers `restartAnswer()`.
+ */
+function outgoingThen(restartAnswer: () => unknown): { handler: Handler; channel: () => CapturedChannel | undefined } {
+  let runChannel: CapturedChannel | undefined
+  return {
+    handler: (cmd, args) => {
+      if (cmd === 'harness_spawn') {
+        runChannel = args.onFrame as CapturedChannel
+        return 7
+      }
+      if (cmd === 'candidates_list') return [OUTGOING_CANDIDATE]
+      if (cmd === 'switch_prepare') return PREPARED
+      if (cmd === 'switch_restart') return restartAnswer()
+      return null
+    },
+    channel: () => runChannel,
+  }
+}
+
+/**
+ * Runs the outgoing run with the panel's own Start, to its end: its echoed
+ * prompt, one line of output, its candidates table and its terminal state.
+ * Returns the transcript it left.
+ */
+async function runOutgoing(channel: () => CapturedChannel | undefined): Promise<string> {
+  fireEvent.change(screen.getByLabelText('Prompt'), { target: { value: 'do the thing' } })
+  fireEvent.click(button('Start'))
+  await screen.findByText('running')
+  act(() => {
+    channel()?.onmessage({
+      stream: 'event',
+      body: { id: 7, seq: 0, droppedBefore: 0, kind: 'message', payload: { text: 'outgoing output' } },
+    })
+    channel()?.onmessage({
+      stream: 'event',
+      body: { id: 7, seq: 1, droppedBefore: 0, kind: 'candidates', payload: OUTGOING_SUMMARY },
+    })
+  })
+  await screen.findByRole('region', { name: 'Candidates' })
+  act(() => {
+    channel()?.onmessage({ stream: 'state', body: { id: 7, seq: 2, droppedBefore: 0, state: 'exited', code: 0 } })
+  })
+  await screen.findByText('exited (code 0)')
+  const left = transcriptText()
+  expect(left).toContain('outgoing output')
+  return left
 }
 
 beforeEach(() => {
@@ -359,12 +441,18 @@ describe('SwitchSection restart', () => {
   })
 
   it('holds an uncertain plan without spawning: its reasons, consistency counts and brief, with start-anyway and cancel', async () => {
-    await ready((cmd) => (cmd === 'switch_prepare' ? PREPARED : cmd === 'switch_restart' ? NEEDS_REVIEW : null))
+    const outgoing = outgoingThen(() => NEEDS_REVIEW)
+    await ready(outgoing.handler)
+    await runOutgoing(outgoing.channel)
     await prepare()
 
     restartWith('Restart')
 
     const review = await screen.findByRole('region', { name: 'Restart review' })
+    // Nothing started, so the launch withdrew its echoed prompt and put the
+    // outgoing run's candidates table back.
+    expect(transcriptText()).not.toContain('you: carry on')
+    expect(screen.getByRole('region', { name: 'Candidates' })).toBeTruthy()
     expect(review.textContent).toContain('Not started: the restart plan is uncertain.')
     const reasons = within(review).getByRole('list', { name: 'Uncertain reasons' })
     expect(reasons.textContent).toBe('workspace-changed: The workspace changed after the checkpoint was taken.')
@@ -373,7 +461,8 @@ describe('SwitchSection restart', () => {
     )
     expect(within(review).getByText('Untrusted startup brief')).toBeTruthy()
     expect(screen.queryByRole('region', { name: 'Switch outcome' })).toBeNull()
-    expect(badge()).toBe('idle')
+    // No run started: the badge still shows the outgoing run's end.
+    expect(badge()).toBe('exited (code 0)')
     expect(button('Stop').disabled).toBe(true)
     expect(button('Restart').disabled).toBe(true)
     expect(button('Start anyway (uncertain)').disabled).toBe(false)
@@ -446,13 +535,9 @@ describe('SwitchSection restart', () => {
 
   it('shows a spawn failure with its error and the uncertain outcome, and starts no run', async () => {
     const failure: ShellError = { code: 'unapproved', message: 'no approval is on record' }
-    await ready((cmd) =>
-      cmd === 'switch_prepare'
-        ? PREPARED
-        : cmd === 'switch_restart'
-          ? restartAnswer({ kind: 'spawn-failed', outcome: 'uncertain', error: failure })
-          : null,
-    )
+    const outgoing = outgoingThen(() => restartAnswer({ kind: 'spawn-failed', outcome: 'uncertain', error: failure }))
+    await ready(outgoing.handler)
+    await runOutgoing(outgoing.channel)
     await prepare()
 
     restartWith('Restart')
@@ -463,8 +548,13 @@ describe('SwitchSection restart', () => {
     expect(line.textContent).toBe('Outcome: uncertain — the new run could not start.')
     expect(within(outcome).getByRole('alert').textContent).toBe('unapproved: no approval is on record')
     expect(region('Model switch').textContent).not.toMatch(/switched/i)
-    expect(badge()).toBe('idle')
+    // No run started: the badge still shows the outgoing run's end.
+    expect(badge()).toBe('exited (code 0)')
     expect(button('Stop').disabled).toBe(true)
+    // The launch withdrew its echoed prompt and put the outgoing run's
+    // candidates table back.
+    expect(transcriptText()).not.toContain('you: carry on')
+    expect(screen.getByRole('region', { name: 'Candidates' })).toBeTruthy()
   })
 
   it('shows the startup brief collapsed, labelled as the untrusted startup brief', async () => {
@@ -497,6 +587,100 @@ describe('SwitchSection restart', () => {
 
     expect(button('Restart').disabled).toBe(true)
     expect(screen.getByText('Restart needs: the adapter set to stream-json-cli.')).toBeTruthy()
+  })
+})
+
+describe("SwitchSection and the outgoing run's transcript", () => {
+  it("shows the outgoing run's transcript again when the restart is held for review", async () => {
+    const outgoing = outgoingThen(() => NEEDS_REVIEW)
+    await ready(outgoing.handler)
+    const left = await runOutgoing(outgoing.channel)
+    await prepare()
+
+    restartWith('Restart')
+
+    await screen.findByRole('region', { name: 'Restart review' })
+    expect(transcriptText()).toBe(left)
+  })
+
+  it("shows the outgoing run's transcript again when the restart is refused", async () => {
+    const outgoing = outgoingThen(() =>
+      Promise.reject({ code: 'checkpoint-store-unavailable', message: 'the checkpoint store is unavailable' }),
+    )
+    await ready(outgoing.handler)
+    const left = await runOutgoing(outgoing.channel)
+    await prepare()
+
+    restartWith('Restart')
+
+    await within(region('Model switch')).findByRole('alert')
+    expect(transcriptText()).toBe(left)
+  })
+})
+
+describe("SwitchSection beside the panel's own launches", () => {
+  it('refuses a Restart clicked in the same tick as Start: no switch_restart call, and the run-active alert', async () => {
+    const calls = await ready((cmd) => {
+      if (cmd === 'harness_spawn') return 7
+      if (cmd === 'switch_prepare') return PREPARED
+      if (cmd === 'switch_restart') return restartAnswer({ kind: 'started', outcome: 'claimed', process: 9 })
+      return null
+    })
+    await prepare()
+    fireEvent.change(screen.getByLabelText('Prompt'), { target: { value: 'do the thing' } })
+    fireEvent.change(screen.getByLabelText('Prompt to continue with'), { target: { value: 'carry on' } })
+    const start = button('Start')
+    const restart = button('Restart')
+    expect(start.disabled).toBe(false)
+    expect(restart.disabled).toBe(false)
+
+    // One tick: Restart is still enabled when its click lands, one render
+    // behind the launch Start has just begun.
+    act(() => {
+      start.click()
+      restart.click()
+    })
+
+    const alert = await within(region('Model switch')).findByRole('alert')
+    expect(alert.textContent).toBe(
+      'run-active: Another run or switch step is in progress. Wait for it to end, then try again.',
+    )
+    await screen.findByText('running')
+    expect(switchCalls(calls, 'switch_restart')).toEqual([])
+    expect(switchCalls(calls, 'harness_spawn')).toHaveLength(1)
+  })
+
+  it('holds Start and the workspace pick while a prepare runs, and frees both once it answers', async () => {
+    let answerPrepare: (prepared: SwitchPrepare) => void = () => {}
+    await ready((cmd) =>
+      cmd === 'switch_prepare'
+        ? new Promise<SwitchPrepare>((resolve) => {
+            answerPrepare = resolve
+          })
+        : null,
+    )
+    fireEvent.change(screen.getByLabelText('Prompt'), { target: { value: 'do the thing' } })
+    expect(button('Start').disabled).toBe(false)
+    expect(button('Pick workspace').disabled).toBe(false)
+
+    fireEvent.click(button('Prepare switch'))
+    await screen.findByText('preparing the switch')
+
+    expect(button('Start').disabled).toBe(true)
+    expect(screen.getByText('Start needs: the switch preparation to finish.')).toBeTruthy()
+    expect(button('Pick workspace').disabled).toBe(true)
+
+    await act(async () => {
+      answerPrepare(PREPARED)
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+    await screen.findByRole('region', { name: 'Switch preview' })
+
+    expect(button('Start').disabled).toBe(false)
+    expect(screen.queryByText(/the switch preparation to finish/)).toBeNull()
+    expect(button('Pick workspace').disabled).toBe(false)
   })
 })
 

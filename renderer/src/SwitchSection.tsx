@@ -14,9 +14,11 @@ import {
   type ShellErrorCode,
   type SwitchCancel,
   type SwitchConsistency,
+  type SwitchOutcome,
   type SwitchPrepare,
   type SwitchReason,
   type SwitchRestart,
+  type SwitchRestartResult,
 } from './ipc/harness'
 
 /** One restart of an open switch, as the panel's launch steps run it. */
@@ -69,8 +71,17 @@ interface OpenSwitch {
   closed: boolean
 }
 
+/**
+ * A restart that concluded the switch: the target was spawned, or its
+ * spawn failed. A plan held for review (`needs-review`) never concludes
+ * one: it stays open for the user to decide.
+ */
+interface ConcludedRestart extends SwitchRestart {
+  result: Exclude<SwitchRestartResult, { kind: 'needs-review' }>
+}
+
 /** How the last switch ended. */
-type Concluded = { kind: 'restarted'; restart: SwitchRestart } | { kind: 'cancelled'; cancel: SwitchCancel }
+type Concluded = { kind: 'restarted'; restart: ConcludedRestart } | { kind: 'cancelled'; cancel: SwitchCancel }
 
 type Step = 'idle' | 'preparing' | 'restarting' | 'cancelling'
 
@@ -134,17 +145,45 @@ function formatConsistency(consistency: SwitchConsistency): string {
   }
 }
 
+/** What a restart result or outcome this version does not know reads as: never switched. */
+const NOT_CARRIED_THROUGH = 'the switch was not carried through.'
+
+/**
+ * The default arm of an exhaustive switch over a wire union: `token` is
+ * `never` there, so a new variant fails typecheck, while a token from a
+ * newer shell still reads as not carried through rather than as a claim.
+ */
+function unknownToken(token: never): string {
+  void token
+  return NOT_CARRIED_THROUGH
+}
+
 /** The sentence after a restart's outcome token. `claimed` is the only one that reads as switched (S6). */
-function outcomeSentence(restart: SwitchRestart): string {
-  const { result } = restart
-  if (result.kind === 'spawn-failed') return 'the new run could not start.'
-  if (result.kind === 'started' && result.outcome === 'claimed') {
-    return 'switched. The new run continues from the checkpoint.'
+function outcomeSentence(result: ConcludedRestart['result']): string {
+  switch (result.kind) {
+    case 'spawn-failed':
+      return 'the new run could not start.'
+    case 'started':
+      return startedSentence(result.outcome)
+    default:
+      return unknownToken(result)
   }
-  if (result.kind === 'started' && result.outcome === 'uncertain') {
-    return 'the new run started, but the handoff is not proven. Review the workspace before relying on it.'
+}
+
+/** The sentence for a spawned target, by the outcome the shell recorded for it. */
+function startedSentence(outcome: SwitchOutcome): string {
+  switch (outcome) {
+    case 'claimed':
+      return 'switched. The new run continues from the checkpoint.'
+    case 'uncertain':
+      return 'the new run started, but the handoff is not proven. Review the workspace before relying on it.'
+    case 'aborted':
+      // The shell records `aborted` only for a cancel, never for a target
+      // it spawned.
+      return NOT_CARRIED_THROUGH
+    default:
+      return unknownToken(outcome)
   }
-  return 'the switch was not carried through.'
 }
 
 /** A switch step's error: the code, then its plain sentence, or the shell's own message for any other code. */
@@ -249,8 +288,7 @@ function OutcomeView({ concluded }: { concluded: Concluded }) {
   return (
     <section aria-label="Switch outcome">
       <p aria-label="Outcome">
-        Outcome: <strong>{restart.result.kind === 'needs-review' ? 'uncertain' : restart.result.outcome}</strong> —{' '}
-        {outcomeSentence(restart)}
+        Outcome: <strong>{restart.result.outcome}</strong> — {outcomeSentence(restart.result)}
       </p>
       {restart.result.kind === 'spawn-failed' && (
         <p role="alert">
@@ -350,12 +388,15 @@ export function SwitchSection({
       if (!mountedRef.current) return
       if (answer.settled === 'rejected') {
         refuse(toError(answer.error), current)
-      } else if (answer.value.result.kind === 'needs-review') {
-        // Nothing was spawned and no outcome recorded: the user decides.
-        setOpen({ ...current, review: answer.value })
       } else {
-        setOpen(null)
-        setConcluded({ kind: 'restarted', restart: answer.value })
+        const { result } = answer.value
+        if (result.kind === 'needs-review') {
+          // Nothing was spawned and no outcome recorded: the user decides.
+          setOpen({ ...current, review: answer.value })
+        } else {
+          setOpen(null)
+          setConcluded({ kind: 'restarted', restart: { ...answer.value, result } })
+        }
       }
     } finally {
       busyRef.current = false

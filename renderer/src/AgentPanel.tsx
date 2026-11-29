@@ -3472,9 +3472,13 @@ export function AgentPanel() {
     call: (onFrame: (frame: HarnessFrame) => void) => Promise<T>,
     spawned: (value: T) => ProcessId | null,
   ): Promise<LaunchOutcome<T>> {
-    // The previous run's candidates table, kept aside so a rejected spawn
-    // can put it back (R3-019): the table is cleared below on the premise
-    // that a new run replaces it, and a rejection means none did.
+    // The previous run's transcript and candidates table, kept aside so a
+    // launch that starts nothing can put them back (R3-019): both are
+    // replaced below on the premise that a new run replaces them, and a
+    // refusal, or an answer that spawned nothing, means none did. The
+    // user then still sees the outgoing run's output while deciding what
+    // to do next ("Start anyway" on a switch held for review included).
+    const previousTranscript = transcript
     const previousCandidates = candidates
     const generation = (spawnGenerationRef.current += 1)
     runEndedRef.current = false
@@ -3505,11 +3509,14 @@ export function AgentPanel() {
       // No process, so no run to echo a prompt for: withdraw this
       // generation's own echoed prompt -- only that entry, so a frame that
       // already reached the current channel before the rejection is kept
-      // rather than wiped (R1-012/R3-012).
-      setTranscript((previous) => ({
-        ...previous,
-        entries: previous.entries.filter((entry) => entry.key !== `prompt-${generation}`),
-      }))
+      // rather than wiped (R1-012/R3-012). With no such frame, no run
+      // replaced the previous run's transcript, so it comes back whole;
+      // every frame of another generation was dropped, so nothing else
+      // can be in the transcript by then.
+      setTranscript((current) => {
+        const entries = current.entries.filter((entry) => entry.key !== `prompt-${generation}`)
+        return entries.length === 0 ? previousTranscript : { ...current, entries }
+      })
       // Likewise the candidates table: no run replaced the previous run's
       // inventory, so the table this Start cleared comes back -- unless a
       // frame that reached the current channel before the rejection already

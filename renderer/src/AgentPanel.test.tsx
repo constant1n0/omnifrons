@@ -1497,6 +1497,47 @@ describe('AgentPanel rejected spawn and the echoed prompt (R1-012 / R3-012)', ()
     consoleErrorSpy.mockRestore()
   })
 
+  it("shows the previous run's transcript again when the next Start is refused", async () => {
+    let spawnCount = 0
+    let channelRef: LiveChannel | undefined
+    await renderReady((cmd, args) => {
+      if (cmd === 'harness_spawn') {
+        spawnCount += 1
+        if (spawnCount === 1) {
+          channelRef = (args as { onFrame: LiveChannel }).onFrame
+          return 7
+        }
+        return Promise.reject(SPAWN_FAILED)
+      }
+      throw new Error(`unexpected command: ${cmd}`)
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    if (!channelRef) throw new Error('harness_spawn was not called')
+    act(() => {
+      channelRef!.onmessage({
+        stream: 'event',
+        body: { id: 7, seq: 0, droppedBefore: 0, kind: 'message', payload: { text: 'previous output' } },
+      })
+      channelRef!.onmessage({
+        stream: 'state',
+        body: { id: 7, seq: 1, droppedBefore: 0, state: 'exited', code: 0 },
+      })
+    })
+    await screen.findByText('exited (code 0)')
+    const transcript = screen.getByLabelText('Agent transcript')
+    const left = transcript.textContent
+    expect(left).toContain('previous output')
+
+    fireEvent.change(screen.getByLabelText('Prompt'), { target: { value: 'try again' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByRole('alert')
+
+    expect(spawnCount).toBe(2)
+    expect(transcript.textContent).toBe(left)
+    expect(transcript.textContent).not.toContain('you: try again')
+  })
+
   it('keeps a frame that arrived on the current channel before the rejection, withdrawing only the echoed prompt', async () => {
     let channelRef: LiveChannel | undefined
     let rejectSpawn: (reason: unknown) => void = () => {}
@@ -4044,6 +4085,7 @@ describe('AgentPanel candidates table (slice 5)', () => {
       })
     })
     await screen.findByText('exited (code 0)')
+    const runATranscript = screen.getByLabelText('Agent transcript').textContent
 
     fireEvent.click(screen.getByRole('button', { name: 'Start' }))
 
@@ -4052,7 +4094,9 @@ describe('AgentPanel candidates table (slice 5)', () => {
     expect(spawnCount).toBe(2)
     expect(screen.getByRole('region', { name: 'Candidates' })).toBeTruthy()
     expect(candidateRows()).toHaveLength(4)
-    expect(screen.getByLabelText('Agent transcript').textContent).not.toContain('you: do the thing')
+    // The rejected Start's echoed prompt is withdrawn, and run A's own
+    // transcript, its echoed prompt included, is back whole.
+    expect(screen.getByLabelText('Agent transcript').textContent).toBe(runATranscript)
   })
 
   it("a new Start whose spawn resolves clears the previous run's candidates table along with the transcript", async () => {
@@ -4083,6 +4127,8 @@ describe('AgentPanel candidates table (slice 5)', () => {
 
     expect(screen.queryByRole('region', { name: 'Candidates' })).toBeNull()
     expect(listCalls).toBe(1)
+    // The new run's echoed prompt alone: run A's lines are gone.
+    expect(screen.getByLabelText('Agent transcript').textContent).toBe('you: do the thing')
   })
 
   it('the candidates_list continuation no-ops after unmount', async () => {
