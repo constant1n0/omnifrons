@@ -585,6 +585,24 @@ test('the authorization value is what either the observer or the Rust scrub reda
   assert.ok(findSecrets('authorization:\nnext').length > 0);
 });
 
+// The same cases as
+// `a_bearer_token_on_the_next_line_is_hidden_when_its_word_is_in_a_value` in
+// `crates/omnifrons-domain/tests/redaction.rs`.
+test('a bearer token on the next line is hidden when its word is in an authorization value', () => {
+  for (const [text, expected] of [
+    ['authorization: a\rbearer\nnext', 'authorization: <redacted>\n<redacted>'],
+    ['authorization:\nbearer\ntok', 'authorization:\n<redacted>\n<redacted>'],
+    ['authorization: x bearer\nnext', 'authorization: <redacted>\n<redacted>'],
+    ['bearer authorization: x', 'bearer <redacted>: <redacted>'],
+    ['authorization: a bearer\nbearer\ntok', 'authorization: <redacted>\n<redacted>\n<redacted>'],
+    ['bearer bearer tok', 'bearer <redacted> <redacted>'],
+  ]) {
+    assert.equal(redact(text, ''), expected, JSON.stringify(text));
+    assert.equal(redact(expected, ''), expected, JSON.stringify(expected));
+    assert.deepEqual(findSecrets(expected), [], JSON.stringify(expected));
+  }
+});
+
 test('the authorization value still ends at its line end', () => {
   for (const [text, expected] of [
     ['Authorization: x\r\nnext', 'Authorization: <redacted>\r\nnext'],
@@ -612,6 +630,22 @@ test('a prefixed token after a dash or an underscore is redacted, as the Rust sc
     assert.deepEqual(findSecrets(expected), [], expected);
   }
   assert.ok(findSecrets('x_ghp_abcdefgh1').length > 0);
+});
+
+// The same cases as `a_long_run_with_a_key_prefix_inside_is_hidden_whole` in
+// `crates/omnifrons-domain/tests/redaction.rs`: a run of 40 or more is hidden
+// whole, a key prefix inside it too.
+test('a long run with a key prefix inside is hidden whole', () => {
+  for (const [text, expected] of [
+    ['token_ghp_abcdefghijklmnopqrstuvwxyz0123456789', '<redacted>'],
+    ['N8ST5_U5FkHax_ghp_wfHEVVUIApxsz5c1a9a5221709fcc39a', '<redacted>'],
+    ['id x-sk-ant-abcdefghijklmnopqrstuvwxyz0123456789 end', 'id <redacted> end'],
+    ['x_ghp_abcdefgh1', 'x_<redacted>'],
+  ]) {
+    assert.equal(redact(text, ''), expected, text);
+    assert.equal(redact(expected, ''), expected, expected);
+    assert.deepEqual(findSecrets(expected), [], expected);
+  }
 });
 
 test('escapeRegex escapes every regex metacharacter, so a pattern built from a name matches only that name', () => {

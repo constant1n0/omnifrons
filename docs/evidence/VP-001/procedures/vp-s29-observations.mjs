@@ -97,45 +97,80 @@ const LONG_RUN = /[A-Za-z0-9+=_-]{40,}/g;
 const AUTHORIZATION_LABEL = /authorization:/gi;
 const LEADING_SPACE = /\s*/y;
 
-/** `text` with the value after each `authorization:` label (any case) and any
- * whitespace redacted. The whitespace is kept, line breaks included, so a value
- * on a later line is caught; the value runs to the next `\n` or the end of the
- * text, past a lone `\r`, and leaves the `\r`s that end its line. A label inside
- * another's value is part of that value, unless the whitespace after it crosses
- * a line break: its own value is then on a later line, as the earlier
- * `[^\r\n]*` rule read a label after a lone `\r`.
+/** The value after each `authorization:` label (any case) and any whitespace,
+ * as [start, end) ranges of `text`. The whitespace is kept, line breaks
+ * included, so a value on a later line is caught; the value runs to the next
+ * `\n` or the end of the text, past a lone `\r`, and leaves the `\r`s that end
+ * its line. A label inside another's value is part of that value, unless the
+ * whitespace after it crosses a line break: its own value is then on a later
+ * line, as the earlier `[^\r\n]*` rule read a label after a lone `\r`.
  * `crates/omnifrons-domain/src/redaction.rs` has the same rule. */
-function redactAuthorization(text) {
-  let out = '';
-  let copied = 0;
-  let value = null; // the value waiting to be redacted, as [start, end)
-  const pushRedacted = () => {
-    out += `${text.slice(copied, value[0])}<redacted>`;
-    copied = value[1];
-  };
+function authorizationValues(text) {
+  const values = [];
   AUTHORIZATION_LABEL.lastIndex = 0;
   for (let found = AUTHORIZATION_LABEL.exec(text); found; found = AUTHORIZATION_LABEL.exec(text)) {
     const labelEnd = AUTHORIZATION_LABEL.lastIndex;
     LEADING_SPACE.lastIndex = labelEnd;
     LEADING_SPACE.exec(text);
     const start = LEADING_SPACE.lastIndex;
-    if (value && found.index < value[1] && !text.slice(labelEnd, start).includes('\n')) continue;
+    const last = values.at(-1);
+    if (last && found.index < last[1] && !text.slice(labelEnd, start).includes('\n')) continue;
     const newline = text.indexOf('\n', start);
     let end = newline < 0 ? text.length : newline;
     while (end > start && text[end - 1] === '\r') end -= 1;
-    if (value) pushRedacted();
-    value = [start, end];
+    values.push([start, end]);
   }
-  if (value) pushRedacted();
+  return values;
+}
+
+const BEARER_TOKEN = /\b(bearer\s+)[A-Za-z0-9._~+/=-]+/gi;
+
+/** The token after each word `bearer` (not inside a longer word, any case) and
+ * whitespace, as [start, end) ranges of `text`. The search resumes right after
+ * the word, so a `bearer` inside a token still hides the token after it: the
+ * earlier `bearer` may sit in an authorization value that hid it. */
+function bearerTokens(text) {
+  const tokens = [];
+  BEARER_TOKEN.lastIndex = 0;
+  for (let found = BEARER_TOKEN.exec(text); found; found = BEARER_TOKEN.exec(text)) {
+    tokens.push([found.index + found[1].length, BEARER_TOKEN.lastIndex]);
+    BEARER_TOKEN.lastIndex = found.index + 'bearer'.length;
+  }
+  return tokens;
+}
+
+/** `text` with each range in `spans` replaced by `<redacted>`; ranges that
+ * overlap share one. */
+function redactSpans(text, spans) {
+  const sorted = [...spans].sort(([a, b], [c, d]) => a - c || b - d);
+  let out = '';
+  let copied = 0;
+  let waiting = null;
+  const push = () => {
+    out += `${text.slice(copied, waiting[0])}<redacted>`;
+    copied = waiting[1];
+  };
+  for (const [start, end] of sorted) {
+    if (waiting && start < waiting[1]) {
+      waiting[1] = Math.max(waiting[1], end);
+      continue;
+    }
+    if (waiting) push();
+    waiting = [start, end];
+  }
+  if (waiting) push();
   return out + text.slice(copied);
 }
 
+// After the authorization values and bearer tokens, in this order, as in
+// `crates/omnifrons-domain/src/redaction.rs`.
 const SECRET_REDACTIONS = [
-  [/\b(bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1<redacted>'],
+  // Long runs before prefixed tokens: a prefix inside a long run would
+  // otherwise cut it short of the long-run rule and leave its head.
+  [/[A-Za-z0-9+=_-]{40,}/g, (run) => (SHA256_DIGEST.test(run) ? run : '<redacted>')],
   // A key prefix at a run start or right after `-` or `_`, never after a letter
   // or digit, as in the Rust scrub.
   [/(?<![A-Za-z0-9])(?:sk-ant-|sk-|ghp_|gho_|xoxb-|AIza)[A-Za-z0-9_-]{8,}/g, '<redacted>'],
-  [/[A-Za-z0-9+=_-]{40,}/g, (run) => (SHA256_DIGEST.test(run) ? run : '<redacted>')],
 ];
 
 // What `findSecrets` reports: the redaction rules again, plus material that
@@ -161,7 +196,9 @@ export function redact(text, home) {
   const prefix = home ? home.replace(/\/+$/, '') : '';
   if (prefix) out = out.split(prefix).join('<home>');
   out = out.replace(/\/(?:home|Users)\/[^/\s"'\\]+/g, '<home>');
-  out = redactAuthorization(out);
+  // Both rules read the text as given, so a `bearer` inside an authorization
+  // value still hides its token on a later line.
+  out = redactSpans(out, [...authorizationValues(out), ...bearerTokens(out)]);
   for (const [pattern, replacement] of SECRET_REDACTIONS) out = out.replace(pattern, replacement);
   return out;
 }

@@ -58,6 +58,30 @@ fn a_prefixed_token_after_punctuation_is_redacted() {
     }
 }
 
+/// A run of 40 or more is hidden whole, a key prefix inside it too, so
+/// no head of the run before the prefix stays visible.
+#[test]
+fn a_long_run_with_a_key_prefix_inside_is_hidden_whole() {
+    for (text, expected) in [
+        (
+            "token_ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "<redacted>",
+        ),
+        (
+            "N8ST5_U5FkHax_ghp_wfHEVVUIApxsz5c1a9a5221709fcc39a",
+            "<redacted>",
+        ),
+        (
+            "id x-sk-ant-abcdefghijklmnopqrstuvwxyz0123456789 end",
+            "id <redacted> end",
+        ),
+        ("x_ghp_abcdefgh1", "x_<redacted>"),
+    ] {
+        assert_eq!(scrub_secrets(text), expected, "{text}");
+        assert_eq!(scrub_secrets(expected), expected, "{expected}");
+    }
+}
+
 #[test]
 fn bearer_inside_a_longer_word_is_kept() {
     for text in [
@@ -155,6 +179,36 @@ fn the_authorization_value_is_what_either_side_redacted() {
             "authorization: \rx authorization: \r",
             "authorization: \r<redacted>\r",
         ),
+    ] {
+        assert_eq!(scrub_secrets(text), expected, "{text:?}");
+        assert_eq!(scrub_secrets(expected), expected, "{expected:?}");
+    }
+}
+
+/// The bearer rule reads the text before authorization values are
+/// redacted, so a `bearer` inside a value still hides its token on the
+/// next line, as either side did when the value stopped earlier.
+#[test]
+fn a_bearer_token_on_the_next_line_is_hidden_when_its_word_is_in_a_value() {
+    for (text, expected) in [
+        (
+            "authorization: a\rbearer\nnext",
+            "authorization: <redacted>\n<redacted>",
+        ),
+        (
+            "authorization:\nbearer\ntok",
+            "authorization:\n<redacted>\n<redacted>",
+        ),
+        (
+            "authorization: x bearer\nnext",
+            "authorization: <redacted>\n<redacted>",
+        ),
+        ("bearer authorization: x", "bearer <redacted>: <redacted>"),
+        (
+            "authorization: a bearer\nbearer\ntok",
+            "authorization: <redacted>\n<redacted>\n<redacted>",
+        ),
+        ("bearer bearer tok", "bearer <redacted> <redacted>"),
     ] {
         assert_eq!(scrub_secrets(text), expected, "{text:?}");
         assert_eq!(scrub_secrets(expected), expected, "{expected:?}");
