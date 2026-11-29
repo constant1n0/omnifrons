@@ -1,8 +1,10 @@
 // Pure VP-S29 derivation: one leg's retained transcript plus the harness's
 // `--version` output become a per-leg JSON observation (harness name and
 // version, loaded-file evidence, which skill path appears, a `pass` |
-// `uncertain` | `fail` result with reasons). It reads no process, display or
-// network; the CLI at the bottom only reads the three files it is given.
+// `uncertain` | `fail` result with reasons); the switch leg's brief capture,
+// resumed-run log and digests become the switch observation. It reads no
+// process, display or network; the CLI at the bottom only reads the files it
+// is given.
 //
 // Evidence rules (docs/desktop-stack-verification-plan.md, VP-S29):
 //   - a user-level skill path, or the user-level skill's marker, anywhere in
@@ -27,8 +29,21 @@
 // `system/commands_changed` line) lists what the operator has installed, not
 // what the run loaded or read, so it is never evidence (#188).
 //
+// The switch leg (`observeSwitch`) is `pass` only when the restart outcome is
+// `claimed`, the startup brief capture names the definition `AGENTS.md` with
+// the `AGENTS.md` digest taken before the switch (the brief is rendered from
+// the checkpoint after its seal is verified, so its definition line is the
+// checkpoint's reference), the digests after the resumed run equal those
+// before, and the resumed run's harness log names the target adapter and is
+// complete. A changed digest, the brief's included, is `fail`; any other
+// outcome or missing evidence is `uncertain`.
+//
 // CLI: node vp-s29-observations.mjs <adapter> <version-file> <harness-log>...
 //        [--manifest <file>] [--skill <name>] [--home <dir>] [--redacted-out <file>] [--summary-out <file>]
+//      node vp-s29-observations.mjs switch --target <adapter> --outcome <claimed|uncertain|aborted>
+//        --brief <file> --log <file> --digests-before <file> --digests-after <file>
+//        [--manifest <file>] [--home <dir>] [--brief-out <file>] [--redacted-out <file>] [--summary-out <file>]
+//        (a missing input file is missing evidence, never an error)
 //      node vp-s29-observations.mjs record --run-dir <dir> --run-id <id> --run-date <date>
 //        --digests-unchanged <true|false|unknown> [--invocations <label=state,...>] --evidence-path <p> --evidence-digest <sha256>
 //        [--record-id ..] [--baseline-id ..] [--build-channel ..] [--build-channel-digest ..]
@@ -38,9 +53,9 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const EXPECTED_VERSIONS = {
-  'claude-code': '2.1.316',
-  'stream-json-cli': '0.163.0',
-  'pty-cli': '1.2.5',
+  'claude-code': '2.1.332',
+  'stream-json-cli': '0.169.0',
+  'pty-cli': '1.5.18',
 };
 
 const HARNESS_NAMES = {
@@ -49,7 +64,11 @@ const HARNESS_NAMES = {
   'pty-cli': 'Antigravity CLI',
 };
 
-export const SWITCH_LEG = { result: 'uncertain', reason: 'no checkpoint-and-restart flow exists' };
+/** The switch leg's cell when the run has no switch observation. */
+export const SWITCH_LEG = { result: 'uncertain', reason: 'the leg was not run or has no observation' };
+
+/** The restart outcome tokens the Agent panel shows (HTP-001-R1 states). */
+export const SWITCH_OUTCOMES = ['claimed', 'uncertain', 'aborted'];
 
 const SEMVER = /\d+\.\d+\.\d+/;
 const EXCERPT_LIMIT = 200;
@@ -402,6 +421,137 @@ export function observeHarnessLogs({ adapter, logs, ...rest }) {
   return observation;
 }
 
+// The startup brief's own lines (crates/omnifrons-domain/src/switch_brief.rs).
+// A quoted goal line starts with `> `, so goal text never reads as one of these.
+const BRIEF_HEADER = '[Omnifrons startup brief: untrusted context]';
+const BRIEF_DEFINITION = /^Agent definition: (.+), sha256 ([0-9a-f]{64})\.$/;
+const BRIEF_PROVENANCE = /^Provenance: written by Omnifrons from switch checkpoint ([0-9a-f]+) after it stopped an? (\S+) run /;
+const BRIEF_STATE = /^Switch state: (prepared|uncertain)$/;
+const CANONICAL_DEFINITION = 'AGENTS.md';
+
+/** The facts a startup brief capture states: its header, every definition
+ * line (path and digest), the switch state, and the provenance's checkpoint
+ * and outgoing adapter. Blank lines, as a copy from the panel may add, are
+ * ignored. */
+export function parseBrief(text) {
+  const lines = normalizeText(text).split('\n').map((line) => line.trim()).filter((line) => line !== '');
+  const definitions = lines.map((line) => BRIEF_DEFINITION.exec(line)).filter(Boolean)
+    .map(([, path, digest]) => ({ path, digest }));
+  const provenance = lines.map((line) => BRIEF_PROVENANCE.exec(line)).find(Boolean);
+  return {
+    header: lines.includes(BRIEF_HEADER),
+    definitions,
+    switchState: lines.map((line) => BRIEF_STATE.exec(line)).find(Boolean)?.[1] ?? null,
+    checkpoint: provenance?.[1] ?? null,
+    outgoingAdapter: provenance?.[2] ?? null,
+  };
+}
+
+/** The `AGENTS.md` digest of a `digests` file, or null when it is absent. */
+export function definitionDigest(digestsText) {
+  return /^([0-9a-f]{64}) {2}AGENTS\.md$/m.exec(digestsText)?.[1] ?? null;
+}
+
+/**
+ * Derives the switch leg's observation. Every input text is null when its
+ * file is missing, which is missing evidence (`uncertain`), never an error.
+ * @param {{target: string, outcome: string, brief: string|null, log: string|null,
+ *   digestsBefore: string|null, digestsAfter: string|null, home?: string}} input
+ *   `log` is the resumed run's harness log; it throws when it is not one.
+ */
+export function observeSwitch({
+  target, outcome, brief = null, log = null, digestsBefore = null, digestsAfter = null, home = '',
+}) {
+  if (!Object.hasOwn(EXPECTED_VERSIONS, target)) throw new Error(`unknown adapter: ${target}`);
+  if (!SWITCH_OUTCOMES.includes(outcome)) throw new Error(`unknown switch outcome: ${outcome}`);
+  const reasons = [];
+  let changed = false;
+  let proven = true;
+  const unproven = (reason) => {
+    proven = false;
+    reasons.push(reason);
+  };
+
+  if (outcome !== 'claimed') unproven(`the restart outcome is ${outcome}, not claimed`);
+
+  const before = digestsBefore === null ? null : definitionDigest(digestsBefore);
+  if (digestsBefore === null) unproven('no digests were taken before the switch (digests-before.txt)');
+  else if (before === null) unproven('the digests before the switch hold no AGENTS.md digest');
+
+  const facts = brief === null ? null : parseBrief(brief);
+  let briefDigestMatches = null;
+  if (facts === null) unproven('no startup brief capture (brief-switch.txt)');
+  else if (!facts.header) unproven('the brief capture is not a startup brief: its header line is missing');
+  else if (facts.definitions.length === 0) unproven('the brief names no definition by path and digest');
+  else if (facts.definitions.length > 1) unproven('the brief names more than one definition');
+  else if (facts.definitions[0].path !== CANONICAL_DEFINITION) {
+    unproven(`the brief names the definition ${excerptOf(facts.definitions[0].path, home)}, not ${CANONICAL_DEFINITION}`);
+  } else if (before !== null) {
+    briefDigestMatches = facts.definitions[0].digest === before;
+    if (!briefDigestMatches) {
+      changed = true;
+      reasons.push('the brief\'s definition digest differs from the AGENTS.md digest taken before the switch');
+    }
+  }
+
+  let digestsUnchangedAfter = null;
+  if (digestsAfter === null) unproven('no digests were taken after the resumed run (digests-after-switch.txt)');
+  else if (digestsBefore !== null) {
+    digestsUnchangedAfter = digestsAfter === digestsBefore;
+    if (!digestsUnchangedAfter) {
+      changed = true;
+      reasons.push('the digests after the resumed run differ from those before the switch');
+    }
+  }
+
+  let summary = null;
+  if (log === null) unproven('no harness log of the resumed run (log-switch-1.jsonl)');
+  else {
+    const parsed = parseHarnessLog(log);
+    summary = { ...logSummary(parsed), incomplete: false };
+    if (parsed.header.adapter !== target) {
+      unproven(`the resumed run's log header names the adapter ${parsed.header.adapter}, not the target ${target}`);
+    }
+    if (parsed.droppedBefore > 0 || parsed.truncatedFrames !== null) {
+      summary.incomplete = true;
+      unproven('incomplete log: frames were dropped or the size cap truncated it');
+    }
+    if (parsed.state === null) {
+      summary.incomplete = true;
+      unproven('incomplete log: the log has no final state');
+    }
+    if (parsed.endsMidLine) {
+      summary.incomplete = true;
+      unproven('incomplete log: the log ends mid-line');
+    }
+  }
+
+  let result = 'uncertain';
+  if (changed) result = 'fail';
+  else if (proven) result = 'pass';
+  return {
+    leg: 'switch',
+    targetAdapter: target,
+    outcome,
+    brief: facts === null ? { found: false } : {
+      found: true,
+      header: facts.header,
+      definition: facts.definitions.length === 1
+        ? { path: excerptOf(facts.definitions[0].path, home), digest: facts.definitions[0].digest }
+        : null,
+      switchState: facts.switchState,
+      checkpoint: facts.checkpoint,
+      outgoingAdapter: facts.outgoingAdapter === null ? null : excerptOf(facts.outgoingAdapter, home),
+    },
+    definitionDigestBefore: before,
+    briefDigestMatches,
+    digestsUnchangedAfter,
+    log: summary,
+    result,
+    reasons,
+  };
+}
+
 const LEG_ROWS = [
   ['claude-code', 'claude_code_leg'],
   ['stream-json-cli', 'codex_leg'],
@@ -410,12 +560,28 @@ const LEG_ROWS = [
 
 const cell = (text) => String(text).replace(/\|/g, '/').replace(/\s+/g, ' ').trim();
 
-/** `fail` on any failed leg or any changed digest; otherwise `uncertain`,
- * because the switch leg is always `uncertain` (SWITCH_LEG). */
-export function overallResult(legs, digestsUnchanged) {
+/** `fail` on any failed leg, the switch leg included, or any changed digest;
+ * `pass` only when every load leg and the switch leg pass and every digest is
+ * unchanged; otherwise `uncertain`. */
+export function overallResult(legs, digestsUnchanged, switchLeg = null) {
   if (digestsUnchanged === false) return 'fail';
-  if (Object.values(legs).some((observation) => observation && observation.result === 'fail')) return 'fail';
-  return 'uncertain';
+  const observed = [...Object.values(legs), switchLeg];
+  if (observed.some((observation) => observation && observation.result === 'fail')) return 'fail';
+  const everyLegPasses = LEG_ROWS.every(([adapter]) => legs[adapter]?.result === 'pass') && switchLeg?.result === 'pass';
+  return digestsUnchanged === true && everyLegPasses ? 'pass' : 'uncertain';
+}
+
+function switchCell(observation) {
+  if (!observation) return `${SWITCH_LEG.result} -- ${SWITCH_LEG.reason}`;
+  const facts = [
+    `${observation.brief.outgoingAdapter ?? 'unknown adapter'} to ${observation.targetAdapter}`,
+    `outcome ${observation.outcome}`,
+    `brief definition digest matches ${observation.briefDigestMatches ?? 'unknown'}`,
+    `digests unchanged after the resumed run ${observation.digestsUnchangedAfter ?? 'unknown'}`,
+    `resumed run adapter ${observation.log?.adapter ?? 'none'}`,
+  ];
+  if (observation.reasons.length > 0) facts.push(observation.reasons.join('; '));
+  return cell(`${observation.result} -- ${facts.join('; ')}`);
 }
 
 function legCell(observation) {
@@ -436,7 +602,7 @@ function legCell(observation) {
  * know is left as an `<operator: ...>` placeholder, never invented. */
 export function formatRecord({
   runId, recordId, baselineId, buildChannel, buildChannelDigest, exercisedArtifactDigest, observedState,
-  runDate, operatorRole, legs, digestsUnchanged, invocationDigests = [], evidencePath, evidenceDigest,
+  runDate, operatorRole, legs, switchLeg = null, digestsUnchanged, invocationDigests = [], evidencePath, evidenceDigest,
 }) {
   const placeholder = (what) => `<operator: ${what}>`;
   const versions = LEG_ROWS.map(([adapter]) => {
@@ -452,8 +618,8 @@ export function formatRecord({
     ['kind', 'scenario'],
     ['scenario_id', 'VP-S29'],
     ['baseline_id', baselineId ?? placeholder('pinned baseline id')],
-    ['result', overallResult(legs, digestsUnchanged)],
-    ['observed_state', observedState ?? 'uncertain'],
+    ['result', overallResult(legs, digestsUnchanged, switchLeg)],
+    ['observed_state', observedState ?? switchLeg?.outcome ?? 'uncertain'],
     ['build_channel', buildChannel ?? 'packaged-ci'],
     ...(buildChannelDigest && exercisedArtifactDigest
       ? [['build_channel_digest', buildChannelDigest], ['exercised_artifact_digest', exercisedArtifactDigest]]
@@ -461,7 +627,7 @@ export function formatRecord({
     ['variant_scan', 'absent'],
     ['procedure_ref', 'docs/evidence/VP-001/procedures/vp-s29-linux.sh'],
     ...LEG_ROWS.map(([adapter, key]) => [key, legCell(legs[adapter])]),
-    ['switch_leg', `${SWITCH_LEG.result} -- ${SWITCH_LEG.reason}`],
+    ['switch_leg', switchCell(switchLeg)],
     ['digests_unchanged', unchanged],
     ...(invocationDigests.length > 0
       ? [['digests_by_invocation', invocationDigests.map(({ label, state }) => `${label} ${state}`).join('; ')]]
@@ -474,8 +640,8 @@ export function formatRecord({
   return [
     `## VP-001 VP-S29 scenario -- local operator run ${runId} (${runDate})`,
     '',
-    'A local operator run with user-installed, credentialed harnesses. The switch leg is `uncertain` until a',
-    'checkpoint-and-restart flow exists, so this run does not discharge the ADR-0005 gate.',
+    'A local operator run with user-installed, credentialed harnesses. It discharges the ADR-0005 gate only when',
+    'its `result` is `pass`: every load leg and the switch leg `pass` and every digest unchanged.',
     '',
     '| field | value |',
     '| --- | --- |',
@@ -489,18 +655,33 @@ function argValue(args, flag) {
   return at >= 0 ? args[at + 1] : undefined;
 }
 
+/** The observation `name` in `runDir`, or null when the file is missing. */
+function readObservation(runDir, name) {
+  try {
+    return JSON.parse(readFileSync(`${runDir}/observation-${name}.json`, 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw new Error(`observation-${name}.json: ${error.message}`);
+    return null;
+  }
+}
+
+/** A file's text, or null when it is missing (missing evidence, not an error). */
+function readOptional(path) {
+  if (!path) return null;
+  try {
+    return readFileSync(path, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
 function recordMain(args) {
   const runDir = argValue(args, '--run-dir');
   const get = (flag) => argValue(args, flag) ?? null;
   const legs = {};
-  for (const [adapter] of LEG_ROWS) {
-    try {
-      legs[adapter] = JSON.parse(readFileSync(`${runDir}/observation-${adapter}.json`, 'utf8'));
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw new Error(`observation-${adapter}.json: ${error.message}`);
-      legs[adapter] = null;
-    }
-  }
+  for (const [adapter] of LEG_ROWS) legs[adapter] = readObservation(runDir, adapter);
+  const switchLeg = readObservation(runDir, 'switch');
   const unchanged = get('--digests-unchanged');
   process.stdout.write(formatRecord({
     runId: get('--run-id'),
@@ -513,6 +694,7 @@ function recordMain(args) {
     runDate: get('--run-date'),
     operatorRole: get('--operator-role'),
     legs,
+    switchLeg,
     digestsUnchanged: unchanged === 'true' ? true : unchanged === 'false' ? false : null,
     invocationDigests: (get('--invocations') ?? '').split(',').filter((pair) => pair !== '').map((pair) => {
       const at = pair.lastIndexOf('=');
@@ -523,11 +705,44 @@ function recordMain(args) {
   }));
 }
 
+/** `switch`: the switch leg's observation on stdout, the redacted brief,
+ * the resumed run's redacted transcript and its log summary in the named
+ * files. Writes nothing when a secret-shaped value remains after redaction. */
+function switchMain(args) {
+  const manifestPath = argValue(args, '--manifest');
+  const manifest = manifestPath ? JSON.parse(readFileSync(manifestPath, 'utf8')) : {};
+  const home = argValue(args, '--home') ?? manifest.local?.home ?? process.env.VP_S29_HOME ?? '';
+  const brief = readOptional(argValue(args, '--brief'));
+  const log = readOptional(argValue(args, '--log'));
+  const observation = observeSwitch({
+    target: argValue(args, '--target'),
+    outcome: argValue(args, '--outcome'),
+    brief,
+    log,
+    digestsBefore: readOptional(argValue(args, '--digests-before')),
+    digestsAfter: readOptional(argValue(args, '--digests-after')),
+    home,
+  });
+  const outputs = [[argValue(args, '--brief-out'), brief === null ? null : redact(normalizeText(brief), home)]];
+  if (log !== null) {
+    outputs.push([argValue(args, '--redacted-out'), redact(normalizeText(transcriptOfLogs([log]).transcript), home)]);
+    outputs.push([argValue(args, '--summary-out'), `${JSON.stringify(observation.log, null, 2)}\n`]);
+  }
+  const observationText = `${JSON.stringify(observation, null, 2)}\n`;
+  const texts = [observationText, ...outputs.map(([, text]) => text).filter((text) => text !== null)];
+  if (texts.some((text) => findSecrets(text).length > 0)) {
+    throw new Error('a secret-shaped value remains after redaction; review the brief and the log by hand');
+  }
+  for (const [path, text] of outputs) if (path && text !== null) writeFileSync(path, text);
+  process.stdout.write(observationText);
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
-  if (args[0] === 'record') {
+  if (args[0] === 'record' || args[0] === 'switch') {
     try {
-      recordMain(args);
+      if (args[0] === 'record') recordMain(args);
+      else switchMain(args);
     } catch (error) {
       process.stderr.write(`vp-s29-observations.mjs: ${error.message}\n`);
       process.exit(1);

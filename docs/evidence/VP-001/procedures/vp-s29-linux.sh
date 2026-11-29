@@ -9,9 +9,12 @@
 # usage-begin
 # Usage: vp-s29-linux.sh --help
 #        vp-s29-linux.sh fixture
-#        vp-s29-linux.sh digests <label>   (before; after-<adapter>-<1|2> per invocation)
+#        vp-s29-linux.sh digests <label>   (before; after-<adapter>-<1|2> per invocation; after-switch)
 #        vp-s29-linux.sh compare <digests-a> <digests-b>
 #        vp-s29-linux.sh observe <adapter> <harness-log>... <version-file>
+#        vp-s29-linux.sh observe-switch <target-adapter> <claimed|uncertain|aborted>
+#          (reads brief-switch.txt, log-switch-1.jsonl, digests-before.txt and
+#          digests-after-switch.txt in the run folder; a missing one is missing evidence)
 #        vp-s29-linux.sh record --run-date <YYYY-MM-DD> [--record-id <id>]
 #          [--baseline-id <id>] [--build-channel <channel, default packaged-ci>]
 #          [--build-channel-digest <sha256> --exercised-artifact-digest <sha256>]
@@ -159,6 +162,33 @@ mode_observe() {
   cat "${dir}/observation-${adapter}.json"
 }
 
+# The switch leg: the restart's startup brief capture, the resumed run's
+# harness log and the digests before the switch and after the resumed run,
+# all at fixed names in the run folder, plus the outcome token the panel showed.
+mode_observe_switch() {
+  [[ $# -eq 2 ]] || die_usage "observe-switch needs <target-adapter> <outcome>"
+  local target="$1" outcome="$2" dir
+  [[ "${outcome}" =~ ^(claimed|uncertain|aborted)$ ]] || die_usage "the outcome is claimed, uncertain or aborted: '${outcome}'"
+  local manifest=() home=()
+  dir="$(run_dir)"
+  mkdir -p "${dir}"
+  [[ -f "${dir}/private/fixture.json" ]] && manifest=(--manifest "${dir}/private/fixture.json")
+  [[ -n "${VP_S29_HOME:-}" ]] && home=(--home "${VP_S29_HOME}")
+  # Outputs of an earlier observation go first, so none outlives its input.
+  local outputs=("${dir}/observation-switch.json" "${dir}/brief-switch-redacted.txt" "${dir}/transcript-switch.txt" "${dir}/log-summary-switch.json")
+  rm -f "${outputs[@]}"
+  node "${procedures_dir}/vp-s29-observations.mjs" switch --target "${target}" --outcome "${outcome}" \
+    --brief "${dir}/brief-switch.txt" --log "${dir}/log-switch-1.jsonl" \
+    --digests-before "${dir}/digests-before.txt" --digests-after "${dir}/digests-after-switch.txt" \
+    ${manifest[@]+"${manifest[@]}"} ${home[@]+"${home[@]}"} \
+    --brief-out "${dir}/brief-switch-redacted.txt" --redacted-out "${dir}/transcript-switch.txt" \
+    --summary-out "${dir}/log-summary-switch.json" > "${dir}/observation-switch.json" || {
+      rm -f "${outputs[@]}"
+      return 1
+    }
+  cat "${dir}/observation-switch.json"
+}
+
 mode_record() {
   local record_id="" baseline_id="" build_channel="" observed_state="" operator_role="" run_date=""
   local channel_digest="" artifact_digest="" evidence_artifact="evidence-summary.txt"
@@ -196,9 +226,10 @@ mode_record() {
     die_usage "evidence artifact not found in the run folder: ${evidence_artifact}"
   fi
 
-  # One digest file per harness invocation (digests after-<adapter>-<1|2>),
-  # each compared with `before`. Changed anywhere means changed overall; a
-  # missing invocation keeps the overall value `unknown`, never `true`.
+  # One digest file per harness invocation (digests after-<adapter>-<1|2>, and
+  # after-switch for the resumed run), each compared with `before`. Changed
+  # anywhere means changed overall; a missing invocation keeps the overall
+  # value `unknown`, never `true`.
   local unchanged=true adapter index label expected=" " invocations=""
   if [[ ! -f "${dir}/digests-before.txt" ]]; then unchanged=unknown; fi
   record_invocation() {
@@ -223,6 +254,8 @@ mode_record() {
       record_invocation "${label}"
     done
   done
+  expected+="after-switch "
+  record_invocation after-switch
   for file in "${dir}"/digests-after-*.txt; do
     [[ -f "${file}" ]] || continue
     label="$(basename "${file}" .txt)"
@@ -238,7 +271,7 @@ mode_record() {
     printf '== %s ==\n' "$(basename "${file}")" >> "${summary}"
     cat "${file}" >> "${summary}"
   done
-  for file in "${dir}"/transcript-*.txt; do
+  for file in "${dir}"/transcript-*.txt "${dir}/brief-switch-redacted.txt"; do
     [[ -f "${file}" ]] || continue
     printf '== sha256 of %s ==\n%s\n' "$(basename "${file}")" "$(sha256sum < "${file}" | cut -d' ' -f1)" >> "${summary}"
   done
@@ -273,6 +306,7 @@ case "$1" in
   digests) shift; mode_digests "$@" ;;
   compare) shift; mode_compare "$@" ;;
   observe) shift; mode_observe "$@" ;;
+  observe-switch) shift; mode_observe_switch "$@" ;;
   record) shift; mode_record "$@" ;;
   *) die_usage "unknown mode: $1" ;;
 esac

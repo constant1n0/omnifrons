@@ -14,7 +14,7 @@ const OPTIONS = { definitionName: 'Orbit Scribe', skillName: 'release-notes', ho
 const json = (value) => JSON.stringify(value);
 const lines = (...parts) => `${parts.join('\n')}\n`;
 const init = json({ type: 'system', subtype: 'init', cwd: '/work/definition', model: 'm', session_id: 's' });
-const bridge = json({ type: 'system', subtype: 'bridge', codex_version: 'codex-cli 0.163.0', bridge_version: '0.1.0' });
+const bridge = json({ type: 'system', subtype: 'bridge', codex_version: 'codex-cli 0.169.0', bridge_version: '0.1.0' });
 // A loaded-file notice of a shape a harness might emit. No bound harness emits
 // one (#188, #213), so the tests that need a `pass` recognise it through the
 // `loadedFileNotice` option.
@@ -22,9 +22,9 @@ const notice = json({ type: 'system', subtype: 'loaded_file', path: 'AGENTS.md' 
 const NOTICE = { loadedFileNotice: (line) => line.subtype === 'loaded_file' && line.path === 'AGENTS.md' };
 const say = (text) => json({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
 const tool = (name, input) => json({ type: 'assistant', message: { content: [{ type: 'tool_use', name, input }] } });
-const CLAUDE_VERSION = '2.1.316 (Claude Code)\n';
-const CODEX_VERSION = 'codex-cli 0.163.0\n';
-const AGY_VERSION = '1.2.5\n';
+const CLAUDE_VERSION = '2.1.332 (Claude Code)\n';
+const CODEX_VERSION = 'codex-cli 0.169.0\n';
+const AGY_VERSION = '1.5.18\n';
 
 const claudeBase = (extra) => lines(
   init,
@@ -45,7 +45,7 @@ test('claude-code stays uncertain with reads of CLAUDE.md and AGENTS.md and the 
   });
   assert.equal(result.result, 'uncertain');
   assert.equal(result.harness.name, 'Claude Code');
-  assert.equal(result.harness.version, '2.1.316');
+  assert.equal(result.harness.version, '2.1.332');
   assert.equal(result.harness.versionMatchesBinding, true);
   assert.equal(result.loadedFileEvidence.found, false);
   assert.deepEqual(result.loadedFileEvidence.excerpts, []);
@@ -173,7 +173,7 @@ test('stream-json-cli through the bridge passes with a loaded-file notice the ca
   assert.equal(result.loadedFileEvidence.found, true);
   assert.match(result.loadedFileEvidence.excerpts[0], /"subtype":"loaded_file"/);
   assert.equal(result.harness.name, 'Codex CLI through codex-stream-bridge');
-  assert.equal(result.harness.bridge.codexVersion, '0.163.0');
+  assert.equal(result.harness.bridge.codexVersion, '0.169.0');
   assert.equal(result.harness.bridge.bridgeVersion, '0.1.0');
 });
 
@@ -248,7 +248,7 @@ test('pty-cli stays uncertain on a line naming GEMINI.md with a count: PTY text 
   });
   assert.equal(result.result, 'uncertain');
   assert.equal(result.harness.name, 'Antigravity CLI');
-  assert.equal(result.harness.version, '1.2.5');
+  assert.equal(result.harness.version, '1.5.18');
 });
 
 test('pty-cli does not accept the model saying who it is as loaded-file evidence', () => {
@@ -285,8 +285,8 @@ test('an unknown adapter is rejected', () => {
   assert.throws(() => observeLeg({ adapter: 'other', transcript: 'x', versionText: '1.0.0', ...OPTIONS }), /unknown adapter/);
 });
 
-test('the switch leg is a constant uncertain', () => {
-  assert.deepEqual(SWITCH_LEG, { result: 'uncertain', reason: 'no checkpoint-and-restart flow exists' });
+test('the switch leg without an observation is uncertain', () => {
+  assert.deepEqual(SWITCH_LEG, { result: 'uncertain', reason: 'the leg was not run or has no observation' });
 });
 
 const leg = (adapter, result, reasons = []) => ({
@@ -338,7 +338,7 @@ test('formatRecord renders one two-column table with every leg, the switch leg a
   assert.match(text, /\| `claude_code_leg` \| pass --/);
   assert.match(text, /\| `codex_leg` \| uncertain -- .*names no skill path \/ x/);
   assert.match(text, /\| `pty_cli_leg` \| uncertain -- the leg was not run or has no observation/);
-  assert.match(text, /\| `switch_leg` \| uncertain -- no checkpoint-and-restart flow exists \|/);
+  assert.match(text, /\| `switch_leg` \| uncertain -- the leg was not run or has no observation \|/);
   assert.match(text, /\| `digests_unchanged` \| true/);
   assert.match(text, new RegExp(`\\| \`evidence_artifact\` \\| ${'a'.repeat(64)} -- `));
   const rows = text.split('\n').filter((line) => line.startsWith('| `'));
@@ -634,7 +634,7 @@ test('pty-cli never takes transcript text as loaded-file evidence: a counting no
     ...OPTIONS,
   });
   assert.equal(result.harness.name, 'Antigravity CLI');
-  assert.equal(result.harness.expectedVersion, '1.2.5');
+  assert.equal(result.harness.expectedVersion, '1.5.18');
   assert.equal(result.loadedFileEvidence.found, false);
   assert.equal(result.loadedFileEvidence.excerpts.length, 0);
   assert.equal(result.result, 'uncertain');
