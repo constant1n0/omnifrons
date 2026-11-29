@@ -440,8 +440,8 @@ fn a_save_after_the_clock_was_set_back_keeps_its_own_checkpoint() {
     let dir = temp.store_dir();
     std::fs::create_dir_all(&dir).expect("store dir");
     // A full store written while the clock ran far ahead: every seeded id
-    // carries more seconds than the fresh save's, so the fresh one sorts
-    // oldest.
+    // carries more seconds than the fresh save's. By its numbers the fresh
+    // one is the oldest, but a future-dated id counts as older still.
     let future = 9_000_000_000_u64;
     for n in 0..FsCheckpointStore::RETAINED as u64 {
         let name = format!(
@@ -464,7 +464,7 @@ fn a_save_after_the_clock_was_set_back_keeps_its_own_checkpoint() {
     assert_eq!(
         store.load(&oldest),
         Err(CheckpointStoreError::NotFound),
-        "the oldest other checkpoint is pruned in its place"
+        "the oldest future-dated checkpoint is pruned"
     );
     for n in 1..FsCheckpointStore::RETAINED as u64 {
         let id = CheckpointId::new(format!("checkpoint-{}-0", future + n)).expect("id");
@@ -475,6 +475,238 @@ fn a_save_after_the_clock_was_set_back_keeps_its_own_checkpoint() {
         FsCheckpointStore::RETAINED,
         "the store keeps its bound"
     );
+}
+
+/// Write a sealed checkpoint file named `stem` straight into `dir`, as an
+/// earlier process or another tool would have left it.
+fn seed(dir: &Path, stem: &str, text: &str) {
+    std::fs::write(
+        dir.join(format!("{stem}.{}", FsCheckpointStore::EXTENSION)),
+        text,
+    )
+    .expect("seed");
+}
+
+fn id(text: &str) -> CheckpointId {
+    CheckpointId::new(text).expect("id")
+}
+
+/// The unix second now, read from the clock the store's ids come from.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_secs()
+}
+
+/// The store writes `checkpoint-<seconds>-<counter>` with both numbers in
+/// plain decimal: ASCII digits, no sign, no leading zero but for `0`
+/// itself, within `u64`. A name a looser parse would read as a small
+/// number is not one the store wrote, so prune neither counts it toward the
+/// retention nor deletes it, nor its outcome file.
+#[test]
+fn prune_counts_and_deletes_only_names_the_store_writes() {
+    let temp = TempDir::new("strict-names");
+    let dir = temp.store_dir();
+    std::fs::create_dir_all(&dir).expect("store dir");
+    // Sixteen of the store's own: second 0, written as a single `0`, then
+    // seconds 10 to 24.
+    let mut seconds = vec![0];
+    seconds.extend(10..25);
+    assert_eq!(seconds.len(), FsCheckpointStore::RETAINED);
+    for second in &seconds {
+        seed(&dir, &format!("checkpoint-{second}-0"), "old");
+    }
+    let foreign = [
+        "checkpoint-+1-0",
+        "checkpoint-1-+0",
+        "checkpoint-007-0",
+        "checkpoint-1-01",
+        "checkpoint-00-0",
+        "checkpoint--0",
+        "checkpoint-1-",
+        "checkpoint-18446744073709551616-0",
+    ];
+    for stem in foreign {
+        seed(&dir, stem, "not ours");
+    }
+    let foreign_outcome = dir.join(format!(
+        "checkpoint-007-0.{}",
+        FsCheckpointStore::OUTCOME_EXTENSION
+    ));
+    std::fs::write(&foreign_outcome, "aborted").expect("foreign outcome");
+
+    let store = temp.store();
+    let new = store.save("new").expect("save");
+
+    assert_eq!(
+        store.load(&id("checkpoint-0-0")),
+        Err(CheckpointStoreError::NotFound),
+        "the oldest of the store's own is pruned: `0` is a number it writes"
+    );
+    for second in 10..25 {
+        let kept = id(&format!("checkpoint-{second}-0"));
+        assert_eq!(store.load(&kept).expect("kept"), "old", "{kept} is kept");
+    }
+    assert_eq!(store.load(&new).expect("new"), "new");
+    for stem in foreign {
+        let file = dir.join(format!("{stem}.{}", FsCheckpointStore::EXTENSION));
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("a foreign name is left alone"),
+            "not ours",
+            "{stem}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&foreign_outcome).expect("its outcome is left alone"),
+        "aborted"
+    );
+    assert_eq!(
+        names(&dir).len(),
+        FsCheckpointStore::RETAINED + foreign.len() + 1,
+        "sixteen of the store's own, and every foreign file"
+    );
+}
+
+/// A clock set back for good: the store holds sixteen checkpoints dated
+/// after the time now. Each one counts as older than every checkpoint at or
+/// before now, so the saves made after the rewind are all kept, and the
+/// future-dated ones go first, oldest first among themselves, with their
+/// outcome files. Once none is left, the ordinary retention resumes.
+#[test]
+fn after_a_lasting_rewind_later_saves_are_kept_and_future_dated_ones_go_first() {
+    let temp = TempDir::new("lasting-rewind");
+    let dir = temp.store_dir();
+    std::fs::create_dir_all(&dir).expect("store dir");
+    let future = 9_000_000_000_u64;
+    assert!(future > unix_now(), "the seeded seconds are in the future");
+    let retained = FsCheckpointStore::RETAINED as u64;
+    let future_id = |n: u64| id(&format!("checkpoint-{}-0", future + n));
+    for n in 0..retained {
+        seed(&dir, future_id(n).as_str(), "future-dated");
+    }
+    let first_outcome = outcome_file(&dir, &future_id(0));
+    std::fs::write(&first_outcome, "claimed").expect("seed outcome");
+
+    let store = temp.store();
+    let mut after = Vec::new();
+    for n in 0..2 {
+        after.push(store.save(&format!("after the rewind {n}")).expect("save"));
+    }
+
+    for (n, saved) in after.iter().enumerate() {
+        assert_eq!(
+            store.load(saved).expect("a save after the rewind is kept"),
+            format!("after the rewind {n}")
+        );
+    }
+    for n in 0..2 {
+        assert_eq!(
+            store.load(&future_id(n)),
+            Err(CheckpointStoreError::NotFound),
+            "the oldest future-dated checkpoint goes first"
+        );
+    }
+    assert!(!first_outcome.exists(), "with its outcome file");
+    for n in 2..retained {
+        assert_eq!(store.load(&future_id(n)).expect("kept"), "future-dated");
+    }
+    assert_eq!(names(&dir).len(), FsCheckpointStore::RETAINED);
+
+    for n in 2..retained {
+        after.push(store.save(&format!("after the rewind {n}")).expect("save"));
+        assert_eq!(
+            store.load(&future_id(n)),
+            Err(CheckpointStoreError::NotFound),
+            "every later save prunes the next future-dated one"
+        );
+    }
+    for saved in &after {
+        assert!(store.load(saved).is_ok(), "{saved} is kept");
+    }
+    assert_eq!(names(&dir).len(), FsCheckpointStore::RETAINED);
+
+    let last = store.save("one more").expect("save");
+    assert_eq!(
+        store.load(&after[0]),
+        Err(CheckpointStoreError::NotFound),
+        "with no future-dated one left, the oldest save goes"
+    );
+    for saved in after.iter().skip(1).chain([&last]) {
+        assert!(store.load(saved).is_ok(), "{saved} is kept");
+    }
+    assert_eq!(names(&dir).len(), FsCheckpointStore::RETAINED);
+}
+
+/// A future-dated checkpoint counts as older than every one at or before
+/// now, even one far older by its seconds.
+#[test]
+fn a_future_dated_checkpoint_is_pruned_before_an_older_one() {
+    let temp = TempDir::new("future-first");
+    let dir = temp.store_dir();
+    std::fs::create_dir_all(&dir).expect("store dir");
+    let future = 9_000_000_000_u64;
+    for second in 10..18 {
+        seed(&dir, &format!("checkpoint-{second}-0"), "past");
+    }
+    for n in 0..8 {
+        seed(&dir, &format!("checkpoint-{}-{n}", future + n), "future");
+    }
+
+    let store = temp.store();
+    let fresh = store.save("fresh").expect("save");
+
+    assert_eq!(
+        store.load(&id(&format!("checkpoint-{future}-0"))),
+        Err(CheckpointStoreError::NotFound),
+        "the oldest future-dated checkpoint is pruned"
+    );
+    for second in 10..18 {
+        let past = id(&format!("checkpoint-{second}-0"));
+        assert_eq!(store.load(&past).expect("kept"), "past", "{past} is kept");
+    }
+    assert_eq!(store.load(&fresh).expect("fresh"), "fresh");
+    assert_eq!(names(&dir).len(), FsCheckpointStore::RETAINED);
+}
+
+/// The guard that spares the checkpoint a save has just written still
+/// holds when it sorts oldest of those at or before now: sixteen others of
+/// the same second, from a process whose counter ran further. The oldest
+/// other is pruned in its place.
+#[test]
+fn a_save_never_prunes_its_own_checkpoint_when_it_sorts_oldest() {
+    for attempt in 0..5 {
+        let temp = TempDir::new(&format!("own-oldest-{attempt}"));
+        let dir = temp.store_dir();
+        std::fs::create_dir_all(&dir).expect("store dir");
+        let now = unix_now();
+        let retained = FsCheckpointStore::RETAINED as u64;
+        let other = |n: u64| id(&format!("checkpoint-{now}-{}", u64::MAX - n));
+        for n in 0..retained {
+            seed(&dir, other(n).as_str(), "same second");
+        }
+
+        let store = temp.store();
+        let fresh = store.save("fresh").expect("save");
+        if !fresh.as_str().starts_with(&format!("checkpoint-{now}-")) {
+            // The clock turned a second between the seeds and the save, so
+            // the fresh one did not sort oldest: try again.
+            continue;
+        }
+
+        assert_eq!(store.load(&fresh).expect("the fresh save is kept"), "fresh");
+        assert_eq!(
+            store.load(&other(retained - 1)),
+            Err(CheckpointStoreError::NotFound),
+            "the oldest other checkpoint is pruned in its place"
+        );
+        for n in 0..retained - 1 {
+            assert_eq!(store.load(&other(n)).expect("kept"), "same second");
+        }
+        assert_eq!(names(&dir).len(), FsCheckpointStore::RETAINED);
+        return;
+    }
+    panic!("the clock turned a second on every attempt");
 }
 
 #[cfg(unix)]

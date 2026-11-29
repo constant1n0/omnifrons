@@ -41,11 +41,18 @@
 //! (Windows keeps the default ACLs of the user's data directory).
 //!
 //! **Bounded.** Only the newest [`FsCheckpointStore::RETAINED`]
-//! checkpoints are kept: each save prunes the oldest, ordered by the
-//! numeric parts of their ids, with their outcome files, but never the
-//! checkpoint it has just written, which sorts oldest once the clock was
-//! set back. A name of another shape is not ours and is left alone. A load
-//! reads at most [`FsCheckpointStore::MAX_BYTES`].
+//! checkpoints are kept: each save prunes the oldest, with their outcome
+//! files, but never the checkpoint it has just written. Oldest is by the
+//! numbers of the id, seconds then counter, except that an id dated after
+//! the time now (written while the clock ran ahead, before it was set
+//! back) counts as older than every id at or before now: a lasting rewind
+//! then prunes the future-dated checkpoints first instead of every save
+//! made after it. The ids keep their format, so a checkpoint stored by an
+//! earlier version is ordered the same way. Only a name the store writes is
+//! counted or pruned: `checkpoint-<seconds>-<counter>.checkpoint`, each
+//! number in plain decimal (ASCII digits, no sign, no leading zero but for
+//! `0` itself, within `u64`). A name of another shape is not ours and is
+//! left alone. A load reads at most [`FsCheckpointStore::MAX_BYTES`].
 //!
 //! No error carries a path: the port's errors are `NotFound`,
 //! `Unavailable` and `Concluded`.
@@ -131,10 +138,7 @@ impl FsCheckpointStore {
 
     /// Create the first free id's file exclusively, owner-only.
     fn reserve(&self) -> std::io::Result<(CheckpointId, PathBuf)> {
-        let seconds = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_secs();
+        let seconds = unix_seconds();
         for _ in 0..MAX_RESERVATION_ATTEMPTS {
             let counter = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
             let id = CheckpointId::new(format!("checkpoint-{seconds}-{counter}"))
@@ -162,11 +166,17 @@ impl FsCheckpointStore {
         Ok(id)
     }
 
-    /// Delete the oldest checkpoints beyond [`Self::RETAINED`], with their
-    /// outcome files, never `fresh`: the one this save has just written
-    /// sorts oldest when the clock was set back, and the oldest other is
-    /// deleted in its place. Best effort: a file that cannot be deleted is
-    /// left for the next save.
+    /// Delete the oldest checkpoints beyond [`Self::RETAINED`], in
+    /// [`retention_order`], with their outcome files, never `fresh`: the
+    /// one this save has just written can sort oldest (beside others of the
+    /// same second whose counter ran further, in another process), and the
+    /// oldest other is deleted in its place. Best effort: a file that
+    /// cannot be deleted is left for the next save.
+    ///
+    /// The time now is read after the listing: every checkpoint listed was
+    /// dated before it was created, so one that another save writes
+    /// meanwhile is never taken for future-dated unless the clock is set
+    /// back in between.
     fn prune(&self, fresh: &CheckpointId) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
@@ -180,7 +190,8 @@ impl FsCheckpointStore {
                 Some((order_key(stem)?, stem.to_string()))
             })
             .collect();
-        checkpoints.sort();
+        let now = unix_seconds();
+        checkpoints.sort_by_key(|&(key, _)| retention_order(key, now));
         let excess = checkpoints.len().saturating_sub(Self::RETAINED);
         let others = checkpoints
             .into_iter()
@@ -309,12 +320,40 @@ fn not_found_or(error: &std::io::Error) -> CheckpointStoreError {
     }
 }
 
-/// The numeric order key of a checkpoint id `checkpoint-<seconds>-<counter>`,
-/// or `None` for another shape.
+/// The unix second now: the clock every checkpoint id is dated by, and the
+/// one prune tells a future-dated id by.
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs()
+}
+
+/// The numbers of a checkpoint id `checkpoint-<seconds>-<counter>` as the
+/// store writes it, or `None` for any other name: see [`store_number`].
 fn order_key(stem: &str) -> Option<(u64, u64)> {
     let rest = stem.strip_prefix("checkpoint-")?;
     let (seconds, counter) = rest.split_once('-')?;
-    Some((seconds.parse().ok()?, counter.parse().ok()?))
+    Some((store_number(seconds)?, store_number(counter)?))
+}
+
+/// `text` as a number the store writes with `{}`: ASCII digits only, at
+/// least one, no sign, no leading zero unless it is `0` itself, within
+/// `u64`. `u64::from_str` alone would take `+1` and `007`, names the store
+/// never writes.
+fn store_number(text: &str) -> Option<u64> {
+    let canonical = !text.is_empty()
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && (text == "0" || !text.starts_with('0'));
+    if canonical { text.parse().ok() } else { None }
+}
+
+/// The order prune deletes in, oldest first: an id dated after `now`
+/// before every id at or before it, and either group by seconds then
+/// counter. The store writes each `(seconds, counter)` under one name, so
+/// no two checkpoints tie.
+fn retention_order((seconds, counter): (u64, u64), now: u64) -> (bool, u64, u64) {
+    (seconds <= now, seconds, counter)
 }
 
 /// Exclusive-create, owner-only open options.
