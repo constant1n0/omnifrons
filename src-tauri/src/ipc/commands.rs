@@ -53,7 +53,7 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::adapter_state::{AdapterState, LaunchOrigin, TrackedRun};
+use crate::adapter_state::{AdapterState, LaunchOrigin, LaunchTicket, RunTracker, TrackedRun};
 use crate::executable_state::{CandidateId, CandidateTable, ExecutableState, ShellLaunchGate};
 use crate::harness_log::{self, HarnessLog, HarnessLogDir, HarnessLogError, HarnessLogs};
 use crate::ipc::dto::{
@@ -62,6 +62,7 @@ use crate::ipc::dto::{
     ProcessIdDto, ProcessStatusDto, ProcessTerminalStateDto, ShellError, ShellErrorCode,
     ShellErrorDetail, TerminalInputDto, WorkAreaStateTag, WorkspaceDto,
 };
+use crate::ipc::switch::{SlotClaim, slot_refused};
 use crate::outbox_state::{MAX_PROPOSED_ENTRIES, OutboxState, RunRecord, RunTable};
 use crate::publication_state::PublicationState;
 use omnifrons_app::work_area::WorkAreaRoot;
@@ -1252,7 +1253,7 @@ pub(crate) async fn spawn_harness(
 
 /// How long the supervisor gets to stop a child a launch left behind
 /// before it is killed, in the same bounds `harness_stop` accepts.
-const ORPHAN_STOP_DEADLINE: Duration = Duration::from_secs(5);
+pub(crate) const ORPHAN_STOP_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How long `stop_orphaned_launch` waits for the supervisor before it gives
 /// up and logs. A stop takes longer than its deadline: the supervisor first
@@ -1312,11 +1313,7 @@ async fn launch_harness(
     // `origin` itself is owned for the whole launch too: a switch's origin
     // holds a share of its step's ticket, so the slot outlives a launch
     // its caller was told timed out until this task ends.
-    let _launch = app
-        .state::<AdapterState>()
-        .runs
-        .begin_launch(&origin)
-        .map_err(|_| launch_refused_during_switch())?;
+    let _launch = take_launch_ticket(&app.state::<AdapterState>().runs, &origin)?;
     match kind {
         HarnessKindDto::DemoLines { rate_hz, lines } => {
             spawn_demo_harness(
@@ -1489,12 +1486,16 @@ fn default_approved_plan() -> Result<LaunchPlan, ShellError> {
     })
 }
 
-/// The refusal of a launch while a switch step holds the launch slot.
-fn launch_refused_during_switch() -> ShellError {
-    ShellError::new(
-        ShellErrorCode::RunActive,
-        "a model switch is in progress; start once it has finished",
-    )
+/// Take `tracker`'s launch ticket for one launch of `origin`, refused
+/// `run-active` while a switch step holds the launch slot, unless `origin`
+/// is that step.
+fn take_launch_ticket(
+    tracker: &RunTracker,
+    origin: &LaunchOrigin,
+) -> Result<LaunchTicket, ShellError> {
+    tracker
+        .begin_launch(origin)
+        .map_err(|refusal| slot_refused(SlotClaim::Launch, refusal))
 }
 
 /// Validate `adapter_id`/`prompt` and an active workspace, decide (via the
@@ -1534,20 +1535,7 @@ async fn spawn_adapter_harness(
     let launched_prompt = prompt.clone();
 
     progress.reach("workspace");
-    let workspace = {
-        let state = app.state::<AdapterState>();
-        state
-            .active_workspace
-            .lock()
-            .expect("active workspace mutex poisoned by a prior panic")
-            .clone()
-            .ok_or_else(|| {
-                ShellError::new(
-                    ShellErrorCode::WorkspaceUnavailable,
-                    "no workspace has been picked yet",
-                )
-            })?
-    };
+    let workspace = active_workspace(&app)?;
     let run_workspace = workspace.clone();
 
     progress.reach("gate");
@@ -5387,10 +5375,6 @@ mod tests {
         assert!(table.get(id).is_some(), "and the record");
     }
 
-    /// R1-002 (HAP-001-R7 on every workspace registration): activating a
-    /// workspace re-checks the configured work area against it and reports
-    /// the outcome on the `WorkspaceDto`, so the next publication command
-    /// is not the first to notice; the check creates nothing.
     /// P1, under the real watchdog: a switch's launch that outlives its
     /// budget is answered `launch-timed-out` while its task goes on, and
     /// that task, which owns the launch's origin as `launch_harness` does,
@@ -5423,9 +5407,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let launch_tracker = tracker.clone();
         let launch = async move {
-            let _launch = launch_tracker
-                .begin_launch(&origin)
-                .map_err(|_| super::launch_refused_during_switch())?;
+            let _launch = super::take_launch_ticket(&launch_tracker, &origin)?;
             let _ = released.await;
             Ok::<u32, ShellError>(1)
         };
@@ -5649,6 +5631,10 @@ mod tests {
         );
     }
 
+    /// R1-002 (HAP-001-R7 on every workspace registration): activating a
+    /// workspace re-checks the configured work area against it and reports
+    /// the outcome on the `WorkspaceDto`, so the next publication command
+    /// is not the first to notice; the check creates nothing.
     #[test]
     fn activating_a_workspace_over_the_work_area_reports_work_area_invalid() {
         let project = TempProject::new("activate-work-area");
@@ -6009,7 +5995,13 @@ mod tests {
     /// shared `run-active` code (checkpoint-and-restart switching).
     #[test]
     fn a_launch_during_a_switch_is_refused_as_run_active() {
-        let error = super::launch_refused_during_switch();
+        let tracker = crate::adapter_state::RunTracker::default();
+        let _step = tracker.begin_switch().expect("a switch step");
+        let Err(error) =
+            super::take_launch_ticket(&tracker, &crate::adapter_state::LaunchOrigin::User)
+        else {
+            panic!("a Start is refused while a switch step holds the slot");
+        };
         assert_eq!(error.code, ShellErrorCode::RunActive);
         assert_eq!(
             error.message,

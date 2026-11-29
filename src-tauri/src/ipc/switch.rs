@@ -84,7 +84,9 @@ use crate::adapter_state::{
     AdapterState, LaunchOrigin, RunTracker, SlotRefusal, SwitchTicket, TrackedRun,
 };
 use crate::executable_state::SystemClock;
-use crate::ipc::commands::{active_workspace, spawn_harness, with_supervisor};
+use crate::ipc::commands::{
+    ORPHAN_STOP_DEADLINE, active_workspace, spawn_harness, with_supervisor,
+};
 use crate::ipc::dto::{
     ApprovalIdDto, HarnessFrame, HarnessKindDto, ProcessIdDto, ShellError, ShellErrorCode,
     ShellErrorDetail, SwitchCancelDto, SwitchOutcomeTag, SwitchPrepareDto, SwitchRestartDto,
@@ -105,10 +107,11 @@ pub(crate) struct SwitchBounds {
     pub observe: Duration,
 }
 
-/// The bounds the commands use: the watchdog's own stop deadline, and the
-/// time a forwarder may take to drain a run and inventory its outbox.
+/// The bounds the commands use: the watchdog's own stop deadline
+/// ([`ORPHAN_STOP_DEADLINE`]), and the time a forwarder may take to drain
+/// a run and inventory its outbox.
 const SWITCH_BOUNDS: SwitchBounds = SwitchBounds {
-    stop_deadline: Duration::from_secs(5),
+    stop_deadline: ORPHAN_STOP_DEADLINE,
     observe: Duration::from_secs(15),
 };
 
@@ -153,12 +156,30 @@ impl RealPorts {
     }
 }
 
-/// The `run-active` refusal for a launch slot that is taken.
-pub(crate) fn slot_refused(refusal: SlotRefusal) -> ShellError {
-    let message = match refusal {
-        SlotRefusal::SwitchInProgress => "a model switch is already in progress",
-        SlotRefusal::LaunchInFlight => "a run is being launched; switch once it has started",
-        SlotRefusal::WorkspaceChanging => {
+/// What asked for the launch slot; each words its own refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotClaim {
+    /// One launch (`crate::ipc::commands::launch_harness`): a Start, or a
+    /// switch step's own.
+    Launch,
+    /// One switch step ([`begin_step`]).
+    SwitchStep,
+}
+
+/// The `run-active` refusal of `claim` for a launch slot that is taken.
+/// A launch is refused only while a switch step holds the slot
+/// (`RunTracker::begin_launch`), so only that refusal has a launch's own
+/// wording.
+pub(crate) fn slot_refused(claim: SlotClaim, refusal: SlotRefusal) -> ShellError {
+    let message = match (refusal, claim) {
+        (SlotRefusal::SwitchInProgress, SlotClaim::Launch) => {
+            "a model switch is in progress; start once it has finished"
+        }
+        (SlotRefusal::SwitchInProgress, SlotClaim::SwitchStep) => {
+            "a model switch is already in progress"
+        }
+        (SlotRefusal::LaunchInFlight, _) => "a run is being launched; switch once it has started",
+        (SlotRefusal::WorkspaceChanging, _) => {
             "the active workspace is changing; switch once it is picked"
         }
     };
@@ -167,7 +188,9 @@ pub(crate) fn slot_refused(refusal: SlotRefusal) -> ShellError {
 
 /// Take the launch slot for one switch step.
 pub(crate) fn begin_step(tracker: &RunTracker) -> Result<SwitchTicket, ShellError> {
-    tracker.begin_switch().map_err(slot_refused)
+    tracker
+        .begin_switch()
+        .map_err(|refusal| slot_refused(SlotClaim::SwitchStep, refusal))
 }
 
 /// The refusal while a supervised process runs: the switch proves
@@ -443,6 +466,30 @@ pub(crate) fn record_spawn(
     record_outcome(ports, end).map_err(switch_error)
 }
 
+/// Run `record` on the blocking pool, as `switch_restart` records the
+/// outcome of its spawn.
+///
+/// # Errors
+///
+/// `record`'s own errors; `checkpoint-store-unavailable` when its task
+/// panicked or was cancelled. [`conclude_restart`] reports either as
+/// `uncertain`. Re-panicking instead would leave the command's promise
+/// unsettled (Tauri never settles a panicked async command), with the
+/// target already spawned.
+async fn record_off_thread<Record>(record: Record) -> Result<SwitchOutcome, ShellError>
+where
+    Record: FnOnce() -> Result<SwitchOutcome, ShellError> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(record)
+        .await
+        .unwrap_or_else(|_join_error| {
+            Err(ShellError::new(
+                ShellErrorCode::CheckpointStoreUnavailable,
+                "the switch outcome could not be recorded",
+            ))
+        })
+}
+
 /// Cancel the switch `id` before any spawn: take the slot and record
 /// `aborted`.
 ///
@@ -601,13 +648,11 @@ pub async fn switch_restart(
             // watchdog task, so a late launch keeps the slot.
             spawn_harness(app.clone(), kind, on_frame, origin)
         },
-        |plan, started| async move {
-            tauri::async_runtime::spawn_blocking(move || {
+        |plan, started| {
+            record_off_thread(move || {
                 let real = RealPorts::new(outbox, store);
                 record_spawn(&real.ports(), &plan, started)
             })
-            .await
-            .expect("the blocking switch-record task panicked")
         },
     )
     .await;
@@ -648,7 +693,10 @@ mod tests {
     use omnifrons_adapters::{
         FsCheckpointStore, FsDefinitionTree, FsWorkspaceInventory, Sha2Hasher,
     };
-    use omnifrons_app::switch::{CheckpointStore as _, RestartRequest, SwitchOutcome, SwitchPorts};
+    use omnifrons_app::switch::{
+        CheckpointId, CheckpointStore, CheckpointStoreError, RestartRequest, SwitchOutcome,
+        SwitchPorts,
+    };
     use omnifrons_app::workspace_inventory::{WorkspaceInventory, WorkspaceInventoryError};
     use omnifrons_app::{
         Clock, ProcessId, ProcessSpec, ProcessStatus, ProcessSupervisor, ProcessTerminalState,
@@ -660,7 +708,7 @@ mod tests {
 
     use super::{
         RunningProcesses, SwitchBounds, SwitchRequest, begin_step, cancel_switch, conclude_restart,
-        parse_checkpoint_id, plan_restart, prepare_switch, record_spawn,
+        parse_checkpoint_id, plan_restart, prepare_switch, record_off_thread, record_spawn,
     };
     use crate::adapter_state::{LaunchOrigin, RunTracker, SlotRefusal, TrackedRun};
     use crate::ipc::dto::{
@@ -1742,6 +1790,88 @@ mod tests {
         assert!(unwound.is_err(), "the panic reached the caller");
         assert!(tracker.begin_switch().is_ok(), "the slot is free");
         assert_eq!(fixture.outcome(&id), None);
+    }
+
+    /// The real store, except that recording an outcome panics.
+    struct PanicsOnRecord(FsCheckpointStore);
+
+    impl CheckpointStore for PanicsOnRecord {
+        fn save(&self, sealed: &str) -> Result<CheckpointId, CheckpointStoreError> {
+            self.0.save(sealed)
+        }
+
+        fn load(&self, id: &CheckpointId) -> Result<String, CheckpointStoreError> {
+            self.0.load(id)
+        }
+
+        fn outcome(
+            &self,
+            id: &CheckpointId,
+        ) -> Result<Option<SwitchOutcome>, CheckpointStoreError> {
+            self.0.outcome(id)
+        }
+
+        fn record_outcome(
+            &self,
+            _id: &CheckpointId,
+            _outcome: SwitchOutcome,
+        ) -> Result<(), CheckpointStoreError> {
+            panic!("the outcome write panicked")
+        }
+    }
+
+    /// A panic in `switch_restart`'s outcome-recording task, after the
+    /// spawn, settles the command through the record-error branch: the
+    /// spawned target is reported started with the outcome `uncertain`,
+    /// nothing is recorded, and the slot is free. Re-panicking instead
+    /// would leave the command's promise unsettled.
+    #[test]
+    fn a_panic_in_the_outcome_record_task_settles_the_restart_as_uncertain() {
+        let fixture = Fixture::new("panic-record-task");
+        let id = prepare_from_finished(&fixture);
+        let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+        let plan = plan_restart(
+            &Idle,
+            &fixture.ports(&inventory),
+            restart_request(&fixture, &id, "go"),
+        )
+        .expect("plan");
+        let tracker = RunTracker::default();
+        let slot = begin_step(&tracker).expect("slot");
+        let store = PanicsOnRecord(fixture.store.clone());
+
+        let dto = tauri::async_runtime::block_on(conclude_restart(
+            plan,
+            false,
+            slot,
+            AgentPrompt::new("go").expect("prompt"),
+            |_adapter, _prompt, _origin| std::future::ready(Ok(ProcessIdDto(7))),
+            |plan, started| {
+                record_off_thread(move || {
+                    let tree = FsDefinitionTree::new(None);
+                    let hasher = Sha2Hasher::new();
+                    let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+                    let ports = SwitchPorts {
+                        tree: &tree,
+                        hasher: &hasher,
+                        inventory: &inventory,
+                        clock: &FixedClock,
+                        store: &store,
+                    };
+                    record_spawn(&ports, &plan, started)
+                })
+            },
+        ));
+
+        assert_eq!(
+            dto.result,
+            SwitchRestartResultDto::Started {
+                outcome: SwitchOutcomeTag::Uncertain,
+                process: ProcessIdDto(7),
+            }
+        );
+        assert_eq!(fixture.outcome(&id), None, "no outcome is recorded");
+        assert!(tracker.begin_switch().is_ok(), "the slot is free");
     }
 
     #[test]
