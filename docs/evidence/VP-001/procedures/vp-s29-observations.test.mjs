@@ -306,6 +306,56 @@ test('the overall result is uncertain while the switch leg is, fail on any faile
   assert.equal(overallResult({ ...legs, 'pty-cli': null }, true), 'uncertain');
 });
 
+// A switch observation of the shape `observeSwitch` returns.
+const switchLeg = (result) => ({
+  leg: 'switch',
+  targetAdapter: 'stream-json-cli',
+  outcome: result === 'pass' ? 'claimed' : 'uncertain',
+  brief: { found: true, header: true, definition: { path: 'AGENTS.md', digest: 'a'.repeat(64) }, outgoingAdapter: 'claude-code' },
+  briefDigestMatches: result !== 'fail',
+  digestsUnchangedAfter: result !== 'fail',
+  log: { adapter: 'stream-json-cli', incomplete: false },
+  result,
+  reasons: result === 'pass' ? [] : ['the restart outcome is uncertain, not claimed'],
+});
+const passingLegs = () => ({
+  'claude-code': leg('claude-code', 'pass'), 'stream-json-cli': leg('stream-json-cli', 'pass'), 'pty-cli': leg('pty-cli', 'pass'),
+});
+
+test('the overall result is pass only when every load leg, the switch leg and the digests pass, and the record says so', () => {
+  assert.equal(overallResult(passingLegs(), true, switchLeg('pass')), 'pass');
+  const text = formatRecord({
+    runId: 'run-3', recordId: 'R', baselineId: 'B', buildChannel: 'packaged-ci', observedState: null,
+    runDate: '2026-11-29', operatorRole: 'r', legs: passingLegs(), switchLeg: switchLeg('pass'), digestsUnchanged: true,
+    evidencePath: 'docs/evidence/VP-001/artifacts/vp-s29/run-3/evidence-summary.txt', evidenceDigest: 'c'.repeat(64),
+  });
+  assert.match(text, /\| `result` \| pass \|/);
+  assert.match(text, /\| `switch_leg` \| pass -- claude-code to stream-json-cli; outcome claimed; /);
+  assert.match(text, /\| `observed_state` \| claimed \|/);
+});
+
+test('the overall result withholds pass when the switch leg is missing or uncertain', () => {
+  assert.equal(overallResult(passingLegs(), true), 'uncertain', 'no switch observation');
+  assert.equal(overallResult(passingLegs(), true, null), 'uncertain', 'a null switch observation');
+  assert.equal(overallResult(passingLegs(), true, switchLeg('uncertain')), 'uncertain');
+  assert.equal(overallResult(passingLegs(), true, switchLeg('fail')), 'fail');
+});
+
+test('the overall result withholds pass when the digests were not compared or are unknown', () => {
+  // `record` passes null for both `unknown` and digests it could not compare.
+  assert.equal(overallResult(passingLegs(), null, switchLeg('pass')), 'uncertain');
+  assert.equal(overallResult(passingLegs(), undefined, switchLeg('pass')), 'uncertain');
+  assert.equal(overallResult(passingLegs(), 'unknown', switchLeg('pass')), 'uncertain');
+  assert.equal(overallResult(passingLegs(), false, switchLeg('pass')), 'fail');
+});
+
+test('the overall result withholds pass when any one load leg is uncertain or missing', () => {
+  for (const adapter of Object.keys(passingLegs())) {
+    assert.equal(overallResult({ ...passingLegs(), [adapter]: leg(adapter, 'uncertain') }, true, switchLeg('pass')), 'uncertain', adapter);
+    assert.equal(overallResult({ ...passingLegs(), [adapter]: null }, true, switchLeg('pass')), 'uncertain', `${adapter} missing`);
+  }
+});
+
 test('formatRecord renders one two-column table with every leg, the switch leg and placeholders', () => {
   const text = formatRecord({
     runId: 'run-1',

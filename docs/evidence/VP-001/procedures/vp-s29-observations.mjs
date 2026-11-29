@@ -33,10 +33,11 @@
 // `claimed`, the startup brief capture names the definition `AGENTS.md` with
 // the `AGENTS.md` digest taken before the switch (the brief is rendered from
 // the checkpoint after its seal is verified, so its definition line is the
-// checkpoint's reference), the digests after the resumed run equal those
-// before, and the resumed run's harness log names the target adapter and is
-// complete. A changed digest, the brief's included, is `fail`; any other
-// outcome or missing evidence is `uncertain`.
+// checkpoint's reference), the brief's provenance line parses, names an
+// outgoing adapter, and that adapter differs from the target, the digests
+// after the resumed run equal those before, and the resumed run's harness log
+// names the target adapter and is complete. A changed digest, the brief's
+// included, is `fail`; any other outcome or missing evidence is `uncertain`.
 //
 // CLI: node vp-s29-observations.mjs <adapter> <version-file> <harness-log>...
 //        [--manifest <file>] [--skill <name>] [--home <dir>] [--redacted-out <file>] [--summary-out <file>]
@@ -491,6 +492,14 @@ export function observeSwitch({
     if (!briefDigestMatches) {
       changed = true;
       reasons.push('the brief\'s definition digest differs from the AGENTS.md digest taken before the switch');
+    }
+  }
+  // VP-S29 switches to a different built-in adapter: the brief's provenance
+  // names the outgoing one, and it must not be the target.
+  if (facts !== null && facts.header) {
+    if (facts.outgoingAdapter === null) unproven('the brief has no parsable provenance line naming the outgoing adapter');
+    else if (facts.outgoingAdapter === target) {
+      unproven(`the brief's outgoing adapter is the target ${target}: not a switch to a different adapter`);
     }
   }
 

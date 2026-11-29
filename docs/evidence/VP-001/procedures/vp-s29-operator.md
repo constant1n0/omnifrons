@@ -10,8 +10,10 @@ Outcome rules: the switch leg (§4, "Switch leg") is `pass` only when the
 restart outcome is `claimed`, the startup brief capture names the definition
 `AGENTS.md` with the `AGENTS.md` digest taken before the switch (the brief is
 rendered from the checkpoint after its seal is verified, so it names the
-checkpoint's definition path and digest), the digests are unchanged after the
-resumed run, and the resumed run's harness log names the target adapter. Any
+checkpoint's definition path and digest), the brief's provenance line parses,
+names an outgoing adapter, and that adapter differs from the target, the
+digests are unchanged after the resumed run, and the resumed run's harness log
+names the target adapter. Any
 other outcome, or any missing evidence, is `uncertain`; a changed digest, the
 brief's included, is `fail`. The run's overall `result` is `pass`, and the run
 discharges the ADR-0005 gate, only when every load leg and the switch leg are
