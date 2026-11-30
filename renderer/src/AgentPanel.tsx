@@ -811,7 +811,7 @@ function appendTranscriptEntry(previous: TranscriptState, entry: TranscriptItem)
  * The transcript entry one frame of a run adds, or `null` for a frame that
  * adds none. The one reducer every run's frames go through: the current
  * run's on screen, and the outgoing run's while a launch that would
- * replace its transcript is pending ({@link OutgoingTranscript}).
+ * replace its transcript is pending ({@link OutgoingRun}).
  */
 function frameTranscriptEntry(frame: HarnessFrame): TranscriptItem | null {
   if (frame.stream === 'state') {
@@ -850,24 +850,29 @@ function frameTranscriptEntry(frame: HarnessFrame): TranscriptItem | null {
 
 /**
  * The run a transcript belongs to: the launch generation whose channel
- * feeds it, and the run's id once known (`null` while it is not).
+ * feeds it, the run's id once known (`null` while it is not), and the
+ * adapter it was started with, which its candidates table carries for the
+ * approval block's scope line.
  */
 interface TranscriptRun {
   generation: number
   runId: ProcessId | null
+  adapterId: string | null
 }
 
 /**
- * The outgoing run's transcript, kept aside while a launch that replaced
- * it on screen is pending (S13): taken from the latest write when the
- * launch began, not from the click's render, which can be a frame behind,
- * and still appended to by that run's own frames, which the stale-channel
- * guard keeps off the screen. A launch that starts nothing puts back this
- * transcript as it stands at the refusal.
+ * The outgoing run's transcript and candidates table, kept aside while a
+ * launch that replaced them on screen is pending (S13, S8): taken from the
+ * latest writes when the launch began, not from the click's render, which
+ * can be a frame behind, and still written by that run's own frames, its
+ * candidates fetch and its publication lines, which the stale-channel
+ * guard keeps off the screen. A launch that starts nothing puts back both
+ * as they stand at the refusal.
  */
-interface OutgoingTranscript {
+interface OutgoingRun {
   run: TranscriptRun
   transcript: TranscriptState
+  candidates: CandidatesInventory | null
 }
 
 /**
@@ -3208,19 +3213,20 @@ export function AgentPanel() {
   const spawnGenerationRef = useRef(0)
 
   /**
-   * The outgoing run's transcript while a launch is pending, or `null`
-   * (S13): set when the launch begins, appended to by that run's frames,
-   * and cleared when the launch is accepted, which discards it, or when it
-   * starts nothing, which puts it back on screen.
+   * The outgoing run's transcript and candidates while a launch is
+   * pending, or `null` (S13, S8): set when the launch begins, written by
+   * that run's frames, fetches and publication lines, and cleared when the
+   * launch is accepted, which discards them, or when it starts nothing,
+   * which puts them back on screen.
    */
-  const outgoingTranscriptRef = useRef<OutgoingTranscript | null>(null)
+  const outgoingRunRef = useRef<OutgoingRun | null>(null)
 
   /**
    * The run whose transcript a launch that started nothing put back on
    * screen, or `null` when the transcript on screen is the current
-   * generation's own (S13). The next launch's outgoing run: after a
-   * restart held for review, "Start anyway" replaces that run's
-   * transcript, not the held launch's.
+   * generation's own (S13). Its frames still reach that transcript (S8).
+   * The next launch's outgoing run: after a restart held for review,
+   * "Start anyway" replaces that run's transcript, not the held launch's.
    */
   const restoredRunRef = useRef<TranscriptRun | null>(null)
 
@@ -3243,10 +3249,26 @@ export function AgentPanel() {
   const [candidates, setCandidates] = useState<CandidatesInventory | null>(null)
 
   /**
+   * The candidates table as every write so far has left it, ahead of the
+   * render that shows it (S8): a launch keeps the outgoing run's table from
+   * here, as it keeps its transcript from {@link transcriptRef}. Written
+   * only by {@link showCandidates}, beside the state it mirrors.
+   */
+  const candidatesRef = useRef<CandidatesInventory | null>(null)
+
+  /**
    * The sequence number of the most recently *started* `candidates_list`
-   * fetch (R3-008 pattern): only the latest fetch's response is applied.
+   * fetch for the table on screen (R3-008 pattern): only the latest
+   * fetch's response is applied.
    */
   const latestCandidatesRequestRef = useRef(0)
+
+  /**
+   * The same for the fetches started for the outgoing run's table while a
+   * launch is pending (S8): counted apart, so they never supersede the
+   * launching run's own fetch, nor it theirs.
+   */
+  const latestKeptCandidatesRequestRef = useRef(0)
 
   /**
    * Bumped every time a fetched inventory is applied (slice 5b): the
@@ -3297,6 +3319,98 @@ export function AgentPanel() {
   /** True while a whole-outbox `candidates_list` is in flight (slice 5c). */
   const [isListingOutbox, setIsListingOutbox] = useState(false)
 
+  /**
+   * The launch generation whose run's transcript is on screen (S8): the run
+   * a launch that started nothing put back, or else the current
+   * generation's.
+   */
+  const screenGeneration = useCallback(
+    () => restoredRunRef.current?.generation ?? spawnGenerationRef.current,
+    [],
+  )
+
+  /**
+   * Appends `entry` to the transcript of generation `generation`'s run (S8):
+   * on screen while that transcript is, kept aside with it while a launch
+   * that replaced it is pending, and nowhere once a run replaced it.
+   */
+  const appendRunEntry = useCallback(
+    (generation: number, entry: TranscriptItem) => {
+      if (generation === screenGeneration()) {
+        updateTranscript((previous) => appendTranscriptEntry(previous, entry))
+        return
+      }
+      const outgoing = outgoingRunRef.current
+      if (outgoing !== null && generation === outgoing.run.generation) {
+        outgoing.transcript = appendTranscriptEntry(outgoing.transcript, entry)
+      }
+    },
+    [screenGeneration, updateTranscript],
+  )
+
+  /** Every candidates table write: rendered, and mirrored in {@link candidatesRef}. */
+  const showCandidates = useCallback((next: CandidatesInventory | null) => {
+    candidatesRef.current = next
+    setCandidates(next)
+  }, [])
+
+  /**
+   * Shows a new inventory: the rows, the run id an approval request names,
+   * and a clean slate for the rows' publication progress and the approval
+   * block (slice 5b).
+   */
+  const applyInventory = useCallback(
+    (inventory: CandidatesInventory) => {
+      appliedInventoryRef.current += 1
+      showCandidates(inventory)
+      setRowPublications(EMPTY_ROW_PUBLICATIONS)
+      setApprovingName(null)
+      setApprovalInput('')
+    },
+    [showCandidates],
+  )
+
+  /**
+   * Fetches the rows behind `run`'s `candidates` event, by the run id the
+   * shell minted (never a path), into that run's table wherever it is when
+   * they land (S8): on screen while the run's transcript is, kept aside
+   * with it while a launch that replaced it is pending, and nowhere once a
+   * run replaced it -- so a response landing after the next Start never
+   * dresses a new run in an old run's candidates. Sequenced with the fetches
+   * for the table on screen when it starts for that table, and apart from
+   * them when it starts for the outgoing run's; either is dropped once a
+   * later fetch for the table on screen has started.
+   */
+  const fetchRunCandidates = useCallback(
+    (run: TranscriptRun, runId: string) => {
+      const forScreen = run.generation === screenGeneration()
+      const screenRequest = forScreen
+        ? (latestCandidatesRequestRef.current += 1)
+        : latestCandidatesRequestRef.current
+      const keptRequest = forScreen ? null : (latestKeptCandidatesRequestRef.current += 1)
+      const isLatest = () =>
+        mountedRef.current &&
+        screenRequest === latestCandidatesRequestRef.current &&
+        (keptRequest === null || keptRequest === latestKeptCandidatesRequestRef.current)
+      candidatesList(runId)
+        .then((rows) => {
+          if (!isLatest()) return
+          const inventory = { runId, rows, adapterId: run.adapterId }
+          const outgoing = outgoingRunRef.current
+          if (outgoing !== null && run.generation === outgoing.run.generation) {
+            outgoing.candidates = inventory
+          } else if (run.generation === screenGeneration()) {
+            applyInventory(inventory)
+          }
+        })
+        .catch((listError: unknown) => {
+          if (!isLatest() || run.generation !== screenGeneration()) return
+          setError(isShellError(listError) ? listError : 'unexpected')
+        })
+    },
+    [applyInventory, screenGeneration],
+  )
+
   const handleFrame = useCallback((generation: number, frame: HarnessFrame) => {
     if (!mountedRef.current) return
     // Stale-channel guard (R1-001/R3-001): every `harnessSpawn` wires a
@@ -3306,17 +3420,23 @@ export function AgentPanel() {
     // generation's frames are applied; every other channel's are dropped
     // outright -- never appended on screen, never allowed to move the badge.
     if (generation !== spawnGenerationRef.current) {
-      // Except the outgoing run's own while a launch that replaced its
-      // transcript is pending (S13): kept aside with that transcript, so a
-      // launch that starts nothing puts back what the run printed up to
-      // the refusal. Its transcript alone: the badge, the run's end and
-      // its fetches belong to the generation on screen. The same id check
+      // Except the run whose transcript a launch took off the screen: the
+      // outgoing run's while that launch is pending (S13), kept aside with
+      // its transcript and table, so a launch that starts nothing puts back
+      // what the run printed up to the refusal; and the run such a launch
+      // put back, whose frames reach the screen again until the next launch
+      // (S8). Its transcript and candidates alone: the badge, the run's end
+      // and its other fetches belong to the current generation, and Start
+      // was only enabled once that run's end was known. The same id check
       // as below holds for that run's channel.
-      const outgoing = outgoingTranscriptRef.current
-      if (outgoing === null || generation !== outgoing.run.generation) return
-      if (outgoing.run.runId !== null && frame.body.id !== outgoing.run.runId) return
+      const run = outgoingRunRef.current?.run ?? restoredRunRef.current
+      if (run === null || generation !== run.generation) return
+      if (run.runId !== null && frame.body.id !== run.runId) return
+      if (frame.stream === 'event' && frame.body.kind === 'candidates') {
+        fetchRunCandidates(run, frame.body.payload.runId)
+      }
       const entry = frameTranscriptEntry(frame)
-      if (entry !== null) outgoing.transcript = appendTranscriptEntry(outgoing.transcript, entry)
+      if (entry !== null) appendRunEntry(generation, entry)
       return
     }
     // Belt and braces once the id is known: a frame on the current channel
@@ -3341,32 +3461,11 @@ export function AgentPanel() {
     } else if (frame.stream === 'event') {
       if (frame.body.kind === 'candidates') {
         // The run's subdirectory has been inventoried: fetch the rows behind
-        // the summary, by the run id the shell minted (never a path).
-        // Sequenced like every other fetch here, and gated on the generation
-        // this channel's closure captured, so a response landing after the
-        // next Start never dresses a new run in an old run's candidates.
-        const { runId } = frame.body.payload
-        const requestId = (latestCandidatesRequestRef.current += 1)
-        candidatesList(runId)
-          .then((rows) => {
-            if (!mountedRef.current) return
-            if (generation !== spawnGenerationRef.current) return
-            if (requestId !== latestCandidatesRequestRef.current) return
-            // A new inventory: the rows, the run id an approval request
-            // names, and a clean slate for the rows' publication progress
-            // and the approval block (slice 5b).
-            appliedInventoryRef.current += 1
-            setCandidates({ runId, rows, adapterId: runAdapterIdRef.current })
-            setRowPublications(EMPTY_ROW_PUBLICATIONS)
-            setApprovingName(null)
-            setApprovalInput('')
-          })
-          .catch((listError: unknown) => {
-            if (!mountedRef.current) return
-            if (generation !== spawnGenerationRef.current) return
-            if (requestId !== latestCandidatesRequestRef.current) return
-            setError(isShellError(listError) ? listError : 'unexpected')
-          })
+        // the summary, into this run's table wherever it is by then.
+        fetchRunCandidates(
+          { generation, runId: runIdRef.current, adapterId: runAdapterIdRef.current },
+          frame.body.payload.runId,
+        )
       }
       if (frame.body.kind === 'misplaced') {
         // The run-end scan replaced the shell's findings for this project
@@ -3379,7 +3478,7 @@ export function AgentPanel() {
     }
     const entry = frameTranscriptEntry(frame)
     if (entry !== null) updateTranscript((previous) => appendTranscriptEntry(previous, entry))
-  }, [refreshWrongRoot, updateTranscript])
+  }, [appendRunEntry, fetchRunCandidates, refreshWrongRoot, updateTranscript])
 
   async function handlePickWorkspace() {
     // Belt and braces with the button's own `disabled`: never move the
@@ -3557,19 +3656,24 @@ export function AgentPanel() {
     // refusal, or an answer that spawned nothing, means none did. The
     // user then still sees the outgoing run's output while deciding what
     // to do next ("Start anyway" on a switch held for review included).
-    // The transcript is the outgoing run's as it stands at the refusal
-    // (S13): the latest write, not this click's render, plus the frames
-    // that run's channel delivers while the launch is pending. The
-    // outgoing run is the one whose transcript is on screen: the current
-    // generation's, or the run an earlier launch that started nothing put
-    // back.
-    const outgoing: OutgoingTranscript = {
-      run: restoredRunRef.current ?? { generation: spawnGenerationRef.current, runId: runIdRef.current },
+    // Both are the outgoing run's as they stand at the refusal (S13, S8):
+    // the latest writes, not this click's render, plus what that run's
+    // channel, candidates fetch and publication lines deliver while the
+    // launch is pending. The outgoing run is the one whose transcript is
+    // on screen: the current generation's, or the run an earlier launch
+    // that started nothing put back.
+    const outgoing: OutgoingRun = {
+      run: restoredRunRef.current ?? {
+        generation: spawnGenerationRef.current,
+        runId: runIdRef.current,
+        adapterId: runAdapterIdRef.current,
+      },
       transcript: transcriptRef.current,
+      candidates: candidatesRef.current,
     }
-    outgoingTranscriptRef.current = outgoing
+    outgoingRunRef.current = outgoing
     restoredRunRef.current = null
-    const previousCandidates = candidates
+    const previousCandidates = outgoing.candidates
     const generation = (spawnGenerationRef.current += 1)
     runEndedRef.current = false
     runIdRef.current = null
@@ -3582,7 +3686,7 @@ export function AgentPanel() {
       entries: [{ type: 'prompt', key: `prompt-${generation}`, text: sentPrompt }],
       trimmedCount: 0,
     }))
-    setCandidates(null)
+    showCandidates(null)
     // Synchronously, beside the state update it mirrors: a remedy click
     // batched into this same tick must see the run as active, and the
     // pending-spawn count will not be visible to it until the next render.
@@ -3591,7 +3695,7 @@ export function AgentPanel() {
     const isCurrent = () => mountedRef.current && generation === spawnGenerationRef.current
     /** Stops keeping the outgoing run's frames aside, unless a later launch keeps its own by now. */
     const releaseOutgoing = () => {
-      if (outgoingTranscriptRef.current === outgoing) outgoingTranscriptRef.current = null
+      if (outgoingRunRef.current === outgoing) outgoingRunRef.current = null
     }
     const withdraw = () => {
       // No process started, so nothing is in flight any more -- and the
@@ -3616,11 +3720,15 @@ export function AgentPanel() {
       restoredRunRef.current = restored ? outgoing.run : null
       updateTranscript(() => (restored ? outgoing.transcript : { ...current, entries }))
       // Likewise the candidates table: no run replaced the previous run's
-      // inventory, so the table this Start cleared comes back -- unless a
-      // frame that reached the current channel before the rejection already
-      // produced a new one, which is kept, like such a frame's transcript
-      // entry is (R3-019, R1-012 analogue).
-      setCandidates((current) => current ?? previousCandidates)
+      // inventory, so the table this Start cleared comes back as it stands
+      // now -- a new inventory when that run's own fetch landed meanwhile
+      // (S8) -- unless a frame that reached the current channel before the
+      // rejection already produced a new one, which is kept, like such a
+      // frame's transcript entry is (R3-019, R1-012 analogue).
+      if (candidatesRef.current === null && outgoing.candidates !== null) {
+        if (outgoing.candidates === previousCandidates) showCandidates(previousCandidates)
+        else applyInventory(outgoing.candidates)
+      }
     }
     try {
       const value = await call((frame) => handleFrame(generation, frame))
@@ -3769,11 +3877,7 @@ export function AgentPanel() {
       // mid-render and taking the whole panel down with it (slice 5c review,
       // R1-007) -- the fail-safe-to-nothing discipline `handleFrame` and
       // `fetchGuidanceSnapshots` already apply.
-      appliedInventoryRef.current += 1
-      setCandidates({ runId: null, rows: Array.isArray(rows) ? rows : [], adapterId: null })
-      setRowPublications(EMPTY_ROW_PUBLICATIONS)
-      setApprovingName(null)
-      setApprovalInput('')
+      applyInventory({ runId: null, rows: Array.isArray(rows) ? rows : [], adapterId: null })
     } catch (listError: unknown) {
       if (!mountedRef.current) return
       if (generation !== spawnGenerationRef.current) return
@@ -4249,8 +4353,10 @@ export function AgentPanel() {
    * The publication itself, shared by the candidates table and the recovery
    * listing (slice 5b, HAP-001-R35; slice 5e): `artifact_publish` with the
    * approval id and a channel, every `artifact-state` frame rendered as a
-   * transcript line under the run generation the click happened in, and the
-   * resolved publication merged into the Publications table -- the
+   * line of the transcript on screen at the click -- kept aside with it
+   * while a launch that replaced it is pending, so a launch that starts
+   * nothing puts the lines back, and dropped once a run replaced it (S8) --
+   * and the resolved publication merged into the Publications table -- the
    * project's own truth, unless a `publications_list` refresh started
    * since, whose own response then defines the table.
    *
@@ -4262,20 +4368,18 @@ export function AgentPanel() {
    */
   async function runPublish(approval: ArtifactApproval): Promise<Publication | null> {
     const generation = spawnGenerationRef.current
+    const transcriptGeneration = screenGeneration()
     const publicationsRequestId = latestPublicationsRequestRef.current
     setError(null)
     try {
       const publication = await artifactPublish(approval.approvalId, (frame) => {
         if (!mountedRef.current) return
-        if (generation !== spawnGenerationRef.current) return
         const seq = (publicationLineSeqRef.current += 1)
-        updateTranscript((previous) =>
-          appendTranscriptEntry(previous, {
-            type: 'publication-state',
-            key: `publication-${seq}`,
-            text: formatPublicationStateLine(frame.payload),
-          }),
-        )
+        appendRunEntry(transcriptGeneration, {
+          type: 'publication-state',
+          key: `publication-${seq}`,
+          text: formatPublicationStateLine(frame.payload),
+        })
       })
       if (!mountedRef.current) return null
       if (publicationsRequestId === latestPublicationsRequestRef.current) {

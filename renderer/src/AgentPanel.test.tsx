@@ -1640,6 +1640,102 @@ describe('AgentPanel rejected spawn and the echoed prompt (R1-012 / R3-012)', ()
     expect((screen.getByRole('button', { name: 'Start' }) as HTMLButtonElement).disabled).toBe(false)
   })
 
+  it("shows the restored run's frames that arrive after the refusal, and keeps them when the next Start is refused too (S8)", async () => {
+    const { channel, left, rejectNext } = await stopRunThenHoldNextSpawn()
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await rejectHeldSpawn(rejectNext)
+    const transcript = screen.getByLabelText('Agent transcript')
+    expect(transcript.textContent).toBe(left)
+
+    // The stopped run is the one on screen again: its tail, delivered
+    // before any other click, reaches its transcript. Transcript only: the
+    // badge already names the run's end.
+    act(() => {
+      deliverStoppedRunTail(channel, 'output after the refusal')
+    })
+    const restored = `${left}output after the refusalstate: killed`
+    expect(transcript.textContent).toBe(restored)
+    expect(screen.getByText('killed')).toBeTruthy()
+
+    // The next launch keeps that transcript aside as it now stands.
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    expect(transcript.textContent).toBe('you: try again')
+    await rejectHeldSpawn(rejectNext)
+
+    expect(transcript.textContent).toBe(restored)
+  })
+
+  it("never shows the stopped run's frames once the next launch is accepted, nor after that run's own next Start is refused (S8)", async () => {
+    const channels: LiveChannel[] = []
+    await renderReady((cmd, args) => {
+      if (cmd === 'harness_spawn') {
+        channels.push((args as { onFrame: LiveChannel }).onFrame)
+        if (channels.length === 1) return 7
+        if (channels.length === 2) return 8
+        return Promise.reject(SPAWN_FAILED)
+      }
+      if (cmd === 'harness_stop') return { state: 'killed', code: null }
+      throw new Error(`unexpected command: ${cmd}`)
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    const stopped = channels[0]
+    if (!stopped) throw new Error('harness_spawn was not called')
+    act(() => {
+      stopped.onmessage({
+        stream: 'event',
+        body: { id: 7, seq: 0, droppedBefore: 0, kind: 'message', payload: { text: 'previous output' } },
+      })
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    await screen.findByText('killed')
+    fireEvent.change(screen.getByLabelText('Prompt'), { target: { value: 'try again' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    const transcript = screen.getByLabelText('Agent transcript')
+    expect(transcript.textContent).toBe('you: try again')
+
+    // The accepted run replaced the stopped one: what that run prints now
+    // has no screen to reach.
+    act(() => {
+      deliverStoppedRunTail(stopped, 'late output')
+    })
+    expect(transcript.textContent).toBe('you: try again')
+
+    const accepted = channels[1]
+    if (!accepted) throw new Error('the second harness_spawn was not called')
+    act(() => {
+      accepted.onmessage({
+        stream: 'event',
+        body: { id: 8, seq: 0, droppedBefore: 0, kind: 'message', payload: { text: 'accepted output' } },
+      })
+      accepted.onmessage({
+        stream: 'state',
+        body: { id: 8, seq: 1, droppedBefore: 0, state: 'exited', code: 0 },
+      })
+    })
+    await screen.findByText('exited (code 0)')
+    const acceptedTranscript = transcript.textContent ?? ''
+    expect(acceptedTranscript).toContain('accepted output')
+
+    // The accepted run's next Start is refused: its own transcript comes
+    // back, and the stopped run's frames, then and later, stay off it.
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByRole('alert')
+    expect(channels).toHaveLength(3)
+    expect(transcript.textContent).toBe(acceptedTranscript)
+    act(() => {
+      stopped.onmessage({
+        stream: 'event',
+        body: { id: 7, seq: 3, droppedBefore: 0, kind: 'message', payload: { text: 'later still' } },
+      })
+    })
+
+    expect(transcript.textContent).toBe(acceptedTranscript)
+    expect(transcript.textContent).not.toContain('late output')
+    expect(transcript.textContent).not.toContain('later still')
+  })
+
   it('keeps a frame that arrived on the current channel before the rejection, withdrawing only the echoed prompt', async () => {
     let channelRef: LiveChannel | undefined
     let rejectSpawn: (reason: unknown) => void = () => {}
@@ -4201,6 +4297,169 @@ describe('AgentPanel candidates table (slice 5)', () => {
     expect(screen.getByLabelText('Agent transcript').textContent).toBe(runATranscript)
   })
 
+  /**
+   * Renders a panel whose first `harness_spawn` starts run 7 and whose
+   * later ones are held until the test rejects them, with `candidates_list`
+   * answered by `answerList` (S8). Returns run 7's channel, every
+   * `candidates_list` call's args, and the latest held spawn's rejection.
+   */
+  async function renderWithHeldNextSpawn(
+    answerList: () => unknown,
+    adapterId = 'claude-code',
+    options?: MockOptions,
+  ): Promise<{
+    channel: () => LiveChannel
+    listCalls: Record<string, unknown>[]
+    rejectNext: (reason: unknown) => void
+  }> {
+    const channels: LiveChannel[] = []
+    const listCalls: Record<string, unknown>[] = []
+    let rejectNext: (reason: unknown) => void = () => {}
+    await renderReady(
+      (cmd, args) => {
+        if (cmd === 'harness_spawn') {
+          channels.push((args as { onFrame: LiveChannel }).onFrame)
+          if (channels.length === 1) return 7
+          return new Promise<number>((_resolve, reject) => {
+            rejectNext = reject
+          })
+        }
+        if (cmd === 'harness_stop') return { state: 'killed', code: null }
+        if (cmd === 'candidates_list') {
+          listCalls.push(args)
+          return answerList()
+        }
+        throw new Error(`unexpected command: ${cmd}`)
+      },
+      adapterId,
+      options,
+    )
+    return {
+      channel: () => {
+        const channel = channels[0]
+        if (!channel) throw new Error('harness_spawn was not called')
+        return channel
+      },
+      listCalls,
+      rejectNext: (reason) => rejectNext(reason),
+    }
+  }
+
+  async function startThenStop(): Promise<void> {
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    await screen.findByText('killed')
+  }
+
+  async function refuseHeldSpawn(rejectNext: (reason: unknown) => void): Promise<void> {
+    await act(async () => {
+      rejectNext({ code: 'spawn-failed', message: 'failed to start the requested process' })
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+    await screen.findByRole('alert')
+  }
+
+  it("restores the candidates the stopped run's own candidates event brought while the next Start was pending, with that run's adapter, when that Start is refused (S8)", async () => {
+    const held = await renderWithHeldNextSpawn(() => SAMPLE_CANDIDATES, 'sandbox-cli', {
+      outbox: OUTBOX_STATUS_VALID,
+      adapters: [SAMPLE_ADAPTER, SANDBOX_ADAPTER],
+    })
+    await startThenStop()
+    // The refused launch names another adapter than the stopped run's.
+    await selectOption('Adapter', 'claude-code')
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+
+    deliverCandidates(held.channel())
+    await waitFor(() => {
+      expect(held.listCalls).toEqual([{ runId: RUN_ID }])
+    })
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+    // Kept aside under the launch in flight, like the run's transcript.
+    expect(screen.queryByRole('region', { name: 'Candidates' })).toBeNull()
+    expect(screen.getByLabelText('Agent transcript').textContent).toBe('you: do the thing')
+
+    await refuseHeldSpawn(held.rejectNext)
+
+    expect(candidateRows()).toHaveLength(4)
+    expect(screen.getByLabelText('Agent transcript').textContent).toBe(`you: do the thing${CANDIDATES_LINE}`)
+    // The table's scope line follows the run that produced it.
+    const block = await openApproval(REPORT_NAME)
+    const lines = Array.from(block.querySelectorAll('p')).map((line) => line.textContent)
+    expect(lines).toContain('scope: sandbox-enforced')
+    expect(lines).not.toContain('scope: advisory')
+  })
+
+  it("restores the candidates a fetch started before the next Start brought while that Start was pending, when it is refused (S8)", async () => {
+    let resolveList: (rows: Candidate[]) => void = () => {}
+    const held = await renderWithHeldNextSpawn(
+      () =>
+        new Promise<Candidate[]>((resolve) => {
+          resolveList = resolve
+        }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    deliverCandidates(held.channel())
+    await waitFor(() => {
+      expect(held.listCalls).toHaveLength(1)
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    await screen.findByText('killed')
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+
+    await act(async () => {
+      resolveList(SAMPLE_CANDIDATES)
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+    expect(screen.queryByRole('region', { name: 'Candidates' })).toBeNull()
+
+    await refuseHeldSpawn(held.rejectNext)
+
+    expect(candidateRows()).toHaveLength(4)
+  })
+
+  it("restores the candidates applied in the click's own tick, not the click's render, when the next Start is refused (S8)", async () => {
+    let resolveList: (rows: Candidate[]) => void = () => {}
+    const held = await renderWithHeldNextSpawn(
+      () =>
+        new Promise<Candidate[]>((resolve) => {
+          resolveList = resolve
+        }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    deliverCandidates(held.channel())
+    await waitFor(() => {
+      expect(held.listCalls).toHaveLength(1)
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    await screen.findByText('killed')
+    const start = screen.getByRole('button', { name: 'Start' }) as HTMLButtonElement
+    expect(start.disabled).toBe(false)
+
+    // One tick: the inventory is applied, not yet rendered, when the click
+    // lands, so the click's own render does not hold it.
+    await act(async () => {
+      resolveList(SAMPLE_CANDIDATES)
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+      start.click()
+    })
+    await refuseHeldSpawn(held.rejectNext)
+
+    expect(candidateRows()).toHaveLength(4)
+  })
+
   it("a new Start whose spawn resolves clears the previous run's candidates table along with the transcript", async () => {
     let listCalls = 0
     const { channels } = await renderMultiRun((cmd) => {
@@ -5901,6 +6160,85 @@ describe('AgentPanel publish (slice 5b, HAP-001-R35)', () => {
     await screen.findByRole('region', { name: 'Publications' })
     expect(publicationRows()).toHaveLength(1)
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it("restores the publication lines that arrive while the next Start is pending, and shows those after its refusal, when that Start is refused (S8)", async () => {
+    const calls: { cmd: string }[] = []
+    let channelRef: LiveChannel | undefined
+    let publishChannel: LiveStateChannel | undefined
+    let spawns = 0
+    let rejectSpawn: (reason: unknown) => void = () => {}
+    let resolvePublish: (publication: Publication) => void = () => {}
+    await renderReady(
+      (cmd, args) => {
+        calls.push({ cmd })
+        if (cmd === 'harness_spawn') {
+          spawns += 1
+          if (spawns === 1) {
+            channelRef = (args as { onFrame: LiveChannel }).onFrame
+            return 7
+          }
+          return new Promise<number>((_resolve, reject) => {
+            rejectSpawn = reject
+          })
+        }
+        if (cmd === 'candidates_list') return SAMPLE_CANDIDATES
+        if (cmd === 'artifact_approve') return SAMPLE_ARTIFACT_APPROVAL
+        if (cmd === 'artifact_publish') {
+          publishChannel = (args as { onState: LiveStateChannel }).onState
+          return new Promise<Publication>((resolve) => {
+            resolvePublish = resolve
+          })
+        }
+        throw new Error(`unexpected command: ${cmd}`)
+      },
+      'claude-code',
+      { outbox: OUTBOX_STATUS_VALID },
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    if (!channelRef) throw new Error('harness_spawn was not called')
+    deliverCandidates(channelRef)
+    await screen.findByRole('region', { name: 'Candidates' })
+    await endRun(channelRef)
+    await openApproval(REPORT_NAME)
+    confirmReportApproval()
+    await waitFor(() => {
+      expect(actionCell(REPORT_NAME)).toBe(APPROVED_REPORT_CELL)
+    })
+    await clickPublish(calls)
+    if (!publishChannel) throw new Error('artifact_publish was not called')
+    const linesBefore = transcriptTexts()
+
+    // Start is not held by a publication: the next launch begins while
+    // the run's publication is still reporting.
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    deliverArtifactState(publishChannel, 'published-local')
+    expect(transcriptTexts()).toEqual(['you: do the thing'])
+
+    await act(async () => {
+      rejectSpawn({ code: 'spawn-failed', message: 'failed to start the requested process' })
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+    await screen.findByRole('alert')
+    expect(transcriptTexts()).toEqual([...linesBefore, 'publication 2a91ea59: published-local'])
+
+    // The run is on screen again, so the next line reaches it directly.
+    deliverArtifactState(publishChannel, 'registered', 'pending')
+    expect(transcriptTexts()).toEqual([
+      ...linesBefore,
+      'publication 2a91ea59: published-local',
+      'publication 2a91ea59: registered',
+    ])
+    await act(async () => {
+      resolvePublish(PUBLISHED_REPORT)
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+    expect(actionCell(REPORT_NAME)).toBe('registered 2a91ea59')
   })
 
   it("a rejected Start restores the candidates table with its approvals and its open approval block intact, since no run replaced the inventory (R3-019 extended to slice 5b's row state)", async () => {
