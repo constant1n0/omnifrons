@@ -784,6 +784,20 @@ test('the secret gate reads a key that is an authorization label together with i
   assertPassesGate(bothModes(log(header(), out(init), redacted)), 'run-1');
 });
 
+test('the secret gate reads an authorization label with whatever value it holds', () => {
+  for (const value of [['hunter2'], { scheme: 'hunter2' }, 12345]) {
+    const labelled = record({ kind: 'state', state: 'exited', code: 0, 'authorization:': value });
+    assertRefusedByGate(bothModes(log(header(), out(init), labelled)));
+  }
+  const redacted = record({ kind: 'state', state: 'exited', code: 0, 'authorization:': ['<redacted>'] });
+  assertPassesGate(bothModes(log(header(), out(init), redacted)), 'run-1');
+});
+
+test('the secret gate passes an ordinary key with a benign value', () => {
+  const noted = record({ kind: 'state', state: 'exited', code: 0, note: 'hello' });
+  assertPassesGate(bothModes(log(header(), out(init), noted)), 'run-1');
+});
+
 test('a complete bridge log whose only AGENTS.md line is the model reading it is uncertain (#213)', () => {
   const result = observeHarnessLogs({
     adapter: 'stream-json-cli',

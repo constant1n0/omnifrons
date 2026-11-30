@@ -192,26 +192,30 @@ export function findSecrets(text) {
 /** `findSecrets` over every string of a JSON text, keys included, read
  * decoded. The JSON text escapes a tab or a line break as `\t` or `\n`,
  * which would flag an authorization value already redacted, join an `n`
- * to a digest after it, and hide a bearer token from its detector. Each
- * key is also read with its string value after one space, as the JSON
- * text showed them side by side, so a key that is a label such as
- * `authorization:` still meets its value. */
+ * to a digest after it, and hide a bearer token from its detector. Every
+ * value under a key, at any depth below it, is also read after that key
+ * and one space, as the JSON text showed them side by side, so a key that
+ * is a label such as `authorization:` still meets its value, whether a
+ * string, the strings of an array or object, or a number. A string is read
+ * decoded; any other value as its JSON text. */
 function findSecretsInJson(text) {
   const found = new Set();
   const scan = (string) => {
     for (const finding of findSecrets(string)) found.add(finding);
   };
-  const visit = (value) => {
-    if (typeof value === 'string') {
-      scan(value);
-    } else if (Array.isArray(value)) {
-      value.forEach(visit);
+  // `label` is the key of the nearest object entry above `value`.
+  const visit = (value, label) => {
+    if (Array.isArray(value)) {
+      value.forEach((item) => visit(item, label));
     } else if (value !== null && typeof value === 'object') {
       for (const [key, entry] of Object.entries(value)) {
-        scan(key);
-        if (typeof entry === 'string') scan(`${key} ${entry}`);
-        visit(entry);
+        visit(key, label);
+        visit(entry, key);
       }
+    } else {
+      const shown = typeof value === 'string' ? value : JSON.stringify(value);
+      scan(shown);
+      if (label !== undefined) scan(`${label} ${shown}`);
     }
   };
   visit(JSON.parse(text));
