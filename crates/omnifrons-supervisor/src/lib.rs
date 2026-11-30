@@ -249,14 +249,14 @@ fn record_terminal_order(
 ) {
     let mut order = terminal_order
         .lock()
-        .expect("terminal_order mutex poisoned by a prior panic");
+        .unwrap_or_else(PoisonError::into_inner);
     order.push_back(id);
     if order.len() > MAX_RETAINED_TERMINAL_CHILDREN
         && let Some(evicted) = order.pop_front()
     {
         children
             .lock()
-            .expect("children mutex poisoned by a prior panic")
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(&evicted);
     }
 }
@@ -580,7 +580,7 @@ impl<'a> StoppingGuard<'a> {
     fn new(stopping: &'a Mutex<HashSet<ProcessId>>, id: ProcessId) -> Self {
         stopping
             .lock()
-            .expect("stopping mutex poisoned by a prior panic")
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(id);
         Self { stopping, id }
     }
@@ -884,10 +884,7 @@ impl SelfExitReaper {
         }
         if self.readers_outlast_grace().await {
             if !trusted.is_empty() {
-                let children = self
-                    .children
-                    .lock()
-                    .expect("children mutex poisoned by a prior panic");
+                let children = self.children.lock().unwrap_or_else(PoisonError::into_inner);
                 keep_group_record(&self.lingering, &children, self.id, trusted);
             }
             output_capture::abandon_readers(
@@ -932,7 +929,7 @@ impl SelfExitReaper {
             if self
                 .stopping
                 .lock()
-                .expect("stopping mutex poisoned by a prior panic")
+                .unwrap_or_else(PoisonError::into_inner)
                 .contains(&self.id)
             {
                 return ReapAttempt::Pending;
@@ -947,7 +944,7 @@ impl SelfExitReaper {
                     // without also seeing that its verdict is still owed.
                     self.settling
                         .lock()
-                        .expect("settling mutex poisoned by a prior panic")
+                        .unwrap_or_else(PoisonError::into_inner)
                         .insert(self.id, std::time::Instant::now());
                     *tracked = Tracked::Terminal(state);
                     keep_group_record(&self.exit_members, &children, self.id, members);
@@ -1009,12 +1006,8 @@ fn record_self_exit_verdict(
     verdict: SelfExitVerdict,
 ) {
     {
-        let mut guard = children
-            .lock()
-            .expect("children mutex poisoned by a prior panic");
-        let settling = settling
-            .lock()
-            .expect("settling mutex poisoned by a prior panic");
+        let mut guard = children.lock().unwrap_or_else(PoisonError::into_inner);
+        let settling = settling.lock().unwrap_or_else(PoisonError::into_inner);
         if !settling.contains_key(&id) {
             if let Some(Tracked::Terminal(recorded)) = guard.get(&id) {
                 tracing::warn!(
@@ -1041,7 +1034,7 @@ fn record_self_exit_verdict(
     output_capture::stage_final_notes(outputs, id, verdict.notes, verdict.abandon_readers);
     settling
         .lock()
-        .expect("settling mutex poisoned by a prior panic")
+        .unwrap_or_else(PoisonError::into_inner)
         .remove(&id);
     output_capture::record_confirmed_state(outputs, id, verdict.state);
 }
@@ -1240,7 +1233,7 @@ fn running_start(
 ) -> Option<ChildStart> {
     match children
         .lock()
-        .expect("children mutex poisoned by a prior panic")
+        .unwrap_or_else(PoisonError::into_inner)
         .get(&id)
     {
         Some(Tracked::Running(_, started, _)) => Some(*started),
@@ -1289,9 +1282,7 @@ fn keep_group_record(
     if members.is_empty() {
         return;
     }
-    let mut records = records
-        .lock()
-        .expect("group records mutex poisoned by a prior panic");
+    let mut records = records.lock().unwrap_or_else(PoisonError::into_inner);
     records.retain(|kept, _| children.contains_key(kept));
     records.insert(id, members);
 }
@@ -1303,7 +1294,7 @@ fn take_group_record(
 ) -> Vec<GroupMember> {
     records
         .lock()
-        .expect("group records mutex poisoned by a prior panic")
+        .unwrap_or_else(PoisonError::into_inner)
         .remove(&id)
         .unwrap_or_default()
 }
@@ -1422,9 +1413,7 @@ fn refresh_census(
 /// Share `census` with a Stop that lands before the child's reap
 /// ([`RecordedCensus`]).
 fn record_census(recorded: &RecordedCensus, census: &Census) {
-    *recorded
-        .lock()
-        .expect("recorded census mutex poisoned by a prior panic") = Some(census.clone());
+    *recorded.lock().unwrap_or_else(PoisonError::into_inner) = Some(census.clone());
 }
 
 /// One `/proc` walk at a time per supervisor, shared by every running
@@ -2096,6 +2085,15 @@ pub struct TokioProcessSupervisor {
 
 /// The state every [`TokioProcessSupervisor`] handle shares a clone of.
 ///
+/// A panic while one of its tables is locked poisons that lock; every
+/// later accessor takes the table as the panic left it
+/// (`PoisonError::into_inner`) instead of panicking in turn, so a running
+/// child can still be observed and stopped. Nothing is lost: an entry is
+/// only ever updated in place or evicted once terminal, and a settle left
+/// half-done shows its child as running until `settle_wait` elapses. The
+/// one exception is the self-exit reaper's `try_reap`, which still panics
+/// on a poisoned `children` table; `observe` then confirms the reap.
+///
 /// The actual process I/O this crate needs -- Tokio's SIGCHLD-driven
 /// child-exit notification, and the output-capture reader tasks
 /// (`docs/spike-log.md` § IPC contract) -- is async. This struct owns a
@@ -2382,11 +2380,6 @@ impl TokioProcessSupervisor {
     /// run that is terminal, has no pseudo-terminal, or whose master is
     /// already closed (always, on a platform without the PTY path), and
     /// [`SendInputError::WriteFailed`] as above.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the children or terminals mutex was poisoned by a prior
-    /// panic while held, as every other accessor of them does.
     pub fn send_input(
         &self,
         id: ProcessId,
@@ -2409,7 +2402,7 @@ impl TokioProcessSupervisor {
             .inner
             .children
             .lock()
-            .expect("children mutex poisoned by a prior panic");
+            .unwrap_or_else(PoisonError::into_inner);
         match children.get(&id) {
             None => return Err(SendInputError::UnknownProcess),
             Some(Tracked::Terminal(_)) => return Err(SendInputError::Unavailable),
@@ -2422,7 +2415,7 @@ impl TokioProcessSupervisor {
                     .inner
                     .terminals
                     .lock()
-                    .expect("terminals mutex poisoned by a prior panic");
+                    .unwrap_or_else(PoisonError::into_inner);
                 let live = terminals.get(&id).and_then(pty::TerminalEntry::upgrade);
                 if live.is_none() {
                     terminals.remove(&id);
@@ -2447,18 +2440,13 @@ impl TokioProcessSupervisor {
     /// Spike slice 5b: the one source the shell's publication surface
     /// consults to stay frozen while a run is live, exactly as
     /// `harness_stop` and `harness_observe` consult this supervisor.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the children mutex was poisoned by a prior panic while
-    /// held, as every other accessor of it does.
     #[must_use]
     pub fn running_ids(&self) -> Vec<ProcessId> {
         let mut ids: Vec<ProcessId> = self
             .inner
             .children
             .lock()
-            .expect("children mutex poisoned by a prior panic")
+            .unwrap_or_else(PoisonError::into_inner)
             .keys()
             .copied()
             .collect();
@@ -2486,7 +2474,7 @@ impl TokioProcessSupervisor {
             .inner
             .children
             .lock()
-            .expect("children mutex poisoned by a prior panic");
+            .unwrap_or_else(PoisonError::into_inner);
         let running_count = children
             .values()
             .filter(|tracked| matches!(tracked, Tracked::Running(..)))
@@ -2611,7 +2599,7 @@ impl TokioProcessSupervisor {
         self.inner
             .outputs
             .lock()
-            .expect("outputs mutex poisoned by a prior panic")
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(id, output_state);
         // The self-exit reaper's claim, taken here rather than by its task:
         // the child is not in `children` yet, so no `observe` can reap it
@@ -2640,7 +2628,7 @@ impl TokioProcessSupervisor {
         self.inner
             .children
             .lock()
-            .expect("children mutex poisoned by a prior panic")
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(
                 id,
                 Tracked::Running(Box::new(child), started, Arc::clone(&recorded)),
@@ -2725,7 +2713,7 @@ impl TokioProcessSupervisor {
                 self.inner
                     .terminals
                     .lock()
-                    .expect("terminals mutex poisoned by a prior panic")
+                    .unwrap_or_else(PoisonError::into_inner)
                     .remove(&id);
                 let stderr_handles = handles.clone();
                 let stdout_drain = output_capture::drain_stream(
@@ -2784,7 +2772,7 @@ impl TokioProcessSupervisor {
                         .inner
                         .terminals
                         .lock()
-                        .expect("terminals mutex poisoned by a prior panic");
+                        .unwrap_or_else(PoisonError::into_inner);
                     terminals.retain(|_, entry| entry.is_live());
                     terminals.insert(id, entry);
                 }
@@ -2978,7 +2966,7 @@ impl ProcessSupervisor for TokioProcessSupervisor {
             .inner
             .settling
             .lock()
-            .expect("settling mutex poisoned by a prior panic")
+            .unwrap_or_else(PoisonError::into_inner)
             .contains_key(&id)
         {
             if waited.elapsed() >= self.inner.reap_pacing.settle_wait {
@@ -3064,7 +3052,7 @@ impl ProcessSupervisor for TokioProcessSupervisor {
             .inner
             .children
             .lock()
-            .expect("children mutex poisoned by a prior panic");
+            .unwrap_or_else(PoisonError::into_inner);
         let tracked = children.get_mut(&id)?;
         let mut just_became_terminal = false;
         let mut trusted = Vec::new();
@@ -3081,7 +3069,7 @@ impl ProcessSupervisor for TokioProcessSupervisor {
                     .inner
                     .settling
                     .lock()
-                    .expect("settling mutex poisoned by a prior panic");
+                    .unwrap_or_else(PoisonError::into_inner);
                 match settling.get(&id).map(std::time::Instant::elapsed) {
                     Some(waited) if waited < self.inner.reap_pacing.settle_wait => {
                         Some(ProcessStatus::Running)
@@ -3304,7 +3292,7 @@ impl Drop for Inner {
 #[cfg(unix)]
 mod unix {
     use std::collections::{HashMap, VecDeque};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
     use nix::errno::Errno;
@@ -3355,16 +3343,14 @@ mod unix {
         census_bound: usize,
     ) -> Result<ProcessTerminalState, SupervisorError> {
         let (recorded, members, kept) = {
-            let guard = children
-                .lock()
-                .expect("children mutex poisoned by a prior panic");
+            let guard = children.lock().unwrap_or_else(PoisonError::into_inner);
             match guard.get(&id) {
                 None => return Err(SupervisorError::UnknownProcess),
                 Some(Tracked::Terminal(state)) => (
                     Some(*state),
                     lingering
                         .lock()
-                        .expect("lingering mutex poisoned by a prior panic")
+                        .unwrap_or_else(PoisonError::into_inner)
                         .get(&id)
                         .cloned(),
                     None,
@@ -3404,13 +3390,7 @@ mod unix {
         // found the exit, so it holds every walk finished by then.
         let census = Census::take_at_stop(
             pgid,
-            || {
-                kept.and_then(|kept| {
-                    kept.lock()
-                        .expect("recorded census mutex poisoned by a prior panic")
-                        .clone()
-                })
-            },
+            || kept.and_then(|kept| kept.lock().unwrap_or_else(PoisonError::into_inner).clone()),
             census_bound,
         );
 
@@ -3511,9 +3491,7 @@ mod unix {
         state: ProcessTerminalState,
     ) {
         {
-            let mut guard = children
-                .lock()
-                .expect("children mutex poisoned by a prior panic");
+            let mut guard = children.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(tracked) = guard.get_mut(&id) {
                 *tracked = Tracked::Terminal(state);
             }
@@ -3599,9 +3577,7 @@ mod unix {
         let start = Instant::now();
         loop {
             {
-                let mut guard = children
-                    .lock()
-                    .expect("children mutex poisoned by a prior panic");
+                let mut guard = children.lock().unwrap_or_else(PoisonError::into_inner);
                 let tracked = guard.get_mut(&id).expect("checked present by the caller");
                 let Tracked::Running(child, ..) = tracked else {
                     // Reaped and recorded by the self-exit reaper (or an
@@ -3767,7 +3743,7 @@ mod unix {
 #[cfg(windows)]
 mod windows {
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, PoisonError};
     use std::time::Duration;
 
     use omnifrons_app::{ProcessId, ProcessTerminalState, SupervisorError};
@@ -3795,9 +3771,7 @@ mod windows {
         id: ProcessId,
         _deadline: Duration,
     ) -> Result<ProcessTerminalState, SupervisorError> {
-        let mut guard = children
-            .lock()
-            .expect("children mutex poisoned by a prior panic");
+        let mut guard = children.lock().unwrap_or_else(PoisonError::into_inner);
         match guard.get_mut(&id).ok_or(SupervisorError::UnknownProcess)? {
             Tracked::Terminal(state) => Ok(*state),
             Tracked::Running(child, ..) => {
@@ -5613,5 +5587,152 @@ mod terminal_registry_tests {
             .and_then(super::pty::TerminalEntry::upgrade)
             .is_some();
         assert!(!entry_upgrades, "a closed master must never upgrade");
+    }
+}
+
+/// A panic while one of the supervisor's tables is locked poisons that
+/// lock. Every later call recovers the table (each one is only ever
+/// written in place, so nothing is lost) instead of panicking, so a
+/// running child can still be observed and stopped, and its run still
+/// ends with its state.
+#[cfg(all(test, unix))]
+mod poisoned_lock_tests {
+    use std::sync::Mutex;
+    use std::sync::mpsc::Receiver;
+    use std::time::Duration;
+
+    use omnifrons_app::{
+        FramePayload, OutputFrame, ProcessOutput, ProcessSpec, ProcessStatus, ProcessSupervisor,
+        ProcessTerminalState,
+    };
+
+    use super::TokioProcessSupervisor;
+
+    const DEADLINE: Duration = Duration::from_secs(5);
+
+    /// Poison `mutex`: a thread takes it and panics while holding it.
+    fn poison<T: Send>(mutex: &Mutex<T>) {
+        std::thread::scope(|scope| {
+            let holder = scope.spawn(|| {
+                let _held = mutex.lock();
+                panic!("a holder of the lock panics");
+            });
+            assert!(holder.join().is_err(), "the holder panicked");
+        });
+        assert!(mutex.is_poisoned(), "the panic poisoned the lock");
+    }
+
+    /// Poison every table the supervisor locks.
+    fn poison_every_table(supervisor: &TokioProcessSupervisor) {
+        let inner = &supervisor.inner;
+        poison(&inner.children);
+        poison(&inner.terminal_order);
+        poison(&inner.stopping);
+        poison(&inner.settling);
+        poison(&inner.lingering);
+        poison(&inner.exit_members);
+        poison(&inner.outputs);
+        poison(&inner.terminals);
+    }
+
+    /// The last `State` frame `frames` yields before its channel closes.
+    fn last_state(frames: &Receiver<OutputFrame>) -> Option<ProcessTerminalState> {
+        let mut last = None;
+        while let Ok(frame) = frames.recv_timeout(Duration::from_secs(10)) {
+            if let FramePayload::State(state) = frame.payload {
+                last = Some(state);
+            }
+        }
+        last
+    }
+
+    /// Spawn a child that runs until stopped, let `poison_tables` poison
+    /// some of the supervisor's locks, then observe it, stop it, observe
+    /// and stop it again: every call answers as it would with no poisoned
+    /// lock, and the run ends with the stopped state.
+    fn observe_and_stop_after(poison_tables: impl FnOnce(&TokioProcessSupervisor)) {
+        let mut supervisor = TokioProcessSupervisor::new();
+        let spec = ProcessSpec::new("/bin/sh").with_args(["-c", "exec sleep 30"]);
+        let id = supervisor.spawn(spec).expect("spawning sh must succeed");
+        let frames = supervisor.subscribe(id).expect("subscribe must succeed");
+
+        poison_tables(&supervisor);
+
+        assert_eq!(supervisor.observe(id), Some(ProcessStatus::Running));
+        let stopped = supervisor
+            .stop(id, DEADLINE)
+            .expect("a running child can still be stopped");
+        assert!(
+            matches!(
+                stopped,
+                ProcessTerminalState::Killed | ProcessTerminalState::Exited { .. }
+            ),
+            "stopped as {stopped:?}"
+        );
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Terminal(stopped))
+        );
+        assert_eq!(
+            supervisor.stop(id, DEADLINE),
+            Ok(stopped),
+            "a second stop answers the recorded state"
+        );
+        assert_eq!(last_state(&frames), Some(stopped), "the run ends");
+    }
+
+    #[test]
+    fn a_child_is_observed_and_stopped_after_a_panic_poisoned_the_children_table() {
+        observe_and_stop_after(|supervisor| {
+            poison(&supervisor.inner.children);
+            poison(&supervisor.inner.terminal_order);
+        });
+    }
+
+    #[test]
+    fn a_child_is_observed_and_stopped_after_a_panic_poisoned_the_settling_set() {
+        observe_and_stop_after(|supervisor| poison(&supervisor.inner.settling));
+    }
+
+    #[test]
+    fn a_child_is_observed_and_stopped_after_a_panic_poisoned_the_stopping_set() {
+        observe_and_stop_after(|supervisor| poison(&supervisor.inner.stopping));
+    }
+
+    #[test]
+    fn a_child_is_observed_and_stopped_after_a_panic_poisoned_the_group_records() {
+        observe_and_stop_after(|supervisor| {
+            poison(&supervisor.inner.lingering);
+            poison(&supervisor.inner.exit_members);
+        });
+    }
+
+    #[test]
+    fn a_child_is_observed_and_stopped_after_a_panic_poisoned_the_output_table() {
+        observe_and_stop_after(|supervisor| poison(&supervisor.inner.outputs));
+    }
+
+    /// With every table poisoned before it, a new child is still spawned,
+    /// observed and stopped.
+    #[test]
+    fn a_child_spawned_after_every_table_was_poisoned_is_observed_and_stopped() {
+        let mut supervisor = TokioProcessSupervisor::new();
+        poison_every_table(&supervisor);
+
+        let spec = ProcessSpec::new("/bin/sh").with_args(["-c", "exec sleep 30"]);
+        let id = supervisor
+            .spawn(spec)
+            .expect("spawning sh must still succeed");
+        let frames = supervisor.subscribe(id).expect("subscribe must succeed");
+
+        assert_eq!(supervisor.observe(id), Some(ProcessStatus::Running));
+        let stopped = supervisor
+            .stop(id, DEADLINE)
+            .expect("a running child can still be stopped");
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Terminal(stopped))
+        );
+        assert_eq!(last_state(&frames), Some(stopped), "the run ends");
     }
 }

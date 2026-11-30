@@ -22,7 +22,7 @@
 //! serialized by it (no single-instance guard exists, as slice 2 records).
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The work area's directory name under the application-data directory.
 pub const WORK_AREA_DIR: &str = "work-area";
@@ -72,15 +72,10 @@ impl PublicationState {
     }
 
     /// Take the publication surface lock for the duration of one command
-    /// body.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the lock was poisoned by a prior panic while held.
+    /// body. A lock a panicking holder poisoned is taken all the same: it
+    /// guards no data, and every command re-reads what it works on.
     pub fn lock_surface(&self) -> MutexGuard<'_, ()> {
-        self.surface
-            .lock()
-            .expect("publication surface mutex poisoned by a prior panic")
+        self.surface.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -121,6 +116,25 @@ mod tests {
         assert!(state.surface.try_lock().is_err(), "held");
         drop(guard);
         assert!(state.surface.try_lock().is_ok(), "released");
+    }
+
+    /// S5: a panic while the surface is held poisons its lock; the surface
+    /// is still taken afterwards, and is still one lock.
+    #[test]
+    fn the_surface_is_still_taken_after_a_panic_poisoned_its_lock() {
+        let state = PublicationState::under(std::path::Path::new("/tmp/app-data"));
+
+        crate::ipc::commands::poison(&state.surface);
+
+        let guard = state.lock_surface();
+        assert!(
+            matches!(
+                state.surface.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ),
+            "held"
+        );
+        drop(guard);
     }
 
     /// A nonblocking provider cleanup must not stall the actual shell

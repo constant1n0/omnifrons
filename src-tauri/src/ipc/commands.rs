@@ -343,6 +343,20 @@ pub(crate) fn task_panicked(
     move || ShellError::new(code, message)
 }
 
+/// Poison `mutex` as a command body that panics while holding it would:
+/// a thread takes the lock and panics.
+#[cfg(test)]
+pub(crate) fn poison<T: Send>(mutex: &Mutex<T>) {
+    std::thread::scope(|scope| {
+        let holder = scope.spawn(|| {
+            let _held = mutex.lock();
+            panic!("a holder of the lock panics");
+        });
+        assert!(holder.join().is_err(), "the holder panicked");
+    });
+    assert!(mutex.is_poisoned(), "the panic poisoned the lock");
+}
+
 /// Run `f` against a cloned handle to the managed supervisor, on a blocking
 /// thread, so a blocking `ProcessSupervisor` call (`spawn`/`stop`/
 /// `subscribe`) never stalls the async executor.
@@ -457,7 +471,7 @@ fn forward_adapter_output(
             .state::<AdapterState>()
             .active_workspace
             .lock()
-            .expect("active workspace mutex poisoned by a prior panic")
+            .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .map(|workspace| RunEndScan {
                 workspace,
@@ -873,7 +887,7 @@ impl RunEndTracker {
         if let Some(record) = self
             .runs
             .lock()
-            .expect("run table mutex poisoned by a prior panic")
+            .unwrap_or_else(PoisonError::into_inner)
             .get_mut(self.id)
         {
             record.push_proposal(proposal);
@@ -906,10 +920,7 @@ impl RunEndTracker {
     /// the run's record -- a duplicate of the held handle, the policy, the
     /// proposals, the run id, and the proposal-cap counts.
     fn snapshot(&self) -> RunEndPhase {
-        let table = self
-            .runs
-            .lock()
-            .expect("run table mutex poisoned by a prior panic");
+        let table = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(record) = table.get(self.id) else {
             return RunEndPhase::NoRecord;
         };
@@ -987,7 +998,7 @@ impl RunEndTracker {
         let stored = self
             .runs
             .lock()
-            .expect("run table mutex poisoned by a prior panic")
+            .unwrap_or_else(PoisonError::into_inner)
             .store_candidates(self.id, assembled.candidates);
         if let Err(not_retained) = stored {
             let count = not_retained.len();
@@ -1671,7 +1682,7 @@ async fn spawn_adapter_harness(
     app.state::<OutboxState>()
         .runs
         .lock()
-        .expect("run table mutex poisoned by a prior panic")
+        .unwrap_or_else(PoisonError::into_inner)
         .insert(
             id,
             RunRecord::with_provenance(
@@ -1951,10 +1962,15 @@ fn candidates_for_run(table: &RunTable, token: &str) -> Result<Vec<CandidateDto>
 
 /// The active workspace, or `workspace-unavailable`.
 pub(crate) fn active_workspace(app: &AppHandle) -> Result<WorkspaceRoot, ShellError> {
-    app.state::<AdapterState>()
+    active_workspace_in(&app.state::<AdapterState>())
+}
+
+/// [`active_workspace`], over the managed state itself.
+fn active_workspace_in(adapter_state: &AdapterState) -> Result<WorkspaceRoot, ShellError> {
+    adapter_state
         .active_workspace
         .lock()
-        .expect("active workspace mutex poisoned by a prior panic")
+        .unwrap_or_else(PoisonError::into_inner)
         .clone()
         .ok_or_else(|| {
             ShellError::new(
@@ -2009,7 +2025,7 @@ pub async fn candidates_list(
             let table = outbox_state
                 .runs
                 .lock()
-                .expect("run table mutex poisoned by a prior panic");
+                .unwrap_or_else(PoisonError::into_inner);
             candidates_for_run(&table, &token)
         }
     } else {
@@ -2043,8 +2059,9 @@ pub async fn candidates_list(
 /// # Errors
 ///
 /// `panicked()`, the calling command's own error, when the blocking task
-/// panicked ([`run_blocking`]): `f` itself did, or the gate's mutex was
-/// poisoned by a prior panic while held, which every later call meets.
+/// panicked ([`run_blocking`]). A gate whose lock a prior panic poisoned is
+/// taken all the same ([`ExecutableState::gate`]), so one panicking call
+/// never fails every later one.
 async fn with_gate<T, E, F, Panicked>(app: AppHandle, panicked: Panicked, f: F) -> Result<T, E>
 where
     F: FnOnce(&mut ShellLaunchGate) -> T + Send + 'static,
@@ -2053,10 +2070,7 @@ where
 {
     run_blocking(panicked, move || {
         let state = app.state::<ExecutableState>();
-        let mut gate = state
-            .gate
-            .lock()
-            .expect("launch gate mutex poisoned by a prior panic");
+        let mut gate = state.gate();
         f(&mut gate)
     })
     .await
@@ -2147,11 +2161,7 @@ pub async fn executable_pick_and_probe(app: AppHandle) -> Result<ProbeResultDto,
             // handle held from pick-and-probe time would buy nothing.
             let identity = executable.identity;
             let state = app.state::<ExecutableState>();
-            let candidate_id = state
-                .candidates
-                .lock()
-                .expect("candidate table mutex poisoned by a prior panic")
-                .insert(identity.clone());
+            let candidate_id = state.candidates().insert(identity.clone());
             Ok(ProbeResultDto {
                 candidate_id: CandidateIdDto(candidate_id.raw()),
                 evidence: EvidenceDto::from_identity(&identity),
@@ -2182,11 +2192,7 @@ pub async fn executable_approve(
 ) -> Result<ApprovalDto, ShellError> {
     let identity = {
         let state = app.state::<ExecutableState>();
-        let candidates = state
-            .candidates
-            .lock()
-            .expect("candidate table mutex poisoned by a prior panic");
-        find_candidate(&candidates, candidate_id)?
+        find_candidate(&state.candidates(), candidate_id)?
     };
 
     let approval = with_gate(app, approval_store_panicked, move |gate| {
@@ -2371,7 +2377,7 @@ fn activate_workspace(
     let mut slot = adapter_state
         .active_workspace
         .lock()
-        .expect("active workspace mutex poisoned by a prior panic");
+        .unwrap_or_else(PoisonError::into_inner);
     if slot.as_ref() != Some(&workspace) {
         let forgotten = outbox_state.forget_runs();
         // Spike slice 5d: a `misplaced` finding is a detection condition
@@ -2406,7 +2412,7 @@ pub fn workspace_current(app: AppHandle) -> Option<WorkspaceDto> {
     state
         .active_workspace
         .lock()
-        .expect("active workspace mutex poisoned by a prior panic")
+        .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
         .map(|workspace| WorkspaceDto::new(workspace, work_area_state(&publication, workspace)))
 }
@@ -2906,10 +2912,9 @@ mod tests {
         assert_eq!(value, Ok(7));
     }
 
-    /// A panic while a blocking task holds a lock poisons it, as one in
-    /// `with_gate`'s `f` poisons the launch gate: every later task that
-    /// takes the lock with `expect` panics too, and each still settles with
-    /// its caller's error instead of re-panicking.
+    /// A panic while a blocking task holds a lock poisons it: every later
+    /// task that takes the lock with `expect` panics too, and each still
+    /// settles with its caller's error instead of re-panicking.
     #[test]
     fn a_task_meeting_a_lock_a_prior_panic_poisoned_still_settles() {
         let gate = std::sync::Arc::new(std::sync::Mutex::new(0_u32));
@@ -4571,6 +4576,65 @@ mod tests {
         assert_eq!(candidates[1].entry.attribution, Attribution::Unattributed);
     }
 
+    /// S5: a panic while the run table is locked poisons it; the run's end
+    /// still records its proposal, inventories its subdirectory and keeps
+    /// its candidates, and the candidates event still precedes the state.
+    #[test]
+    fn run_end_inventory_still_answers_after_a_panic_poisoned_the_run_table() {
+        use omnifrons_domain::outbox::Attribution;
+
+        let project = TempProject::new("run-end-poisoned");
+        let id = omnifrons_app::ProcessId(8);
+        let (runs, _run_path) = prepared_run(&project, id, "run-end-2");
+        let prepared_handle = runs
+            .lock()
+            .expect("table")
+            .get(id)
+            .expect("record")
+            .subdirectory_clone()
+            .expect("clone the held handle");
+        let report = write_and_digest(&prepared_handle, "report.pdf", b"%PDF-1.7\nreport");
+        let tracker = super::RunEndTracker::new(
+            std::sync::Arc::clone(&runs),
+            id,
+            omnifrons_adapters::FsOutboxInventory::new(),
+        );
+        let mut sequencer = AdapterWireSequencer::with_outbox(ProcessIdDto(8), tracker);
+
+        super::poison(&runs);
+
+        let emitted = drive_publishing(
+            &mut sequencer,
+            vec![
+                stdout_frame(0, 0, &format!("publish:{}", report.to_hex()), false),
+                state_frame(1, 0),
+            ],
+        );
+        let summary: Vec<_> = emitted.iter().map(summarize).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (0, 0, "artifact-publish"),
+                (1, 0, "candidates"),
+                (2, 0, "terminal"),
+            ]
+        );
+        let table = runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let candidates = table
+            .get(id)
+            .expect("record")
+            .candidates()
+            .expect("the inventory was stored");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].entry.name, "run-end-2/report.pdf");
+        assert_eq!(
+            candidates[0].entry.attribution,
+            Attribution::Run(omnifrons_domain::outbox::RunId::new("run-end-2").expect("valid"))
+        );
+    }
+
     /// Spike slice 5d, HAP-001 D16 at the post-run-scan half of its
     /// default: the run-end wrong-root scan rides one frame after
     /// `candidates` and one before the terminal `state` frame, with a
@@ -5840,6 +5904,73 @@ mod tests {
         );
     }
 
+    /// S5: a panic while the active-workspace slot is locked poisons it;
+    /// every command that reads the active workspace still answers it.
+    #[test]
+    fn the_active_workspace_still_answers_after_a_panic_poisoned_its_slot() {
+        let project = TempProject::new("poisoned-slot");
+        let adapter_state = crate::adapter_state::AdapterState::new();
+        *adapter_state.active_workspace.lock().expect("slot") = Some(project.workspace());
+
+        super::poison(&adapter_state.active_workspace);
+
+        assert_eq!(
+            super::active_workspace_in(&adapter_state),
+            Ok(project.workspace())
+        );
+    }
+
+    /// S5: a panic while the active-workspace slot and the run table are
+    /// locked poisons both; a workspace pick still changes the workspace
+    /// and forgets the previous workspace's runs, as it does without one.
+    #[test]
+    fn a_workspace_pick_still_answers_after_a_panic_poisoned_the_slot_and_the_run_table() {
+        let project_a = TempProject::new("poisoned-pick-a");
+        let project_b = TempProject::new("poisoned-pick-b");
+        let device = TempProject::new("poisoned-pick-device");
+        let adapter_state = crate::adapter_state::AdapterState::new();
+        let outbox_state = crate::outbox_state::OutboxState::new();
+        let publication_state = crate::publication_state::PublicationState::under(&device.0);
+        let wrong_root = crate::wrong_root_state::WrongRootState::new();
+        let pick = |project: &TempProject| {
+            super::pick_workspace(
+                &adapter_state,
+                &outbox_state,
+                &publication_state,
+                &wrong_root,
+                project.workspace(),
+            )
+        };
+        pick(&project_a).expect("picked A");
+        let _handle = register_run(&outbox_state.runs, &project_a, ProcessId(61), "run-61-0-0");
+
+        super::poison(&adapter_state.active_workspace);
+        super::poison(&outbox_state.runs);
+
+        let picked = pick(&project_b).expect("picked B");
+        assert_eq!(
+            picked,
+            crate::ipc::dto::WorkspaceDto::new(
+                &project_b.workspace(),
+                super::work_area_state(&publication_state, &project_b.workspace())
+            )
+        );
+        assert_eq!(
+            super::active_workspace_in(&adapter_state),
+            Ok(project_b.workspace())
+        );
+        let run_id = omnifrons_domain::outbox::RunId::new("run-61-0-0").expect("valid");
+        assert!(
+            outbox_state
+                .runs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .find_by_run_id(&run_id)
+                .is_none(),
+            "the previous workspace's run records are forgotten"
+        );
+    }
+
     /// R1-002 (HAP-001-R7 on every workspace registration): activating a
     /// workspace re-checks the configured work area against it and reports
     /// the outcome on the `WorkspaceDto`, so the next publication command
@@ -6031,7 +6162,7 @@ mod tests {
         let temp = TempProject::new("log-prune");
         let logs = crate::harness_log::HarnessLogDir::open(&temp.0);
         for n in 0..70 {
-            let name = format!("run-{:010}-000000000-0.jsonl", 1_000 + n);
+            let name = format!("run-{}-000000000-0.jsonl", 1_000 + n);
             std::fs::write(temp.0.join("harness-logs").join(name), b"{}\n").expect("seed");
         }
         let run_id =
@@ -6055,7 +6186,7 @@ mod tests {
         assert!(
             !temp
                 .0
-                .join("harness-logs/run-0000001000-000000000-0.jsonl")
+                .join("harness-logs/run-1000-000000000-0.jsonl")
                 .exists()
         );
     }

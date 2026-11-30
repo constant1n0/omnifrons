@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use omnifrons_adapters::{FsOutboxInventory, FsRunOutboxPreparer, JsonOutboxPolicyStore};
@@ -408,7 +408,7 @@ impl OutboxState {
     pub fn forget_runs(&self) -> usize {
         self.runs
             .lock()
-            .expect("run table mutex poisoned by a prior panic")
+            .unwrap_or_else(PoisonError::into_inner)
             .clear()
     }
 }

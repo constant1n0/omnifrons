@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use omnifrons_adapters::{FsExecutableProber, JsonlApprovalStore};
@@ -93,8 +93,8 @@ pub type ShellLaunchGate = LaunchGate<FsExecutableProber, JsonlApprovalStore, Sy
 /// (`crates/omnifrons-adapters/src/jsonl_approval_store.rs`'s own doc
 /// comment).
 pub struct ExecutableState {
-    pub gate: Mutex<ShellLaunchGate>,
-    pub candidates: Mutex<CandidateTable>,
+    gate: Mutex<ShellLaunchGate>,
+    candidates: Mutex<CandidateTable>,
     store_dir: PathBuf,
 }
 
@@ -124,13 +124,53 @@ impl ExecutableState {
     pub fn open_store(&self) -> Result<JsonlApprovalStore, ApprovalStoreError> {
         JsonlApprovalStore::open(self.store_dir.clone())
     }
+
+    /// The launch gate, locked. A lock a panicking holder poisoned is
+    /// taken all the same: the gate keeps no in-memory state a panic could
+    /// leave half-updated (its prober, store and clock).
+    pub fn gate(&self) -> MutexGuard<'_, ShellLaunchGate> {
+        self.gate.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The probed-candidate table, locked. A lock a panicking holder
+    /// poisoned is taken all the same: an insert updates the table in
+    /// place, so at worst one probe's candidate is missing.
+    pub fn candidates(&self) -> MutexGuard<'_, CandidateTable> {
+        self.candidates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CandidateTable, MAX_CANDIDATES};
+    use super::{CandidateTable, ExecutableState, MAX_CANDIDATES};
+    use crate::ipc::commands::poison;
     use omnifrons_domain::executable::{ExecutableIdentity, PlatformEvidence, Sha256Digest};
     use std::path::PathBuf;
+
+    /// A drop-guard approval-store directory for one test.
+    struct TempStore(PathBuf);
+
+    impl TempStore {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "omnifrons-executable-state-test-{}-{label}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("fixture dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn identity(n: u8) -> ExecutableIdentity {
         ExecutableIdentity {
@@ -168,5 +208,44 @@ mod tests {
             table.get(newest).is_some(),
             "the newest entry must still be present"
         );
+    }
+
+    /// A panic while the launch gate is locked poisons it. The gate is
+    /// still taken afterwards, as `with_gate` takes it, and an approval is
+    /// still recorded and revoked through it: it holds no in-memory state
+    /// a panic could leave half-updated (prober, store and clock).
+    #[test]
+    fn the_gate_still_answers_after_a_panic_poisoned_its_lock() {
+        let store = TempStore::new("gate");
+        let state = ExecutableState::open(store.0.clone()).expect("the store opens");
+
+        poison(&state.gate);
+
+        let record = state
+            .gate()
+            .approve_candidate(identity(1))
+            .expect("an approval is still recorded");
+        assert_eq!(record.identity, identity(1));
+        state
+            .gate()
+            .revoke(record.approval_id)
+            .expect("an approval is still revoked");
+    }
+
+    /// A panic while the probed-candidate table is locked poisons it; a
+    /// probe still remembers its candidate and an approval still finds
+    /// both the earlier and the later one.
+    #[test]
+    fn the_candidate_table_still_answers_after_a_panic_poisoned_its_lock() {
+        let store = TempStore::new("candidates");
+        let state = ExecutableState::open(store.0.clone()).expect("the store opens");
+        let before = state.candidates().insert(identity(1));
+
+        poison(&state.candidates);
+
+        let after = state.candidates().insert(identity(2));
+        assert_ne!(before, after);
+        assert_eq!(state.candidates().get(before).cloned(), Some(identity(1)));
+        assert_eq!(state.candidates().get(after).cloned(), Some(identity(2)));
     }
 }

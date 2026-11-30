@@ -14,7 +14,7 @@
 //! file within the walk. The 32-handle cap HAP-001 D22 sets is shared with
 //! the approval surface, and a scan that held handles could starve it.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::publication::ProjectIdentity;
@@ -62,30 +62,16 @@ impl WrongRootState {
     }
 
     /// Replace the remembered scan with `record`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the lock was poisoned by a prior panic while held.
     pub fn record(&self, record: ScanRecord) {
-        *self
-            .scan
-            .lock()
-            .expect("wrong-root scan mutex poisoned by a prior panic") = Some(record);
+        *self.scan.lock().unwrap_or_else(PoisonError::into_inner) = Some(record);
     }
 
     /// Whether a scan has run **for `project`**, and how many findings it
     /// left standing. `None` -- no project is active -- is answered exactly
     /// as a project no scan ran for.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the lock was poisoned by a prior panic while held.
     #[must_use]
     pub fn summary(&self, project: Option<&ProjectIdentity>) -> (bool, u32) {
-        let scan = self
-            .scan
-            .lock()
-            .expect("wrong-root scan mutex poisoned by a prior panic");
+        let scan = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
         scan.as_ref()
             .filter(|record| project == Some(&record.project))
             .map_or((false, 0), |record| {
@@ -98,15 +84,11 @@ impl WrongRootState {
 
     /// Every finding the last scan **of `project`** left standing, in walk
     /// order. Empty for any other project, and for none.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the lock was poisoned by a prior panic while held.
     #[must_use]
     pub fn findings(&self, project: Option<&ProjectIdentity>) -> Vec<MisplacedFinding> {
         self.scan
             .lock()
-            .expect("wrong-root scan mutex poisoned by a prior panic")
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .filter(|record| project == Some(&record.project))
             .map(|record| record.findings.clone())
@@ -119,10 +101,6 @@ impl WrongRootState {
     /// (HAP-001-R22, R32). `None` for a name this scan never reported, for
     /// one reported at other bytes, and for a record that belongs to
     /// another project entirely.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the lock was poisoned by a prior panic while held.
     #[must_use]
     pub fn find(
         &self,
@@ -132,7 +110,7 @@ impl WrongRootState {
     ) -> Option<MisplacedFinding> {
         self.scan
             .lock()
-            .expect("wrong-root scan mutex poisoned by a prior panic")
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .filter(|record| &record.project == project)
             .and_then(|record| {
@@ -148,15 +126,8 @@ impl WrongRootState {
     /// over it: the file is no longer where the scan found it (quarantine),
     /// or the user has dismissed it (ignore), or it has been offered to the
     /// outbox (publish). Returns whether one was removed.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the lock was poisoned by a prior panic while held.
     pub fn forget(&self, project: &ProjectIdentity, name: &str, digest: &Sha256Digest) -> bool {
-        let mut scan = self
-            .scan
-            .lock()
-            .expect("wrong-root scan mutex poisoned by a prior panic");
+        let mut scan = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(record) = scan.as_mut().filter(|record| &record.project == project) else {
             return false;
         };
@@ -169,14 +140,10 @@ impl WrongRootState {
 
     /// The active workspace changed: forget the scan entirely. Returns
     /// whether one was remembered.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the lock was poisoned by a prior panic while held.
     pub fn clear(&self) -> bool {
         self.scan
             .lock()
-            .expect("wrong-root scan mutex poisoned by a prior panic")
+            .unwrap_or_else(PoisonError::into_inner)
             .take()
             .is_some()
     }
@@ -290,5 +257,38 @@ mod tests {
             "a workspace change leaves no findings behind"
         );
         assert!(!state.clear());
+    }
+
+    /// S5: a panic while the scan table is locked poisons it; every read
+    /// and update of the remembered scan still answers.
+    #[test]
+    fn the_scan_table_still_answers_after_a_panic_poisoned_its_lock() {
+        let state = WrongRootState::new();
+        state.record(record(
+            1,
+            vec![finding("docs/a.pdf", 1), finding("docs/b.pdf", 2)],
+        ));
+
+        crate::ipc::commands::poison(&state.scan);
+
+        assert_eq!(state.summary(Some(&project(1))), (true, 2));
+        assert_eq!(
+            state.findings(Some(&project(1))),
+            vec![finding("docs/a.pdf", 1), finding("docs/b.pdf", 2)]
+        );
+        assert!(
+            state
+                .find(&project(1), "docs/a.pdf", &Sha256Digest([1; 32]))
+                .is_some()
+        );
+        assert!(state.forget(&project(1), "docs/a.pdf", &Sha256Digest([1; 32])));
+        assert_eq!(state.summary(Some(&project(1))), (true, 1));
+        state.record(record(1, vec![finding("docs/c.pdf", 3)]));
+        assert_eq!(
+            state.findings(Some(&project(1))),
+            vec![finding("docs/c.pdf", 3)]
+        );
+        assert!(state.clear(), "a scan was remembered");
+        assert_eq!(state.summary(Some(&project(1))), (false, 0));
     }
 }
