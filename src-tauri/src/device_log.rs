@@ -164,19 +164,36 @@ impl DeviceLog {
     }
 
     /// Delete the oldest logs so that this launch's and the newest
-    /// `RETAINED_LOGS - 1` others remain ([`RETAINED_LOGS`] in all), ordered
-    /// by the numbers in the name. This launch's file is never counted or
+    /// `RETAINED_LOGS - 1` others remain ([`RETAINED_LOGS`] in all), in
+    /// [`retention_order`]: a log dated after this launch (written while the
+    /// clock ran ahead, before it was set back) counts as older than every
+    /// log at or before it, so a lasting rewind prunes those first instead
+    /// of every launch made after it. This launch's file is never counted or
     /// deleted, even when a clock set back makes its name the oldest, and a
     /// name the module never writes is left alone.
     pub fn prune(&self) -> PruneReport {
         let own = self.file_name.as_str();
+        let launched = order_key(own).map(|(seconds, nanos, _)| (seconds, nanos));
         harness_log::prune_oldest(
             &self.dir,
             RETAINED_LOGS - 1,
-            |name| if name == own { None } else { order_key(name) },
+            |name| {
+                if name == own {
+                    return None;
+                }
+                Some(retention_order(order_key(name)?, launched))
+            },
             "a device log",
         )
     }
+}
+
+/// The order prune deletes in, oldest first: a log dated after `launched`
+/// (this launch's seconds and nanoseconds) before every log at or before
+/// it, and either group by the numbers of its name.
+fn retention_order(key: (u64, u64, u64), launched: Option<(u64, u64)>) -> (bool, (u64, u64, u64)) {
+    let at_or_before = launched.is_none_or(|launched| (key.0, key.1) <= launched);
+    (at_or_before, key)
 }
 
 /// The numbers of a log file name `omnifrons-<seconds>-<nanoseconds>-<pid>.log`,
@@ -440,20 +457,54 @@ mod tests {
     }
 
     #[test]
+    fn after_a_lasting_rewind_future_dated_logs_are_pruned_first() {
+        let temp = Temp::new("rewind");
+        let dir = temp.0.join(DIR_NAME);
+        std::fs::create_dir(&dir).expect("dir");
+        // The launch before this one, after the clock was set back, and
+        // sixteen logs written while it ran ahead.
+        std::fs::write(dir.join("omnifrons-49-0-1.log"), b"").expect("previous launch");
+        for seconds in 100..116 {
+            std::fs::write(dir.join(format!("omnifrons-{seconds}-0-1.log")), b"")
+                .expect("future-dated");
+        }
+        let log =
+            DeviceLog::open_at(&temp.0, DEFAULT_LEVEL, at(50), 2, MAX_LOG_BYTES).expect("open");
+        let report = log.prune();
+        assert_eq!(report.deleted, 2);
+        let names = names_in(&dir);
+        assert_eq!(names.len(), RETAINED_LOGS, "{names:?}");
+        for kept in ["omnifrons-49-0-1.log", "omnifrons-50-0-2.log"] {
+            assert!(
+                names.iter().any(|name| name == kept),
+                "{kept} is kept: {names:?}"
+            );
+        }
+        for pruned in ["omnifrons-100-0-1.log", "omnifrons-101-0-1.log"] {
+            assert!(
+                !names.iter().any(|name| name == pruned),
+                "{pruned} goes first: {names:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_log_is_one_file_per_launch_under_logs_named_by_launch_time() {
         let temp = Temp::new("name");
-        let now = at(1_700_000_000) + Duration::from_nanos(5);
+        // 500 ns: a multiple of Windows' 100 ns clock tick, so the name is
+        // the same on every platform.
+        let now = at(1_700_000_000) + Duration::from_nanos(500);
         let log = DeviceLog::open_at(&temp.0, DEFAULT_LEVEL, now, 42, MAX_LOG_BYTES).expect("open");
         assert_eq!(log.dir, temp.0.join("logs"));
-        assert_eq!(log.file_name, "omnifrons-1700000000-5-42.log");
+        assert_eq!(log.file_name, "omnifrons-1700000000-500-42.log");
         assert!(path_of(&log).is_file());
         let later =
             DeviceLog::open_at(&temp.0, DEFAULT_LEVEL, now, 43, MAX_LOG_BYTES).expect("second");
         assert_eq!(
             names_in(&log.dir),
             [
-                "omnifrons-1700000000-5-42.log".to_string(),
-                "omnifrons-1700000000-5-43.log".to_string()
+                "omnifrons-1700000000-500-42.log".to_string(),
+                "omnifrons-1700000000-500-43.log".to_string()
             ],
             "a second launch gets its own file"
         );
@@ -691,16 +742,20 @@ mod tests {
         for secs in 10..30 {
             std::fs::write(dir.join(format!("omnifrons-{secs}-0-1.log")), b"").expect("seed");
         }
-        // A clock set back: this launch's name sorts before every other.
+        // A clock set back: this launch's name sorts before every seeded
+        // one, which are now dated after it and so go first.
         let log =
             DeviceLog::open_at(&temp.0, DEFAULT_LEVEL, at(5), 2, MAX_LOG_BYTES).expect("open");
         let report = log.prune();
-        assert_eq!(report.scanned, 21);
+        assert_eq!(report.scanned, 21, "the zero-named log is counted as ours");
         assert_eq!(report.deleted, 6);
         assert!(path_of(&log).exists(), "the live log is never deleted");
-        assert!(!dir.join("omnifrons-0-0-0.log").exists());
-        assert!(!dir.join("omnifrons-14-0-1.log").exists());
-        assert!(dir.join("omnifrons-15-0-1.log").exists());
+        assert!(
+            dir.join("omnifrons-0-0-0.log").exists(),
+            "dated before this launch, it outlasts the future-dated ones"
+        );
+        assert!(!dir.join("omnifrons-15-0-1.log").exists());
+        assert!(dir.join("omnifrons-16-0-1.log").exists());
         assert_eq!(names_in(&dir).len(), RETAINED_LOGS);
     }
 
@@ -758,8 +813,13 @@ mod tests {
         std::fs::create_dir(&dir).expect("dir");
         // The name this launch would write is already a directory.
         std::fs::create_dir(dir.join("omnifrons-3-0-9.log")).expect("taken");
+        let opened = DeviceLog::open_at(&temp.0, DEFAULT_LEVEL, at(3), 9, MAX_LOG_BYTES);
+        assert!(matches!(opened, Err(DeviceLogError::Io(_))));
+        // Unix reports the taken name as `AlreadyExists`; Windows refuses a
+        // directory under a file's name with a kind of its own.
+        #[cfg(unix)]
         assert!(matches!(
-            DeviceLog::open_at(&temp.0, DEFAULT_LEVEL, at(3), 9, MAX_LOG_BYTES),
+            opened,
             Err(DeviceLogError::Io(io::ErrorKind::AlreadyExists))
         ));
         assert_eq!(names_in(&dir), ["omnifrons-3-0-9.log".to_string()]);
