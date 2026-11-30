@@ -37,6 +37,8 @@ import type {
   ScanSummary,
   ScopeMode,
   Snapshot,
+  SwitchPrepare,
+  SwitchRestart,
   Workspace,
   WrongRootReason,
   WrongRootStatus,
@@ -15719,4 +15721,322 @@ describe('a refused or accepted launch and the outgoing run\'s late answers', ()
     deliverArtifactState(publishChannel!, 'registered', 'pending')
     expect(transcriptTexts()).toEqual(['you: do the thing'])
   })
+
+  type HeldPanel = Awaited<ReturnType<typeof heldPanel>>
+
+  const REFUSAL = { code: 'spawn-failed', message: 'failed to start the requested process' }
+  const REFUSAL_LINE = 'spawn-failed: failed to start the requested process'
+  const LIST_FAILURE = { code: 'outbox-invalid', message: 'the classification policy could not be loaded' }
+  const LIST_FAILURE_LINE = 'outbox-invalid: the classification policy could not be loaded'
+  const PUBLISH_FAILURE = {
+    code: 'duplicate-publication',
+    message: 'an artifact with this content is already registered for this project',
+    detail: { publicationId: PUBLICATION_ID, catalogId: CATALOG_ID },
+  }
+  const PUBLISH_FAILURE_LINE =
+    'duplicate-publication: an artifact with this content is already registered for this project (publication 2a91ea59, catalog main/2a91ea59)'
+
+  /** Refuses the held spawn and lets the refusal settle. */
+  async function refuse(p: HeldPanel): Promise<void> {
+    await act(async () => {
+      p.settle().reject(REFUSAL)
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+  }
+
+  /** Starts run 7, stops it, and clicks Start again: that spawn is held. */
+  async function startStopAndHoldNext(): Promise<void> {
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    await screen.findByText('killed')
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+  }
+
+  /** The banner's lines in order, once it carries a restored run's kept error (S2). */
+  function bannerLines(): string[] {
+    return Array.from(screen.getByTestId('agent-error-banner').children)
+      .filter((line) => line.tagName === 'DIV')
+      .map((line) => line.textContent ?? '')
+  }
+
+  /**
+   * Run 7 lists its inventory (`listAnswer`, the sample rows by default)
+   * and ends; report.pdf is approved and Publish clicked, the publication
+   * held until the test rejects it.
+   */
+  async function heldPublication(listAnswer: () => unknown = () => SAMPLE_CANDIDATES): Promise<{
+    p: HeldPanel
+    rejectPublish: (reason: unknown) => void
+  }> {
+    const calls: { cmd: string }[] = []
+    let rejectPublish: (reason: unknown) => void = () => {}
+    const p = await heldPanel(listAnswer, (cmd) => {
+      calls.push({ cmd })
+      if (cmd === 'artifact_approve') return SAMPLE_ARTIFACT_APPROVAL
+      if (cmd === 'artifact_publish') {
+        return new Promise<Publication>((_resolve, reject) => {
+          rejectPublish = reject
+        })
+      }
+      return undefined
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    deliverCandidates(p.channels[0]!)
+    await screen.findByRole('region', { name: 'Candidates' })
+    await endRun(p.channels[0]!)
+    await openApproval(REPORT_NAME)
+    confirmReportApproval()
+    await waitFor(() => {
+      expect(actionCell(REPORT_NAME)).toBe(APPROVED_REPORT_CELL)
+    })
+    await clickPublish(calls)
+    return { p, rejectPublish: (reason) => rejectPublish(reason) }
+  }
+
+  it("keeps the error of the outgoing run's candidates fetch that fails while the launch is pending, and shows it below the refusal's message when the launch is refused (S2)", async () => {
+    const p = await heldPanel(() => Promise.reject(LIST_FAILURE))
+    await startStopAndHoldNext()
+    deliverCandidates(p.channels[0]!)
+    await waitFor(() => {
+      expect(p.listCalls).toHaveLength(1)
+    })
+    await tick()
+    // Kept with the outgoing run, like its transcript: no banner over the launch.
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    await refuse(p)
+
+    const banner = await screen.findByRole('alert')
+    expect(banner).toBe(screen.getByTestId('agent-error-banner'))
+    expect(bannerLines()).toEqual([REFUSAL_LINE, LIST_FAILURE_LINE])
+    expect(banner.textContent).toBe(`${REFUSAL_LINE}${LIST_FAILURE_LINE}`)
+    expect(screen.getByLabelText('Agent transcript').textContent).toBe(`you: do the thing${CANDIDATES_LINE}`)
+    expect(screen.queryByRole('region', { name: 'Candidates' })).toBeNull()
+  })
+
+  it("keeps the error of the outgoing run's publication that fails while the launch is pending, and shows it below the refusal's message when the launch is refused, the row's Publish enabled again (S2)", async () => {
+    const { p, rejectPublish } = await heldPublication()
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await act(async () => {
+      rejectPublish(PUBLISH_FAILURE)
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    await refuse(p)
+
+    await screen.findByRole('alert')
+    expect(bannerLines()).toEqual([REFUSAL_LINE, PUBLISH_FAILURE_LINE])
+    expect(actionCell(REPORT_NAME)).toBe(APPROVED_REPORT_CELL)
+  })
+
+  it('shows the kept error alone when a switch restart held for review starts nothing, since that answer carries no message of its own (S2)', async () => {
+    const prepared: SwitchPrepare = {
+      schema: 'omnifrons.switch-prepare/1',
+      checkpointId: 'cp-1',
+      state: 'prepared',
+      reasons: [],
+      switchCheck: SWITCH_CHECK_FIXTURE,
+    }
+    const needsReview: SwitchRestart = {
+      schema: 'omnifrons.switch-restart/1',
+      checkpointId: 'cp-1',
+      brief: 'UNTRUSTED startup brief from an Omnifrons switch checkpoint',
+      reasons: ['workspace-changed'],
+      consistency: { kind: 'changed', added: 1, removed: 2, modified: 3 },
+      result: { kind: 'needs-review' },
+    }
+    let answerRestart: (answer: SwitchRestart) => void = () => {}
+    const p = await heldPanel(
+      () => Promise.reject(LIST_FAILURE),
+      (cmd) => {
+        if (cmd === 'switch_prepare') return prepared
+        if (cmd === 'switch_restart') {
+          return new Promise<SwitchRestart>((resolve) => {
+            answerRestart = resolve
+          })
+        }
+        return undefined
+      },
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    await screen.findByText('killed')
+    fireEvent.click(screen.getByRole('button', { name: 'Prepare switch' }))
+    await screen.findByRole('region', { name: 'Switch preview' })
+    fireEvent.change(screen.getByLabelText('Prompt to continue with'), { target: { value: 'carry on' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Restart' }))
+    deliverCandidates(p.channels[0]!)
+    await waitFor(() => {
+      expect(p.listCalls).toHaveLength(1)
+    })
+    await tick()
+    expect(screen.queryByTestId('agent-error-banner')).toBeNull()
+
+    await act(async () => {
+      answerRestart(needsReview)
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+
+    await screen.findByRole('region', { name: 'Restart review' })
+    expect(bannerLines()).toEqual([LIST_FAILURE_LINE])
+    expect(screen.getByTestId('agent-error-banner').textContent).toBe(LIST_FAILURE_LINE)
+  })
+
+  it('drops the kept errors with the outgoing run when the launch is accepted: they never show, not even under a later refusal (S2)', async () => {
+    let listFails = false
+    const { p, rejectPublish } = await heldPublication(() =>
+      listFails ? Promise.reject(LIST_FAILURE) : SAMPLE_CANDIDATES,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    listFails = true
+    deliverCandidates(p.channels[0]!, undefined, 11)
+    await waitFor(() => {
+      expect(p.listCalls).toHaveLength(2)
+    })
+    await act(async () => {
+      rejectPublish(PUBLISH_FAILURE)
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+    await act(async () => {
+      p.settle().resolve(8)
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+    await screen.findByText('running')
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    await endRun(p.channels[1]!, 8, 1)
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await refuse(p)
+
+    const banner = await screen.findByRole('alert')
+    expect(banner.textContent).toBe(REFUSAL_LINE)
+    expect(bannerLines()).toEqual([])
+  })
+
+  it("shows the error of a publication of the run a refusal put back, as for the current run's (S2)", async () => {
+    const { p, rejectPublish } = await heldPublication()
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await refuse(p)
+    expect((await screen.findByRole('alert')).textContent).toBe(REFUSAL_LINE)
+
+    await act(async () => {
+      rejectPublish(PUBLISH_FAILURE)
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+
+    expect(screen.getByRole('alert').textContent).toBe(PUBLISH_FAILURE_LINE)
+    expect(actionCell(REPORT_NAME)).toBe(APPROVED_REPORT_CELL)
+  })
+
+  it('refreshes the wrong-root findings on a misplaced frame from the outgoing run while the launch is pending, and from the run a refusal put back (S3)', async () => {
+    let rows: MisplacedRow[] = []
+    const wrongRootCalls: string[] = []
+    const p = await heldPanel(
+      () => SAMPLE_CANDIDATES,
+      (cmd) => {
+        if (cmd === 'misplaced_list') {
+          wrongRootCalls.push(cmd)
+          return rows
+        }
+        if (cmd === 'wrongroot_status') {
+          wrongRootCalls.push(cmd)
+          return answerWrongRootFresh(cmd)
+        }
+        return undefined
+      },
+    )
+    await waitFor(() => {
+      expect(countOf(wrongRootCalls, 'misplaced_list')).toBe(1)
+    })
+    await startStopAndHoldNext()
+    rows = [MISPLACED_REPORT]
+
+    deliverMisplaced(p.channels[0]!)
+
+    await screen.findByRole('table', { name: 'Misplaced files' })
+    expect(misplacedRows().map((cells) => cells[0])).toEqual(['docs/report.pdf'])
+    expect(countOf(wrongRootCalls, 'misplaced_list')).toBe(2)
+    expect(countOf(wrongRootCalls, 'wrongroot_status')).toBe(2)
+    // The frame's line is kept with the outgoing run's transcript.
+    expect(transcriptTexts()).toEqual(['you: do the thing'])
+
+    await refuse(p)
+    await screen.findByRole('alert')
+    expect(transcriptTexts()).toEqual([
+      'you: do the thing',
+      'scan: 12 scanned, 2 findings, 1 ignored, 3 excluded, 0 unreadable',
+    ])
+    rows = [MISPLACED_REPORT, MISPLACED_BUNDLE]
+
+    deliverMisplaced(p.channels[0]!, SCAN_SUMMARY, 11)
+
+    await waitFor(() => {
+      expect(misplacedRows().map((cells) => cells[0])).toEqual(['docs/report.pdf', 'build/bundle.zip'])
+    })
+    expect(countOf(wrongRootCalls, 'misplaced_list')).toBe(3)
+    expect(countOf(wrongRootCalls, 'wrongroot_status')).toBe(3)
+  })
+
+  it("applies the latest candidates fetch for one run when two land out of order: the first started for the table on screen, the second for the same run's table kept aside by a pending launch (S4)", async () => {
+    const answers: ((rows: Candidate[]) => void)[] = []
+    const p = await heldPanel(
+      () =>
+        new Promise<Candidate[]>((resolve) => {
+          answers.push(resolve)
+        }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    deliverCandidates(p.channels[0]!)
+    await waitFor(() => {
+      expect(p.listCalls).toHaveLength(1)
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    await screen.findByText('killed')
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    // The shell emits one candidates event per run today; a second one for
+    // the same run starts the later fetch, on the kept channel.
+    deliverCandidates(p.channels[0]!, undefined, 11)
+    await waitFor(() => {
+      expect(p.listCalls).toHaveLength(2)
+    })
+
+    await act(async () => {
+      answers[1]!(SAMPLE_CANDIDATES.slice(0, 1))
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+    await act(async () => {
+      answers[0]!(SAMPLE_CANDIDATES)
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+    await refuse(p)
+    await screen.findByRole('alert')
+
+    expect(candidateRows().map((cells) => cells[0])).toEqual([SAMPLE_CANDIDATES[0]!.name])
+  })
 })
+
+/** How many times `cmd` appears in `cmds`. */
+function countOf(cmds: string[], cmd: string): number {
+  return cmds.filter((entry) => entry === cmd).length
+}

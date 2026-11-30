@@ -867,12 +867,21 @@ interface TranscriptRun {
  * can be a frame behind, and still written by that run's own frames, its
  * candidates fetch and its publication lines, which the stale-channel
  * guard keeps off the screen. A launch that starts nothing puts back both
- * as they stand at the refusal.
+ * as they stand at the refusal, and the banner shows the error that run
+ * met meanwhile (S2).
  */
 interface OutgoingRun {
   run: TranscriptRun
   transcript: TranscriptState
   candidates: CandidatesInventory | null
+  /**
+   * The latest error that run's candidates fetch or publication met while
+   * the launch is pending (S2), kept with it like its transcript: the
+   * banner shows it, below the refusal's own message, when the launch
+   * starts nothing, and it is dropped with the run when the launch starts
+   * one.
+   */
+  error: PanelError | null
 }
 
 /**
@@ -881,6 +890,72 @@ interface OutgoingRun {
  * mirrors `HarnessPanel`/`ApprovalSurface`'s own `PanelError` (R3-012).
  */
 type PanelError = ShellError | 'unexpected'
+
+/**
+ * The banner after a launch that started nothing put back a run that met an
+ * error while the launch was pending (S2): the banner's own error -- the
+ * refusal's, or `null` for a refusal that carries no message -- with the
+ * run's kept error on the line below it.
+ */
+interface RestoredRunError {
+  error: PanelError | null
+  restored: PanelError
+}
+
+/**
+ * What the banner shows: one error, or a {@link RestoredRunError}. Every
+ * other write replaces it whole, so the restored run's line goes with the
+ * banner's own error the next time an act clears or sets it.
+ */
+type BannerError = PanelError | RestoredRunError
+
+function isRestoredRunError(banner: BannerError): banner is RestoredRunError {
+  return typeof banner === 'object' && 'restored' in banner
+}
+
+/**
+ * The banner update that shows `next` as the banner's own error and keeps
+ * the restored run's kept error below it, when the banner carries one (S2).
+ */
+function keepRestoredError(next: PanelError): (current: BannerError | null) => BannerError {
+  return (current) =>
+    current !== null && isRestoredRunError(current) ? { error: next, restored: current.restored } : next
+}
+
+/** One error as the banner renders it: its code and message, as text. */
+function PanelErrorLine({ error }: { error: PanelError }) {
+  if (error === 'unexpected') return <strong>unexpected error</strong>
+  return (
+    <>
+      {DENIAL_CODES.has(error.code) && (
+        <>
+          <strong>untrusted</strong>{' '}
+        </>
+      )}
+      <strong>
+        <PlainTextLine text={error.code} />
+      </strong>
+      : <PlainTextLine text={error.message} />
+      {error.code === 'changed-since-approval' && error.detail && (
+        <span>
+          {' '}
+          (recorded <PlainTextLine text={error.detail.recordedSha256Short} />, observed{' '}
+          <PlainTextLine text={error.detail.observedSha256Short} />)
+        </span>
+      )}
+      {error.code === 'duplicate-publication' && error.detail && (
+        // HAP-001-R23's acknowledgement of the existing record: its
+        // two identities in short form, and nothing else of the
+        // detail (slice 5b).
+        <span>
+          {' '}
+          (publication <PlainTextLine text={shortDigest(error.detail.publicationId)} />,
+          catalog <PlainTextLine text={shortCatalogId(error.detail.catalogId)} />)
+        </span>
+      )}
+    </>
+  )
+}
 
 /**
  * The degraded marker every transcript entry carrying a nonzero
@@ -2363,7 +2438,7 @@ export function AgentPanel() {
     transcriptRef.current = next
     setTranscriptState(next)
   }, [])
-  const [error, setError] = useState<PanelError | null>(null)
+  const [error, setError] = useState<BannerError | null>(null)
   /**
    * True while the switch section's prepare is in flight: the shell holds
    * the launch slot for it and may be stopping the live run, so Start and
@@ -3271,6 +3346,17 @@ export function AgentPanel() {
   const latestKeptCandidatesRequestRef = useRef(0)
 
   /**
+   * The sequence number of the latest fetch started for each run's table,
+   * by the run's launch generation (S4): one run's fetches can start on
+   * both channels above -- for the table on screen, then for the same
+   * run's table kept aside once a launch took it off the screen -- and the
+   * two counters cannot order them, so the latest fetch for that run wins
+   * whichever lands last. Holds only the runs a fetch can still reach: the
+   * one on screen and the outgoing one.
+   */
+  const latestRunCandidatesRequestRef = useRef(new Map<number, number>())
+
+  /**
    * Bumped every time a fetched inventory is applied (slice 5b): the
    * identity a pending `artifact_approve` or `artifact_publish` response
    * must still match before it touches a row -- a response that lands after
@@ -3348,6 +3434,26 @@ export function AgentPanel() {
     [screenGeneration, updateTranscript],
   )
 
+  /**
+   * Shows an error generation `generation`'s run met (S2), as
+   * {@link appendRunEntry} places its lines: in the banner while that run's
+   * transcript is on screen, kept with it while a launch that replaced it
+   * is pending, and nowhere once a run replaced it.
+   */
+  const showRunError = useCallback(
+    (generation: number, runError: PanelError) => {
+      if (generation === screenGeneration()) {
+        setError(runError)
+        return
+      }
+      const outgoing = outgoingRunRef.current
+      if (outgoing !== null && generation === outgoing.run.generation) {
+        outgoing.error = runError
+      }
+    },
+    [screenGeneration],
+  )
+
   /** Every candidates table write: rendered, and mirrored in {@link candidatesRef}. */
   const showCandidates = useCallback((next: CandidatesInventory | null) => {
     candidatesRef.current = next
@@ -3379,7 +3485,9 @@ export function AgentPanel() {
    * dresses a new run in an old run's candidates. Sequenced with the fetches
    * for the table on screen when it starts for that table, and apart from
    * them when it starts for the outgoing run's; either is dropped once a
-   * later fetch for the table on screen has started.
+   * later fetch for the table on screen has started, or a later fetch for
+   * the same run on either channel (S4). Its error goes where its rows
+   * would ({@link showRunError}).
    */
   const fetchRunCandidates = useCallback(
     (run: TranscriptRun, runId: string) => {
@@ -3388,10 +3496,25 @@ export function AgentPanel() {
         ? (latestCandidatesRequestRef.current += 1)
         : latestCandidatesRequestRef.current
       const keptRequest = forScreen ? null : (latestKeptCandidatesRequestRef.current += 1)
+      const runRequests = latestRunCandidatesRequestRef.current
+      const runRequest = (runRequests.get(run.generation) ?? 0) + 1
+      runRequests.set(run.generation, runRequest)
+      // A run neither on screen nor outgoing is never fetched for again.
+      const outgoingGeneration = outgoingRunRef.current?.run.generation
+      for (const generation of runRequests.keys()) {
+        if (
+          generation !== run.generation &&
+          generation !== screenGeneration() &&
+          generation !== outgoingGeneration
+        ) {
+          runRequests.delete(generation)
+        }
+      }
       const isLatest = () =>
         mountedRef.current &&
         screenRequest === latestCandidatesRequestRef.current &&
-        (keptRequest === null || keptRequest === latestKeptCandidatesRequestRef.current)
+        (keptRequest === null || keptRequest === latestKeptCandidatesRequestRef.current) &&
+        runRequest === latestRunCandidatesRequestRef.current.get(run.generation)
       candidatesList(runId)
         .then((rows) => {
           if (!isLatest()) return
@@ -3404,11 +3527,11 @@ export function AgentPanel() {
           }
         })
         .catch((listError: unknown) => {
-          if (!isLatest() || run.generation !== screenGeneration()) return
-          setError(isShellError(listError) ? listError : 'unexpected')
+          if (!isLatest()) return
+          showRunError(run.generation, isShellError(listError) ? listError : 'unexpected')
         })
     },
-    [applyInventory, screenGeneration],
+    [applyInventory, screenGeneration, showRunError],
   )
 
   const handleFrame = useCallback((generation: number, frame: HarnessFrame) => {
@@ -3425,7 +3548,8 @@ export function AgentPanel() {
       // its transcript and table, so a launch that starts nothing puts back
       // what the run printed up to the refusal; and the run such a launch
       // put back, whose frames reach the screen again until the next launch
-      // (S8). Its transcript and candidates alone: the badge, the run's end
+      // (S8). Its transcript and candidates alone, and the wrong-root
+      // findings its run-end scan replaced (S3): the badge, the run's end
       // and its other fetches belong to the current generation, and Start
       // was only enabled once that run's end was known. The same id check
       // as below holds for that run's channel.
@@ -3434,6 +3558,11 @@ export function AgentPanel() {
       if (run.runId !== null && frame.body.id !== run.runId) return
       if (frame.stream === 'event' && frame.body.kind === 'candidates') {
         fetchRunCandidates(run, frame.body.payload.runId)
+      }
+      if (frame.stream === 'event' && frame.body.kind === 'misplaced') {
+        // The findings are the project's, whichever run's scan replaced
+        // them: the section follows them as it does the current run's.
+        refreshWrongRoot()
       }
       const entry = frameTranscriptEntry(frame)
       if (entry !== null) appendRunEntry(generation, entry)
@@ -3604,9 +3733,10 @@ export function AgentPanel() {
       (id) => id,
     )
     // Only for a launch still current: a spawn a later Start already
-    // replaced raises no banner over the next run.
+    // replaced raises no banner over the next run. Above the error the
+    // restored run met while the launch was pending, when there is one (S2).
     if (outcome.settled === 'rejected' && outcome.current) {
-      setError(isShellError(outcome.error) ? outcome.error : 'unexpected')
+      setError(keepRestoredError(isShellError(outcome.error) ? outcome.error : 'unexpected'))
     }
   }
 
@@ -3670,6 +3800,7 @@ export function AgentPanel() {
       },
       transcript: transcriptRef.current,
       candidates: candidatesRef.current,
+      error: null,
     }
     outgoingRunRef.current = outgoing
     restoredRunRef.current = null
@@ -3728,6 +3859,17 @@ export function AgentPanel() {
       if (candidatesRef.current === null && outgoing.candidates !== null) {
         if (outgoing.candidates === previousCandidates) showCandidates(previousCandidates)
         else applyInventory(outgoing.candidates)
+      }
+      // And the error that run's candidates fetch or publication met while
+      // the launch was pending (S2), kept with it like its transcript: the
+      // banner shows it below its own error, which the caller then sets to
+      // the refusal's message when the refusal carries one.
+      const kept = outgoing.error
+      if (kept !== null) {
+        setError((current) => ({
+          error: current !== null && isRestoredRunError(current) ? current.error : current,
+          restored: kept,
+        }))
       }
     }
     try {
@@ -4344,7 +4486,7 @@ export function AgentPanel() {
    * truth, unless a `publications_list` refresh started since, whose own
    * response then defines the table), and to the row while the same
    * inventory is still displayed. Transcript lines and the banner are held
-   * to the run generation the click happened under, so a new run's
+   * to the run whose transcript was on screen at the click, so a new run's
    * transcript never receives an earlier publication's lines. A failure
    * returns the row to `approved` with Publish enabled again: the shell
    * decides whether the same approval can be retried.
@@ -4360,14 +4502,15 @@ export function AgentPanel() {
    * project's own truth, unless a `publications_list` refresh started
    * since, whose own response then defines the table.
    *
-   * Resolves with the publication, or `null` when the transaction failed
-   * and the banner now carries its code. There is **one** publish flow: a
+   * Resolves with the publication, or `null` when the transaction failed;
+   * its code then goes where the lines go ({@link showRunError}): to the
+   * banner, or kept with that transcript's run while a launch that
+   * replaced it is pending (S2). There is **one** publish flow: a
    * recovery approval is an `ArtifactApproval` like any other, and
    * HAP-001-R18's "a fresh explicit approval" is about the approval, not
    * about a second way to publish one.
    */
   async function runPublish(approval: ArtifactApproval): Promise<Publication | null> {
-    const generation = spawnGenerationRef.current
     const transcriptGeneration = screenGeneration()
     const publicationsRequestId = latestPublicationsRequestRef.current
     setError(null)
@@ -4393,8 +4536,7 @@ export function AgentPanel() {
       return publication
     } catch (publishError: unknown) {
       if (!mountedRef.current) return null
-      if (generation !== spawnGenerationRef.current) return null
-      setError(isShellError(publishError) ? publishError : 'unexpected')
+      showRunError(transcriptGeneration, isShellError(publishError) ? publishError : 'unexpected')
       return null
     }
   }
@@ -5017,37 +5159,22 @@ export function AgentPanel() {
 
       {error && (
         <div role="alert" data-testid="agent-error-banner">
-          {error === 'unexpected' ? (
-            <strong>unexpected error</strong>
-          ) : (
+          {isRestoredRunError(error) ? (
+            // A launch that started nothing (S2): its refusal's message,
+            // when it has one, then the error the run it put back met
+            // while it was pending, each on its own line.
             <>
-              {DENIAL_CODES.has(error.code) && (
-                <>
-                  <strong>untrusted</strong>{' '}
-                </>
+              {error.error !== null && (
+                <div>
+                  <PanelErrorLine error={error.error} />
+                </div>
               )}
-              <strong>
-                <PlainTextLine text={error.code} />
-              </strong>
-              : <PlainTextLine text={error.message} />
-              {error.code === 'changed-since-approval' && error.detail && (
-                <span>
-                  {' '}
-                  (recorded <PlainTextLine text={error.detail.recordedSha256Short} />, observed{' '}
-                  <PlainTextLine text={error.detail.observedSha256Short} />)
-                </span>
-              )}
-              {error.code === 'duplicate-publication' && error.detail && (
-                // HAP-001-R23's acknowledgement of the existing record: its
-                // two identities in short form, and nothing else of the
-                // detail (slice 5b).
-                <span>
-                  {' '}
-                  (publication <PlainTextLine text={shortDigest(error.detail.publicationId)} />,
-                  catalog <PlainTextLine text={shortCatalogId(error.detail.catalogId)} />)
-                </span>
-              )}
+              <div>
+                <PanelErrorLine error={error.restored} />
+              </div>
             </>
+          ) : (
+            <PanelErrorLine error={error} />
           )}
         </div>
       )}
