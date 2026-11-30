@@ -785,7 +785,7 @@ test('the secret gate reads a key that is an authorization label together with i
 });
 
 test('the secret gate reads an authorization label with whatever value it holds', () => {
-  for (const value of [['hunter2'], { scheme: 'hunter2' }, 12345]) {
+  for (const value of [['hunter2'], { scheme: 'hunter2' }, { '': 'hunter2' }, { '<redacted>': 'hunter2' }, 12345]) {
     const labelled = record({ kind: 'state', state: 'exited', code: 0, 'authorization:': value });
     assertRefusedByGate(bothModes(log(header(), out(init), labelled)));
   }

@@ -203,22 +203,22 @@ function findSecretsInJson(text) {
   const scan = (string) => {
     for (const finding of findSecrets(string)) found.add(finding);
   };
-  // `label` is the key of the nearest object entry above `value`.
-  const visit = (value, label) => {
+  // `labels` are the keys of every object entry above `value`.
+  const visit = (value, labels) => {
     if (Array.isArray(value)) {
-      value.forEach((item) => visit(item, label));
+      value.forEach((item) => visit(item, labels));
     } else if (value !== null && typeof value === 'object') {
       for (const [key, entry] of Object.entries(value)) {
-        visit(key, label);
-        visit(entry, key);
+        visit(key, labels);
+        visit(entry, [...labels, key]);
       }
     } else {
       const shown = typeof value === 'string' ? value : JSON.stringify(value);
       scan(shown);
-      if (label !== undefined) scan(`${label} ${shown}`);
+      for (const label of labels) scan(`${label} ${shown}`);
     }
   };
-  visit(JSON.parse(text));
+  visit(JSON.parse(text), []);
   return [...found];
 }
 
