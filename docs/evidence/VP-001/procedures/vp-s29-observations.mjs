@@ -197,7 +197,8 @@ export function findSecrets(text) {
  * and one space, as the JSON text showed them side by side, so a key that
  * is a label such as `authorization:` still meets its value, whether a
  * string, the strings of an array or object, or a number. A string is read
- * decoded; any other value as its JSON text. */
+ * decoded; any other value as its JSON text. A key is read alone: it names
+ * a value, so `{"authorization:": {"scheme": "<redacted>"}}` passes. */
 function findSecretsInJson(text) {
   const found = new Set();
   const scan = (string) => {
@@ -209,7 +210,7 @@ function findSecretsInJson(text) {
       value.forEach((item) => visit(item, labels));
     } else if (value !== null && typeof value === 'object') {
       for (const [key, entry] of Object.entries(value)) {
-        visit(key, labels);
+        scan(key);
         visit(entry, [...labels, key]);
       }
     } else {

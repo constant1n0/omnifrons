@@ -789,8 +789,10 @@ test('the secret gate reads an authorization label with whatever value it holds'
     const labelled = record({ kind: 'state', state: 'exited', code: 0, 'authorization:': value });
     assertRefusedByGate(bothModes(log(header(), out(init), labelled)));
   }
-  const redacted = record({ kind: 'state', state: 'exited', code: 0, 'authorization:': ['<redacted>'] });
-  assertPassesGate(bothModes(log(header(), out(init), redacted)), 'run-1');
+  for (const value of [['<redacted>'], { scheme: '<redacted>' }]) {
+    const redacted = record({ kind: 'state', state: 'exited', code: 0, 'authorization:': value });
+    assertPassesGate(bothModes(log(header(), out(init), redacted)), 'run-1');
+  }
 });
 
 test('the secret gate passes an ordinary key with a benign value', () => {
