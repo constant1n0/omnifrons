@@ -63,6 +63,17 @@ pub(crate) fn spawn_lock() -> MutexGuard<'static, ()> {
     lock_recovery::lock(&SPAWN_LOCK, "spawn_lock")
 }
 
+/// The name a log line gives the program `program`: the text after its last
+/// path separator (`claude` for `/home/<user>/.local/bin/claude`), so a log
+/// never carries the directory, which names the user's home. A bare program
+/// name is returned as it is.
+fn program_log_name(program: &str) -> &str {
+    program
+        .rsplit(std::path::is_separator)
+        .next()
+        .unwrap_or(program)
+}
+
 /// How a child's standard streams are wired -- the one choice
 /// [`TokioProcessSupervisor::finish_spawn`] branches on, after the shared
 /// launch policy (environment allowlist, running cap, `kill_on_drop`,
@@ -2447,9 +2458,10 @@ impl TokioProcessSupervisor {
     /// caller), enforce the running-process cap, pipe stdout/stderr for
     /// capture, spawn, and wire this supervisor's own bookkeeping.
     ///
-    /// `program_label` is used only for `tracing`/error text -- never the
-    /// literal argv the child actually receives, which the caller has
-    /// already baked into `command`.
+    /// `program_label` is used only for `tracing` text, which carries only
+    /// its file name ([`program_log_name`]) -- never the literal argv the
+    /// child actually receives, which the caller has already baked into
+    /// `command`.
     ///
     /// `env` and the stdio wiring are applied here, centrally, so every
     /// caller ([`ProcessSupervisor::spawn`] and [`Self::spawn_approved`],
@@ -2531,7 +2543,8 @@ impl TokioProcessSupervisor {
         drop(guard);
 
         let mut child = spawned.map_err(|error| {
-            tracing::warn!(program = %program_label, %error, "failed to spawn process");
+            let program = program_log_name(program_label);
+            tracing::warn!(%program, %error, "failed to spawn process");
             SupervisorError::Spawn(error.to_string())
         })?;
         let pid = child
@@ -2590,7 +2603,7 @@ impl TokioProcessSupervisor {
                 .run(),
         );
 
-        tracing::debug!(program = %program_label, pid, "spawned process");
+        tracing::debug!(program = %program_log_name(program_label), pid, "spawned process");
         Ok(id)
     }
 
@@ -4248,6 +4261,69 @@ mod self_exit_tests {
         })
     }
 
+    /// S6: `spawn` logs a program given by its path under its file name
+    /// only, both when the spawn succeeds (`debug`) and when it fails
+    /// (`warn`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawn_logs_only_the_program_file_name() {
+        let mut supervisor = TokioProcessSupervisor::new();
+        let missing = "/nonexistent-omnifrons-dir/omnifrons-missing-program";
+        // Every test's spawn hits the `spawned process` callsite. Its first
+        // registration, once per process and possibly by another test's
+        // thread with no subscriber, can cache it as unwanted after the
+        // rebuild in `logged`: an attempt that captured no such line runs
+        // once more, after a new rebuild that registration cannot undo.
+        let mut text = String::new();
+        for _ in 0..2 {
+            let log = CapturedLog::default();
+            let writer = log.clone();
+            // At `TRACE`, as `CapturedLog::dispatch`: `tracing` keeps one
+            // maximum level for every live subscriber, and a lower one here
+            // could hide another test's `trace` events.
+            let dispatch = tracing::Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            );
+            logged(&dispatch, || {
+                let spec = ProcessSpec::new("/bin/sh").with_args(["-c", "exit 0"]);
+                supervisor.spawn(spec).expect("spawning sh must succeed");
+                assert!(
+                    supervisor.spawn(ProcessSpec::new(missing)).is_err(),
+                    "a missing program fails to spawn"
+                );
+            });
+            text = log.text();
+            if text.contains("spawned process") {
+                break;
+            }
+        }
+
+        let lines_with = |message: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| line.contains(message))
+                .map(str::to_owned)
+                .collect()
+        };
+        let spawned = lines_with("spawned process");
+        assert!(
+            spawned.len() == 1 && spawned[0].contains("program=sh pid="),
+            "the spawn is logged under the file name: {text}"
+        );
+        let failed = lines_with("failed to spawn process");
+        assert!(
+            failed.len() == 1 && failed[0].contains("program=omnifrons-missing-program error="),
+            "the failed spawn is logged under the file name: {text}"
+        );
+        assert!(
+            !text.contains("/bin/sh") && !text.contains("/nonexistent-omnifrons-dir"),
+            "no log line carries the program's directory: {text}"
+        );
+    }
+
     /// The advisories of #207: a stuck walk no longer stalls every child's
     /// refresh. A refresh waits for another child's walk only until that
     /// walk is `STUCK_WALK` old, then walks on its own, as when each child
@@ -5719,5 +5795,26 @@ mod poisoned_lock_tests {
             Some(ProcessStatus::Terminal(stopped))
         );
         assert_eq!(last_state(&frames), Some(stopped), "the run ends");
+    }
+}
+
+#[cfg(test)]
+mod program_log_name_tests {
+    use super::program_log_name;
+
+    /// S6: a path is logged as its file name only.
+    #[test]
+    fn a_path_is_logged_as_its_file_name() {
+        assert_eq!(
+            program_log_name("/home/someone/.local/bin/claude"),
+            "claude"
+        );
+        assert_eq!(program_log_name("bin/claude"), "claude");
+    }
+
+    /// S6: a bare program name is logged as it is.
+    #[test]
+    fn a_bare_program_name_is_logged_as_it_is() {
+        assert_eq!(program_log_name("claude"), "claude");
     }
 }
