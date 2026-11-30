@@ -189,6 +189,28 @@ export function findSecrets(text) {
   return found;
 }
 
+/** `findSecrets` over every string of a JSON text, keys included, read
+ * decoded. The JSON text escapes a tab or a line break as `\t` or `\n`,
+ * which would flag an authorization value already redacted, join an `n`
+ * to a digest after it, and hide a bearer token from its detector. */
+function findSecretsInJson(text) {
+  const found = new Set();
+  const visit = (value) => {
+    if (typeof value === 'string') {
+      for (const finding of findSecrets(value)) found.add(finding);
+    } else if (Array.isArray(value)) {
+      value.forEach(visit);
+    } else if (value !== null && typeof value === 'object') {
+      for (const [key, entry] of Object.entries(value)) {
+        visit(key);
+        visit(entry);
+      }
+    }
+  };
+  visit(JSON.parse(text));
+  return [...found];
+}
+
 /** Replaces the HOME prefix, any other home-shaped prefix and secret-shaped
  * values with placeholders. */
 export function redact(text, home) {
@@ -859,14 +881,16 @@ function switchMain(args) {
     digestsAfter: readOptional(argValue(args, '--digests-after')),
     home,
   });
-  const outputs = [[argValue(args, '--brief-out'), brief === null ? null : redact(normalizeText(brief), home)]];
+  // Each output with its scan: the brief and the transcript are text, the
+  // summary and the observation JSON, scanned by their decoded strings.
+  const outputs = [[argValue(args, '--brief-out'), brief === null ? null : redact(normalizeText(brief), home), findSecrets]];
   if (log !== null) {
-    outputs.push([argValue(args, '--redacted-out'), redact(normalizeText(transcriptOfLogs([log]).transcript), home)]);
-    outputs.push([argValue(args, '--summary-out'), `${JSON.stringify(observation.log, null, 2)}\n`]);
+    outputs.push([argValue(args, '--redacted-out'), redact(normalizeText(transcriptOfLogs([log]).transcript), home), findSecrets]);
+    outputs.push([argValue(args, '--summary-out'), `${JSON.stringify(observation.log, null, 2)}\n`, findSecretsInJson]);
   }
   const observationText = `${JSON.stringify(observation, null, 2)}\n`;
-  const texts = [observationText, ...outputs.map(([, text]) => text).filter((text) => text !== null)];
-  if (texts.some((text) => findSecrets(text).length > 0)) {
+  const scans = [[observationText, findSecretsInJson], ...outputs.map(([, text, scan]) => [text, scan])];
+  if (scans.some(([text, scan]) => text !== null && scan(text).length > 0)) {
     throw new Error('a secret-shaped value remains after redaction; review the brief and the log by hand');
   }
   for (const [path, text] of outputs) if (path && text !== null) writeFileSync(path, text);
@@ -907,7 +931,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       const observationText = `${JSON.stringify(observation, null, 2)}\n`;
       const summaryText = `${JSON.stringify(observation.log, null, 2)}\n`;
       const redactedText = redact(normalizeText(transcriptOfLogs(logs).transcript), home);
-      if ([redactedText, observationText, summaryText].some((text) => findSecrets(text).length > 0)) {
+      const flagged = findSecrets(redactedText).length > 0
+        || [observationText, summaryText].some((text) => findSecretsInJson(text).length > 0);
+      if (flagged) {
         process.stderr.write('vp-s29-observations.mjs: a secret-shaped value remains after redaction; review the log by hand\n');
         process.exit(1);
       }

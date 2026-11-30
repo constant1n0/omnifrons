@@ -4,7 +4,12 @@
 // `claude-code` and the Codex bridge, normalized terminal text for `pty-cli`).
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import {
   EXPECTED_VERSIONS, SWITCH_LEG, escapeRegex, findSecrets, formatRecord, observeHarnessLogs, observeLeg, observeSwitch, overallResult,
@@ -710,6 +715,67 @@ const codexLog = (...extra) => log(
   header('stream-json-cli'), out(init), out(bridge), out(notice),
   out(codexRead('skills/release-notes/SKILL.md')), ...extra, state(),
 );
+
+// The CLI's secret gate reads the observation and the log summary by their
+// decoded strings, keys included, never by their JSON text, where a tab or a
+// line break is escaped as `\t` or `\n`. The log header's run id and the
+// state record reach both unredacted, so they carry the probes.
+const OBSERVER = fileURLToPath(new URL('./vp-s29-observations.mjs', import.meta.url));
+
+/** Both CLI modes, the leg (`<adapter> <version-file> <log-file>`) and
+ * `switch`, run on one claude-code log. */
+function bothModes(logText) {
+  const dir = mkdtempSync(join(tmpdir(), 'vp-s29-gate-'));
+  try {
+    const logPath = join(dir, 'log-1.jsonl');
+    const versionPath = join(dir, 'version.txt');
+    writeFileSync(logPath, logText);
+    writeFileSync(versionPath, CLAUDE_VERSION);
+    const run = (...args) => spawnSync(process.execPath, [OBSERVER, ...args, '--home', '/home/op'], { encoding: 'utf8' });
+    return {
+      leg: run('claude-code', versionPath, logPath),
+      switch: run('switch', '--target', 'claude-code', '--outcome', 'claimed', '--log', logPath),
+    };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const loggedRunId = { leg: (observation) => observation.log.logs[0].runId, switch: (observation) => observation.log.runId };
+
+/** Each mode wrote its observation, carrying `runId` as given. */
+function assertPassesGate(results, runId) {
+  for (const [mode, result] of Object.entries(results)) {
+    assert.equal(result.status, 0, `${mode}: ${result.stderr}`);
+    assert.equal(result.stderr, '', mode);
+    assert.equal(loggedRunId[mode](JSON.parse(result.stdout)), runId, mode);
+  }
+}
+
+/** Each mode refused, wrote nothing and said why. */
+function assertRefusedByGate(results) {
+  for (const [mode, result] of Object.entries(results)) {
+    assert.equal(result.status, 1, mode);
+    assert.match(result.stderr, /a secret-shaped value remains after redaction/, mode);
+    assert.equal(result.stdout, '', mode);
+  }
+}
+
+test('the secret gate does not flag an authorization value already redacted after a tab', () => {
+  const runId = 'authorization:\t<redacted>';
+  assertPassesGate(bothModes(log(header('claude-code', runId), out(init), state())), runId);
+});
+
+test('the secret gate does not read a line break before a sha256 digest as a 65-character run', () => {
+  const runId = `run\n${'ab'.repeat(32)}`;
+  assertPassesGate(bothModes(log(header('claude-code', runId), out(init), state())), runId);
+});
+
+test('the secret gate flags a bearer token after a tab, in a value or in a key', () => {
+  assertRefusedByGate(bothModes(log(header('claude-code', 'Bearer\tabc123'), out(init), state())));
+  const keyed = record({ kind: 'state', state: 'exited', code: 0, 'Bearer\tabc123': true });
+  assertRefusedByGate(bothModes(log(header(), out(init), keyed)));
+});
 
 test('a complete bridge log whose only AGENTS.md line is the model reading it is uncertain (#213)', () => {
   const result = observeHarnessLogs({
