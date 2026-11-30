@@ -5817,4 +5817,15 @@ mod program_log_name_tests {
     fn a_bare_program_name_is_logged_as_it_is() {
         assert_eq!(program_log_name("claude"), "claude");
     }
+
+    /// S6: on Windows either separator ends the directory part.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_path_is_logged_as_its_file_name() {
+        assert_eq!(
+            program_log_name(r"C:\Users\someone\AppData\Local\claude.exe"),
+            "claude.exe"
+        );
+        assert_eq!(program_log_name("C:/tools/claude.exe"), "claude.exe");
+    }
 }
