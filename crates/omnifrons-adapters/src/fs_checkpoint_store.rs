@@ -43,13 +43,16 @@
 //! **Bounded.** Only the newest [`FsCheckpointStore::RETAINED`]
 //! checkpoints are kept: each save prunes the oldest, with their outcome
 //! files, but never the checkpoint it has just written. Oldest is by the
-//! numbers of the id, seconds then counter, except that an id dated after
-//! the time now (written while the clock ran ahead, before it was set
-//! back) counts as older than every id at or before now: a lasting rewind
-//! then prunes the future-dated checkpoints first instead of every save
-//! made after it. The ids keep their format, so a checkpoint stored by an
-//! earlier version is ordered the same way. Only a name the store writes is
-//! counted or pruned: `checkpoint-<seconds>-<counter>.checkpoint`, each
+//! numbers of the id, seconds then counter, except that an id dated more
+//! than five minutes after the time now (written while the clock ran
+//! ahead, before it was set back) counts as older than every other id: a
+//! lasting rewind then prunes the future-dated checkpoints first instead
+//! of every save made after it, while a clock stepped back by less than
+//! that orders every id by its numbers, so prune still deletes the oldest
+//! and never one of the recent checkpoints. The ids keep their format, so
+//! a checkpoint stored by an earlier version is ordered the same way. Only
+//! a name the store writes is counted or pruned:
+//! `checkpoint-<seconds>-<counter>.checkpoint`, each
 //! number in plain decimal (ASCII digits, no sign, no leading zero but for
 //! `0` itself, within `u64`). A name of another shape is not ours and is
 //! left alone. A load reads at most [`FsCheckpointStore::MAX_BYTES`].
@@ -176,7 +179,7 @@ impl FsCheckpointStore {
     /// The time now is read after the listing: every checkpoint listed was
     /// dated before it was created, so one that another save writes
     /// meanwhile is never taken for future-dated unless the clock is set
-    /// back in between.
+    /// back in between, by more than the margin.
     fn prune(&self, fresh: &CheckpointId) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
@@ -348,12 +351,18 @@ fn store_number(text: &str) -> Option<u64> {
     if canonical { text.parse().ok() } else { None }
 }
 
-/// The order prune deletes in, oldest first: an id dated after `now`
-/// before every id at or before it, and either group by seconds then
-/// counter. The store writes each `(seconds, counter)` under one name, so
-/// no two checkpoints tie.
+/// How far past the time now an id's seconds may run and still count as
+/// present: a clock stepped back by less than this orders the ids written
+/// before the step by their numbers, as if it had not moved.
+const FUTURE_MARGIN_SECONDS: u64 = 300;
+
+/// The order prune deletes in, oldest first: an id dated more than
+/// [`FUTURE_MARGIN_SECONDS`] after `now` before every other id, and either
+/// group by seconds then counter. The store writes each `(seconds,
+/// counter)` under one name, so no two checkpoints tie.
 fn retention_order((seconds, counter): (u64, u64), now: u64) -> (bool, u64, u64) {
-    (seconds <= now, seconds, counter)
+    let present = seconds <= now.saturating_add(FUTURE_MARGIN_SECONDS);
+    (present, seconds, counter)
 }
 
 /// Exclusive-create, owner-only open options.
@@ -485,13 +494,15 @@ fn sync_dir(dir: &Path) {
 mod tests {
     //! The outcome record on a filesystem without hard links, and its
     //! fallback's failing write or sync, through injected steps: the
-    //! integration tests reach only the real ones.
+    //! integration tests reach only the real ones. And the retention
+    //! order's margin at its exact bounds, which a test against the real
+    //! clock cannot pin.
 
     use std::io::ErrorKind;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{CheckpointStore as _, CheckpointStoreError, FsCheckpointStore, Path, PathBuf};
-    use super::{Link, OutcomeSteps, SwitchOutcome};
+    use super::{FUTURE_MARGIN_SECONDS, Link, OutcomeSteps, SwitchOutcome, retention_order};
 
     /// A drop-guard temp directory, outside the worktree.
     struct TempDir(PathBuf);
@@ -743,5 +754,28 @@ mod tests {
             );
             assert_eq!(store.outcome(&id), Ok(Some(later)));
         }
+    }
+
+    /// An id counts as future-dated only beyond the margin: up to
+    /// [`FUTURE_MARGIN_SECONDS`] after now it is ordered by its numbers
+    /// with every other present id, and the margin saturates at `u64::MAX`.
+    #[test]
+    fn an_id_is_future_dated_only_beyond_the_margin() {
+        assert_eq!(FUTURE_MARGIN_SECONDS, 300);
+        let now = 1_000_000;
+        assert_eq!(retention_order((now + 300, 0), now), (true, now + 300, 0));
+        assert_eq!(retention_order((now + 301, 0), now), (false, now + 301, 0));
+        assert!(
+            retention_order((now + 300, 0), now) > retention_order((now - 1, 7), now),
+            "within the margin, a later id sorts newer"
+        );
+        assert!(
+            retention_order((now + 301, 0), now) < retention_order((0, 0), now),
+            "beyond it, a future-dated id sorts oldest"
+        );
+        assert_eq!(
+            retention_order((u64::MAX, 3), u64::MAX - 1),
+            (true, u64::MAX, 3)
+        );
     }
 }

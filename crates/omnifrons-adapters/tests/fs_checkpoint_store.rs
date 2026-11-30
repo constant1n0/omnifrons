@@ -669,6 +669,50 @@ fn a_future_dated_checkpoint_is_pruned_before_an_older_one() {
     assert_eq!(names(&dir).len(), FsCheckpointStore::RETAINED);
 }
 
+/// A clock stepped back briefly: the newest checkpoints were written in the
+/// five minutes before the step, so their seconds run up to 300 after the
+/// time now. They count as present, not future-dated, so prune deletes the
+/// store's oldest checkpoint and never one of those recent ones.
+#[test]
+fn after_a_brief_step_back_prune_deletes_the_oldest_and_keeps_the_recent_ones() {
+    let temp = TempDir::new("brief-step");
+    let dir = temp.store_dir();
+    std::fs::create_dir_all(&dir).expect("store dir");
+    for second in 10..18 {
+        seed(&dir, &format!("checkpoint-{second}-0"), "old");
+    }
+    // Seconds now + 300 down to now + 90. The store reads its own time
+    // after this one, never earlier, so each stays within the margin.
+    let now = unix_now();
+    let recent = |n: u64| id(&format!("checkpoint-{}-0", now + 300 - n * 30));
+    for n in 0..8 {
+        seed(&dir, recent(n).as_str(), "recent");
+    }
+
+    let store = temp.store();
+    let fresh = store.save("fresh").expect("save");
+
+    assert_eq!(
+        store.load(&id("checkpoint-10-0")),
+        Err(CheckpointStoreError::NotFound),
+        "the store's oldest checkpoint is pruned"
+    );
+    for n in 0..8 {
+        assert_eq!(
+            store.load(&recent(n)).expect("a recent checkpoint is kept"),
+            "recent",
+            "{}",
+            recent(n)
+        );
+    }
+    for second in 11..18 {
+        let old = id(&format!("checkpoint-{second}-0"));
+        assert_eq!(store.load(&old).expect("kept"), "old", "{old} is kept");
+    }
+    assert_eq!(store.load(&fresh).expect("fresh"), "fresh");
+    assert_eq!(names(&dir).len(), FsCheckpointStore::RETAINED);
+}
+
 /// The guard that spares the checkpoint a save has just written still
 /// holds when it sorts oldest of those at or before now: sixteen others of
 /// the same second, from a process whose counter ran further. The oldest
