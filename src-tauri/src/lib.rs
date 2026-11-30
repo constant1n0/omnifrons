@@ -90,24 +90,24 @@ pub fn run() {
             let launcher = tauri::process::current_binary(&app.env())?;
             app.manage(TokioProcessSupervisor::with_demo_launcher(launcher));
 
-            // The approval store's path is logged at debug only -- it is
-            // never itself IPC output, and debug-level logs are not the
-            // renderer-facing surface `docs/spike-log.md` § IPC contract's
-            // no-path-leak rule governs, but there is still no reason to
-            // print it any louder than that.
+            // The approval store's path is never logged, at any level: it
+            // is never itself IPC output (`docs/spike-log.md` § IPC
+            // contract), and the device log below keeps every event it
+            // writes on disk.
             let store_dir = app.path().app_local_data_dir()?;
             // The device log (`crate::device_log`) is installed as soon as
-            // its directory is known. Events emitted before this point (the
-            // panic hook's report of a panic before `setup` runs, anything
-            // logged while the builder starts) have no subscriber and are
-            // dropped, and records sent through the `log` crate, as Tauri
-            // and its dependencies send theirs, are never bridged into it.
-            // A log that cannot be opened leaves the app running without
-            // one; the reason, which names no path, goes to stderr.
+            // its directory is known, and the records sent through the `log`
+            // crate, as Tauri and its dependencies send theirs, are bridged
+            // into it at the same level. Events and records emitted before
+            // this point (the panic hook's report of a panic before `setup`
+            // runs, anything logged while the builder starts) have no
+            // subscriber and are dropped. A log that cannot be opened leaves
+            // the app running without one; the reason, which names no path,
+            // goes to stderr.
             if let Err(error) = device_log::install(&store_dir) {
                 let _ = writeln!(std::io::stderr(), "omnifrons: no device log: {error}");
             }
-            tracing::debug!(store_dir = %store_dir.display(), "opening the approval store");
+            tracing::debug!("opening the approval store");
             // The publication surface's device paths -- the product work
             // area and the asset roots -- sit under the same directory
             // (HAP-001 D1, D8; `docs/spike-log.md` § Slice 5b) and are

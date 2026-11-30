@@ -175,20 +175,44 @@ pub struct PruneReport {
 }
 
 /// The numeric order key of a log file name
-/// `run-<seconds>-<nanoseconds>-<sequence>.jsonl`, or `None` when the name
-/// has another shape.
+/// `run-<seconds>-<nanoseconds>-<sequence>.jsonl` as
+/// `crate::outbox_state::mint_run_id` writes it, or `None` for any other
+/// name: the seconds and the sequence as [`written_number`] reads them, the
+/// nanoseconds exactly nine ASCII digits.
 fn run_order_key(file_name: &str) -> Option<(u64, u64, u64)> {
     let stem = file_name.strip_suffix(".jsonl")?.strip_prefix("run-")?;
-    let mut parts = stem.splitn(3, '-');
-    let seconds = parts.next()?.parse().ok()?;
-    let nanoseconds = parts.next()?.parse().ok()?;
-    let sequence = parts.next()?.parse().ok()?;
-    Some((seconds, nanoseconds, sequence))
+    let mut parts = stem.split('-');
+    let key = (
+        written_number(parts.next()?)?,
+        padded_nanoseconds(parts.next()?)?,
+        written_number(parts.next()?)?,
+    );
+    parts.next().is_none().then_some(key)
+}
+
+/// `text` as a number only when it is spelled as the shell writes one with
+/// `{}`: ASCII digits, at least one, no sign, no leading zero unless the
+/// value is `0`, within `u64`. `u64::from_str` alone would take `+1` and
+/// `007`, names the shell never writes. Shared with the device log
+/// (`crate::device_log`).
+pub(crate) fn written_number(text: &str) -> Option<u64> {
+    let canonical = !text.is_empty()
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && (text == "0" || !text.starts_with('0'));
+    canonical.then(|| text.parse().ok()).flatten()
+}
+
+/// `text` as the nanoseconds of a run id, written `{:09}`: exactly nine
+/// ASCII digits.
+fn padded_nanoseconds(text: &str) -> Option<u64> {
+    let padded = text.len() == 9 && text.bytes().all(|byte| byte.is_ascii_digit());
+    padded.then(|| text.parse().ok()).flatten()
 }
 
 /// Delete the oldest logs beyond `keep`, ordered by the numeric parts of
 /// the run id (`run-<seconds>-<nanoseconds>-<sequence>`), so an unpadded
-/// sequence of 10 sorts after 9. Only entries named like a run log are
+/// sequence of 10 sorts after 9. Only entries named as
+/// `crate::outbox_state::mint_run_id` names a run ([`run_order_key`]) are
 /// considered, at most [`MAX_SCANNED_ENTRIES`] are read, and a `.jsonl`
 /// file whose name does not parse is left alone: it is not one of ours to
 /// age out. A delete that fails is counted and logged by error kind at
@@ -709,18 +733,109 @@ mod tests {
     fn prune_orders_by_the_numeric_parts_of_the_run_id_and_spares_unparseable_names() {
         let temp = Temp::new("pruneorder");
         let dir = HarnessLogDir::open(&temp.0).expect("dir");
-        for name in ["run-1-5-9", "run-1-5-10", "run-1-5-2", "run-foo"] {
+        for name in [
+            "run-1-000000005-9",
+            "run-1-000000005-10",
+            "run-1-000000005-2",
+            "run-foo",
+        ] {
             std::fs::write(dir.path.join(format!("{name}.jsonl")), b"{}\n").expect("seed");
         }
         let report = prune(&dir, 1);
         assert_eq!(report.deleted, 2);
-        assert!(dir.path.join("run-1-5-10.jsonl").exists(), "newest kept");
-        assert!(!dir.path.join("run-1-5-9.jsonl").exists());
-        assert!(!dir.path.join("run-1-5-2.jsonl").exists());
+        assert!(
+            dir.path.join("run-1-000000005-10.jsonl").exists(),
+            "newest kept"
+        );
+        assert!(!dir.path.join("run-1-000000005-9.jsonl").exists());
+        assert!(!dir.path.join("run-1-000000005-2.jsonl").exists());
         assert!(
             dir.path.join("run-foo.jsonl").exists(),
             "unparseable is never deleted"
         );
+    }
+
+    /// Only a name `mint_run_id` writes is a run log:
+    /// `run-<seconds>-<nanoseconds>-<sequence>.jsonl`, the seconds and the
+    /// sequence in plain decimal (ASCII digits, no sign, no leading zero
+    /// but for `0` itself, within `u64`) and the nanoseconds exactly nine
+    /// ASCII digits. A name a looser parse would read as small numbers is
+    /// neither counted nor deleted.
+    #[test]
+    fn prune_counts_and_deletes_only_names_mint_run_id_writes() {
+        let temp = Temp::new("prunestrict");
+        let dir = HarnessLogDir::open(&temp.0).expect("dir");
+        let ours = [
+            "run-0-000000000-0",
+            "run-1-000000005-9",
+            "run-2-999999999-10",
+            "run-1700000000-123456789-3",
+        ];
+        let foreign = [
+            "run-+1-000000000-0",
+            "run-007-000000000-0",
+            "run-1-5-0",
+            "run-1-0000000005-0",
+            "run-1-+00000005-0",
+            "run-1-00000000a-0",
+            "run-1-000000000-+0",
+            "run-1-000000000-00",
+            "run-1-000000000-0-1",
+            "run-18446744073709551616-000000000-0",
+            "run--000000000-0",
+            "run-1-000000000-",
+            "run-1-00000000٥-0",
+        ];
+        for name in ours.iter().chain(&foreign) {
+            std::fs::write(dir.path.join(format!("{name}.jsonl")), b"{}\n").expect("seed");
+        }
+        let report = prune(&dir, 1);
+        assert_eq!(
+            report,
+            PruneReport {
+                scanned: ours.len(),
+                deleted: ours.len() - 1,
+                failed: 0
+            },
+            "only the names mint_run_id writes are counted"
+        );
+        for name in &ours[..3] {
+            assert!(!dir.path.join(format!("{name}.jsonl")).exists(), "{name}");
+        }
+        assert!(
+            dir.path.join("run-1700000000-123456789-3.jsonl").exists(),
+            "the newest is kept"
+        );
+        for name in foreign {
+            assert!(
+                dir.path.join(format!("{name}.jsonl")).exists(),
+                "{name} is never deleted"
+            );
+        }
+    }
+
+    /// The names `mint_run_id` writes are the names prune reads.
+    #[test]
+    fn a_minted_run_id_names_a_log_prune_reads_in_minting_order() {
+        // Multiples of 100 ns, Windows' clock tick, so every platform mints
+        // the same names.
+        let minted: Vec<String> = [
+            (at(0), 0),
+            (at(0) + Duration::from_nanos(500), 0),
+            (at(1) + Duration::from_nanos(999_999_900), 7),
+            (at(1_700_000_000) + Duration::from_nanos(123_456_700), 10),
+        ]
+        .into_iter()
+        .map(|(now, sequence)| {
+            let id = crate::outbox_state::mint_run_id(now, sequence);
+            format!("{}.jsonl", id.as_str())
+        })
+        .collect();
+        let keys: Vec<_> = minted
+            .iter()
+            .map(|name| run_order_key(name).unwrap_or_else(|| panic!("{name} parses")))
+            .collect();
+        assert!(keys.is_sorted(), "{minted:?}");
     }
 
     #[test]

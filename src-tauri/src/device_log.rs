@@ -12,17 +12,24 @@
 //! # Lines
 //!
 //! One line per event in `tracing-subscriber`'s plain `fmt` format (UTC
-//! timestamp, level, target, message and fields, no ANSI colours). Every
-//! line passes through [`scrub_secrets`] before it is written, so a value
-//! that looks like a credential is replaced by `<redacted>`, as in a
+//! timestamp, level, target, message and fields, no ANSI colours). Records
+//! sent through the `log` crate, as Tauri and its dependencies send theirs,
+//! are bridged into the same subscriber (`tracing-log`) and written the
+//! same way, under their own target and without their source file or line.
+//! Every line passes through [`scrub_secrets`] before it is written, so a
+//! value that looks like a credential is replaced by `<redacted>`, as in a
 //! checkpoint. The scrub is a heuristic (RSP-001 D6): it cannot prove a
-//! line holds no secret.
+//! line holds no secret. It knows a credential only by its shape where it
+//! is written whole, so a secret split across two fields
+//! (`key=sk- rest=abcdefghij`) is outside it and is written as it is.
 //!
 //! # Level
 //!
 //! [`LEVEL_VAR`] (`OMNIFRONS_LOG`) names the most verbose level written:
 //! `error`, `warn`, `info`, `debug` or `trace`, exactly. Unset, or any other
-//! value, means [`DEFAULT_LEVEL`] (`warn`).
+//! value, means [`DEFAULT_LEVEL`] (`warn`). The `log` bridge takes the same
+//! level, so a `log` record is written exactly when an event of its level
+//! would be.
 //!
 //! # Limits
 //!
@@ -38,8 +45,11 @@
 //! Each line is written straight to the file, with no buffer for a crash to
 //! lose, so the panic hook's report (`crate::install_panic_hook`) is on disk
 //! before the panic unwinds. A log that cannot be created leaves the app
-//! running without one ([`install`] returns the reason), and a failed write
-//! or delete is dropped: logging never stops the app.
+//! running without one ([`install`] returns the reason); one refused
+//! because another subscriber was installed first removes its file, so no
+//! empty log is left behind. A `log` bridge that cannot be installed leaves
+//! the log on, with a warning in it, and a failed write or delete is
+//! dropped: logging never stops the app.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -165,12 +175,14 @@ impl DeviceLog {
 
     /// Delete the oldest logs so that this launch's and the newest
     /// `RETAINED_LOGS - 1` others remain ([`RETAINED_LOGS`] in all), in
-    /// [`retention_order`]: a log dated after this launch (written while the
-    /// clock ran ahead, before it was set back) counts as older than every
-    /// log at or before it, so a lasting rewind prunes those first instead
-    /// of every launch made after it. This launch's file is never counted or
-    /// deleted, even when a clock set back makes its name the oldest, and a
-    /// name the module never writes is left alone.
+    /// [`retention_order`]: a log dated more than five minutes after this
+    /// launch (written while the clock ran ahead, before it was set back)
+    /// counts as older than every other log, so a lasting rewind prunes
+    /// those first instead of every launch made after it, while a clock
+    /// stepped back by less than that orders every log by its name, so the
+    /// oldest goes and never a recent one. This launch's file is never
+    /// counted or deleted, even when a clock set back makes its name the
+    /// oldest, and a name the module never writes is left alone.
     pub fn prune(&self) -> PruneReport {
         let own = self.file_name.as_str();
         let launched = order_key(own).map(|(seconds, nanos, _)| (seconds, nanos));
@@ -188,36 +200,36 @@ impl DeviceLog {
     }
 }
 
-/// The order prune deletes in, oldest first: a log dated after `launched`
-/// (this launch's seconds and nanoseconds) before every log at or before
-/// it, and either group by the numbers of its name.
+/// How far past this launch's seconds a log's may run and still count as
+/// dated at or before it: a clock stepped back by less than this orders
+/// the logs written before the step by their names, as if it had not
+/// moved.
+const FUTURE_MARGIN_SECONDS: u64 = 300;
+
+/// The order prune deletes in, oldest first: a log whose seconds run more
+/// than [`FUTURE_MARGIN_SECONDS`] past `launched` (this launch's seconds
+/// and nanoseconds) before every other log, and either group by the
+/// numbers of its name.
 fn retention_order(key: (u64, u64, u64), launched: Option<(u64, u64)>) -> (bool, (u64, u64, u64)) {
-    let at_or_before = launched.is_none_or(|launched| (key.0, key.1) <= launched);
-    (at_or_before, key)
+    let present =
+        launched.is_none_or(|(seconds, _)| key.0 <= seconds.saturating_add(FUTURE_MARGIN_SECONDS));
+    (present, key)
 }
 
 /// The numbers of a log file name `omnifrons-<seconds>-<nanoseconds>-<pid>.log`,
-/// or `None` for any name the module does not write.
+/// or `None` for any name the module does not write: each number as
+/// [`harness_log::written_number`] reads it.
 fn order_key(file_name: &str) -> Option<(u64, u64, u64)> {
     let stem = file_name
         .strip_prefix(NAME_PREFIX)?
         .strip_suffix(NAME_SUFFIX)?;
     let mut parts = stem.split('-');
     let key = (
-        written_number(parts.next()?)?,
-        written_number(parts.next()?)?,
-        written_number(parts.next()?)?,
+        harness_log::written_number(parts.next()?)?,
+        harness_log::written_number(parts.next()?)?,
+        harness_log::written_number(parts.next()?)?,
     );
     parts.next().is_none().then_some(key)
-}
-
-/// `text` as a number only when it is spelled as the module writes one:
-/// ASCII digits, no sign, no leading zero unless the value is `0`.
-fn written_number(text: &str) -> Option<u64> {
-    let canonical = !text.is_empty()
-        && text.bytes().all(|byte| byte.is_ascii_digit())
-        && (text == "0" || !text.starts_with('0'));
-    canonical.then(|| text.parse().ok()).flatten()
 }
 
 /// The dispatcher that formats events up to `level` and writes each
@@ -322,22 +334,65 @@ impl Drop for EventLine<'_> {
 }
 
 /// Open this launch's log under `base` at the level [`LEVEL_VAR`] names,
-/// install it as the process's `tracing` subscriber, then prune older logs
-/// (after the install, so a failed delete is logged into it).
+/// install it as the process's `tracing` subscriber, bridge the `log`
+/// crate's records at or above that level into it, then prune older logs
+/// (after the install, so a failed delete is logged into it). A bridge that
+/// cannot be installed, because another `log` logger was set first, leaves
+/// the device log on and says so in it.
 ///
 /// # Errors
 ///
 /// Returns why the log is off: the directory or the file could not be
-/// created, or another subscriber was installed first (the empty file is
-/// then left for a later launch to prune). The caller goes on without a
-/// log.
+/// created, or another subscriber was installed first (the file is then
+/// removed, and nothing is bridged or pruned). The caller goes on without
+/// a log.
 pub fn install(base: &Path) -> Result<(), DeviceLogError> {
     let level = level_from(std::env::var(LEVEL_VAR).ok().as_deref());
+    install_with(
+        base,
+        level,
+        |dispatch| tracing::dispatcher::set_global_default(dispatch).is_ok(),
+        bridge_log_records,
+    )
+}
+
+/// [`install`] with its two process-wide steps passed in, so a test never
+/// takes the real ones: `set_global` installs the dispatcher and says
+/// whether it took, and `bridge` forwards `log` records at or above the
+/// level and says whether it could.
+fn install_with(
+    base: &Path,
+    level: LevelFilter,
+    set_global: impl FnOnce(tracing::Dispatch) -> bool,
+    bridge: impl FnOnce(LevelFilter) -> bool,
+) -> Result<(), DeviceLogError> {
     let log = DeviceLog::open(base, level)?;
-    tracing::dispatcher::set_global_default(log.dispatch.clone())
-        .map_err(|_| DeviceLogError::AlreadyInstalled)?;
+    if !set_global(log.dispatch.clone()) {
+        let path = log.dir.join(&log.file_name);
+        // The file closes with the dispatcher's last clone, so the log is
+        // dropped before the remove: on Windows an open file's name can
+        // outlive its delete until the file is closed. A remove that fails
+        // leaves the empty file for a later launch to prune.
+        drop(log);
+        let _ = std::fs::remove_file(path);
+        return Err(DeviceLogError::AlreadyInstalled);
+    }
+    if !bridge(level) {
+        tracing::warn!("`log` records are not bridged: another logger is installed");
+    }
     log.prune();
     Ok(())
+}
+
+/// Install the process's `log` logger that forwards each record at or above
+/// `level` to the `tracing` subscriber, so Tauri's and its dependencies'
+/// records reach the device log, scrubbed like every line. `false` when
+/// another `log` logger was set first.
+fn bridge_log_records(level: LevelFilter) -> bool {
+    tracing_log::LogTracer::builder()
+        .with_max_level(tracing_log::AsLog::as_log(&level))
+        .init()
+        .is_ok()
 }
 
 #[cfg(test)]
@@ -462,9 +517,9 @@ mod tests {
         let dir = temp.0.join(DIR_NAME);
         std::fs::create_dir(&dir).expect("dir");
         // The launch before this one, after the clock was set back, and
-        // sixteen logs written while it ran ahead.
+        // sixteen logs written while it ran ahead, beyond the margin.
         std::fs::write(dir.join("omnifrons-49-0-1.log"), b"").expect("previous launch");
-        for seconds in 100..116 {
+        for seconds in 1_000..1_016 {
             std::fs::write(dir.join(format!("omnifrons-{seconds}-0-1.log")), b"")
                 .expect("future-dated");
         }
@@ -480,12 +535,81 @@ mod tests {
                 "{kept} is kept: {names:?}"
             );
         }
-        for pruned in ["omnifrons-100-0-1.log", "omnifrons-101-0-1.log"] {
+        for pruned in ["omnifrons-1000-0-1.log", "omnifrons-1001-0-1.log"] {
             assert!(
                 !names.iter().any(|name| name == pruned),
                 "{pruned} goes first: {names:?}"
             );
         }
+    }
+
+    /// A clock stepped back briefly: the newest logs were written in the
+    /// five minutes before the step, so their seconds run up to 300 after
+    /// this launch's. They count as present, so prune deletes the oldest
+    /// log and never one of those recent ones.
+    #[test]
+    fn after_a_brief_step_back_the_oldest_log_is_pruned_and_the_recent_ones_kept() {
+        let temp = Temp::new("brief-step");
+        let dir = temp.0.join(DIR_NAME);
+        std::fs::create_dir(&dir).expect("dir");
+        for seconds in 10..18 {
+            std::fs::write(dir.join(format!("omnifrons-{seconds}-0-1.log")), b"").expect("old");
+        }
+        // Up to 300 s after this launch, the last one by 999,999,999 ns.
+        let recent = [
+            "omnifrons-1090-0-1.log",
+            "omnifrons-1120-0-1.log",
+            "omnifrons-1150-0-1.log",
+            "omnifrons-1180-0-1.log",
+            "omnifrons-1210-0-1.log",
+            "omnifrons-1240-0-1.log",
+            "omnifrons-1270-0-1.log",
+            "omnifrons-1300-999999999-1.log",
+        ];
+        for name in recent {
+            std::fs::write(dir.join(name), b"").expect("recent");
+        }
+        let log =
+            DeviceLog::open_at(&temp.0, DEFAULT_LEVEL, at(1_000), 2, MAX_LOG_BYTES).expect("open");
+        let report = log.prune();
+        assert_eq!(report.deleted, 1);
+        let names = names_in(&dir);
+        assert!(
+            !names.iter().any(|name| name == "omnifrons-10-0-1.log"),
+            "the oldest log goes: {names:?}"
+        );
+        for kept in recent.iter().chain(&["omnifrons-1000-0-2.log"]) {
+            assert!(
+                names.iter().any(|name| name == kept),
+                "{kept} is kept: {names:?}"
+            );
+        }
+        assert_eq!(names.len(), RETAINED_LOGS, "{names:?}");
+    }
+
+    #[test]
+    fn a_log_is_dated_after_this_launch_only_beyond_the_margin() {
+        assert_eq!(FUTURE_MARGIN_SECONDS, 300);
+        let launched = Some((1_000, 500));
+        let within = (1_300, 999_999_999, 1);
+        let beyond = (1_301, 0, 1);
+        assert_eq!(retention_order(within, launched), (true, within));
+        assert_eq!(retention_order(beyond, launched), (false, beyond));
+        assert!(
+            retention_order(within, launched) > retention_order((999, 0, 1), launched),
+            "within the margin, a later log sorts newer"
+        );
+        let last = (u64::MAX, 5, 1);
+        assert_eq!(
+            retention_order(last, Some((u64::MAX - 1, 0))),
+            (true, last),
+            "the margin saturates"
+        );
+        assert_eq!(
+            retention_order(beyond, None),
+            (true, beyond),
+            "without a launch time every log is present"
+        );
     }
 
     #[test]
@@ -739,11 +863,12 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         // `0` is written for a clock before the epoch: it parses as ours.
         std::fs::write(dir.join("omnifrons-0-0-0.log"), b"").expect("zero");
-        for secs in 10..30 {
+        for secs in 1_010..1_030 {
             std::fs::write(dir.join(format!("omnifrons-{secs}-0-1.log")), b"").expect("seed");
         }
-        // A clock set back: this launch's name sorts before every seeded
-        // one, which are now dated after it and so go first.
+        // A clock set back beyond the margin: this launch's name sorts
+        // before every seeded one, which are now dated after it and so go
+        // first.
         let log =
             DeviceLog::open_at(&temp.0, DEFAULT_LEVEL, at(5), 2, MAX_LOG_BYTES).expect("open");
         let report = log.prune();
@@ -754,8 +879,8 @@ mod tests {
             dir.join("omnifrons-0-0-0.log").exists(),
             "dated before this launch, it outlasts the future-dated ones"
         );
-        assert!(!dir.join("omnifrons-15-0-1.log").exists());
-        assert!(dir.join("omnifrons-16-0-1.log").exists());
+        assert!(!dir.join("omnifrons-1015-0-1.log").exists());
+        assert!(dir.join("omnifrons-1016-0-1.log").exists());
         assert_eq!(names_in(&dir).len(), RETAINED_LOGS);
     }
 
@@ -823,5 +948,154 @@ mod tests {
             Err(DeviceLogError::Io(io::ErrorKind::AlreadyExists))
         ));
         assert_eq!(names_in(&dir), ["omnifrons-3-0-9.log".to_string()]);
+    }
+
+    // Rule 8: an install that another subscriber refused leaves no file;
+    // one that took writes to its file, bridges `log` records and prunes.
+    // Both through `install_with`, never the real global setter.
+
+    #[test]
+    fn a_refused_install_leaves_no_log_file_and_bridges_and_prunes_nothing() {
+        let temp = Temp::new("refused");
+        let dir = temp.0.join(DIR_NAME);
+        std::fs::create_dir(&dir).expect("dir");
+        for secs in 1..=RETAINED_LOGS as u64 {
+            std::fs::write(dir.join(format!("omnifrons-{secs}-0-1.log")), b"").expect("seed");
+        }
+        let before = names_in(&dir);
+        let result = install_with(
+            &temp.0,
+            DEFAULT_LEVEL,
+            |_dispatch| false,
+            |_| panic!("a refused install bridges nothing"),
+        );
+        assert_eq!(result, Err(DeviceLogError::AlreadyInstalled));
+        assert_eq!(
+            names_in(&dir),
+            before,
+            "no log file is left behind, and no older log is pruned"
+        );
+    }
+
+    #[test]
+    fn an_install_that_takes_writes_to_its_file_bridges_at_its_level_and_prunes() {
+        let temp = Temp::new("installed");
+        let dir = temp.0.join(DIR_NAME);
+        std::fs::create_dir(&dir).expect("dir");
+        let seeded: Vec<String> = (1..=RETAINED_LOGS as u64)
+            .map(|secs| format!("omnifrons-{secs}-0-1.log"))
+            .collect();
+        for name in &seeded {
+            std::fs::write(dir.join(name), b"").expect("seed");
+        }
+        let mut installed = None;
+        let mut bridged = None;
+        let result = install_with(
+            &temp.0,
+            level_from(Some("info")),
+            |dispatch| {
+                installed = Some(dispatch);
+                true
+            },
+            |level| {
+                bridged = Some(level);
+                true
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            bridged,
+            Some(LevelFilter::INFO),
+            "`log` records are bridged at the log's own level"
+        );
+        let dispatch = installed.expect("the dispatcher is installed");
+        logged(&dispatch, || tracing::info!("written by the installed log"));
+        let names = names_in(&dir);
+        assert_eq!(
+            names.len(),
+            RETAINED_LOGS,
+            "older logs are pruned: {names:?}"
+        );
+        assert!(!names.contains(&seeded[0]), "{names:?}");
+        let own: Vec<&String> = names.iter().filter(|name| !seeded.contains(name)).collect();
+        assert_eq!(own.len(), 1, "{names:?}");
+        let text = std::fs::read_to_string(dir.join(own[0])).expect("own log");
+        assert!(text.contains("written by the installed log"), "{text}");
+    }
+
+    #[test]
+    fn a_bridge_that_cannot_be_installed_leaves_the_log_on_and_says_so_in_it() {
+        let temp = Temp::new("nobridge");
+        let mut installed = None;
+        let mut scope = None;
+        let result = install_with(
+            &temp.0,
+            DEFAULT_LEVEL,
+            |dispatch| {
+                // This thread's default, as the global would be, so the
+                // install's own warning reaches the file.
+                scope = Some(tracing::dispatcher::set_default(&dispatch));
+                tracing::callsite::rebuild_interest_cache();
+                installed = Some(dispatch);
+                true
+            },
+            |_| false,
+        );
+        drop(scope);
+        assert_eq!(result, Ok(()));
+        let dispatch = installed.expect("the dispatcher is installed");
+        logged(&dispatch, || tracing::warn!("still written"));
+        let dir = temp.0.join(DIR_NAME);
+        let names = names_in(&dir);
+        assert_eq!(names.len(), 1, "{names:?}");
+        let text = std::fs::read_to_string(dir.join(&names[0])).expect("own log");
+        assert!(
+            text.contains(" WARN ") && text.contains("`log` records are not bridged"),
+            "{text}"
+        );
+        assert!(text.contains("still written"), "{text}");
+    }
+
+    #[test]
+    fn bridged_log_records_at_or_above_the_level_are_written_scrubbed_under_their_target() {
+        use tracing_log::log::{Level, Log as _, Record};
+        let temp = Temp::new("bridge");
+        let log = DeviceLog::open_at(&temp.0, level_from(Some("info")), at(1), 1, MAX_LOG_BYTES)
+            .expect("open");
+        let bridge = tracing_log::LogTracer::new();
+        logged(&log.dispatch, || {
+            for (level, text) in [
+                (Level::Warn, "authorization: s3cr3t-value"),
+                (Level::Info, "the webview loaded"),
+                (Level::Debug, "a debug record"),
+            ] {
+                bridge.log(
+                    &Record::builder()
+                        .level(level)
+                        .target("tao::platform")
+                        .module_path(Some("tao::platform"))
+                        .file(Some("/build/host/tao/src/platform.rs"))
+                        .line(Some(7))
+                        .args(format_args!("{text}"))
+                        .build(),
+                );
+            }
+        });
+        let text = text_of(&log);
+        assert!(
+            text.contains("WARN tao::platform: authorization: <redacted>"),
+            "{text}"
+        );
+        assert!(
+            text.contains("INFO tao::platform: the webview loaded"),
+            "{text}"
+        );
+        assert!(!text.contains("s3cr3t-value"), "{text}");
+        assert!(!text.contains("a debug record"), "{text}");
+        assert!(
+            !text.contains("/build/host") && !text.contains("log."),
+            "the record's source location is not written: {text}"
+        );
+        assert_eq!(text.lines().count(), 2, "{text}");
     }
 }

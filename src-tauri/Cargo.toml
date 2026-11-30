@@ -26,9 +26,12 @@ serde_json.workspace = true
 tauri.workspace = true
 tauri-plugin-dialog.workspace = true
 tracing.workspace = true
-# Only the `fmt` layer for the device log (`src/device_log.rs`): no
-# `env-filter`, no ANSI colours, no `log` bridge.
-tracing-subscriber = { workspace = true, features = ["fmt"] }
+# The `log` bridge for the device log (`src/device_log.rs`): Tauri and its
+# dependencies send their records through the `log` crate.
+tracing-log = { workspace = true, features = ["log-tracer", "std"] }
+# Only the `fmt` layer for the device log, and its reading of bridged `log`
+# records under their own target: no `env-filter`, no ANSI colours.
+tracing-subscriber = { workspace = true, features = ["fmt", "tracing-log"] }
 tokio = { workspace = true, features = ["rt", "time", "sync"] }
 omnifrons-domain = { path = "../crates/omnifrons-domain" }
 omnifrons-app = { path = "../crates/omnifrons-app" }
