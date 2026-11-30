@@ -425,15 +425,33 @@ fn a_cut_goal_leaves_no_fragment_the_scrub_would_change() {
         stored_goal(goal),
         format!("{scrubbed_head}{spaces}<redacted>")
     );
-    // The cut falls inside the `<redacted>` of an authorization value: the
-    // stored goal stops before the label's colon, where a scrub changes
-    // nothing.
-    let spaces = " ".repeat(16_327);
-    let goal = format!("{grown}{spaces}\nauthorization: x");
-    assert_eq!(
-        stored_goal(goal),
-        format!("{scrubbed_head}{spaces}\nauthorization")
-    );
+}
+
+#[test]
+fn a_cut_inside_an_authorization_value_ends_the_goal_at_its_label() {
+    // Each `bearer a` grows by nine bytes when scrubbed, so the scrubbed
+    // goal passes the cap and is cut.
+    let grown = "bearer a\n".repeat(3);
+    let scrubbed_head = "bearer <redacted>\n".repeat(3);
+    let secret = "hunter2-swordfish-0042";
+    let label = "\nauthorization: ";
+    // The cap falls 0 to 8 bytes into the scrubbed value's `<redacted>`:
+    // every cut down to the label's colon scrubs back to a whole
+    // `<redacted>` past the cap, an empty value too, so the stored goal
+    // stops before the colon, where a scrub changes nothing.
+    for into_value in 0..=8 {
+        let spaces =
+            " ".repeat(AgentPrompt::MAX_BYTES - scrubbed_head.len() - label.len() - into_value);
+        let goal = format!("{grown}{spaces}{label}{secret}");
+        assert!(scrub_secrets(&goal).len() > AgentPrompt::MAX_BYTES);
+        let stored = stored_goal(goal);
+        assert!(!stored.contains(secret), "{into_value}: the secret is gone");
+        assert_eq!(
+            stored,
+            format!("{scrubbed_head}{spaces}\nauthorization"),
+            "{into_value} bytes into the value"
+        );
+    }
 }
 
 #[test]

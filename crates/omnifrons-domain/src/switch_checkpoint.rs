@@ -961,25 +961,27 @@ impl SwitchCheckpoint {
 ///
 /// A cut can leave a fragment the scrub reads as secret-shaped: part of a
 /// 64-hex digest, or an `authorization:` label without its whole
-/// `<redacted>`. The cut text is scrubbed again, and while that grows it
-/// past the cap the cut moves back one character, so the stored goal is
-/// one the scrub keeps and a decode re-reads unchanged.
+/// `<redacted>`. So each cut, from the cap down one character at a time, is
+/// scrubbed again, and the first that fits is stored: a goal the scrub
+/// keeps and a decode re-reads unchanged.
+///
+/// The walk is bounded: it ends at `end = 0` at the latest, where the
+/// scrub of `""` is `""`. Only the authorization rule grows a cut text: the
+/// value the cut ends in, shortened or empty, becomes a whole `<redacted>`
+/// (an empty value still gets one), at most 10 bytes more. Every cut at
+/// least 10 bytes under the cap therefore fits. When the cap falls a few
+/// bytes into an authorization value, every cut down to its colon grows
+/// past the cap, so the stored goal ends at `authorization`: the text was
+/// scrubbed before the cut, so no secret is left.
 fn scrubbed_goal(goal: &AgentPrompt) -> Option<AgentPrompt> {
     let text = scrub_secrets(goal.as_str());
     if text.len() <= AgentPrompt::MAX_BYTES {
         return AgentPrompt::new(text).ok();
     }
-    let mut end = AgentPrompt::MAX_BYTES;
-    loop {
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        let kept = scrub_secrets(&text[..end]);
-        if kept.len() <= AgentPrompt::MAX_BYTES {
-            return AgentPrompt::new(kept).ok();
-        }
-        // The scrub only grows a cut text by a `<redacted>` at its end, so
-        // a few characters back it fits; the empty text always does.
-        end -= 1;
-    }
+    (0..=AgentPrompt::MAX_BYTES)
+        .rev()
+        .filter(|&end| text.is_char_boundary(end))
+        .map(|end| scrub_secrets(&text[..end]))
+        .find(|kept| kept.len() <= AgentPrompt::MAX_BYTES)
+        .and_then(|kept| AgentPrompt::new(kept).ok())
 }
