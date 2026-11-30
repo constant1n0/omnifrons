@@ -913,9 +913,10 @@ impl SelfExitReaper {
             let mut children = match self.children.try_lock() {
                 Ok(guard) => guard,
                 Err(std::sync::TryLockError::WouldBlock) => return ReapAttempt::Pending,
-                Err(std::sync::TryLockError::Poisoned(_)) => {
-                    panic!("children mutex poisoned by a prior panic")
-                }
+                // As every other accessor: take the table as a prior panic
+                // left it, so a child that exits by itself still ends its
+                // run.
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             };
             let Some(tracked) = children.get_mut(&self.id) else {
                 return ReapAttempt::Finished;
@@ -2091,8 +2092,8 @@ pub struct TokioProcessSupervisor {
 /// child can still be observed and stopped. Nothing is lost: an entry is
 /// only ever updated in place or evicted once terminal, and a settle left
 /// half-done shows its child as running until `settle_wait` elapses. The
-/// one exception is the self-exit reaper's `try_reap`, which still panics
-/// on a poisoned `children` table; `observe` then confirms the reap.
+/// self-exit reaper's `try_reap` recovers the table the same way, so a
+/// child that exits by itself still ends its run.
 ///
 /// The actual process I/O this crate needs -- Tokio's SIGCHLD-driven
 /// child-exit notification, and the output-capture reader tasks
@@ -5710,6 +5711,26 @@ mod poisoned_lock_tests {
     #[test]
     fn a_child_is_observed_and_stopped_after_a_panic_poisoned_the_output_table() {
         observe_and_stop_after(|supervisor| poison(&supervisor.inner.outputs));
+    }
+
+    /// A child that exits by itself after a panic poisoned the child table
+    /// is still reaped by the self-exit reaper: its run ends with its exit
+    /// state, with nobody calling `observe`.
+    #[test]
+    fn a_child_that_exits_by_itself_after_the_children_table_was_poisoned_ends_its_run() {
+        let mut supervisor = TokioProcessSupervisor::new();
+        let spec = ProcessSpec::new("/bin/sh").with_args(["-c", "sleep 0.5; exit 3"]);
+        let id = supervisor.spawn(spec).expect("spawning sh must succeed");
+        let frames = supervisor.subscribe(id).expect("subscribe must succeed");
+
+        poison(&supervisor.inner.children);
+
+        let exited = ProcessTerminalState::Exited { code: Some(3) };
+        assert_eq!(last_state(&frames), Some(exited), "the run ends");
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Terminal(exited))
+        );
     }
 
     /// With every table poisoned before it, a new child is still spawned,
