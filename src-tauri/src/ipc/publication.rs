@@ -24,7 +24,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use omnifrons_adapters::{
@@ -404,7 +404,7 @@ fn approve_listed_entry(
     now: SystemTime,
 ) -> Result<(ArtifactApproval, bool), ShellError> {
     let run_id = RunId::new(token).map_err(|_| invalid("the run id is not valid"))?;
-    let runs = outbox.runs.lock().unwrap_or_else(PoisonError::into_inner);
+    let runs = crate::lock_recovery::lock(&outbox.runs, "runs");
     let record = runs
         .find_by_run_id(&run_id)
         .ok_or_else(|| invalid("no run with that id is remembered"))?;
@@ -481,7 +481,7 @@ fn approve_whole_outbox_entry(
     let location = EntryLocation::parse(name)
         .ok_or_else(|| invalid("the entry name is not one the outbox inventory lists"))?;
     if let Some(run_id) = &location.under_run {
-        let runs = outbox.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        let runs = crate::lock_recovery::lock(&outbox.runs, "runs");
         if runs
             .find_by_run_id(run_id)
             .is_some_and(|record| record.candidates().is_some())
@@ -603,7 +603,7 @@ pub(crate) fn hold_for_publication(
     id: ArtifactApprovalId,
     source: CandidateSource,
 ) -> bool {
-    let mut runs = runs.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut runs = crate::lock_recovery::lock(runs, "runs");
     match runs.hold_approved(id, source) {
         Ok(()) => true,
         Err(source) => {
@@ -747,7 +747,7 @@ fn acquire_recovery_source(
     on_state: &mut dyn FnMut(ArtifactStateFrame),
 ) -> Result<CandidateSource, ShellError> {
     {
-        let mut runs = outbox.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut runs = crate::lock_recovery::lock(&outbox.runs, "runs");
         if let Some(source) = runs.take_approved(approval.approval_id) {
             return Ok(source);
         }
@@ -833,7 +833,7 @@ fn take_held_source(
     approval: &ArtifactApproval,
     location: &EntryLocation,
 ) -> Result<Option<CandidateSource>, ShellError> {
-    let mut runs = runs.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut runs = crate::lock_recovery::lock(runs, "runs");
     let Some(run_id) = &approval.run_id else {
         return Ok(runs.take_approved(approval.approval_id));
     };

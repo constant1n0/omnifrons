@@ -22,7 +22,7 @@
 //! which can carry a real filesystem path.
 
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use omnifrons_adapters::{FsOutboxInventory, FsRunOutboxPreparer, JsonOutboxPolicyStore};
@@ -467,18 +467,17 @@ fn forward_adapter_output(
         let outbox_state = app.state::<OutboxState>();
         // Spike slice 5d: the run-end wrong-root scan (HAP-001 D16) rides
         // the same tracker, when a workspace is active to walk.
-        let scan = app
-            .state::<AdapterState>()
-            .active_workspace
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .map(|workspace| RunEndScan {
-                workspace,
-                work_area: app.state::<PublicationState>().work_area.clone(),
-                policy_store: outbox_state.policy_store,
-                state: Arc::clone(&app.state::<Arc<crate::wrong_root_state::WrongRootState>>()),
-            });
+        let scan = crate::lock_recovery::lock(
+            &app.state::<AdapterState>().active_workspace,
+            "active_workspace",
+        )
+        .clone()
+        .map(|workspace| RunEndScan {
+            workspace,
+            work_area: app.state::<PublicationState>().work_area.clone(),
+            policy_store: outbox_state.policy_store,
+            state: Arc::clone(&app.state::<Arc<crate::wrong_root_state::WrongRootState>>()),
+        });
         let tracker = match scan {
             Some(scan) => RunEndTracker::with_wrong_root_scan(
                 Arc::clone(&outbox_state.runs),
@@ -884,12 +883,7 @@ impl RunEndTracker {
     /// Remember one proposal the run surfaced (a proposal only; the
     /// digests it names are compared, never trusted).
     fn record_proposal(&self, proposal: PublishProposal) {
-        if let Some(record) = self
-            .runs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(self.id)
-        {
+        if let Some(record) = crate::lock_recovery::lock(&self.runs, "runs").get_mut(self.id) {
             record.push_proposal(proposal);
         }
     }
@@ -920,7 +914,7 @@ impl RunEndTracker {
     /// the run's record -- a duplicate of the held handle, the policy, the
     /// proposals, the run id, and the proposal-cap counts.
     fn snapshot(&self) -> RunEndPhase {
-        let table = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        let table = crate::lock_recovery::lock(&self.runs, "runs");
         let Some(record) = table.get(self.id) else {
             return RunEndPhase::NoRecord;
         };
@@ -995,10 +989,7 @@ impl RunEndTracker {
 
         // The handle cap (HAP-001 D22) is applied by the table, under its
         // lock, against every other remembered run's held handles.
-        let stored = self
-            .runs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let stored = crate::lock_recovery::lock(&self.runs, "runs")
             .store_candidates(self.id, assembled.candidates);
         if let Err(not_retained) = stored {
             let count = not_retained.len();
@@ -1679,19 +1670,15 @@ async fn spawn_adapter_harness(
     // The record keeps the launch's provenance -- the adapter and the
     // executable approval that governed it -- for the Catalog record of an
     // attributed entry (HAP-001-R11, R36; spike slice 5b).
-    app.state::<OutboxState>()
-        .runs
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(
-            id,
-            RunRecord::with_provenance(
-                launched.subdirectory,
-                launched.policy,
-                Some(adapter_id.clone()),
-                Some(approval_id),
-            ),
-        );
+    crate::lock_recovery::lock(&app.state::<OutboxState>().runs, "runs").insert(
+        id,
+        RunRecord::with_provenance(
+            launched.subdirectory,
+            launched.policy,
+            Some(adapter_id.clone()),
+            Some(approval_id),
+        ),
+    );
 
     // Recorded before the forwarder starts, so its end always finds the
     // record (`crate::adapter_state::RunTracker`).
@@ -1967,10 +1954,7 @@ pub(crate) fn active_workspace(app: &AppHandle) -> Result<WorkspaceRoot, ShellEr
 
 /// [`active_workspace`], over the managed state itself.
 fn active_workspace_in(adapter_state: &AdapterState) -> Result<WorkspaceRoot, ShellError> {
-    adapter_state
-        .active_workspace
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    crate::lock_recovery::lock(&adapter_state.active_workspace, "active_workspace")
         .clone()
         .ok_or_else(|| {
             ShellError::new(
@@ -2022,10 +2006,7 @@ pub async fn candidates_list(
     if let Some(token) = run_id {
         {
             let outbox_state = app.state::<OutboxState>();
-            let table = outbox_state
-                .runs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let table = crate::lock_recovery::lock(&outbox_state.runs, "runs");
             candidates_for_run(&table, &token)
         }
     } else {
@@ -2374,10 +2355,7 @@ fn activate_workspace(
     workspace: WorkspaceRoot,
 ) -> WorkspaceDto {
     let dto = WorkspaceDto::new(&workspace, work_area_state(publication_state, &workspace));
-    let mut slot = adapter_state
-        .active_workspace
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut slot = crate::lock_recovery::lock(&adapter_state.active_workspace, "active_workspace");
     if slot.as_ref() != Some(&workspace) {
         let forgotten = outbox_state.forget_runs();
         // Spike slice 5d: a `misplaced` finding is a detection condition
@@ -2409,10 +2387,7 @@ fn activate_workspace(
 pub fn workspace_current(app: AppHandle) -> Option<WorkspaceDto> {
     let state = app.state::<AdapterState>();
     let publication = app.state::<PublicationState>();
-    state
-        .active_workspace
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    crate::lock_recovery::lock(&state.active_workspace, "active_workspace")
         .as_ref()
         .map(|workspace| WorkspaceDto::new(workspace, work_area_state(&publication, workspace)))
 }
@@ -2586,7 +2561,7 @@ impl LaunchProgress {
     }
 
     fn marker(&self) -> std::sync::MutexGuard<'_, LaunchMarker> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::lock_recovery::lock(&self.0, "launch_marker")
     }
 
     /// Record that the launch is now at `step`.

@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use omnifrons_app::harness_adapter::{EnvPlan, LaunchPlan, TransportClass};
 use omnifrons_app::{
@@ -35,6 +35,7 @@ pub mod demo;
 /// that a stopped child left nothing running behind it.
 #[cfg(target_os = "linux")]
 mod descendants;
+mod lock_recovery;
 mod output_capture;
 #[cfg(unix)]
 mod pty;
@@ -59,7 +60,7 @@ static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 /// Acquires [`SPAWN_LOCK`]: for one fork, or one not-yet-close-on-exec step.
 pub(crate) fn spawn_lock() -> MutexGuard<'static, ()> {
-    SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    lock_recovery::lock(&SPAWN_LOCK, "spawn_lock")
 }
 
 /// How a child's standard streams are wired -- the one choice
@@ -247,17 +248,12 @@ fn record_terminal_order(
     terminal_order: &Mutex<VecDeque<ProcessId>>,
     id: ProcessId,
 ) {
-    let mut order = terminal_order
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let mut order = lock_recovery::lock(terminal_order, "terminal_order");
     order.push_back(id);
     if order.len() > MAX_RETAINED_TERMINAL_CHILDREN
         && let Some(evicted) = order.pop_front()
     {
-        children
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&evicted);
+        lock_recovery::lock(children, "children").remove(&evicted);
     }
 }
 
@@ -578,10 +574,7 @@ struct StoppingGuard<'a> {
 
 impl<'a> StoppingGuard<'a> {
     fn new(stopping: &'a Mutex<HashSet<ProcessId>>, id: ProcessId) -> Self {
-        stopping
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id);
+        lock_recovery::lock(stopping, "stopping").insert(id);
         Self { stopping, id }
     }
 }
@@ -589,10 +582,7 @@ impl<'a> StoppingGuard<'a> {
 impl Drop for StoppingGuard<'_> {
     fn drop(&mut self) {
         // Poison-tolerant: this runs during unwinding as readily as not.
-        let mut set = match self.stopping.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut set = lock_recovery::lock(self.stopping, "stopping");
         set.remove(&self.id);
     }
 }
@@ -638,10 +628,7 @@ struct SettlingGuard {
 impl Drop for SettlingGuard {
     fn drop(&mut self) {
         // Poison-tolerant: this runs during unwinding as readily as not.
-        let mut map = match self.settling.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut map = lock_recovery::lock(&self.settling, "settling");
         map.remove(&self.id);
     }
 }
@@ -884,7 +871,7 @@ impl SelfExitReaper {
         }
         if self.readers_outlast_grace().await {
             if !trusted.is_empty() {
-                let children = self.children.lock().unwrap_or_else(PoisonError::into_inner);
+                let children = lock_recovery::lock(&self.children, "children");
                 keep_group_record(&self.lingering, &children, self.id, trusted);
             }
             output_capture::abandon_readers(
@@ -910,13 +897,11 @@ impl SelfExitReaper {
             // to drain a killed PTY child (see its doc comment). The reaper
             // polls every child from spawn, flooding ones included, so a
             // busy table is simply polled again later.
-            let mut children = match self.children.try_lock() {
-                Ok(guard) => guard,
-                Err(std::sync::TryLockError::WouldBlock) => return ReapAttempt::Pending,
-                // As every other accessor: take the table as a prior panic
-                // left it, so a child that exits by itself still ends its
-                // run.
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            // As every other accessor: a poisoned table is taken as a prior
+            // panic left it, so a child that exits by itself still ends its
+            // run.
+            let Some(mut children) = lock_recovery::try_lock(&self.children, "children") else {
+                return ReapAttempt::Pending;
             };
             let Some(tracked) = children.get_mut(&self.id) else {
                 return ReapAttempt::Finished;
@@ -927,12 +912,7 @@ impl SelfExitReaper {
             // Checked with `children` held (the only nesting of the two
             // locks): a `stop` that registered before this point owns the
             // state it is about to prove.
-            if self
-                .stopping
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains(&self.id)
-            {
+            if lock_recovery::lock(&self.stopping, "stopping").contains(&self.id) {
                 return ReapAttempt::Pending;
             }
             match reap_after_exit_census(child, exit) {
@@ -943,9 +923,7 @@ impl SelfExitReaper {
                     // Registered in the same critical section as the flip,
                     // so no `observe`/`stop` can see the `Terminal` entry
                     // without also seeing that its verdict is still owed.
-                    self.settling
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
+                    lock_recovery::lock(&self.settling, "settling")
                         .insert(self.id, std::time::Instant::now());
                     *tracked = Tracked::Terminal(state);
                     keep_group_record(&self.exit_members, &children, self.id, members);
@@ -1007,8 +985,8 @@ fn record_self_exit_verdict(
     verdict: SelfExitVerdict,
 ) {
     {
-        let mut guard = children.lock().unwrap_or_else(PoisonError::into_inner);
-        let settling = settling.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock_recovery::lock(children, "children");
+        let settling = lock_recovery::lock(settling, "settling");
         if !settling.contains_key(&id) {
             if let Some(Tracked::Terminal(recorded)) = guard.get(&id) {
                 tracing::warn!(
@@ -1033,10 +1011,7 @@ fn record_self_exit_verdict(
         keep_group_record(lingering, &guard, id, verdict.members);
     }
     output_capture::stage_final_notes(outputs, id, verdict.notes, verdict.abandon_readers);
-    settling
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&id);
+    lock_recovery::lock(settling, "settling").remove(&id);
     output_capture::record_confirmed_state(outputs, id, verdict.state);
 }
 
@@ -1232,11 +1207,7 @@ fn running_start(
     children: &Mutex<HashMap<ProcessId, Tracked>>,
     id: ProcessId,
 ) -> Option<ChildStart> {
-    match children
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&id)
-    {
+    match lock_recovery::lock(children, "children").get(&id) {
         Some(Tracked::Running(_, started, _)) => Some(*started),
         _ => None,
     }
@@ -1283,7 +1254,7 @@ fn keep_group_record(
     if members.is_empty() {
         return;
     }
-    let mut records = records.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut records = lock_recovery::lock(records, "group_records");
     records.retain(|kept, _| children.contains_key(kept));
     records.insert(id, members);
 }
@@ -1293,9 +1264,7 @@ fn take_group_record(
     records: &Mutex<HashMap<ProcessId, Vec<GroupMember>>>,
     id: ProcessId,
 ) -> Vec<GroupMember> {
-    records
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    lock_recovery::lock(records, "group_records")
         .remove(&id)
         .unwrap_or_default()
 }
@@ -1414,7 +1383,7 @@ fn refresh_census(
 /// Share `census` with a Stop that lands before the child's reap
 /// ([`RecordedCensus`]).
 fn record_census(recorded: &RecordedCensus, census: &Census) {
-    *recorded.lock().unwrap_or_else(PoisonError::into_inner) = Some(census.clone());
+    *lock_recovery::lock(recorded, "recorded_census") = Some(census.clone());
 }
 
 /// One `/proc` walk at a time per supervisor, shared by every running
@@ -1625,11 +1594,14 @@ impl SharedWalks {
             {
                 state.waiting += 1;
             }
-            state = self
-                .finished
-                .wait_timeout(state, stuck_after.saturating_sub(age))
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
+            state = lock_recovery::wait_timeout(
+                &self.finished,
+                &self.state,
+                state,
+                stuck_after.saturating_sub(age),
+                "walks",
+            )
+            .0;
             #[cfg(test)]
             {
                 state.waiting -= 1;
@@ -1657,9 +1629,7 @@ impl SharedWalks {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, WalkState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_recovery::lock(&self.state, "walks")
     }
 
     /// The shared walk, marked in flight at `started`: it ends, records
@@ -2088,8 +2058,9 @@ pub struct TokioProcessSupervisor {
 ///
 /// A panic while one of its tables is locked poisons that lock; every
 /// later accessor takes the table as the panic left it
-/// (`PoisonError::into_inner`) instead of panicking in turn, so a running
-/// child can still be observed and stopped. Nothing is lost: an entry is
+/// ([`lock_recovery::lock`], which logs the recovery once and clears the
+/// poison flag) instead of panicking in turn, so a running child can still
+/// be observed and stopped. Nothing is lost: an entry is
 /// only ever updated in place or evicted once terminal, and a settle left
 /// half-done shows its child as running until `settle_wait` elapses. The
 /// self-exit reaper's `try_reap` recovers the table the same way, so a
@@ -2399,11 +2370,7 @@ impl TokioProcessSupervisor {
     ) -> Result<JoinHandle<Result<(), SendInputError>>, SendInputError> {
         // Lock order: `children`, then `terminals` (see `Inner::terminals`).
         // Both are released before this returns: the write runs elsewhere.
-        let children = self
-            .inner
-            .children
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let children = lock_recovery::lock(&self.inner.children, "children");
         match children.get(&id) {
             None => return Err(SendInputError::UnknownProcess),
             Some(Tracked::Terminal(_)) => return Err(SendInputError::Unavailable),
@@ -2412,11 +2379,7 @@ impl TokioProcessSupervisor {
         #[cfg(unix)]
         {
             let live = {
-                let mut terminals = self
-                    .inner
-                    .terminals
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let mut terminals = lock_recovery::lock(&self.inner.terminals, "terminals");
                 let live = terminals.get(&id).and_then(pty::TerminalEntry::upgrade);
                 if live.is_none() {
                     terminals.remove(&id);
@@ -2443,11 +2406,7 @@ impl TokioProcessSupervisor {
     /// `harness_stop` and `harness_observe` consult this supervisor.
     #[must_use]
     pub fn running_ids(&self) -> Vec<ProcessId> {
-        let mut ids: Vec<ProcessId> = self
-            .inner
-            .children
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let mut ids: Vec<ProcessId> = lock_recovery::lock(&self.inner.children, "children")
             .keys()
             .copied()
             .collect();
@@ -2471,11 +2430,7 @@ impl TokioProcessSupervisor {
     /// shared by both transports, and accepted for a bound that exists to
     /// keep bookkeeping finite rather than to be exact.
     fn ensure_running_capacity(&self) -> Result<(), SupervisorError> {
-        let children = self
-            .inner
-            .children
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let children = lock_recovery::lock(&self.inner.children, "children");
         let running_count = children
             .values()
             .filter(|tracked| matches!(tracked, Tracked::Running(..)))
@@ -2597,11 +2552,7 @@ impl TokioProcessSupervisor {
 
         let (output_state, handles) = output_capture::new_channel(wiring.reader_count());
         let readers_done = handles.readers_done();
-        self.inner
-            .outputs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, output_state);
+        lock_recovery::lock(&self.inner.outputs, "outputs").insert(id, output_state);
         // The self-exit reaper's claim, taken here rather than by its task:
         // the child is not in `children` yet, so no `observe` can reap it
         // ahead of the reaper that owns the verdict.
@@ -2626,14 +2577,10 @@ impl TokioProcessSupervisor {
         drop(command);
 
         let recorded = RecordedCensus::default();
-        self.inner
-            .children
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                id,
-                Tracked::Running(Box::new(child), started, Arc::clone(&recorded)),
-            );
+        lock_recovery::lock(&self.inner.children, "children").insert(
+            id,
+            Tracked::Running(Box::new(child), started, Arc::clone(&recorded)),
+        );
 
         // From spawn, not from the readers' end: a descendant that inherited
         // the output can keep the readers running long after the child has
@@ -2711,11 +2658,7 @@ impl TokioProcessSupervisor {
                 // A recycled pid must never reach an earlier PTY child's
                 // terminal through this id.
                 #[cfg(unix)]
-                self.inner
-                    .terminals
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&id);
+                lock_recovery::lock(&self.inner.terminals, "terminals").remove(&id);
                 let stderr_handles = handles.clone();
                 let stdout_drain = output_capture::drain_stream(
                     stdout,
@@ -2769,11 +2712,7 @@ impl TokioProcessSupervisor {
                 // moment this id is reachable still waits for the prompt.
                 let (entry, first_turn) = pty::TerminalEntry::new(&master);
                 {
-                    let mut terminals = self
-                        .inner
-                        .terminals
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut terminals = lock_recovery::lock(&self.inner.terminals, "terminals");
                     terminals.retain(|_, entry| entry.is_live());
                     terminals.insert(id, entry);
                 }
@@ -2963,13 +2902,7 @@ impl ProcessSupervisor for TokioProcessSupervisor {
         // settle in flight is the only one there will be: wait for its
         // verdict instead of reporting (and recording) the bare reap.
         let waited = std::time::Instant::now();
-        while self
-            .inner
-            .settling
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(&id)
-        {
+        while lock_recovery::lock(&self.inner.settling, "settling").contains_key(&id) {
             if waited.elapsed() >= self.inner.reap_pacing.settle_wait {
                 tracing::warn!(
                     pid = id.0,
@@ -3049,11 +2982,7 @@ impl ProcessSupervisor for TokioProcessSupervisor {
         let mut exit = running_start(&self.inner.children, id)
             .filter(|_| !reaper_active)
             .map(|started| take_exit_census(id, started));
-        let mut children = self
-            .inner
-            .children
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut children = lock_recovery::lock(&self.inner.children, "children");
         let tracked = children.get_mut(&id)?;
         let mut just_became_terminal = false;
         let mut trusted = Vec::new();
@@ -3066,11 +2995,7 @@ impl ProcessSupervisor for TokioProcessSupervisor {
             // the reaper's late verdict is discarded and one child never shows
             // two terminal states. `children` may nest `settling`, not back.
             Tracked::Terminal(state) => {
-                let mut settling = self
-                    .inner
-                    .settling
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let mut settling = lock_recovery::lock(&self.inner.settling, "settling");
                 match settling.get(&id).map(std::time::Instant::elapsed) {
                     Some(waited) if waited < self.inner.reap_pacing.settle_wait => {
                         Some(ProcessStatus::Running)
@@ -3221,10 +3146,7 @@ impl Drop for Inner {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            let mut children = match self.children.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut children = lock_recovery::lock(&self.children, "children");
             for (id, tracked) in children.iter_mut() {
                 let Tracked::Running(child, ..) = tracked else {
                     continue;
@@ -3293,7 +3215,7 @@ impl Drop for Inner {
 #[cfg(unix)]
 mod unix {
     use std::collections::{HashMap, VecDeque};
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use nix::errno::Errno;
@@ -3344,14 +3266,12 @@ mod unix {
         census_bound: usize,
     ) -> Result<ProcessTerminalState, SupervisorError> {
         let (recorded, members, kept) = {
-            let guard = children.lock().unwrap_or_else(PoisonError::into_inner);
+            let guard = crate::lock_recovery::lock(children, "children");
             match guard.get(&id) {
                 None => return Err(SupervisorError::UnknownProcess),
                 Some(Tracked::Terminal(state)) => (
                     Some(*state),
-                    lingering
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
+                    crate::lock_recovery::lock(lingering, "lingering")
                         .get(&id)
                         .cloned(),
                     None,
@@ -3391,7 +3311,7 @@ mod unix {
         // found the exit, so it holds every walk finished by then.
         let census = Census::take_at_stop(
             pgid,
-            || kept.and_then(|kept| kept.lock().unwrap_or_else(PoisonError::into_inner).clone()),
+            || kept.and_then(|kept| crate::lock_recovery::lock(&kept, "recorded_census").clone()),
             census_bound,
         );
 
@@ -3492,7 +3412,7 @@ mod unix {
         state: ProcessTerminalState,
     ) {
         {
-            let mut guard = children.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut guard = crate::lock_recovery::lock(children, "children");
             if let Some(tracked) = guard.get_mut(&id) {
                 *tracked = Tracked::Terminal(state);
             }
@@ -3578,7 +3498,7 @@ mod unix {
         let start = Instant::now();
         loop {
             {
-                let mut guard = children.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut guard = crate::lock_recovery::lock(children, "children");
                 let tracked = guard.get_mut(&id).expect("checked present by the caller");
                 let Tracked::Running(child, ..) = tracked else {
                     // Reaped and recorded by the self-exit reaper (or an
@@ -3744,7 +3664,7 @@ mod unix {
 #[cfg(windows)]
 mod windows {
     use std::collections::HashMap;
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::Mutex;
     use std::time::Duration;
 
     use omnifrons_app::{ProcessId, ProcessTerminalState, SupervisorError};
@@ -3772,7 +3692,7 @@ mod windows {
         id: ProcessId,
         _deadline: Duration,
     ) -> Result<ProcessTerminalState, SupervisorError> {
-        let mut guard = children.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = crate::lock_recovery::lock(children, "children");
         match guard.get_mut(&id).ok_or(SupervisorError::UnknownProcess)? {
             Tracked::Terminal(state) => Ok(*state),
             Tracked::Running(child, ..) => {
@@ -5611,8 +5531,12 @@ mod poisoned_lock_tests {
 
     const DEADLINE: Duration = Duration::from_secs(5);
 
-    /// Poison `mutex`: a thread takes it and panics while holding it.
+    /// Poison `mutex`: a thread takes it and panics while holding it. The
+    /// self-exit reaper, which polls some of these tables while the child
+    /// runs, may recover the lock and clear its flag at once: the poisoning
+    /// is read from the flag or from that recovery.
     fn poison<T: Send>(mutex: &Mutex<T>) {
+        crate::lock_recovery::forget_recoveries(mutex);
         std::thread::scope(|scope| {
             let holder = scope.spawn(|| {
                 let _held = mutex.lock();
@@ -5620,7 +5544,32 @@ mod poisoned_lock_tests {
             });
             assert!(holder.join().is_err(), "the holder panicked");
         });
-        assert!(mutex.is_poisoned(), "the panic poisoned the lock");
+        assert!(
+            mutex.is_poisoned() || crate::lock_recovery::was_recovered(mutex),
+            "the panic poisoned the lock"
+        );
+    }
+
+    /// A scratch directory under the system temp dir, removed when dropped,
+    /// even on a failed assert.
+    struct ScratchDir(std::path::PathBuf);
+
+    impl ScratchDir {
+        fn new(name: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.subsec_nanos());
+            let dir = std::env::temp_dir()
+                .join(format!("omnifrons-{name}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir(&dir).expect("the scratch directory must be created");
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     /// Poison every table the supervisor locks.
@@ -5715,18 +5664,33 @@ mod poisoned_lock_tests {
 
     /// A child that exits by itself after a panic poisoned the child table
     /// is still reaped by the self-exit reaper: its run ends with its exit
-    /// state, with nobody calling `observe`.
+    /// state, with nobody calling `observe`. The child exits only once the
+    /// table is poisoned (it waits for a file written after), and until
+    /// `observe` only the reaper takes the table, so the reaper always
+    /// meets it poisoned.
     #[test]
     fn a_child_that_exits_by_itself_after_the_children_table_was_poisoned_ends_its_run() {
+        let scratch = ScratchDir::new("poisoned-self-exit");
+        let go = scratch.0.join("go");
         let mut supervisor = TokioProcessSupervisor::new();
-        let spec = ProcessSpec::new("/bin/sh").with_args(["-c", "sleep 0.5; exit 3"]);
+        let spec = ProcessSpec::new("/bin/sh").with_args([
+            "-c".to_owned(),
+            "while [ ! -e \"$1\" ]; do sleep 0.01; done; exit 3".to_owned(),
+            "sh".to_owned(),
+            go.to_str().expect("UTF-8 path").to_owned(),
+        ]);
         let id = supervisor.spawn(spec).expect("spawning sh must succeed");
         let frames = supervisor.subscribe(id).expect("subscribe must succeed");
 
         poison(&supervisor.inner.children);
+        std::fs::write(&go, b"").expect("the go file must be written");
 
         let exited = ProcessTerminalState::Exited { code: Some(3) };
         assert_eq!(last_state(&frames), Some(exited), "the run ends");
+        assert!(
+            crate::lock_recovery::was_recovered(&supervisor.inner.children),
+            "the reaper took the poisoned table over"
+        );
         assert_eq!(
             supervisor.observe(id),
             Some(ProcessStatus::Terminal(exited))

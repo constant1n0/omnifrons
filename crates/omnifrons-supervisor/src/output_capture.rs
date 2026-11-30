@@ -61,11 +61,13 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use omnifrons_app::{FramePayload, OutputFrame, OutputStream, ProcessId, ProcessTerminalState};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
+
+use crate::lock_recovery;
 
 /// The maximum text bytes one frame carries. A line longer than this is
 /// split into consecutive frames instead of growing one frame unbounded,
@@ -205,10 +207,7 @@ impl ReaderHandles {
     /// Whether the readers' slot is still open (the final frames are not
     /// assigned yet).
     fn slot_open(&self) -> bool {
-        self.gate
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
+        lock_recovery::lock(&self.gate, "output_gate").is_some()
     }
 }
 
@@ -279,7 +278,7 @@ pub(crate) fn take_receiver(
     outputs: &OutputTable,
     id: ProcessId,
 ) -> Result<Receiver<OutputFrame>, omnifrons_app::SupervisorError> {
-    let mut outputs = outputs.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut outputs = lock_recovery::lock(outputs, "outputs");
     let entry = outputs
         .get_mut(&id)
         .ok_or(omnifrons_app::SupervisorError::UnknownProcess)?;
@@ -574,7 +573,7 @@ fn emit_text(handles: &ReaderHandles, stream: OutputStream, bytes: &[u8], contin
 /// -- the run's final frames are assigned -- and the frame was discarded
 /// rather than delivered after them.
 fn try_send(handles: &ReaderHandles, payload: FramePayload) -> bool {
-    let slot = handles.gate.lock().unwrap_or_else(PoisonError::into_inner);
+    let slot = lock_recovery::lock(&handles.gate, "output_gate");
     let Some(sender) = slot.as_ref() else {
         return false;
     };
@@ -615,7 +614,7 @@ fn try_send(handles: &ReaderHandles, payload: FramePayload) -> bool {
 /// stdin, and simply reports the fact.
 pub(crate) fn emit_stdin_write_failed(outputs: &OutputTable, id: ProcessId) {
     let handles = {
-        let guard = outputs.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = lock_recovery::lock(outputs, "outputs");
         let Some(entry) = guard.get(&id) else {
             return;
         };
@@ -663,7 +662,7 @@ pub(crate) fn stage_final_notes(
     notes: Vec<String>,
     abandon: bool,
 ) {
-    let mut guard = outputs.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = lock_recovery::lock(outputs, "outputs");
     let Some(entry) = guard.get_mut(&id) else {
         return;
     };
@@ -682,7 +681,7 @@ pub(crate) fn record_final_state(
     abandon: bool,
 ) {
     {
-        let mut guard = outputs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock_recovery::lock(outputs, "outputs");
         let Some(entry) = guard.get_mut(&id) else {
             return;
         };
@@ -702,7 +701,7 @@ pub(crate) fn record_final_state(
 /// recorded, now or once it is recorded.
 pub(crate) fn abandon_readers(outputs: &OutputTable, id: ProcessId, notes: Vec<String>) {
     {
-        let mut guard = outputs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock_recovery::lock(outputs, "outputs");
         let Some(entry) = guard.get_mut(&id) else {
             return;
         };
@@ -717,7 +716,7 @@ pub(crate) fn abandon_readers(outputs: &OutputTable, id: ProcessId, notes: Vec<S
 /// Whether any of `id`'s reader tasks is still running. `false` for an
 /// entry already removed (finalized and subscribed-out).
 pub(crate) fn readers_active(outputs: &OutputTable, id: ProcessId) -> bool {
-    let guard = outputs.lock().unwrap_or_else(PoisonError::into_inner);
+    let guard = lock_recovery::lock(outputs, "outputs");
     guard
         .get(&id)
         .is_some_and(|entry| entry.active_readers.load(Ordering::Acquire) != 0)
@@ -741,7 +740,7 @@ static NEXT_CLAIM_TOKEN: AtomicU64 = AtomicU64::new(1);
 /// The token it returns is the only way to give this claim back
 /// ([`release_reap`]).
 pub(crate) fn claim_reap(outputs: &OutputTable, id: ProcessId) -> Option<ClaimToken> {
-    let mut guard = outputs.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = lock_recovery::lock(outputs, "outputs");
     let entry = guard.get_mut(&id)?;
     if entry.reaper_claimed || entry.sender.is_none() || entry.confirmed_state.is_some() {
         return None;
@@ -771,7 +770,7 @@ pub(crate) struct ReaperClaim {
 /// `observe` leaves the child to it for a bounded time ([`release_reap`]
 /// hands it back).
 pub(crate) fn reaper_claim(outputs: &OutputTable, id: ProcessId) -> Option<ReaperClaim> {
-    let guard = outputs.lock().unwrap_or_else(PoisonError::into_inner);
+    let guard = lock_recovery::lock(outputs, "outputs");
     let entry = guard.get(&id)?;
     if !(entry.reaper_claimed && entry.sender.is_some()) {
         return None;
@@ -785,7 +784,7 @@ pub(crate) fn reaper_claim(outputs: &OutputTable, id: ProcessId) -> Option<Reape
 
 /// Record one poll by the claiming reaper, for the stall warning.
 pub(crate) fn note_reap_poll(outputs: &OutputTable, id: ProcessId) {
-    let mut guard = outputs.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = lock_recovery::lock(outputs, "outputs");
     if let Some(entry) = guard.get_mut(&id) {
         entry.reap_polls = entry.reap_polls.saturating_add(1);
         entry.last_reap_poll_at = Some(std::time::Instant::now());
@@ -795,7 +794,7 @@ pub(crate) fn note_reap_poll(outputs: &OutputTable, id: ProcessId) {
 /// Mark that `observe` outlasted the reaper's claim on `id`; `true` only the
 /// first time, so the caller logs the stall once per child.
 pub(crate) fn note_deferral_expired(outputs: &OutputTable, id: ProcessId) -> bool {
-    let mut guard = outputs.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = lock_recovery::lock(outputs, "outputs");
     match guard.get_mut(&id) {
         Some(entry) if !entry.deferral_expired_logged => {
             entry.deferral_expired_logged = true;
@@ -821,9 +820,7 @@ pub(crate) fn deferral_expired(outputs: &OutputTable, id: ProcessId) -> bool {
 /// Poison-tolerant: it runs from the reaper's drop guard, during unwinding
 /// as readily as not, where a second panic would abort the process.
 pub(crate) fn release_reap(outputs: &OutputTable, id: ProcessId, token: ClaimToken) {
-    let mut guard = outputs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = lock_recovery::lock(outputs, "outputs");
     if let Some(entry) = guard.get_mut(&id)
         && entry.reaper_claimed
         && entry.claim_token == token.0
@@ -837,7 +834,7 @@ pub(crate) fn release_reap(outputs: &OutputTable, id: ProcessId, token: ClaimTok
 /// Whether `id`'s final `State` frame is still owed (the entry exists and
 /// was not finalized): the reaper's signal to keep polling or to stop.
 pub(crate) fn final_frame_owed(outputs: &OutputTable, id: ProcessId) -> bool {
-    let guard = outputs.lock().unwrap_or_else(PoisonError::into_inner);
+    let guard = lock_recovery::lock(outputs, "outputs");
     guard.get(&id).is_some_and(|entry| entry.sender.is_some())
 }
 
@@ -873,7 +870,7 @@ pub(crate) fn final_frame_owed(outputs: &OutputTable, id: ProcessId) -> bool {
 /// `subscribe` still finds it.
 fn try_finalize(outputs: &OutputTable, id: ProcessId) {
     let (sender, frames) = {
-        let mut guard = outputs.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock_recovery::lock(outputs, "outputs");
         let Some(entry) = guard.get_mut(&id) else {
             return;
         };
@@ -889,7 +886,7 @@ fn try_finalize(outputs: &OutputTable, id: ProcessId) {
 
         let notes = std::mem::take(&mut entry.final_notes);
         let gate = Arc::clone(&entry.gate);
-        let mut slot = gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = lock_recovery::lock(&gate, "output_gate");
         // Closed before any final `seq` is assigned, under the lock every
         // reader frame is sent under: nothing can follow the `State` frame.
         *slot = None;

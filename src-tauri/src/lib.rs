@@ -11,6 +11,7 @@ mod executable_state;
 mod harness_log;
 mod health;
 mod ipc;
+mod lock_recovery;
 mod outbox_state;
 mod publication_state;
 mod wrong_root_state;

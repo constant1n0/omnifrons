@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use omnifrons_adapters::{FsOutboxInventory, FsRunOutboxPreparer, JsonOutboxPolicyStore};
@@ -406,10 +406,7 @@ impl OutboxState {
     /// The active workspace changed: forget every remembered run and
     /// release its handles. Returns how many records were forgotten.
     pub fn forget_runs(&self) -> usize {
-        self.runs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear()
+        crate::lock_recovery::lock(&self.runs, "runs").clear()
     }
 }
 

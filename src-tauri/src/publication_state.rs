@@ -22,7 +22,7 @@
 //! serialized by it (no single-instance guard exists, as slice 2 records).
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 
 /// The work area's directory name under the application-data directory.
 pub const WORK_AREA_DIR: &str = "work-area";
@@ -75,7 +75,7 @@ impl PublicationState {
     /// body. A lock a panicking holder poisoned is taken all the same: it
     /// guards no data, and every command re-reads what it works on.
     pub fn lock_surface(&self) -> MutexGuard<'_, ()> {
-        self.surface.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::lock_recovery::lock(&self.surface, "publication_surface")
     }
 }
 

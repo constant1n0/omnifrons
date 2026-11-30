@@ -31,7 +31,7 @@
 //! is in progress. Nobody ever waits: a refusal is answered at once.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use omnifrons_app::{AdapterCatalog, ProcessId, ProcessTerminalState, WorkspaceRoot};
@@ -185,7 +185,7 @@ impl RunTracker {
     /// The state, whatever a panicking holder left: every update keeps the
     /// counters and lists consistent before it can panic.
     fn track(&self) -> MutexGuard<'_, Track> {
-        self.0.track.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::lock_recovery::lock(&self.0.track, "run_tracker")
     }
 
     /// Take a launch ticket for the whole of one launch.
@@ -328,12 +328,14 @@ impl RunTracker {
             if left.is_zero() {
                 return None;
             }
-            track = self
-                .0
-                .finished
-                .wait_timeout(track, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+            track = crate::lock_recovery::wait_timeout(
+                &self.0.finished,
+                &self.0.track,
+                track,
+                left,
+                "run_tracker",
+            )
+            .0;
         }
     }
 }

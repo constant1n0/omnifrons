@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use omnifrons_adapters::{FsExecutableProber, JsonlApprovalStore};
@@ -129,16 +129,14 @@ impl ExecutableState {
     /// taken all the same: the gate keeps no in-memory state a panic could
     /// leave half-updated (its prober, store and clock).
     pub fn gate(&self) -> MutexGuard<'_, ShellLaunchGate> {
-        self.gate.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::lock_recovery::lock(&self.gate, "launch_gate")
     }
 
     /// The probed-candidate table, locked. A lock a panicking holder
     /// poisoned is taken all the same: an insert updates the table in
     /// place, so at worst one probe's candidate is missing.
     pub fn candidates(&self) -> MutexGuard<'_, CandidateTable> {
-        self.candidates
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        crate::lock_recovery::lock(&self.candidates, "candidates")
     }
 }
 

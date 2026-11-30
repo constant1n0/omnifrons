@@ -14,7 +14,7 @@
 //! file within the walk. The 32-handle cap HAP-001 D22 sets is shared with
 //! the approval surface, and a scan that held handles could starve it.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::publication::ProjectIdentity;
@@ -63,7 +63,7 @@ impl WrongRootState {
 
     /// Replace the remembered scan with `record`.
     pub fn record(&self, record: ScanRecord) {
-        *self.scan.lock().unwrap_or_else(PoisonError::into_inner) = Some(record);
+        *crate::lock_recovery::lock(&self.scan, "wrong_root_scan") = Some(record);
     }
 
     /// Whether a scan has run **for `project`**, and how many findings it
@@ -71,7 +71,7 @@ impl WrongRootState {
     /// as a project no scan ran for.
     #[must_use]
     pub fn summary(&self, project: Option<&ProjectIdentity>) -> (bool, u32) {
-        let scan = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
+        let scan = crate::lock_recovery::lock(&self.scan, "wrong_root_scan");
         scan.as_ref()
             .filter(|record| project == Some(&record.project))
             .map_or((false, 0), |record| {
@@ -86,9 +86,7 @@ impl WrongRootState {
     /// order. Empty for any other project, and for none.
     #[must_use]
     pub fn findings(&self, project: Option<&ProjectIdentity>) -> Vec<MisplacedFinding> {
-        self.scan
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        crate::lock_recovery::lock(&self.scan, "wrong_root_scan")
             .as_ref()
             .filter(|record| project == Some(&record.project))
             .map(|record| record.findings.clone())
@@ -108,9 +106,7 @@ impl WrongRootState {
         name: &str,
         digest: &Sha256Digest,
     ) -> Option<MisplacedFinding> {
-        self.scan
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        crate::lock_recovery::lock(&self.scan, "wrong_root_scan")
             .as_ref()
             .filter(|record| &record.project == project)
             .and_then(|record| {
@@ -127,7 +123,7 @@ impl WrongRootState {
     /// or the user has dismissed it (ignore), or it has been offered to the
     /// outbox (publish). Returns whether one was removed.
     pub fn forget(&self, project: &ProjectIdentity, name: &str, digest: &Sha256Digest) -> bool {
-        let mut scan = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut scan = crate::lock_recovery::lock(&self.scan, "wrong_root_scan");
         let Some(record) = scan.as_mut().filter(|record| &record.project == project) else {
             return false;
         };
@@ -141,9 +137,7 @@ impl WrongRootState {
     /// The active workspace changed: forget the scan entirely. Returns
     /// whether one was remembered.
     pub fn clear(&self) -> bool {
-        self.scan
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        crate::lock_recovery::lock(&self.scan, "wrong_root_scan")
             .take()
             .is_some()
     }
