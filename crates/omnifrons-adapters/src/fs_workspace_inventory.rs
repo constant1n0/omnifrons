@@ -215,29 +215,18 @@ impl<'a> Walk<'a> {
     /// examined, so the listing is read at most one name past what the
     /// bound has left; that name stops the walk before any name of this
     /// listing is examined. A listing that fails partway is a gap of its
-    /// directory, noted before its names are examined, and the names it
-    /// did give are still examined.
+    /// directory, noted as the failure is read (so before a bound the same
+    /// listing reaches, and before its names are examined), and the names
+    /// it did give are still examined.
     fn visit_listing(&mut self, listing: ReadDir, directory: Option<&RootRelativePath>) -> Step {
-        let left = self
-            .inventory
-            .bounds
-            .max_examined
-            .saturating_sub(self.examined);
-        let mut names: Vec<(OsString, DirEntry)> = Vec::new();
-        let mut failed_partway = false;
-        for item in listing.take(left.saturating_add(1)) {
-            self.examined = self.examined.saturating_add(1);
-            if self.examined > self.inventory.bounds.max_examined {
-                return self.stop(InventoryGapKind::ExaminedBoundReached);
-            }
-            match item {
-                Ok(entry) => names.push((entry.file_name(), entry)),
-                Err(_) => failed_partway = true,
-            }
-        }
-        if failed_partway {
-            self.note(InventoryGapKind::DirectoryUnreadable, directory);
-        }
+        let entries = match self.read_listing(listing, directory) {
+            Ok(entries) => entries,
+            Err(stop) => return stop,
+        };
+        let mut names: Vec<(OsString, DirEntry)> = entries
+            .into_iter()
+            .map(|entry| (entry.file_name(), entry))
+            .collect();
         // One directory never lists a name twice, so no two names tie.
         names.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         let queued = self.pending.len();
@@ -249,6 +238,36 @@ impl<'a> Walk<'a> {
         // Pushed in name order; the stack pops the last pushed first.
         self.pending[queued..].reverse();
         Step::Continue
+    }
+
+    /// Read `items`, the listing of `directory`, at most one item past
+    /// what the examined bound has left, each counting toward the bound.
+    /// An item that fails is a gap of `directory`. `Err` is the stop when
+    /// the listing passes the bound; otherwise the entries read.
+    fn read_listing<T>(
+        &mut self,
+        items: impl Iterator<Item = std::io::Result<T>>,
+        directory: Option<&RootRelativePath>,
+    ) -> Result<Vec<T>, Step> {
+        let left = self
+            .inventory
+            .bounds
+            .max_examined
+            .saturating_sub(self.examined);
+        let mut entries = Vec::new();
+        for item in items.take(left.saturating_add(1)) {
+            self.examined = self.examined.saturating_add(1);
+            if self.examined > self.inventory.bounds.max_examined {
+                return Err(self.stop(InventoryGapKind::ExaminedBoundReached));
+            }
+            match item {
+                Ok(entry) => entries.push(entry),
+                // Noted as it is read, so a bound the same listing reaches
+                // later does not take its place as the first gap.
+                Err(_) => self.note(InventoryGapKind::DirectoryUnreadable, directory),
+            }
+        }
+        Ok(entries)
     }
 
     /// Examine one listed name below `directory` (`None` for the root).
@@ -363,4 +382,62 @@ fn open_regular_no_follow(path: &Path) -> std::io::Result<(File, u64)> {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
     }
     Ok((file, metadata.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A listing item that fails before the listing reaches the examined
+    /// bound is the walk's first gap, as it was when items were examined
+    /// as they were read: the bound's stop does not hide it.
+    #[test]
+    fn a_failed_item_before_the_examined_bound_is_the_first_gap() {
+        let inventory = FsWorkspaceInventory::with_bounds(
+            OutboxPath::default_path(),
+            InventoryBounds {
+                max_examined: 2,
+                ..InventoryBounds::DEFAULT
+            },
+        );
+        let mut walk = Walk::new(&inventory);
+        let directory = RootRelativePath::new("sub").expect("a valid path");
+        let items = vec![
+            Err(std::io::Error::from(std::io::ErrorKind::Other)),
+            Ok("a"),
+            Ok("b"),
+        ];
+        let read = walk.read_listing(items.into_iter(), Some(&directory));
+        assert_eq!(read, Err(Step::Stop), "the third item passes the bound");
+        assert_eq!(
+            walk.gap,
+            Some(InventoryGap {
+                kind: InventoryGapKind::DirectoryUnreadable,
+                path: Some(directory),
+            })
+        );
+    }
+
+    /// A failed item within the bound is still a gap of its directory, and
+    /// the entries it did give are read.
+    #[test]
+    fn a_failed_item_within_the_bound_is_a_gap_and_the_rest_is_read() {
+        let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+        let mut walk = Walk::new(&inventory);
+        let items = vec![
+            Ok("a"),
+            Err(std::io::Error::from(std::io::ErrorKind::Other)),
+            Ok("b"),
+        ];
+        let read = walk.read_listing(items.into_iter(), None);
+        assert_eq!(read, Ok(vec!["a", "b"]));
+        assert_eq!(
+            walk.gap,
+            Some(InventoryGap {
+                kind: InventoryGapKind::DirectoryUnreadable,
+                path: None,
+            })
+        );
+        assert_eq!(walk.examined, 3);
+    }
 }
