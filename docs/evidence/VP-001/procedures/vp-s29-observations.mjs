@@ -192,17 +192,24 @@ export function findSecrets(text) {
 /** `findSecrets` over every string of a JSON text, keys included, read
  * decoded. The JSON text escapes a tab or a line break as `\t` or `\n`,
  * which would flag an authorization value already redacted, join an `n`
- * to a digest after it, and hide a bearer token from its detector. */
+ * to a digest after it, and hide a bearer token from its detector. Each
+ * key is also read with its string value after one space, as the JSON
+ * text showed them side by side, so a key that is a label such as
+ * `authorization:` still meets its value. */
 function findSecretsInJson(text) {
   const found = new Set();
+  const scan = (string) => {
+    for (const finding of findSecrets(string)) found.add(finding);
+  };
   const visit = (value) => {
     if (typeof value === 'string') {
-      for (const finding of findSecrets(value)) found.add(finding);
+      scan(value);
     } else if (Array.isArray(value)) {
       value.forEach(visit);
     } else if (value !== null && typeof value === 'object') {
       for (const [key, entry] of Object.entries(value)) {
-        visit(key);
+        scan(key);
+        if (typeof entry === 'string') scan(`${key} ${entry}`);
         visit(entry);
       }
     }

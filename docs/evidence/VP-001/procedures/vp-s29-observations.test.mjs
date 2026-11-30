@@ -777,6 +777,13 @@ test('the secret gate flags a bearer token after a tab, in a value or in a key',
   assertRefusedByGate(bothModes(log(header(), out(init), keyed)));
 });
 
+test('the secret gate reads a key that is an authorization label together with its value', () => {
+  const labelled = record({ kind: 'state', state: 'exited', code: 0, 'authorization:': 'hunter2' });
+  assertRefusedByGate(bothModes(log(header(), out(init), labelled)));
+  const redacted = record({ kind: 'state', state: 'exited', code: 0, 'authorization:': '<redacted>' });
+  assertPassesGate(bothModes(log(header(), out(init), redacted)), 'run-1');
+});
+
 test('a complete bridge log whose only AGENTS.md line is the model reading it is uncertain (#213)', () => {
   const result = observeHarnessLogs({
     adapter: 'stream-json-cli',
