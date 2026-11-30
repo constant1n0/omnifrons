@@ -15571,3 +15571,152 @@ async function renderReadyWithoutMock(): Promise<void> {
   await selectOption('Approval', '42')
   fireEvent.change(screen.getByLabelText('Prompt'), { target: { value: 'do the thing' } })
 }
+
+describe('a refused or accepted launch and the outgoing run\'s late answers', () => {
+  /** Run 7 starts; the next spawn is held and resolved or rejected by the test. */
+  async function heldPanel(listAnswer: () => unknown, extra?: (cmd: string, args: Record<string, unknown>) => unknown) {
+    const channels: LiveChannel[] = []
+    const listCalls: Record<string, unknown>[] = []
+    let settle: { resolve: (id: number) => void; reject: (e: unknown) => void } = { resolve: () => {}, reject: () => {} }
+    await renderReady(
+      (cmd, args) => {
+        if (cmd === 'harness_spawn') {
+          channels.push((args as { onFrame: LiveChannel }).onFrame)
+          if (channels.length === 1) return 7
+          return new Promise<number>((resolve, reject) => {
+            settle = { resolve, reject }
+          })
+        }
+        if (cmd === 'harness_stop') return { state: 'killed', code: null }
+        if (cmd === 'candidates_list') {
+          listCalls.push(args)
+          return listAnswer()
+        }
+        const answer = extra?.(cmd, args)
+        if (answer !== undefined) return answer
+        throw new Error(`unexpected command: ${cmd}`)
+      },
+      'claude-code',
+      { outbox: OUTBOX_STATUS_VALID },
+    )
+    return { channels, listCalls, settle: () => settle }
+  }
+  const tick = async () => {
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
+  }
+
+  it('a kept candidates fetch that lands after the launch is accepted never dresses the new run', async () => {
+    let resolveList: (rows: Candidate[]) => void = () => {}
+    const p = await heldPanel(() => new Promise<Candidate[]>((resolve) => { resolveList = resolve }))
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    await screen.findByText('killed')
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    deliverCandidates(p.channels[0]!)
+    await waitFor(() => { expect(p.listCalls).toHaveLength(1) })
+    await act(async () => { p.settle().resolve(8); await new Promise((r) => { setTimeout(r, 0) }) })
+    await screen.findByText('running')
+    await act(async () => { resolveList(SAMPLE_CANDIDATES); await new Promise((r) => { setTimeout(r, 0) }) })
+    expect(screen.queryByRole('region', { name: 'Candidates' })).toBeNull()
+    // A later candidates event on the replaced run's channel starts no fetch.
+    deliverCandidates(p.channels[0]!, undefined, 11)
+    await tick()
+    expect(p.listCalls).toHaveLength(1)
+    expect(screen.getByLabelText('Agent transcript').textContent).toBe('you: do the thing')
+  })
+
+  it('a kept candidates fetch that lands after the refusal shows on the restored run', async () => {
+    let resolveList: (rows: Candidate[]) => void = () => {}
+    const p = await heldPanel(() => new Promise<Candidate[]>((resolve) => { resolveList = resolve }))
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    await screen.findByText('killed')
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    deliverCandidates(p.channels[0]!)
+    await waitFor(() => { expect(p.listCalls).toHaveLength(1) })
+    await act(async () => { p.settle().reject({ code: 'spawn-failed', message: 'failed to start the requested process' }); await new Promise((r) => { setTimeout(r, 0) }) })
+    await screen.findByRole('alert')
+    expect(screen.queryByRole('region', { name: 'Candidates' })).toBeNull()
+    await act(async () => { resolveList(SAMPLE_CANDIDATES); await new Promise((r) => { setTimeout(r, 0) }) })
+    expect(candidateRows()).toHaveLength(4)
+    expect(screen.getByLabelText('Agent transcript').textContent).toBe(`you: do the thing${CANDIDATES_LINE}`)
+  })
+
+  it('after a refusal restored the run, an accepted launch keeps that run\'s later frames off screen', async () => {
+    const p = await heldPanel(() => SAMPLE_CANDIDATES)
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    await screen.findByText('killed')
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await act(async () => { p.settle().reject({ code: 'spawn-failed', message: 'x' }); await new Promise((r) => { setTimeout(r, 0) }) })
+    await screen.findByRole('alert')
+    act(() => {
+      p.channels[0]!.onmessage({ stream: 'event', body: { id: 7, seq: 1, droppedBefore: 0, kind: 'message', payload: { text: 'restored tail' } } })
+    })
+    expect(screen.getByLabelText('Agent transcript').textContent).toContain('restored tail')
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await act(async () => { p.settle().resolve(8); await new Promise((r) => { setTimeout(r, 0) }) })
+    await screen.findByText('running')
+    act(() => {
+      p.channels[0]!.onmessage({ stream: 'event', body: { id: 7, seq: 2, droppedBefore: 0, kind: 'message', payload: { text: 'after accept' } } })
+    })
+    deliverCandidates(p.channels[0]!, undefined, 3)
+    await tick()
+    const text = screen.getByLabelText('Agent transcript').textContent ?? ''
+    expect(text).toBe('you: do the thing')
+    expect(p.listCalls).toHaveLength(0)
+    expect(screen.queryByRole('region', { name: 'Candidates' })).toBeNull()
+  })
+
+  it('publication lines delivered while the launch is pending, then after it is accepted, never show', async () => {
+    const calls: { cmd: string }[] = []
+    let channelRef: LiveChannel | undefined
+    let publishChannel: LiveStateChannel | undefined
+    let spawns = 0
+    let resolveSpawn: (id: number) => void = () => {}
+    await renderReady(
+      (cmd, args) => {
+        calls.push({ cmd })
+        if (cmd === 'harness_spawn') {
+          spawns += 1
+          if (spawns === 1) {
+            channelRef = (args as { onFrame: LiveChannel }).onFrame
+            return 7
+          }
+          return new Promise<number>((resolve) => { resolveSpawn = resolve })
+        }
+        if (cmd === 'candidates_list') return SAMPLE_CANDIDATES
+        if (cmd === 'artifact_approve') return SAMPLE_ARTIFACT_APPROVAL
+        if (cmd === 'artifact_publish') {
+          publishChannel = (args as { onState: LiveStateChannel }).onState
+          return new Promise<Publication>(() => {})
+        }
+        throw new Error(`unexpected command: ${cmd}`)
+      },
+      'claude-code',
+      { outbox: OUTBOX_STATUS_VALID },
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    deliverCandidates(channelRef!)
+    await screen.findByRole('region', { name: 'Candidates' })
+    await endRun(channelRef!)
+    await openApproval(REPORT_NAME)
+    confirmReportApproval()
+    await waitFor(() => { expect(actionCell(REPORT_NAME)).toBe(APPROVED_REPORT_CELL) })
+    await clickPublish(calls)
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    deliverArtifactState(publishChannel!, 'published-local')
+    await act(async () => { resolveSpawn(8); await new Promise((r) => { setTimeout(r, 0) }) })
+    await screen.findByText('running')
+    deliverArtifactState(publishChannel!, 'registered', 'pending')
+    expect(transcriptTexts()).toEqual(['you: do the thing'])
+  })
+})
