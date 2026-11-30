@@ -16034,6 +16034,227 @@ describe('a refused or accepted launch and the outgoing run\'s late answers', ()
 
     expect(candidateRows().map((cells) => cells[0])).toEqual([SAMPLE_CANDIDATES[0]!.name])
   })
+
+  // The independent verifier's probes for the kept errors, the misplaced
+  // refresh and the per-run candidates order, kept as regression tests.
+  describe('kept errors and late answers around a launch, verifier probes', () => {
+    const V_REFUSAL = { code: 'spawn-failed', message: 'failed to start the requested process' }
+    const V_REFUSAL_LINE = 'spawn-failed: failed to start the requested process'
+    const V_LIST_FAILURE = { code: 'outbox-invalid', message: 'the classification policy could not be loaded' }
+    const V_LIST_FAILURE_LINE = 'outbox-invalid: the classification policy could not be loaded'
+    const V_PUBLISH_FAILURE = {
+      code: 'duplicate-publication',
+      message: 'an artifact with this content is already registered for this project',
+      detail: { publicationId: PUBLICATION_ID, catalogId: CATALOG_ID },
+    }
+    const V_PUBLISH_FAILURE_LINE =
+      'duplicate-publication: an artifact with this content is already registered for this project (publication 2a91ea59, catalog main/2a91ea59)'
+
+    const settleTick = async (f: () => void) => {
+      await act(async () => {
+        f()
+        await new Promise((r) => {
+          setTimeout(r, 0)
+        })
+      })
+    }
+    const bannerText = () => screen.queryByTestId('agent-error-banner')?.textContent ?? null
+    const bannerDivLines = () => {
+      const b = screen.queryByTestId('agent-error-banner')
+      return b === null ? null : Array.from(b.children).filter((l) => l.tagName === 'DIV').map((l) => l.textContent ?? '')
+    }
+    const vCount = (cmds: string[], cmd: string) => cmds.filter((c) => c === cmd).length
+
+    async function vStartStopHold() {
+      fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+      await screen.findByText('running')
+      fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+      await screen.findByText('killed')
+      fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    }
+
+    async function vHeldPublication(listAnswer: () => unknown = () => SAMPLE_CANDIDATES) {
+      const calls: { cmd: string }[] = []
+      let rejectPublish: (reason: unknown) => void = () => {}
+      const p = await heldPanel(listAnswer, (cmd) => {
+        calls.push({ cmd })
+        if (cmd === 'artifact_approve') return SAMPLE_ARTIFACT_APPROVAL
+        if (cmd === 'artifact_publish') {
+          return new Promise<Publication>((_resolve, reject) => {
+            rejectPublish = reject
+          })
+        }
+        return undefined
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+      await screen.findByText('running')
+      deliverCandidates(p.channels[0]!)
+      await screen.findByRole('region', { name: 'Candidates' })
+      await endRun(p.channels[0]!)
+      await openApproval(REPORT_NAME)
+      confirmReportApproval()
+      await waitFor(() => {
+        expect(actionCell(REPORT_NAME)).toBe(APPROVED_REPORT_CELL)
+      })
+      await clickPublish(calls)
+      return { p, rejectPublish: (reason: unknown) => rejectPublish(reason) }
+    }
+
+    it('a kept error shows once: the next launch clears it and a second refusal shows its own message alone', async () => {
+      const p = await heldPanel(() => Promise.reject(V_LIST_FAILURE))
+      await vStartStopHold()
+      deliverCandidates(p.channels[0]!)
+      await waitFor(() => {
+        expect(p.listCalls).toHaveLength(1)
+      })
+      await tick()
+      expect(bannerText()).toBeNull()
+      await settleTick(() => p.settle().reject(V_REFUSAL))
+      await screen.findByRole('alert')
+      expect(bannerDivLines()).toEqual([V_REFUSAL_LINE, V_LIST_FAILURE_LINE])
+      fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+      expect(bannerText()).toBeNull()
+      await settleTick(() => p.settle().reject(V_REFUSAL))
+      await screen.findByRole('alert')
+      expect(bannerText()).toBe(V_REFUSAL_LINE)
+      expect(bannerDivLines()).toEqual([])
+    })
+
+    it('an error of the restored run replaces both lines of the refusal banner', async () => {
+      let listFails = false
+      const { p, rejectPublish } = await vHeldPublication(() => (listFails ? Promise.reject(V_LIST_FAILURE) : SAMPLE_CANDIDATES))
+      fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+      listFails = true
+      deliverCandidates(p.channels[0]!, undefined, 11)
+      await waitFor(() => {
+        expect(p.listCalls).toHaveLength(2)
+      })
+      await tick()
+      expect(bannerText()).toBeNull()
+      await settleTick(() => p.settle().reject(V_REFUSAL))
+      await screen.findByRole('alert')
+      expect(bannerDivLines()).toEqual([V_REFUSAL_LINE, V_LIST_FAILURE_LINE])
+      await settleTick(() => rejectPublish(V_PUBLISH_FAILURE))
+      expect(bannerText()).toBe(V_PUBLISH_FAILURE_LINE)
+      expect(bannerDivLines()).toEqual([])
+    })
+
+    it('a candidates fetch of the restored run that fails after the refusal shows in the banner', async () => {
+      let listFails = false
+      const p = await heldPanel(() => (listFails ? Promise.reject(V_LIST_FAILURE) : SAMPLE_CANDIDATES))
+      await vStartStopHold()
+      await settleTick(() => p.settle().reject(V_REFUSAL))
+      await screen.findByRole('alert')
+      listFails = true
+      deliverCandidates(p.channels[0]!, undefined, 11)
+      await waitFor(() => {
+        expect(p.listCalls).toHaveLength(1)
+      })
+      await tick()
+      expect(bannerText()).toBe(V_LIST_FAILURE_LINE)
+    })
+
+    it('two errors kept while pending: the latest one shows under the refusal', async () => {
+      let listFails = false
+      const { p, rejectPublish } = await vHeldPublication(() => (listFails ? Promise.reject(V_LIST_FAILURE) : SAMPLE_CANDIDATES))
+      fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+      listFails = true
+      deliverCandidates(p.channels[0]!, undefined, 11)
+      await waitFor(() => {
+        expect(p.listCalls).toHaveLength(2)
+      })
+      await tick()
+      await settleTick(() => rejectPublish(V_PUBLISH_FAILURE))
+      expect(bannerText()).toBeNull()
+      await settleTick(() => p.settle().reject(V_REFUSAL))
+      await screen.findByRole('alert')
+      expect(bannerDivLines()).toEqual([V_REFUSAL_LINE, V_PUBLISH_FAILURE_LINE])
+    })
+
+    it('a kept fetch started before the restored run\'s screen fetch loses whichever lands last', async () => {
+      const answers: ((rows: Candidate[]) => void)[] = []
+      const p = await heldPanel(() => new Promise<Candidate[]>((resolve) => { answers.push(resolve) }))
+      await vStartStopHold()
+      deliverCandidates(p.channels[0]!)
+      await waitFor(() => {
+        expect(p.listCalls).toHaveLength(1)
+      })
+      await settleTick(() => p.settle().reject(V_REFUSAL))
+      await screen.findByRole('alert')
+      deliverCandidates(p.channels[0]!, undefined, 11)
+      await waitFor(() => {
+        expect(p.listCalls).toHaveLength(2)
+      })
+      await settleTick(() => answers[1]!(SAMPLE_CANDIDATES.slice(0, 1)))
+      await settleTick(() => answers[0]!(SAMPLE_CANDIDATES))
+      expect(candidateRows().map((cells) => cells[0])).toEqual([SAMPLE_CANDIDATES[0]!.name])
+    })
+
+    it('an earlier screen fetch that fails after a later kept fetch for the same run succeeded raises no banner over the restored rows', async () => {
+      const answers: { resolve: (rows: Candidate[]) => void; reject: (e: unknown) => void }[] = []
+      const p = await heldPanel(() => new Promise<Candidate[]>((resolve, reject) => { answers.push({ resolve, reject }) }))
+      fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+      await screen.findByText('running')
+      deliverCandidates(p.channels[0]!)
+      await waitFor(() => {
+        expect(p.listCalls).toHaveLength(1)
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+      await screen.findByText('killed')
+      fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+      deliverCandidates(p.channels[0]!, undefined, 11)
+      await waitFor(() => {
+        expect(p.listCalls).toHaveLength(2)
+      })
+      await settleTick(() => answers[1]!.resolve(SAMPLE_CANDIDATES.slice(0, 1)))
+      await settleTick(() => p.settle().reject(V_REFUSAL))
+      await screen.findByRole('alert')
+      expect(candidateRows()).toHaveLength(1)
+      await settleTick(() => answers[0]!.reject(V_LIST_FAILURE))
+      expect(bannerText()).toBe(V_REFUSAL_LINE)
+      expect(candidateRows()).toHaveLength(1)
+    })
+
+    it('a publication of a run an accepted launch replaced raises no banner when it fails', async () => {
+      const { p, rejectPublish } = await vHeldPublication()
+      fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+      await settleTick(() => p.settle().resolve(8))
+      await screen.findByText('running')
+      await settleTick(() => rejectPublish(V_PUBLISH_FAILURE))
+      expect(bannerText()).toBeNull()
+    })
+
+    it('a misplaced frame from a run an accepted launch replaced refreshes nothing', async () => {
+      const wrongRootCalls: string[] = []
+      const p = await heldPanel(
+        () => SAMPLE_CANDIDATES,
+        (cmd) => {
+          if (cmd === 'misplaced_list') {
+            wrongRootCalls.push(cmd)
+            return []
+          }
+          if (cmd === 'wrongroot_status') {
+            wrongRootCalls.push(cmd)
+            return answerWrongRootFresh(cmd)
+          }
+          return undefined
+        },
+      )
+      await waitFor(() => {
+        expect(vCount(wrongRootCalls, 'misplaced_list')).toBe(1)
+      })
+      await vStartStopHold()
+      await settleTick(() => p.settle().resolve(8))
+      await screen.findByText('running')
+      await tick()
+      const before = wrongRootCalls.length
+      deliverMisplaced(p.channels[0]!)
+      await tick()
+      await tick()
+      expect(wrongRootCalls.length).toBe(before)
+    })
+  })
+
 })
 
 /** How many times `cmd` appears in `cmds`. */
