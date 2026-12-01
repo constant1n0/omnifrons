@@ -32,6 +32,7 @@ pub mod publication_journal;
 pub mod quarantine;
 pub mod run_outbox;
 pub mod snapshot_store;
+pub mod spawn_lock;
 pub mod switch;
 pub mod switch_check;
 pub mod switch_checkpoint;

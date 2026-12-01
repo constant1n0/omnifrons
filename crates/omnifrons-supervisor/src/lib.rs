@@ -42,21 +42,13 @@ mod pty;
 
 use output_capture::{OutputTable, ReaderHandles};
 
-/// Keeps every `fork` this crate makes (`finish_spawn`) apart from every
-/// moment it holds a descriptor that is not yet close-on-exec
-/// ([`pty::open_pair`], the sealed memfd). A `static`, not an `Inner` field:
-/// two supervisors in one process race like two handles of one. Without
-/// it `openpty`'s non-atomic close-on-exec step leaked a pty, mostly the
-/// master, into 62 of 15600 concurrent spawns (13 of 13 runs); 0 of 3600
-/// single-threaded. On macOS std's `pipe` has the same step (no `pipe2`).
-///
-/// ASSUMPTION: nothing else that runs in this process forks (the other
-/// `Command::new` sites are test code or standalone binaries) -- a future
-/// spawn site that does must take this lock too. COST: a `spawn` that never
-/// returns now blocks every other spawn in the process, not only itself.
-///
-/// Guards no data, so a panic while held must never poison later spawns.
-static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+// The process-wide spawn lock, owned by `omnifrons-app` (see its doc): it
+// keeps every `fork` this crate makes (`finish_spawn`) apart from every
+// moment it holds a descriptor that is not yet close-on-exec
+// (`pty::open_pair`, the sealed memfd), and the Git adapter's spawns take
+// it too. A `static`, not an `Inner` field: two supervisors in one process
+// race like two handles of one.
+use omnifrons_app::spawn_lock::SPAWN_LOCK;
 
 /// Acquires [`SPAWN_LOCK`]: for one fork, or one not-yet-close-on-exec step.
 pub(crate) fn spawn_lock() -> MutexGuard<'static, ()> {
