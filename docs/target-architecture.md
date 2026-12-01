@@ -167,7 +167,7 @@ A later source change does not alter the approved tree. It remains local and is 
 - Special files, devices, sockets, and unsupported permissions/metadata are excluded.
 - Symlink target content is never followed implicitly. Links escaping `ActiveProjectRoot` are blocked; an internal target must be independently tracked/selected.
 - Nested repositories are blocked unless independently checkpointed.
-- Dirty submodules block. A clean submodule pointer is allowed only when the referenced commit is verified reachable by the receiver's configured transport.
+- Dirty submodules block. A clean submodule pointer is allowed only when the referenced commit is verified reachable by the receiver's configured transport. The pre-alpha slice is stricter: every submodule pointer change blocks for now ([Pre-alpha choices](#pre-alpha-choices)).
 - Binary or oversized files block unless their type and configured size limit are explicitly supported.
 - LFS content blocks unless Git LFS, filter execution, object upload, and receiver availability are all verified.
 - Execution-capable Git filters/hooks/configuration block the snapshot unless the planned threat model and explicit approval cover that exact operation.
@@ -193,6 +193,22 @@ The receiver fetches the exact managed ref and verifies project identity, base, 
 If histories diverge, the receiving worktree is dirty, or clean application is unproven, Omnifrons opens/uses an isolated recovery worktree where supported or blocks for human resolution. It never force-resets, auto-resolves semantic conflict, or overwrites either side.
 
 Managed refs are listed, resumable, and pruned only after claim/abort confirmation and a documented recovery window. Cleanup deletes only Omnifrons-managed refs/temp state; it never deletes user branches or work. A failed publish retains the local ref and manifest for retry. A failed receive retains the fetched commit and conflict evidence.
+
+### Pre-alpha choices
+
+The user chose these for the pre-alpha slice, which implements this contract for the workspace plane only ([HTP-001 § Pre-alpha workspace slice](handoff-transaction-protocol.md#pre-alpha-workspace-slice)):
+
+- **Untracked files** travel only when the user selects them, one file at a time; none is selected by default. Two technical defaults, not user choices, go with it: a binary file (a NUL byte in its first 8,000 bytes) needs the same opt-in, tracked or not, and a changed or selected file over 5 MiB blocks.
+- **Remote:** the current branch's upstream remote. Without an upstream the handoff blocks with `no-upstream`; no other remote can be chosen.
+- **Secrets block the handoff.** It cannot be approved while an included file is flagged, and the preview names each file and its reason. To continue, the user removes the secret, or deselects the file if it is untracked, and builds a new candidate. Two checks flag a file:
+  - credential paths, by file name: `.env` and `.env.<anything>` except `.env.example`, `.env.sample`, and `.env.template`; SSH private key names (`id_rsa`, `id_ed25519`, and the other algorithms, with suffixes such as `id_rsa.bak`, never a `.pub` key); the extensions `.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore`, and `.ppk`; and `.netrc`, `_netrc`, `.git-credentials`, `.pgpass`, `.pypirc`, and `.htpasswd`;
+  - text content, through the `scrub_secrets` heuristic, after setting aside two known non-secret shapes: a Git object ID (exactly 40 lowercase hex characters with no letter or digit beside it) and a `sha256-`, `sha384-`, or `sha512-` integrity value, so a lockfile is still scanned but its hashes do not block it. Binary content is not text-scanned.
+- **Git authentication:** consent once per remote. Before Git first reaches a remote, the app shows the helpers, SSH command, and other configuration Git would use with it, and the user approves; when that configuration changes, it asks again.
+- **Consume** into a new isolated worktree detached at the handoff commit, by default `<repo-parent>/<repo-name>-handoffs/<handoff-id>`. The receiver's own checkout is never touched, so a handoff is never applied onto a dirty or diverged checkout; the user works in the new directory.
+- **Cleanup:** the receiver deletes the remote ref when it claims, the sender deletes it when it cancels, and a ref unclaimed after 7 days is offered for deletion with one click. No recovery window runs yet.
+- **Project identity:** the repository's root commits, the same in every clone and with every remote; nothing is written into the repository. Forks share their roots, so the receiver's preview also shows the remote.
+
+The slice is stricter than the exclusion list above in one place: every submodule pointer change blocks, clean or dirty, because the slice cannot yet stage a pointer change or verify that the receiver reaches it. LFS pointers and paths with a `filter` attribute always block, since nothing verifies them yet.
 
 ## Handoff transaction
 

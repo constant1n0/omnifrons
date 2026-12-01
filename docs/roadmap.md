@@ -68,6 +68,18 @@ Can a logical agent resume useful work across two different harnesses and two ma
 - Dirty submodules, nested repositories, unsupported LFS/binary cases, unresolved secrets, and divergent Git state block automatic handoff.
 - ADR-0002 records an accept, remediate, or supersede outcome from reproducible Windows, macOS, and Linux evidence.
 
+### Workspace handoff slice coverage
+
+The pre-alpha workspace slice ([HTP-001 § Pre-alpha workspace slice](handoff-transaction-protocol.md#pre-alpha-workspace-slice)) implements the initial portable-work contract for the workspace plane. Its automated tests run in CI on development builds; none of this is packaged-build evidence, and no exit criterion has passed its gate.
+
+- **Preview.** The slice's preview accounts for tracked changes, deletions, opted-in untracked and binary files, and every exclusion and block class, with the domain and application tests to match. Its evidence run is still to come.
+- **Publish and consume.** An end-to-end test publishes a handoff commit from one clone and claims it into a new worktree of a second clone through a shared upstream; neither checkout's branch, index, or `HEAD` moves. It runs on Unix only, on one machine, against a local upstream reached through a stand-in SSH command.
+- **Resume on a second machine through a different adapter.** Not covered. The slice validates the workspace plane only; no memory, task, or runtime state travels, no harness resumes from a claimed worktree, and nothing has run across two machines.
+- **Markdown diagnostics and Orb hydration.** Outside this slice.
+- **Interruptions.** Prepare, publish, claim, and cleanup end recoverable or explicitly `uncertain` in tests that fail each Git step before or after it runs and lose each journal write. Import does not exist yet, the switch keeps its own outcomes, and the VP-S17 matrix on packaged builds is still to run.
+- **Blocks.** Dirty submodules (every submodule pointer change blocks for now), nested repositories, LFS pointers and filter attributes, unselected binary files and files over 5 MiB, credential paths and secret-shaped content, and an operation in progress (merge, rebase, cherry-pick, revert, bisect) or a conflicted index are detected and block approval in the tests. Secret detection cannot prove absence.
+- **ADR-0002 outcome.** Outside this slice.
+
 ### Explicit non-goals
 
 - Voice, production installers, broad adapter coverage, public adapter SDK, or public headless CLI.
