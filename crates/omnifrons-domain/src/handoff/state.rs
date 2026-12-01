@@ -95,7 +95,13 @@ impl HandoffState {
                     PublicationPending,
                     PublishedUnverified | Uncertain | Aborted
                 )
-                | (PublishedUnverified, Claimable | Uncertain | Aborted)
+                // `claimed` directly: the manual claim of an unsigned
+                // first-contact handoff (HTP R5, R10), which never becomes
+                // `claimable` while envelopes are unsigned (R9).
+                | (
+                    PublishedUnverified,
+                    Claimable | Claimed | Uncertain | Aborted
+                )
                 | (Claimable, Claimed | Uncertain | Aborted)
                 | (Uncertain, Prepared | Aborted)
         )

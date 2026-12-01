@@ -49,8 +49,9 @@ fn the_states_are_exactly_the_htp_r1_list_with_its_tokens() {
 /// Every allowed transition (HTP-001 § Lifecycle, exit transitions; the
 /// `aborted` entry condition, "explicit user cancellation before
 /// `claimed`"; `uncertain` re-enters by re-prepare or resolves to
-/// `aborted`).
-const ALLOWED: [(HandoffState, HandoffState); 12] = [
+/// `aborted`; the manual claim of an unsigned first-contact handoff,
+/// which never becomes `claimable`: S1 of the feature).
+const ALLOWED: [(HandoffState, HandoffState); 13] = [
     (Prepared, PublicationPending),
     (Prepared, Aborted),
     (Prepared, Uncertain),
@@ -58,6 +59,7 @@ const ALLOWED: [(HandoffState, HandoffState); 12] = [
     (PublicationPending, Uncertain),
     (PublicationPending, Aborted),
     (PublishedUnverified, Claimable),
+    (PublishedUnverified, Claimed),
     (PublishedUnverified, Uncertain),
     (PublishedUnverified, Aborted),
     (Claimable, Claimed),
