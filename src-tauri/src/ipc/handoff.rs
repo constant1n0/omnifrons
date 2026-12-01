@@ -1513,6 +1513,9 @@ mod tests {
             assert!(env.set("XDG_CONFIG_HOME", self.root.join("xdg")));
             env.remove("HOMEDRIVE");
             env.remove("HOMEPATH");
+            // A runner's `/etc/gitconfig` (macOS's osxkeychain helper,
+            // Windows's `core.autocrlf=true`) must not reach the sandbox.
+            env.skip_system_config();
             let git = GitCli::locate(GitCliOptions {
                 env,
                 scratch_root: self.root.join("scratch"),
@@ -1757,6 +1760,16 @@ mod tests {
             .as_str()
             .expect("digest")
             .to_string();
+        // The sandbox reads no system configuration: a runner's
+        // `credential.helper` (macOS's osxkeychain, Windows's manager)
+        // would show here.
+        let before = needed["consent"]["findings"].as_array().expect("findings");
+        assert!(
+            !before
+                .iter()
+                .any(|finding| finding["key"] == json!("credential.helper")),
+            "{before:?}"
+        );
         let shown = parse_digest(&first).expect("digest");
         let granted =
             consent_grant_for(&real.ports(), &workspace, "origin", &shown).expect("granted");
@@ -1929,6 +1942,7 @@ mod tests {
                     ],
                 ),
                 block("b/g", vec![PathBlockReason::ContentNotScanned]),
+                block("b/h", vec![PathBlockReason::SymlinkTargetNotIncluded]),
             ],
             repository_blocks: vec![
                 RepositoryBlock::NoHead,
@@ -1967,6 +1981,7 @@ mod tests {
                     { "reason": "suspected-secret", "rule": "secret-shaped-content" },
                 ] },
                 { "path": "b/g", "reasons": [{ "reason": "content-not-scanned" }] },
+                { "path": "b/h", "reasons": [{ "reason": "symlink-target-not-included" }] },
             ],
             "repositoryBlocks": [
                 { "block": "no-head" },

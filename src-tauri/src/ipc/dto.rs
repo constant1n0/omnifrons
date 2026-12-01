@@ -3876,9 +3876,10 @@ pub struct HandoffExclusionDto {
 
 /// One reason a path blocks approval (S4): `nested-repository`,
 /// `dirty-submodule`, `unreachable-submodule-pointer`,
-/// `symlink-escapes-root`, `lfs`, `filter`, `oversized` (with `size` and
-/// `limit`), `suspected-secret` (with the `rule` that matched: a
-/// credential path rule or `secret-shaped-content`), `content-not-scanned`.
+/// `symlink-escapes-root`, `symlink-target-not-included`, `lfs`,
+/// `filter`, `oversized` (with `size` and `limit`), `suspected-secret`
+/// (with the `rule` that matched: a credential path rule or
+/// `secret-shaped-content`), `content-not-scanned`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandoffBlockReasonDto {

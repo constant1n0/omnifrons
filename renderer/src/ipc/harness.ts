@@ -517,6 +517,39 @@ export type ShellErrorCode =
    * the outcome is unchanged. Carries {@link CheckpointConcludedDetail}.
    */
   | 'checkpoint-concluded'
+  /**
+   * The portable-work handoff's own codes, from `git-unavailable` to
+   * `filter-driver-unsupported` (`src-tauri/src/ipc/handoff.rs`); none
+   * carries a detail this module reads yet.
+   */
+  | 'git-unavailable'
+  | 'harness-not-stopped'
+  | 'not-repository-root'
+  | 'shallow-repository'
+  | 'no-upstream'
+  | 'remote-refused'
+  | 'consent-needed'
+  | 'consent-changed'
+  | 'handoff-unknown'
+  | 'handoff-concluded'
+  | 'handoff-wrong-state'
+  | 'handoff-not-approvable'
+  | 'handoff-drift'
+  | 'handoff-not-approved'
+  | 'public-remote-unconfirmed'
+  | 'push-rejected'
+  | 'handoff-uncertain'
+  | 'worktree-changed'
+  | 'handoff-not-on-remote'
+  | 'handoff-invalid'
+  | 'worktree-path-refused'
+  | 'worktree-path-taken'
+  | 'handoff-not-previewed'
+  | 'handoff-not-stale'
+  | 'handoff-record-corrupt'
+  | 'handoff-store-unavailable'
+  | 'git-failed'
+  | 'filter-driver-unsupported'
 
 /** `changed-since-approval`'s detail: both digests as short hex prefixes. */
 export interface ChangedSinceApprovalDetail {

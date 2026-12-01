@@ -1804,6 +1804,34 @@ describe('slice 5b closed sets', () => {
         case 'project-mismatch':
         case 'inventory-unavailable':
         case 'checkpoint-concluded':
+        case 'git-unavailable':
+        case 'harness-not-stopped':
+        case 'not-repository-root':
+        case 'shallow-repository':
+        case 'no-upstream':
+        case 'remote-refused':
+        case 'consent-needed':
+        case 'consent-changed':
+        case 'handoff-unknown':
+        case 'handoff-concluded':
+        case 'handoff-wrong-state':
+        case 'handoff-not-approvable':
+        case 'handoff-drift':
+        case 'handoff-not-approved':
+        case 'public-remote-unconfirmed':
+        case 'push-rejected':
+        case 'handoff-uncertain':
+        case 'worktree-changed':
+        case 'handoff-not-on-remote':
+        case 'handoff-invalid':
+        case 'worktree-path-refused':
+        case 'worktree-path-taken':
+        case 'handoff-not-previewed':
+        case 'handoff-not-stale':
+        case 'handoff-record-corrupt':
+        case 'handoff-store-unavailable':
+        case 'git-failed':
+        case 'filter-driver-unsupported':
           return code
         default: {
           const unreachable: never = code
@@ -1874,8 +1902,36 @@ describe('slice 5b closed sets', () => {
       'project-mismatch',
       'inventory-unavailable',
       'checkpoint-concluded',
+      'git-unavailable',
+      'harness-not-stopped',
+      'not-repository-root',
+      'shallow-repository',
+      'no-upstream',
+      'remote-refused',
+      'consent-needed',
+      'consent-changed',
+      'handoff-unknown',
+      'handoff-concluded',
+      'handoff-wrong-state',
+      'handoff-not-approvable',
+      'handoff-drift',
+      'handoff-not-approved',
+      'public-remote-unconfirmed',
+      'push-rejected',
+      'handoff-uncertain',
+      'worktree-changed',
+      'handoff-not-on-remote',
+      'handoff-invalid',
+      'worktree-path-refused',
+      'worktree-path-taken',
+      'handoff-not-previewed',
+      'handoff-not-stale',
+      'handoff-record-corrupt',
+      'handoff-store-unavailable',
+      'git-failed',
+      'filter-driver-unsupported',
     ]
-    expect(new Set(codes).size).toBe(61)
+    expect(new Set(codes).size).toBe(89)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -3878,6 +3934,35 @@ const SHELL_ERROR_CODES = [
   'project-mismatch',
   'inventory-unavailable',
   'checkpoint-concluded',
+  // The portable-work handoff's own codes (`src-tauri/src/ipc/handoff.rs`).
+  'git-unavailable',
+  'harness-not-stopped',
+  'not-repository-root',
+  'shallow-repository',
+  'no-upstream',
+  'remote-refused',
+  'consent-needed',
+  'consent-changed',
+  'handoff-unknown',
+  'handoff-concluded',
+  'handoff-wrong-state',
+  'handoff-not-approvable',
+  'handoff-drift',
+  'handoff-not-approved',
+  'public-remote-unconfirmed',
+  'push-rejected',
+  'handoff-uncertain',
+  'worktree-changed',
+  'handoff-not-on-remote',
+  'handoff-invalid',
+  'worktree-path-refused',
+  'worktree-path-taken',
+  'handoff-not-previewed',
+  'handoff-not-stale',
+  'handoff-record-corrupt',
+  'handoff-store-unavailable',
+  'git-failed',
+  'filter-driver-unsupported',
 ] as const
 /** Every token {@link ApprovalStatus} declares. */
 const APPROVAL_STATUSES = ['active', 'revoked'] as const
