@@ -53,13 +53,52 @@ fn an_argument_that_reads_as_an_option_is_refused() {
     assert!(!repo.join("pwned").exists());
 }
 
+/// A remote that advertises more refs than a listing may hold (about
+/// 26 MB of `ls-remote` output against a 16 MiB limit): the call stops
+/// reading, kills Git and refuses with the typed error, rather than
+/// buffer everything the remote sends.
+#[test]
+fn a_remote_listing_over_its_output_limit_is_refused() {
+    use std::fmt::Write as _;
+    let sandbox = Sandbox::new("big-listing");
+    let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n")]);
+    let head = sandbox.oid(&repo, "HEAD");
+    let bare = sandbox.init_bare("remote.git");
+    sandbox.git(&repo, &["push", "-q", bare.to_str().unwrap(), "main"]);
+    let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+    for n in 0..250_000_u32 {
+        let _ = writeln!(
+            packed,
+            "{head} refs/omnifrons/handoffs/agent-1/20261201T103000Z-{n:016x}"
+        );
+    }
+    std::fs::write(bare.join("packed-refs"), packed).expect("packed-refs");
+
+    let error = sandbox
+        .cli
+        .list_remote_refs(&repo, bare.to_str().unwrap(), &[])
+        .expect_err("the listing is over its limit");
+
+    assert!(
+        matches!(
+            error,
+            GitError::OutputTooLarge {
+                operation: "ls-remote",
+                stream: "stdout",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
 #[cfg(unix)]
 pub mod unix {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use omnifrons_adapters::git_cli::{FIXED_VARIABLES, GitError, INHERITED_VARIABLES};
+    use omnifrons_adapters::git_cli::{FIXED_VARIABLES, GitCli, GitError, INHERITED_VARIABLES};
 
     use crate::support::Sandbox;
 
@@ -69,16 +108,39 @@ pub mod unix {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     }
 
+    /// Whether `pid` is a live process: not reaped and, where `/proc`
+    /// shows it, not a zombie. A process reaped between the two reads
+    /// counts as dead: one whose `/proc` entry is gone is not running.
     fn alive(pid: i32) -> bool {
-        let running = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
-        let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| {
-                stat.rsplit_once(") ")
-                    .map(|(_, rest)| rest.starts_with('Z'))
-            })
-            .unwrap_or(false);
-        running && !zombie
+        if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err() {
+            return false;
+        }
+        if cfg!(target_os = "linux") {
+            return std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(") ")
+                        .map(|(_, rest)| !rest.starts_with('Z'))
+                })
+                .unwrap_or(false);
+        }
+        true
+    }
+
+    /// Whether `pid` was seen dead before `within` elapsed: polled, and
+    /// the first observation of its death is the answer (a later look
+    /// could only see a recycled pid).
+    fn dies_within(pid: i32, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        loop {
+            if !alive(pid) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
@@ -123,11 +185,10 @@ pub mod unix {
             .trim()
             .parse()
             .expect("pid");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!alive(pid), "the ssh child {pid} outlived the timeout");
+        assert!(
+            dies_within(pid, Duration::from_secs(10)),
+            "the ssh child {pid} outlived the timeout"
+        );
     }
 
     /// `git` exits successfully, but a process it started keeps git's
@@ -184,12 +245,20 @@ pub mod unix {
             .list_remote_refs(&repo, "ssh://omnifrons.invalid/x.git", &[]);
         let dump = std::fs::read_to_string(&env_file).expect("the fake ssh ran");
         let shell = ["PWD", "OLDPWD", "SHLVL", "_"];
+        // macOS adds CoreFoundation's text encoding to the environment of
+        // every process it starts, whatever its parent passed.
+        let os_injected: &[&str] = if cfg!(target_os = "macos") {
+            &["__CF_USER_TEXT_ENCODING"]
+        } else {
+            &[]
+        };
         for line in dump.lines().filter(|line| line.contains('=')) {
             let key = line.split_once('=').unwrap().0;
             let allowed = INHERITED_VARIABLES.contains(&key)
                 || FIXED_VARIABLES.iter().any(|(fixed, _)| *fixed == key)
                 || key.starts_with("GIT_")
-                || shell.contains(&key);
+                || shell.contains(&key)
+                || os_injected.contains(&key);
             assert!(allowed, "{key} reached git's child:\n{dump}");
         }
         assert!(dump.lines().any(|line| line == "LC_ALL=C"), "{dump}");
@@ -199,6 +268,98 @@ pub mod unix {
         );
         let home = format!("HOME={}", sandbox.home.display());
         assert!(dump.lines().any(|line| line == home), "{dump}");
+    }
+
+    /// A helper that floods stderr (here 8 MiB through the SSH command,
+    /// then it hangs): the call stops at the stderr limit, kills the
+    /// process group and refuses with the typed error, long before the
+    /// deadline, rather than buffer the flood.
+    #[test]
+    fn a_helper_flooding_stderr_is_stopped_and_killed() {
+        let sandbox = Sandbox::with_timeouts(
+            "stderr-flood",
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+        );
+        let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n")]);
+        let pid_file = sandbox.path("flood.pid");
+        let ssh = sandbox.path("flood-ssh.sh");
+        script(
+            &ssh,
+            &format!(
+                "echo $$ > '{}'\nhead -c 8388608 /dev/zero | tr '\\0' x >&2\nexec sleep 60",
+                pid_file.display()
+            ),
+        );
+        sandbox.git(&repo, &["config", "core.sshCommand", ssh.to_str().unwrap()]);
+        // No `-G` probe run first (its stderr goes to /dev/null).
+        sandbox.git(&repo, &["config", "ssh.variant", "simple"]);
+        let started = Instant::now();
+
+        let error = sandbox
+            .cli
+            .list_remote_refs(&repo, "ssh://omnifrons.invalid/x.git", &[])
+            .expect_err("the flood is refused");
+
+        assert!(
+            matches!(
+                error,
+                GitError::OutputTooLarge {
+                    operation: "ls-remote",
+                    stream: "stderr",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("the flooding ssh ran")
+            .trim()
+            .parse()
+            .expect("pid");
+        assert!(
+            dies_within(pid, Duration::from_secs(10)),
+            "the flooding ssh {pid} outlived the refusal"
+        );
+    }
+
+    /// The environment `cli`'s Git hands its SSH command, one `KEY=value`
+    /// per line.
+    fn ssh_environment(sandbox: &Sandbox, cli: &GitCli, label: &str) -> String {
+        let repo = sandbox.init_repo(label, &[("a.txt", b"a\n")]);
+        let env_file = sandbox.path(&format!("{label}.env"));
+        let ssh = sandbox.path(&format!("{label}-ssh.sh"));
+        script(&ssh, &format!("env > '{}'\nexit 1", env_file.display()));
+        sandbox.git(&repo, &["config", "core.sshCommand", ssh.to_str().unwrap()]);
+        let _ = cli.list_remote_refs(&repo, "ssh://omnifrons.invalid/x.git", &[]);
+        std::fs::read_to_string(&env_file).expect("the fake ssh ran")
+    }
+
+    /// A sandbox's adapter skips the machine's system-wide configuration,
+    /// so a runner's `/etc/gitconfig` (macOS's `osxkeychain` helper, Git
+    /// for Windows' `core.autocrlf`) cannot change a test's result; the
+    /// product's adapter, built from the process environment, still reads
+    /// it, as Git does.
+    #[test]
+    fn a_sandbox_adapter_skips_the_system_config_and_the_default_reads_it() {
+        let sandbox = Sandbox::new("nosystem");
+        let skipping = ssh_environment(&sandbox, &sandbox.cli, "skipping");
+        assert!(
+            skipping.lines().any(|line| line == "GIT_CONFIG_NOSYSTEM=1"),
+            "{skipping}"
+        );
+        let reading = ssh_environment(&sandbox, &sandbox.cli_reading_system_config(), "reading");
+        assert!(
+            !reading
+                .lines()
+                .any(|line| line.starts_with("GIT_CONFIG_NOSYSTEM=")),
+            "{reading}"
+        );
     }
 }
 

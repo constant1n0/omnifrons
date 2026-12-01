@@ -46,8 +46,10 @@ fn remote_refs(sandbox: &Sandbox, repo: &Path) -> Vec<RemoteRef> {
         .expect("ls-remote")
 }
 
+/// A ref at another commit refuses the create-only push (the lease
+/// expects no ref at all), and nothing is forced.
 #[test]
-fn a_push_without_force_is_rejected_on_a_non_fast_forward() {
+fn a_push_without_force_is_refused_over_a_ref_at_another_commit() {
     let sandbox = Sandbox::new("push");
     let (repo, _bare, first, second) = publisher(&sandbox);
     let push = |commit: &ObjectId| {
@@ -59,10 +61,7 @@ fn a_push_without_force_is_rejected_on_a_non_fast_forward() {
 
     assert_eq!(push(&first), PushOutcome::Created);
     assert_eq!(push(&first), PushOutcome::UpToDate);
-    assert_eq!(
-        push(&second),
-        PushOutcome::Rejected(Rejection::NonFastForward)
-    );
+    assert_eq!(push(&second), PushOutcome::Rejected(Rejection::StaleLease));
     assert_eq!(
         remote_refs(&sandbox, &repo),
         [RemoteRef {
@@ -77,6 +76,83 @@ fn a_push_without_force_is_rejected_on_a_non_fast_forward() {
         .list_remote_refs(&repo, "origin", &[])
         .expect("ls-remote");
     assert_eq!(all.len(), 1, "{all:?}");
+}
+
+/// The push only creates: a managed ref that already exists on the
+/// remote, even at an ancestor of the commit (a plain push would
+/// fast-forward it), is refused and left where it is.
+#[test]
+fn a_push_never_moves_a_ref_that_already_exists_even_at_an_ancestor() {
+    let sandbox = Sandbox::new("push-create-only");
+    let (repo, _bare, first, _second) = publisher(&sandbox);
+    let head = sandbox.oid(&repo, "HEAD");
+    assert_eq!(
+        sandbox
+            .cli
+            .push_commit(&repo, "origin", &head, REF)
+            .expect("push the base"),
+        PushOutcome::Created
+    );
+
+    let outcome = sandbox
+        .cli
+        .push_commit(&repo, "origin", &first, REF)
+        .expect("push over the base");
+
+    assert_eq!(outcome, PushOutcome::Rejected(Rejection::StaleLease));
+    assert_eq!(
+        remote_refs(&sandbox, &repo),
+        [RemoteRef {
+            name: REF.to_owned(),
+            oid: head
+        }]
+    );
+}
+
+/// Objects from a remote are checked as they arrive (`fsckObjects`): a
+/// commit Git's own checks refuse (an unparseable author date) fails the
+/// fetch, and the local ref is not created.
+#[test]
+fn a_fetched_object_that_fails_its_checks_is_refused() {
+    let sandbox = Sandbox::new("fetch-fsck");
+    let source = sandbox.init_repo("source", &[("a.txt", b"a\n")]);
+    let tree = sandbox.git(&source, &["rev-parse", "HEAD^{tree}"]);
+    let raw = sandbox.path("bad-commit");
+    std::fs::write(
+        &raw,
+        format!(
+            "tree {tree}\nauthor A <a@example.invalid> notadate +0000\n\
+             committer A <a@example.invalid> 1700000000 +0000\n\nbad\n"
+        ),
+    )
+    .expect("raw commit");
+    let bad = sandbox.git(
+        &source,
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "--literally",
+            "-w",
+            raw.to_str().unwrap(),
+        ],
+    );
+    sandbox.git(&source, &["update-ref", REF, bad.as_str()]);
+    let receiver = sandbox.init_repo("receiver", &[("r.txt", b"r\n")]);
+    let local = "refs/omnifrons/received/agent-1/h1";
+
+    let fetched = sandbox
+        .cli
+        .fetch_ref(&receiver, source.to_str().unwrap(), REF, local);
+
+    assert!(fetched.is_err(), "{fetched:?}");
+    assert!(
+        sandbox
+            .try_git(&receiver, &["rev-parse", "--verify", "--quiet", local])
+            .stdout
+            .is_empty(),
+        "the local ref was created"
+    );
 }
 
 #[test]

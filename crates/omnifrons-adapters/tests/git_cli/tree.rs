@@ -298,6 +298,68 @@ fn each_file_is_read_only_after_the_previous_one_is_hashed() {
     assert_eq!(candidate.written[1].size, 18);
 }
 
+/// A file is read through directory handles anchored at the repository
+/// root, one no-follow component at a time: a parent directory swapped
+/// for a symbolic link to an outside directory while candidates are
+/// built (another process flips it back and forth, as fast as it can)
+/// never makes the build read, and so store, the outside file. A build
+/// may fail meanwhile; the outside bytes never become an object.
+#[cfg(unix)]
+#[test]
+fn a_parent_swapped_for_a_link_never_redirects_a_read_outside() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let sandbox = Sandbox::new("candidate-anchored");
+    let repo = sandbox.init_repo("repo", &[("dir/f.txt", b"inside\n")]);
+    write(&repo, "dir/f.txt", b"inside, edited\n");
+    let outside = sandbox.path("outside");
+    write(&outside, "f.txt", b"outside bytes\n");
+    let outside_blob = sandbox.git(
+        &repo,
+        &["hash-object", outside.join("f.txt").to_str().unwrap()],
+    );
+    let base = sandbox.oid(&repo, "HEAD");
+    let (dir, aside) = (repo.join("dir"), repo.join("dir.aside"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let flipper = {
+        let (dir, aside, outside, stop) =
+            (dir.clone(), aside.clone(), outside.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::fs::rename(&dir, &aside).expect("aside");
+                std::os::unix::fs::symlink(&outside, &dir).expect("link");
+                std::fs::remove_file(&dir).expect("unlink");
+                std::fs::rename(&aside, &dir).expect("back");
+            }
+        })
+    };
+    let selections = [include("dir/f.txt")];
+    let request = CandidateRequest {
+        base: &base,
+        selections: &selections,
+        max_file_bytes: 1024,
+    };
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut built = 0;
+    while Instant::now() < deadline && built < 400 {
+        let _ = sandbox.cli.build_candidate_tree(&repo, &request);
+        built += 1;
+    }
+    stop.store(true, Ordering::Relaxed);
+    flipper.join().expect("flipper");
+
+    let stored = sandbox
+        .try_git(&repo, &["cat-file", "-e", outside_blob.as_str()])
+        .status
+        .success();
+    assert!(
+        !stored,
+        "a read followed the swapped parent ({built} builds)"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinks_and_executable_bits_are_recorded_and_symlinked_parents_refused() {

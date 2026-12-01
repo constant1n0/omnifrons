@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use super::error::GitError;
+use super::exec::{COMMIT_STDOUT_LIMIT, LISTING_STDOUT_LIMIT};
 use super::types::{FileMode, GitPath, ObjectFormat, ObjectId, RemoteUrl};
 use super::{GitCli, not_an_option};
 
@@ -33,6 +34,13 @@ pub struct RepositoryFacts {
     /// The worktree root Git resolved (it searches upward, so a caller
     /// compares this with the project root it meant).
     pub top_level: PathBuf,
+    /// The Git directory, absolute: `<top_level>/.git` for an ordinary
+    /// checkout; elsewhere when a `.git` file redirects (a linked
+    /// worktree, a submodule checkout, `--separate-git-dir`).
+    pub git_dir: PathBuf,
+    /// The common directory (objects, refs, config), absolute: the Git
+    /// directory itself except in a linked worktree.
+    pub common_dir: PathBuf,
     pub object_format: ObjectFormat,
     /// A shallow clone's root commits are its shallow boundary, not the
     /// project's real roots.
@@ -104,6 +112,8 @@ impl GitCli {
             "--show-toplevel",
             "--is-shallow-repository",
             "--show-object-format",
+            "--absolute-git-dir",
+            "--git-common-dir",
         ]);
         for (name, _) in STATE_PATHS {
             call = call.args(["--git-path", name]);
@@ -111,7 +121,7 @@ impl GitCli {
         let stdout = self.exec.run_ok(call)?;
         let text = String::from_utf8_lossy(&stdout);
         let lines: Vec<&str> = text.lines().collect();
-        if lines.len() != 3 + STATE_PATHS.len() {
+        if lines.len() != 5 + STATE_PATHS.len() {
             return Err(GitError::malformed(
                 "facts",
                 format!("{} rev-parse lines", lines.len()),
@@ -127,17 +137,19 @@ impl GitCli {
                 ));
             }
         };
+        // `--git-common-dir` may print a path relative to `repo`.
+        let common_dir = repo.join(lines[4]);
         let mut divergent: Vec<DivergentState> = STATE_PATHS
             .iter()
-            .zip(&lines[3..])
+            .zip(&lines[5..])
             .filter(|(_, path)| repo.join(path).exists())
             .map(|((_, state), _)| *state)
             .collect();
-        let unmerged = self.exec.run_ok(self.local("ls-files", repo).args([
-            "ls-files",
-            "--unmerged",
-            "-z",
-        ]))?;
+        let unmerged = self.exec.run_ok(
+            self.local("ls-files", repo)
+                .args(["ls-files", "--unmerged", "-z"])
+                .stdout_limit(LISTING_STDOUT_LIMIT),
+        )?;
         if !unmerged.is_empty() {
             divergent.push(DivergentState::ConflictedIndex);
         }
@@ -155,6 +167,8 @@ impl GitCli {
         };
         Ok(RepositoryFacts {
             top_level: PathBuf::from(lines[0]),
+            git_dir: PathBuf::from(lines[3]),
+            common_dir,
             object_format,
             shallow: lines[1] == "true",
             head,
@@ -164,6 +178,28 @@ impl GitCli {
             root_commits,
             divergent,
         })
+    }
+
+    /// The root of every worktree registered to `repo`'s repository, in
+    /// Git's order (`worktree list --porcelain`): the main checkout (a
+    /// bare repository's directory instead) first, then each linked
+    /// worktree, one whose directory is gone included. Absolute, as Git
+    /// prints them, not resolved.
+    ///
+    /// # Errors
+    /// A failed or unparseable Git call.
+    pub fn worktree_roots(&self, repo: &Path) -> Result<Vec<PathBuf>, GitError> {
+        // `-z` (Git 2.36) ends each line in a NUL, so a root may hold any
+        // byte; an older Git ends it in a newline.
+        let nul = self.version.at_least((2, 36, 0));
+        let mut call = self
+            .local("worktree list", repo)
+            .args(["worktree", "list", "--porcelain"]);
+        if nul {
+            call = call.arg("-z");
+        }
+        let stdout = self.exec.run_ok(call.stdout_limit(LISTING_STDOUT_LIMIT))?;
+        worktree_roots(&stdout, if nul { b'\0' } else { b'\n' })
     }
 }
 
@@ -266,11 +302,11 @@ impl GitCli {
     /// # Errors
     /// A failed Git call (no such commit included).
     pub fn commit_info(&self, repo: &Path, commit: &ObjectId) -> Result<CommitInfo, GitError> {
-        let stdout = self.exec.run_ok(self.local("commit info", repo).args([
-            "cat-file",
-            "commit",
-            commit.as_str(),
-        ]))?;
+        let stdout = self.exec.run_ok(
+            self.local("commit info", repo)
+                .args(["cat-file", "commit", commit.as_str()])
+                .stdout_limit(COMMIT_STDOUT_LIMIT),
+        )?;
         let text = String::from_utf8_lossy(&stdout);
         let mut tree = None;
         let mut parents = Vec::new();
@@ -295,14 +331,11 @@ impl GitCli {
         repo: &Path,
         treeish: &ObjectId,
     ) -> Result<Vec<TreeEntry>, GitError> {
-        let stdout = self.exec.run_ok(self.local("ls-tree", repo).args([
-            "ls-tree",
-            "-r",
-            "-l",
-            "-z",
-            "--full-tree",
-            treeish.as_str(),
-        ]))?;
+        let stdout = self.exec.run_ok(
+            self.local("ls-tree", repo)
+                .args(["ls-tree", "-r", "-l", "-z", "--full-tree", treeish.as_str()])
+                .stdout_limit(LISTING_STDOUT_LIMIT),
+        )?;
         let mut entries = Vec::new();
         for record in stdout
             .split(|&b| b == 0)
@@ -356,7 +389,8 @@ impl GitCli {
         }
         self.exec.run_ok(
             self.local("cat-file", repo)
-                .args(["cat-file", "blob", oid.as_str()]),
+                .args(["cat-file", "blob", oid.as_str()])
+                .stdout_limit(usize::try_from(size).unwrap_or(usize::MAX)),
         )
     }
 
@@ -425,7 +459,8 @@ impl GitCli {
             self.local("check-attr", repo)
                 .args(["check-attr", "-z", "--stdin"])
                 .args(attributes.iter().copied())
-                .stdin(stdin),
+                .stdin(stdin)
+                .stdout_limit(LISTING_STDOUT_LIMIT),
         )?;
         let fields: Vec<&[u8]> = stdout.split(|&b| b == 0).collect();
         let mut result: Vec<PathAttributes> = Vec::with_capacity(paths.len());
@@ -461,4 +496,132 @@ impl GitCli {
 fn parse_oid(operation: &'static str, text: &str) -> Result<ObjectId, GitError> {
     ObjectId::parse(text.trim())
         .ok_or_else(|| GitError::malformed(operation, format!("object name {text:?}")))
+}
+
+/// The roots in `worktree list --porcelain` output whose lines end in
+/// `terminator`: each record's `worktree <path>` line. With newline ends
+/// (Git before 2.36) a root holding a newline would split into lines of
+/// its own, so a line that is not an attribute such a Git prints is
+/// refused, never skipped; with NUL ends an attribute a later Git adds is
+/// skipped. A relative root, or none at all, is refused.
+fn worktree_roots(stdout: &[u8], terminator: u8) -> Result<Vec<PathBuf>, GitError> {
+    const OPERATION: &str = "worktree list";
+    const ATTRIBUTES: [&[u8]; 6] = [
+        b"HEAD",
+        b"branch",
+        b"detached",
+        b"bare",
+        b"locked",
+        b"prunable",
+    ];
+    let mut roots = Vec::new();
+    for line in stdout.split(|&byte| byte == terminator) {
+        // Git for Windows before 2.36 may end a line in CRLF.
+        let line = match line.strip_suffix(b"\r") {
+            Some(stripped) if cfg!(windows) && terminator == b'\n' => stripped,
+            _ => line,
+        };
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(root) = line.strip_prefix(b"worktree ") {
+            // Its bytes on Unix; UTF-8, as Git for Windows writes it,
+            // elsewhere.
+            #[cfg(unix)]
+            let root = {
+                use std::os::unix::ffi::OsStrExt as _;
+                PathBuf::from(std::ffi::OsStr::from_bytes(root))
+            };
+            #[cfg(not(unix))]
+            let root = std::str::from_utf8(root)
+                .map(PathBuf::from)
+                .map_err(|_| GitError::malformed(OPERATION, "a root that is not UTF-8"))?;
+            if !root.is_absolute() {
+                return Err(GitError::malformed(OPERATION, "a relative worktree root"));
+            }
+            roots.push(root);
+            continue;
+        }
+        let keyword = line.split(|&byte| byte == b' ').next().unwrap_or(line);
+        if terminator == b'\n' && !ATTRIBUTES.contains(&keyword) {
+            return Err(GitError::malformed(OPERATION, "an unexpected line"));
+        }
+    }
+    if roots.is_empty() {
+        return Err(GitError::malformed(OPERATION, "no worktree"));
+    }
+    Ok(roots)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::worktree_roots;
+
+    fn root(text: &str) -> PathBuf {
+        let root = if cfg!(windows) {
+            format!("C:{text}")
+        } else {
+            text.to_owned()
+        };
+        PathBuf::from(root)
+    }
+
+    #[test]
+    fn worktree_roots_are_read_from_either_line_end() {
+        let (main, linked) = (root("/w/main"), root("/w/linked"));
+        let records = |end: &str| {
+            [
+                format!("worktree {}", main.display()),
+                "HEAD 1111111111111111111111111111111111111111".into(),
+                "branch refs/heads/main".into(),
+                String::new(),
+                format!("worktree {}", linked.display()),
+                "HEAD 2222222222222222222222222222222222222222".into(),
+                "detached".into(),
+                "locked".into(),
+                "prunable gitdir file points to non-existent location".into(),
+                String::new(),
+            ]
+            .join(end)
+                + end
+        };
+        let expected = vec![main.clone(), linked.clone()];
+        assert_eq!(
+            worktree_roots(records("\0").as_bytes(), b'\0'),
+            Ok(expected.clone())
+        );
+        assert_eq!(
+            worktree_roots(records("\n").as_bytes(), b'\n'),
+            Ok(expected)
+        );
+    }
+
+    /// Without `-z` a root holding a newline splits into a line Git
+    /// never prints: refused rather than read as a shorter root. With
+    /// `-z` the same root reads whole, and a later Git's attribute is
+    /// skipped.
+    #[test]
+    fn an_unexpected_line_is_refused_only_without_nul_ends() {
+        let split = format!(
+            "worktree {}\nnew\nHEAD 1\ndetached\n\n",
+            root("/w/a").display()
+        );
+        assert!(worktree_roots(split.as_bytes(), b'\n').is_err());
+        let whole = format!(
+            "worktree {}\nnew\0HEAD 1\0future x\0\0",
+            root("/w/a").display()
+        );
+        assert_eq!(
+            worktree_roots(whole.as_bytes(), b'\0'),
+            Ok(vec![PathBuf::from(format!(
+                "{}\nnew",
+                root("/w/a").display()
+            ))])
+        );
+        for bad in ["worktree relative\0\0", "HEAD 1\0\0", ""] {
+            assert!(worktree_roots(bad.as_bytes(), b'\0').is_err(), "{bad:?}");
+        }
+    }
 }

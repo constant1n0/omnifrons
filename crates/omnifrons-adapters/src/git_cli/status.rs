@@ -6,6 +6,7 @@ use std::path::Path;
 
 use super::GitCli;
 use super::error::GitError;
+use super::exec::LISTING_STDOUT_LIMIT;
 use super::types::{FileMode, GitPath, ObjectId};
 
 /// How a tracked path's worktree bytes differ from `HEAD`.
@@ -90,18 +91,81 @@ impl GitCli {
     /// A failed or unparseable `git status`.
     pub fn status(&self, repo: &Path) -> Result<WorktreeStatus, GitError> {
         let neutralizers = self.filter_neutralizers(repo)?;
-        let stdout = self
-            .exec
-            .run_ok(self.local("status", repo).args(neutralizers).args([
-                "status",
-                "--porcelain=v2",
-                "-z",
-                "--untracked-files=all",
-                "--ignored=matching",
-                "--no-renames",
-                "--ignore-submodules=none",
-            ]))?;
-        parse_porcelain_v2(&stdout).map_err(|detail| GitError::malformed("status", detail))
+        let stdout = self.exec.run_ok(
+            self.local("status", repo)
+                .args(neutralizers)
+                .args([
+                    "status",
+                    "--porcelain=v2",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignored=matching",
+                    "--no-renames",
+                    "--ignore-submodules=none",
+                ])
+                .stdout_limit(LISTING_STDOUT_LIMIT),
+        )?;
+        let mut status =
+            parse_porcelain_v2(&stdout).map_err(|detail| GitError::malformed("status", detail))?;
+        coalesce_index_removals(repo, &mut status);
+        Ok(status)
+    }
+}
+
+/// A path removed from the index but still in the worktree (after `git rm
+/// --cached`) comes as two records: a tracked deletion (the index has no
+/// entry, so Git reports no worktree mode) and an untracked file. The
+/// worktree holds it, and the worktree is what a candidate captures, so
+/// the pair becomes one tracked change of the worktree's content against
+/// `HEAD` (its mode read without following a link), and the untracked
+/// record goes.
+fn coalesce_index_removals(repo: &Path, status: &mut WorktreeStatus) {
+    let mut coalesced = Vec::new();
+    for change in &mut status.tracked {
+        if change.kind != ChangeKind::Deleted || !status.untracked.contains(&change.path) {
+            continue;
+        }
+        let Some(full) = change.path.under(repo) else {
+            continue;
+        };
+        let Some(mode) = worktree_mode(&full, change.head_mode) else {
+            continue;
+        };
+        change.worktree_mode = mode;
+        change.kind = change_kind(change.head_mode, mode);
+        coalesced.push(change.path.clone());
+    }
+    status.untracked.retain(|path| !coalesced.contains(path));
+}
+
+/// The mode of the file or link at `full`, read without following a
+/// link; `None` for anything else or nothing. Without an executable bit
+/// to read, a regular file keeps `head`'s executable mode.
+fn worktree_mode(full: &Path, head: FileMode) -> Option<FileMode> {
+    let meta = std::fs::symlink_metadata(full).ok()?;
+    if meta.file_type().is_symlink() {
+        return Some(FileMode::SYMLINK);
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = head;
+        Some(if meta.permissions().mode() & 0o111 == 0 {
+            FileMode::REGULAR
+        } else {
+            FileMode::EXECUTABLE
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(if head == FileMode::EXECUTABLE {
+            FileMode::EXECUTABLE
+        } else {
+            FileMode::REGULAR
+        })
     }
 }
 

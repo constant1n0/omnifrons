@@ -2,6 +2,10 @@
 //! XDG config directory, and adapter scratch root under the system
 //! temporary directory, removed on drop) and a test-side `git` that builds
 //! repositories without ever reading the user's global or system config.
+//! The sandbox's adapter skips the system config too
+//! ([`GitEnv::skip_system_config`]): a runner's `/etc/gitconfig` (macOS's
+//! `credential.helper=osxkeychain`, Git for Windows' `core.autocrlf=true`)
+//! must not change a test's result.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -55,7 +59,7 @@ impl Sandbox {
         for dir in [&home, &xdg, &scratch] {
             std::fs::create_dir_all(dir).expect("sandbox dir");
         }
-        let cli = cli(&home, &xdg, scratch, local, network, None);
+        let cli = cli(&home, &xdg, scratch, local, network, None, true);
         Self {
             root,
             home,
@@ -71,7 +75,26 @@ impl Sandbox {
     pub fn cli_with_program_dir(&self, dir: &Path) -> GitCli {
         let scratch = self.root.join("scratch");
         let timeout = Duration::from_secs(30);
-        cli(&self.home, &self.xdg, scratch, timeout, timeout, Some(dir))
+        cli(
+            &self.home,
+            &self.xdg,
+            scratch,
+            timeout,
+            timeout,
+            Some(dir),
+            true,
+        )
+    }
+
+    /// Another adapter for this sandbox that reads the system config, as
+    /// the product's does.
+    #[cfg(unix)]
+    pub fn cli_reading_system_config(&self) -> GitCli {
+        let scratch = self.root.join("scratch");
+        let timeout = Duration::from_secs(30);
+        cli(
+            &self.home, &self.xdg, scratch, timeout, timeout, None, false,
+        )
     }
 
     /// A path inside the sandbox (not created).
@@ -172,6 +195,7 @@ fn cli(
     local: Duration,
     network: Duration,
     program_dir: Option<&Path>,
+    skip_system_config: bool,
 ) -> GitCli {
     let mut env = GitEnv::from_process();
     assert!(env.set("HOME", home));
@@ -179,6 +203,9 @@ fn cli(
     assert!(env.set("USERPROFILE", home));
     env.remove("HOMEDRIVE");
     env.remove("HOMEPATH");
+    if skip_system_config {
+        env.skip_system_config();
+    }
     if let Some(dir) = program_dir {
         let inherited = env.get("PATH").map(std::env::split_paths);
         let path = std::env::join_paths(

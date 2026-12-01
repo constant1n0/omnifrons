@@ -47,6 +47,16 @@ pub enum GitError {
         code: Option<i32>,
         stderr: String,
     },
+    /// Git wrote more to `stream` (`stdout` or `stderr`) than the call
+    /// allows (`limit` bytes): the adapter stopped reading and killed the
+    /// call (with its process group on Unix) rather than buffer it all.
+    /// A remote that advertises a huge ref list, an oversized object, or a
+    /// helper flooding stderr ends here.
+    OutputTooLarge {
+        operation: &'static str,
+        stream: &'static str,
+        limit: usize,
+    },
     /// Git's output did not have the documented shape.
     Malformed {
         operation: &'static str,
@@ -114,6 +124,14 @@ impl fmt::Display for GitError {
                 code,
                 stderr,
             } => write!(f, "git {operation} failed ({code:?}): {stderr}"),
+            Self::OutputTooLarge {
+                operation,
+                stream,
+                limit,
+            } => write!(
+                f,
+                "git {operation}: {stream} exceeded its limit of {limit} bytes; the call was stopped"
+            ),
             Self::Malformed { operation, detail } => {
                 write!(f, "git {operation}: unexpected output: {detail}")
             }

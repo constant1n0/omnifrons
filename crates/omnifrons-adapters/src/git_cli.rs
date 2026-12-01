@@ -9,7 +9,10 @@
 //! and disables automatic gc/maintenance; and has a deadline
 //! ([`GitCliOptions::local_timeout`] or, for a call that reaches a remote,
 //! [`GitCliOptions::network_timeout`]) after which the child is killed --
-//! with its whole process group on Unix. Calls that can read worktree
+//! with its whole process group on Unix. Its output is bounded while it
+//! is read (a per-call stdout limit, one stderr limit; see the `exec`
+//! module), and the first byte past a limit stops and kills the call
+//! ([`GitError::OutputTooLarge`]). Calls that can read worktree
 //! content through a filter driver (`status`, `worktree add`) also
 //! neutralize every configured `filter.<driver>` for that call, and the
 //! candidate's blobs are hashed from bytes the adapter read itself
@@ -21,14 +24,17 @@
 //! The adapter never checks out a branch, moves `HEAD`, writes the user's
 //! index (a candidate tree is built in a temporary `GIT_INDEX_FILE`, and
 //! `GIT_OPTIONAL_LOCKS=0` stops `status` from refreshing the index), runs
-//! hooks, resets, merges, or force-pushes. It reports raw facts; what
+//! hooks, resets, merges, or force-pushes: the handoff push is create-only,
+//! and a fetch checks every object it receives (`fetch.fsckObjects`). It reports raw facts; what
 //! blocks a handoff, which URL schemes are allowed, and what needs consent
 //! are the domain's and the app's decisions.
 //!
 //! Residual gaps, disclosed rather than hidden: a submodule's *own*
 //! configured filter drivers are not neutralized when `status` recurses
-//! into it (the superproject's are); and on Windows a timed-out call kills
-//! `git` but not what it started. Every spawn takes the process-wide spawn
+//! into it (the superproject's are); on Windows a timed-out call kills
+//! `git` but not what it started; and on Windows a candidate file is read
+//! by path after its parents are checked (Unix reads through directory
+//! handles anchored at the repository root). Every spawn takes the process-wide spawn
 //! lock (see the `exec` module docs).
 
 mod config;

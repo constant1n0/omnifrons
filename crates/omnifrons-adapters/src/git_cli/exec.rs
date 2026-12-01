@@ -12,6 +12,20 @@
 //! close-on-exec this module's own pipes are; and on macOS std's own
 //! `pipe` for this command has the same window in the other direction.
 //! Only the spawn is under the lock, never the wait.
+//!
+//! Output is bounded while it is read, never after: each call has a
+//! stdout limit and every call the same stderr limit ([`STDERR_LIMIT`]);
+//! the pipes are drained through bounded channels, and the first byte
+//! past a limit stops the call, kills it (with its process group on Unix)
+//! and refuses with [`GitError::OutputTooLarge`]. The stdout limits:
+//!
+//! | Limit | Calls |
+//! | --- | --- |
+//! | [`DEFAULT_STDOUT_LIMIT`] (1 MiB) | every call not listed below: ids, one ref, one URL, the root commits, a push or fetch summary |
+//! | [`LISTING_STDOUT_LIMIT`] (256 MiB) | listings that grow with the repository: `status`, `ls-tree -r`, `ls-files`, `check-attr`, `config --list`, a ref listing |
+//! | [`REMOTE_LISTING_STDOUT_LIMIT`] (16 MiB) | `ls-remote`, whose size the remote decides |
+//! | [`COMMIT_STDOUT_LIMIT`] (65 MiB) | `cat-file commit`: a handoff message's 64 MiB and the headers |
+//! | the blob's size limit | `cat-file blob` |
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -19,7 +33,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -64,6 +78,7 @@ pub const FIXED_VARIABLES: [(&str, &str); 3] = [
 #[derive(Clone, Debug, Default)]
 pub struct GitEnv {
     values: BTreeMap<&'static str, OsString>,
+    skip_system_config: bool,
 }
 
 impl GitEnv {
@@ -74,7 +89,10 @@ impl GitEnv {
             .iter()
             .filter_map(|&key| std::env::var_os(key).map(|value| (key, value)))
             .collect();
-        Self { values }
+        Self {
+            values,
+            skip_system_config: false,
+        }
     }
 
     /// Set `key` to `value`. Refuses (returns `false`) a key outside
@@ -87,6 +105,17 @@ impl GitEnv {
             }
             None => false,
         }
+    }
+
+    /// Make every call skip the system-wide configuration
+    /// (`GIT_CONFIG_NOSYSTEM=1`), for a sandbox whose results must not
+    /// depend on the machine's `/etc/gitconfig` (a test's: a runner's
+    /// `credential.helper=osxkeychain` or `core.autocrlf=true` would show).
+    /// The product never calls this: [`Self::from_process`] leaves the
+    /// system configuration in force, as Git itself reads it, and the
+    /// consent classification shows what it holds.
+    pub fn skip_system_config(&mut self) {
+        self.skip_system_config = true;
     }
 
     /// Drop `key`, so Git does not see it at all.
@@ -165,6 +194,24 @@ impl Drop for ScratchDir {
 
 /// The most stderr an error value keeps, after scrubbing.
 const STDERR_CAP: usize = 16 * 1024;
+/// The most stderr any call may write: Git's own messages are short, so
+/// more is a helper or a remote flooding it.
+pub(super) const STDERR_LIMIT: usize = 1024 * 1024;
+/// The stdout limit of a call that answers with a few lines.
+pub(super) const DEFAULT_STDOUT_LIMIT: usize = 1024 * 1024;
+/// The stdout limit of a listing that grows with the repository (about
+/// two million paths).
+pub(super) const LISTING_STDOUT_LIMIT: usize = 256 * 1024 * 1024;
+/// The stdout limit of `ls-remote` (about 150,000 refs).
+pub(super) const REMOTE_LISTING_STDOUT_LIMIT: usize = 16 * 1024 * 1024;
+/// The stdout limit of `cat-file commit`: the largest handoff message a
+/// receiver reads (64 MiB) and the commit's headers.
+pub(super) const COMMIT_STDOUT_LIMIT: usize = 65 * 1024 * 1024;
+/// How many chunks a pipe reader may have in flight: the reader waits
+/// while the call has not taken them, so Git waits too.
+const CHANNEL_CHUNKS: usize = 16;
+/// The size of one chunk a pipe reader sends.
+const CHUNK_BYTES: usize = 64 * 1024;
 /// How long a call whose `git` has exited waits for its output pipes to
 /// reach end-of-file. A process `git` started may outlive it and hold
 /// them open (an ssh `ControlPersist` master, a helper's background
@@ -181,6 +228,9 @@ pub(super) struct Call<'a> {
     pub env: Vec<(&'static str, OsString)>,
     pub stdin: Option<Vec<u8>>,
     pub timeout: Duration,
+    /// The most stdout the call may write ([`DEFAULT_STDOUT_LIMIT`]
+    /// unless set).
+    pub stdout_limit: usize,
 }
 
 impl<'a> Call<'a> {
@@ -192,7 +242,14 @@ impl<'a> Call<'a> {
             env: Vec::new(),
             stdin: None,
             timeout,
+            stdout_limit: DEFAULT_STDOUT_LIMIT,
         }
+    }
+
+    /// The most stdout this call may write (see the module docs' table).
+    pub(super) fn stdout_limit(mut self, limit: usize) -> Self {
+        self.stdout_limit = limit;
+        self
     }
 
     pub(super) fn arg(mut self, arg: impl Into<OsString>) -> Self {
@@ -270,6 +327,9 @@ impl Exec {
                 .iter()
                 .map(|&(key, value)| (OsString::from(key), OsString::from(value))),
         );
+        if env.skip_system_config {
+            pairs.push((OsString::from("GIT_CONFIG_NOSYSTEM"), OsString::from("1")));
+        }
         Self {
             program,
             env: pairs,
@@ -348,9 +408,14 @@ impl Exec {
                 let _ = pipe.write_all(&bytes);
             });
         }
-        let stdout = read_pipe(child.stdout.take());
-        let stderr = read_pipe(child.stderr.take());
+        let mut stdout = Stream::new(read_pipe(child.stdout.take()), "stdout", call.stdout_limit);
+        let mut stderr = Stream::new(read_pipe(child.stderr.take()), "stderr", STDERR_LIMIT);
         let code = loop {
+            if let Err(over) = stdout.drain().and_then(|()| stderr.drain()) {
+                kill_tree(&mut child);
+                let _ = child.wait();
+                return Err(over.into_error(operation));
+            }
             match child.try_wait() {
                 Ok(Some(status)) => break status.code(),
                 Ok(None) if Instant::now() >= deadline => {
@@ -372,16 +437,21 @@ impl Exec {
         // Git exited in time: its result stands, whatever still holds its
         // output. Everything git wrote is already in the pipes.
         let grace_until = Instant::now() + PIPE_GRACE;
-        let (stdout, stdout_closed) = collect(&stdout, grace_until);
-        let (stderr, stderr_closed) = collect(&stderr, grace_until);
-        if !(stdout_closed && stderr_closed) {
+        let collected = stdout
+            .finish(grace_until)
+            .and_then(|()| stderr.finish(grace_until));
+        if let Err(over) = collected {
+            kill_leftovers(&child);
+            return Err(over.into_error(operation));
+        }
+        if !(stdout.closed && stderr.closed) {
             kill_leftovers(&child);
         }
         Ok(Finished {
             operation,
             code,
-            stdout,
-            stderr: scrub_stderr(&stderr),
+            stdout: stdout.bytes,
+            stderr: scrub_stderr(&stderr.bytes),
         })
     }
 
@@ -396,13 +466,15 @@ impl Exec {
     }
 }
 
-/// A thread that reads `pipe` and sends each chunk as it arrives; the
-/// channel disconnects at end-of-file (at once without a pipe).
+/// A thread that reads `pipe` and sends each chunk as it arrives, over a
+/// bounded channel (at most [`CHANNEL_CHUNKS`] chunks in flight: it waits
+/// for the call to take them); the channel disconnects at end-of-file (at
+/// once without a pipe), and the thread ends when the call drops it.
 fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = mpsc::sync_channel(CHANNEL_CHUNKS);
     if let Some(mut pipe) = pipe {
         thread::spawn(move || {
-            let mut buffer = vec![0; 64 * 1024];
+            let mut buffer = vec![0; CHUNK_BYTES];
             loop {
                 match pipe.read(&mut buffer) {
                     Ok(0) => break,
@@ -420,16 +492,79 @@ fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8
     receiver
 }
 
-/// Every chunk `receiver` delivers until end-of-file or `until`, and
-/// whether end-of-file came first.
-fn collect(receiver: &mpsc::Receiver<Vec<u8>>, until: Instant) -> (Vec<u8>, bool) {
-    let mut bytes = Vec::new();
-    loop {
-        match receiver.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(chunk) => bytes.extend_from_slice(&chunk),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return (bytes, true),
-            Err(mpsc::RecvTimeoutError::Timeout) => return (bytes, false),
+/// A stream that went past its limit.
+struct OverLimit {
+    stream: &'static str,
+    limit: usize,
+}
+
+impl OverLimit {
+    fn into_error(self, operation: &'static str) -> GitError {
+        GitError::OutputTooLarge {
+            operation,
+            stream: self.stream,
+            limit: self.limit,
         }
+    }
+}
+
+/// One output pipe as the call collects it: never more than its limit.
+struct Stream {
+    receiver: mpsc::Receiver<Vec<u8>>,
+    name: &'static str,
+    limit: usize,
+    bytes: Vec<u8>,
+    /// End-of-file was seen.
+    closed: bool,
+}
+
+impl Stream {
+    const fn new(receiver: mpsc::Receiver<Vec<u8>>, name: &'static str, limit: usize) -> Self {
+        Self {
+            receiver,
+            name,
+            limit,
+            bytes: Vec::new(),
+            closed: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> Result<(), OverLimit> {
+        if chunk.len() > self.limit - self.bytes.len() {
+            return Err(OverLimit {
+                stream: self.name,
+                limit: self.limit,
+            });
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    /// Take every chunk that already arrived, without waiting.
+    fn drain(&mut self) -> Result<(), OverLimit> {
+        while !self.closed {
+            match self.receiver.try_recv() {
+                Ok(chunk) => self.push(&chunk)?,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => self.closed = true,
+            }
+        }
+        Ok(())
+    }
+
+    /// Take chunks until end-of-file or `until`.
+    fn finish(&mut self, until: Instant) -> Result<(), OverLimit> {
+        while !self.closed {
+            match self
+                .receiver
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+            {
+                Ok(chunk) => self.push(&chunk)?,
+                Err(RecvTimeoutError::Disconnected) => self.closed = true,
+                Err(RecvTimeoutError::Timeout) => break,
+            }
+        }
+        Ok(())
     }
 }
 

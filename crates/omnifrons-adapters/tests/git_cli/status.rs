@@ -69,8 +69,13 @@ fn status_classifies_every_class_and_leaves_the_index_alone() {
         (deleted.kind, deleted.worktree_mode),
         (ChangeKind::Deleted, FileMode::ABSENT)
     );
+    // Removed from the index (`git rm --cached`) but still in the
+    // worktree: one tracked change, the worktree's file against `HEAD`.
     let unstaged = tracked(&status, "unstage.txt");
-    assert_eq!((unstaged.kind, unstaged.staged), (ChangeKind::Deleted, 'D'));
+    assert_eq!(
+        (unstaged.kind, unstaged.staged, unstaged.worktree_mode),
+        (ChangeKind::Modified, 'D', FileMode::REGULAR)
+    );
     let added = tracked(&status, "added.txt");
     assert_eq!(
         (added.kind, added.head_mode),
@@ -84,10 +89,7 @@ fn status_classifies_every_class_and_leaves_the_index_alone() {
             .iter()
             .all(|change| change.path != GitPath::from("keep.txt"))
     );
-    assert_eq!(
-        paths(&status.untracked),
-        ["two.txt", "unstage.txt", "untracked/one.txt"]
-    );
+    assert_eq!(paths(&status.untracked), ["two.txt", "untracked/one.txt"]);
     assert_eq!(paths(&status.nested_repositories), ["nested"]);
     assert_eq!(paths(&status.ignored), ["build/", "debug.log"]);
     assert!(status.conflicted.is_empty());
@@ -108,6 +110,30 @@ fn a_file_replaced_by_a_symlink_is_a_type_change() {
         (change.head_mode, change.worktree_mode),
         (FileMode::REGULAR, FileMode::SYMLINK)
     );
+}
+
+/// A file removed from the index and replaced by a symbolic link in the
+/// worktree is a type change of the worktree's content, not a deletion
+/// plus an untracked path.
+#[cfg(unix)]
+#[test]
+fn a_path_removed_from_the_index_and_relinked_is_a_type_change() {
+    let sandbox = Sandbox::new("status-rm-cached");
+    let repo = sandbox.init_repo("repo", &[("f.txt", b"a file\n"), ("target.txt", b"t\n")]);
+    sandbox.git(&repo, &["rm", "-q", "--cached", "f.txt"]);
+    std::fs::remove_file(repo.join("f.txt")).unwrap();
+    std::os::unix::fs::symlink("target.txt", repo.join("f.txt")).unwrap();
+    let status = sandbox.cli.status(&repo).expect("status");
+    let change = tracked(&status, "f.txt");
+    assert_eq!(
+        (change.kind, change.head_mode, change.worktree_mode),
+        (
+            ChangeKind::TypeChanged,
+            FileMode::REGULAR,
+            FileMode::SYMLINK
+        )
+    );
+    assert!(status.untracked.is_empty(), "{status:#?}");
 }
 
 #[test]

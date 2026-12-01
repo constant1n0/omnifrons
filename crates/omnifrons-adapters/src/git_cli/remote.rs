@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use super::error::GitError;
-use super::exec::Finished;
+use super::exec::{Finished, REMOTE_LISTING_STDOUT_LIMIT};
 use super::types::{GitPath, ObjectId};
 use super::{GitCli, checked_ref, not_an_option};
 
@@ -162,8 +162,13 @@ pub enum SubmoduleReachability {
 }
 
 impl GitCli {
-    /// Push `commit` to `dst_ref` on `remote`: the exact refspec
-    /// `<commit>:<dst_ref>`, never `+`, never `--force`; no tags
+    /// Push `commit` to `dst_ref` on `remote`, create-only: the exact
+    /// refspec `<commit>:<dst_ref>`, never `+`, never `--force`, under
+    /// `--force-with-lease=<dst_ref>:` (an empty expected value: the ref
+    /// must not exist), so a ref that already exists, even at an ancestor
+    /// a plain push would fast-forward, is refused as
+    /// [`Rejection::StaleLease`] and left where it is. A ref already at
+    /// `commit` is [`PushOutcome::UpToDate`] (a retried push). No tags
     /// (`--no-follow-tags`), no submodules, no signing, no `pre-push` hook.
     ///
     /// # Errors
@@ -186,6 +191,7 @@ impl GitCli {
             "--no-follow-tags",
             "--recurse-submodules=no",
             "--no-signed",
+            &format!("--force-with-lease={dst_ref}:"),
             remote,
             &format!("{commit}:{dst_ref}"),
         ]))?;
@@ -203,7 +209,12 @@ impl GitCli {
 
     /// Fetch exactly `src_ref` from `remote` into the local `dst_ref`,
     /// without `+`: no tags, no submodules, no `FETCH_HEAD`, no configured
-    /// refspecs (`--refmap=`), no pruning.
+    /// refspecs (`--refmap=`), no pruning. Every object received is
+    /// checked as it arrives (`fetch.fsckObjects` and
+    /// `transfer.fsckObjects` set for the call, so the repository's
+    /// configuration cannot turn the check off; TM-001 GIT-9): an object
+    /// Git's checks refuse fails the fetch, and the local ref is not
+    /// created.
     ///
     /// # Errors
     /// As for [`GitCli::push_commit`].
@@ -218,6 +229,10 @@ impl GitCli {
         checked_ref("fetch", src_ref)?;
         checked_ref("fetch", dst_ref)?;
         let finished = self.exec.run(self.network("fetch", repo).args([
+            "-c",
+            "fetch.fsckObjects=true",
+            "-c",
+            "transfer.fsckObjects=true",
             "fetch",
             "--no-tags",
             "--no-recurse-submodules",
@@ -268,7 +283,8 @@ impl GitCli {
         let finished = self.exec.run(
             self.network("ls-remote", repo)
                 .args(["ls-remote", "--refs", remote])
-                .args(patterns.iter().copied()),
+                .args(patterns.iter().copied())
+                .stdout_limit(REMOTE_LISTING_STDOUT_LIMIT),
         )?;
         if !finished.success() {
             return Err(remote_failure(finished));

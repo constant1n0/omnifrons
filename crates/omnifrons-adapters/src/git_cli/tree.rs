@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use super::error::{GitError, PathProblem};
-use super::exec::ScratchDir;
+use super::exec::{LISTING_STDOUT_LIMIT, ScratchDir};
 use super::types::{FileMode, GitPath, ObjectFormat, ObjectId};
 use super::{GitCli, checked_ref};
 
@@ -219,6 +219,98 @@ fn locate_worktree_path(
 /// Read `path` under `repo` without following a symbolic link anywhere on
 /// the way: a symlinked parent is refused, a symlink itself is read as its
 /// target text.
+///
+/// On Unix every step is taken through a directory handle anchored at
+/// `repo`: each parent is opened with `openat(O_DIRECTORY | O_NOFOLLOW)`
+/// relative to the one before, and the final component is examined
+/// (`fstatat`, no follow) and read (`readlinkat`, or `openat` with
+/// `O_NOFOLLOW`) relative to its parent's handle. A parent swapped for a
+/// symbolic link while the build runs cannot redirect the read: the open
+/// of that component fails, or the handle already held still names the
+/// directory that was there.
+#[cfg(unix)]
+fn read_worktree_path(
+    repo: &Path,
+    path: &GitPath,
+    max_bytes: u64,
+) -> Result<(FileMode, Vec<u8>), GitError> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    use nix::errno::Errno;
+    use nix::fcntl::{AtFlags, OFlag, open, openat, readlinkat};
+    use nix::sys::stat::{Mode, SFlag, fstatat};
+
+    if !path.is_safe_relative() {
+        return Err(refuse(path, PathProblem::Unsafe));
+    }
+    let io = |errno: Errno| GitError::io("candidate", &std::io::Error::from(errno));
+    let kind_of = |dir: &OwnedFd, name: &std::ffi::OsStr| {
+        fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+            .map(|stat| stat.st_mode & SFlag::S_IFMT.bits())
+    };
+    let components: Vec<&[u8]> = path.as_bytes().split(|&b| b == b'/').collect();
+    let (name, parents) = components
+        .split_last()
+        .ok_or_else(|| refuse(path, PathProblem::Unsafe))?;
+    let name = std::ffi::OsStr::from_bytes(name);
+    let mut dir = open(
+        repo,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io)?;
+    for parent in parents {
+        let parent = std::ffi::OsStr::from_bytes(parent);
+        let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        dir = match openat(&dir, parent, flags, Mode::empty()) {
+            Ok(child) => child,
+            Err(Errno::ENOENT) => return Err(refuse(path, PathProblem::Missing)),
+            Err(errno @ (Errno::ELOOP | Errno::ENOTDIR)) => {
+                return Err(match kind_of(&dir, parent) {
+                    Ok(kind) if kind == SFlag::S_IFLNK.bits() => {
+                        refuse(path, PathProblem::BehindSymlink)
+                    }
+                    Ok(_) | Err(Errno::ENOENT) => refuse(path, PathProblem::Missing),
+                    Err(_) => io(errno),
+                });
+            }
+            Err(errno) => return Err(io(errno)),
+        };
+    }
+    let kind = match kind_of(&dir, name) {
+        Ok(kind) => kind,
+        Err(Errno::ENOENT) => return Err(refuse(path, PathProblem::Missing)),
+        Err(errno) => return Err(io(errno)),
+    };
+    if kind == SFlag::S_IFLNK.bits() {
+        let target = readlinkat(&dir, name).map_err(io)?;
+        return Ok((FileMode::SYMLINK, target.into_vec()));
+    }
+    if kind != SFlag::S_IFREG.bits() {
+        return Err(refuse(path, PathProblem::NotAFileOrSymlink));
+    }
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let file = match openat(&dir, name, flags, Mode::empty()) {
+        Ok(fd) => std::fs::File::from(fd),
+        // It became a link (or went) after it was seen as a file.
+        Err(Errno::ELOOP) => return Err(refuse(path, PathProblem::NotAFileOrSymlink)),
+        Err(Errno::ENOENT) => return Err(refuse(path, PathProblem::Missing)),
+        Err(errno) => return Err(io(errno)),
+    };
+    read_opened(path, file, max_bytes)
+}
+
+/// Read `path` under `repo` without following a symbolic link anywhere on
+/// the way: a symlinked parent is refused, a symlink itself is read as its
+/// target text.
+///
+/// On Windows the parents are checked by path and the file is then opened
+/// by its full path: `std` has no directory-relative open there, so a
+/// parent swapped for a link (or a junction) between the check and the
+/// open can redirect the read. This is the disclosed residual of the
+/// threat model's Git section (A6, a same-user process), not a claim.
+#[cfg(not(unix))]
 fn read_worktree_path(
     repo: &Path,
     path: &GitPath,
@@ -233,16 +325,17 @@ fn read_worktree_path(
     if !meta.is_file() {
         return Err(refuse(path, PathProblem::NotAFileOrSymlink));
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
-    }
-    let file = options
-        .open(&full)
-        .map_err(|error| GitError::io("candidate", &error))?;
+    let file = std::fs::File::open(&full).map_err(|error| GitError::io("candidate", &error))?;
+    read_opened(path, file, max_bytes)
+}
+
+/// The bytes of the opened `file` (it must still be a regular file), at
+/// most `max_bytes` of them, and its mode.
+fn read_opened(
+    path: &GitPath,
+    file: std::fs::File,
+    max_bytes: u64,
+) -> Result<(FileMode, Vec<u8>), GitError> {
     let opened = file
         .metadata()
         .map_err(|error| GitError::io("candidate", &error))?;
@@ -274,12 +367,6 @@ fn regular_mode(meta: &std::fs::Metadata) -> FileMode {
 #[cfg(not(unix))]
 fn regular_mode(_meta: &std::fs::Metadata) -> FileMode {
     FileMode::REGULAR
-}
-
-#[cfg(unix)]
-fn link_bytes(target: &Path) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt;
-    target.as_os_str().as_bytes().to_vec()
 }
 
 #[cfg(not(unix))]
@@ -409,7 +496,10 @@ impl GitCli {
         &self,
         call: super::exec::Call<'_>,
     ) -> Result<BTreeMap<Vec<u8>, FileMode>, GitError> {
-        let stdout = self.exec.run_ok(call.args(["ls-files", "--stage", "-z"]))?;
+        let stdout = self.exec.run_ok(
+            call.args(["ls-files", "--stage", "-z"])
+                .stdout_limit(LISTING_STDOUT_LIMIT),
+        )?;
         let mut modes = BTreeMap::new();
         for record in stdout
             .split(|&b| b == 0)
@@ -562,11 +652,11 @@ impl GitCli {
         prefix: &str,
     ) -> Result<Vec<(String, ObjectId)>, GitError> {
         checked_ref("for-each-ref", prefix.trim_end_matches('/'))?;
-        let stdout = self.exec.run_ok(self.local("for-each-ref", repo).args([
-            "for-each-ref",
-            "--format=%(objectname) %(refname)",
-            prefix,
-        ]))?;
+        let stdout = self.exec.run_ok(
+            self.local("for-each-ref", repo)
+                .args(["for-each-ref", "--format=%(objectname) %(refname)", prefix])
+                .stdout_limit(LISTING_STDOUT_LIMIT),
+        )?;
         String::from_utf8_lossy(&stdout)
             .lines()
             .map(|line| {

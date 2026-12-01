@@ -6,6 +6,7 @@ use std::fmt;
 use std::path::Path;
 
 use super::error::GitError;
+use super::exec::LISTING_STDOUT_LIMIT;
 use super::types::redact_for_display;
 use super::{GitCli, not_an_option};
 
@@ -179,12 +180,11 @@ impl GitCli {
     /// --show-scope -z`, includes followed), the adapter's own `-c`
     /// hardening left out.
     pub(super) fn list_config(&self, repo: &Path) -> Result<Vec<RawEntry>, GitError> {
-        let stdout = self.exec.run_ok(self.local("config", repo).args([
-            "config",
-            "--list",
-            "--show-scope",
-            "-z",
-        ]))?;
+        let stdout = self.exec.run_ok(
+            self.local("config", repo)
+                .args(["config", "--list", "--show-scope", "-z"])
+                .stdout_limit(LISTING_STDOUT_LIMIT),
+        )?;
         let mut fields = stdout.split(|&b| b == 0);
         let mut entries = Vec::new();
         while let Some(scope) = fields.next() {
