@@ -9,7 +9,7 @@
 //! failed lookup is not kept, the next command looks again.
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use omnifrons_adapters::git_cli::{GitCliOptions, GitError, MINIMUM_GIT_VERSION};
 use omnifrons_adapters::{FsHandoffStore, GitCli, Sha2Hasher};
@@ -21,6 +21,9 @@ use crate::ipc::dto::{ShellError, ShellErrorCode, ShellErrorDetail};
 /// The handoff's managed state.
 pub struct HandoffShellState {
     git: OnceLock<GitCli>,
+    /// Held for each handoff step, so two steps never interleave (a
+    /// double-clicked publish, a cancel during a slow push).
+    steps: Mutex<()>,
     store: FsHandoffStore,
     hasher: Sha2Hasher,
     clock: SystemClock,
@@ -33,6 +36,7 @@ impl HandoffShellState {
     pub fn under(app_local_data_dir: &Path) -> Self {
         Self {
             git: OnceLock::new(),
+            steps: Mutex::new(()),
             store: FsHandoffStore::under(app_local_data_dir),
             hasher: Sha2Hasher::new(),
             clock: SystemClock,
@@ -60,6 +64,22 @@ impl HandoffShellState {
         // Two first uses may race: one located Git is kept, the other is
         // dropped with its own scratch directory.
         Ok(self.git.get_or_init(|| located))
+    }
+
+    /// Run one handoff step over the ports, after every other step has
+    /// ended: steps run one at a time in this process, so a double-clicked
+    /// publish or a cancel during a slow push cannot interleave their
+    /// journal, ref and remote updates.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::git`], and `work`'s own errors.
+    pub fn step<T>(
+        &self,
+        work: impl FnOnce(&HandoffPorts<'_>) -> Result<T, ShellError>,
+    ) -> Result<T, ShellError> {
+        let _step = crate::lock_recovery::lock(&self.steps, "handoff_steps");
+        work(&self.ports()?)
     }
 
     /// The ports one handoff command runs over.
@@ -115,8 +135,51 @@ pub(crate) fn git_unavailable(error: &GitError) -> ShellError {
 mod tests {
     use omnifrons_adapters::git_cli::{GitError, GitVersion, MINIMUM_GIT_VERSION};
 
-    use super::git_unavailable;
+    use super::{HandoffShellState, git_unavailable};
     use crate::ipc::dto::{ShellErrorCode, ShellErrorDetail};
+
+    /// Two handoff steps never overlap: a double-clicked publish, or a
+    /// cancel during a slow push, runs one step after the other.
+    #[test]
+    fn two_handoff_steps_never_overlap() {
+        let dir =
+            std::env::temp_dir().join(format!("omnifrons-handoff-steps-{}", std::process::id()));
+        let state = HandoffShellState::under(&dir);
+        let state = &state;
+        std::thread::scope(|scope| {
+            let (entered, first_inside) = std::sync::mpsc::channel();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                state
+                    .step(move |_| {
+                        entered.send(()).expect("entered");
+                        held.recv().expect("released");
+                        Ok(())
+                    })
+                    .expect("first step");
+            });
+            first_inside.recv().expect("the first step started");
+            let (done, second) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                state.step(|_| Ok(())).expect("second step");
+                done.send(()).expect("done");
+            });
+            let overlapped = second
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_ok();
+            // Released before any assertion, so a failure never leaves the
+            // first step waiting.
+            release.send(()).expect("release");
+            assert!(
+                !overlapped,
+                "the second step ran while the first held the steps"
+            );
+            second
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the second step runs once the first ends");
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A failed lookup answers `git-unavailable` with its reason token and
     /// a fixed message.

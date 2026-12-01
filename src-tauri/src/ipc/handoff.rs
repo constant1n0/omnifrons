@@ -691,7 +691,8 @@ fn workspace(app: &AppHandle) -> Result<WorkspaceRoot, ShellError> {
 }
 
 /// Run `work` over the handoff's ports on the blocking pool, Git located
-/// there on first use.
+/// there on first use, as one step: no other handoff step runs meanwhile
+/// ([`HandoffShellState::step`]).
 ///
 /// # Errors
 ///
@@ -709,11 +710,7 @@ where
 {
     run_blocking(
         task_panicked(ShellErrorCode::HandoffStoreUnavailable, what),
-        move || {
-            let state = app.state::<HandoffShellState>();
-            let ports = state.ports()?;
-            work(&ports)
-        },
+        move || app.state::<HandoffShellState>().step(work),
     )
     .await?
 }
