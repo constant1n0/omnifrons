@@ -84,6 +84,7 @@ fn port(error: &GitError) -> GitPortError {
         GitError::RemoteUnavailable { .. } => GitFailure::RemoteUnavailable,
         GitError::TimedOut { .. } => GitFailure::TimedOut,
         GitError::UnsupportedPath { .. } => GitFailure::PathRefused,
+        GitError::UnsupportedFilterDriver { .. } => GitFailure::UnsupportedFilterDriver,
         _ => GitFailure::Failed,
     };
     GitPortError::new(kind, error.to_string())
@@ -607,7 +608,7 @@ mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use omnifrons_app::handoff::git_port::{GitDirectory, HandoffGit};
+    use omnifrons_app::handoff::git_port::{GitDirectory, GitFailure, HandoffGit};
 
     use super::super::{GitCli, GitCliOptions, GitEnv};
 
@@ -806,5 +807,24 @@ mod tests {
                 "{dir:?}: {facts:?}"
             );
         }
+    }
+
+    /// L12: a filter driver no `-c` option can turn off (an `=` in its
+    /// name) refuses the status the handoff's prepare runs, and the port
+    /// names that refusal, so the shell can show S4's filter block rather
+    /// than a generic Git failure. Nothing runs the driver: it is refused
+    /// before Git starts, so its command needs no script.
+    #[test]
+    fn an_unsupported_filter_driver_reaches_the_port_as_its_own_kind() {
+        let scratch = Scratch::new("filter");
+        let repo = scratch.repo();
+        scratch.git(&repo, &["init", "-q"]);
+        scratch.git(&repo, &["config", "filter.a=b.clean", "cat"]);
+        let cli = scratch.cli();
+
+        let error = HandoffGit::status(&cli, &repo).expect_err("the status is refused");
+        assert_eq!(error.kind, GitFailure::UnsupportedFilterDriver);
+        assert_eq!(error.kind.as_str(), "unsupported-filter-driver");
+        assert!(error.detail.contains("a=b"), "detail: {}", error.detail);
     }
 }

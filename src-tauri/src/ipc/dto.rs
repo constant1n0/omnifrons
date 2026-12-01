@@ -1942,6 +1942,93 @@ pub enum ShellErrorCode {
     /// compatible retry and succeeds instead. Carries
     /// [`ShellErrorDetail::CheckpointConcluded`].
     CheckpointConcluded,
+    /// The portable-work handoff (`crate::ipc::handoff`): the installed
+    /// Git could not be located, is older than the supported minimum, or
+    /// did not answer `git --version`. Carries
+    /// [`ShellErrorDetail::HandoffReason`] (`not-found`,
+    /// `unsupported-version` or `failed`). Nothing was read or written.
+    GitUnavailable,
+    /// The handoff's harness run is not proven stopped (stop-first, HTP
+    /// :148): its end was not observed, or its descendants are unproven.
+    /// Carries [`ShellErrorDetail::HandoffReason`] with the switch
+    /// checkpoint's token (`run-not-terminal`, `descendants-unproven`).
+    /// Nothing was recorded.
+    HarnessNotStopped,
+    /// The active workspace is not the root of a Git worktree. Nothing was
+    /// recorded.
+    NotRepositoryRoot,
+    /// The repository is a shallow clone: its root commits are a boundary,
+    /// not the project's identity (S9). Nothing was recorded.
+    ShallowRepository,
+    /// The current branch has no upstream remote to hand off through (S5).
+    NoUpstream,
+    /// The upstream remote's URL is outside the https/ssh policy (S6).
+    /// Carries [`ShellErrorDetail::HandoffReason`] naming the rule.
+    RemoteRefused,
+    /// Git needs the user's consent before it reaches the remote (S6).
+    /// Carries [`ShellErrorDetail::HandoffConsent`]: what to show, and the
+    /// digest `handoff_consent_grant` takes back.
+    ConsentNeeded,
+    /// The remote's configuration changed after it was shown; nothing was
+    /// granted. Carries [`ShellErrorDetail::HandoffConsent`] with the
+    /// configuration as it is now.
+    ConsentChanged,
+    /// No handoff of this device is recorded under that id.
+    HandoffUnknown,
+    /// The handoff already ended. Carries [`ShellErrorDetail::HandoffState`]
+    /// with its terminal HTP-001-R1 token (`claimed` or `aborted`).
+    HandoffConcluded,
+    /// The operation does not apply in the handoff's state. Carries
+    /// [`ShellErrorDetail::HandoffState`].
+    HandoffWrongState,
+    /// A block remains, or no candidate was built (S4): the handoff cannot
+    /// be approved. Carries [`ShellErrorDetail::HandoffNotApprovable`].
+    HandoffNotApprovable,
+    /// The candidate changed after the preview (target architecture
+    /// :160): prepare and approve again. Carries
+    /// [`ShellErrorDetail::HandoffDrift`].
+    HandoffDrift,
+    /// Publish before approval. Nothing was published.
+    HandoffNotApproved,
+    /// The remote may be public and this handoff is not confirmed for it
+    /// (HTP-001-R17). Nothing was published.
+    PublicRemoteUnconfirmed,
+    /// The remote refused the push; the local ref and manifest are kept
+    /// for a retry (HTP-001-R12). Carries
+    /// [`ShellErrorDetail::HandoffPushRejected`].
+    PushRejected,
+    /// The handoff is now `uncertain` (HTP-001-R15). Carries
+    /// [`ShellErrorDetail::HandoffReason`] with the reason's token.
+    HandoffUncertain,
+    /// The worktree changed while the candidate was built; prepare again.
+    WorktreeChanged,
+    /// The remote no longer has the handoff ref.
+    HandoffNotOnRemote,
+    /// The received handoff commit failed validation (HTP-001-R4): nothing
+    /// was previewed or claimed. Carries [`ShellErrorDetail::HandoffReason`].
+    HandoffInvalid,
+    /// The claim's worktree path is relative or inside the repository.
+    WorktreePathRefused,
+    /// Another checkout is already at the claim's worktree path.
+    WorktreePathTaken,
+    /// Claim before a preview validated the handoff (HTP-001-R5).
+    HandoffNotPreviewed,
+    /// The handoff ref is younger than the 7-day cleanup age (S8).
+    HandoffNotStale,
+    /// A stored handoff record is not one this version reads.
+    HandoffRecordCorrupt,
+    /// The handoff store could not be read or written, or a handoff
+    /// command's blocking task panicked; the command may have stopped
+    /// partway, and every step it journaled is resumed by a retry.
+    HandoffStoreUnavailable,
+    /// A Git call failed. Carries [`ShellErrorDetail::HandoffGit`]: the
+    /// failure's kind and Git's message, scrubbed of secret-shaped values
+    /// by the adapter.
+    GitFailed,
+    /// A configured Git filter driver cannot be turned off for the call,
+    /// so the call was refused rather than run it: S4's filter block for
+    /// the whole repository. Carries [`ShellErrorDetail::HandoffGit`].
+    FilterDriverUnsupported,
 }
 
 /// Structured detail for a [`ShellError`], carrying values a fixed
@@ -1974,7 +2061,46 @@ pub enum ShellErrorDetail {
     /// [`ShellErrorCode::CheckpointConcluded`]: the outcome the switch
     /// already came to, which stays.
     CheckpointConcluded { outcome: SwitchOutcomeTag },
+    /// A handoff refusal's fixed reason token: the domain's or the
+    /// application's own `as_str`, never free text.
+    HandoffReason { reason: &'static str },
+    /// [`ShellErrorCode::HandoffConcluded`] and
+    /// [`ShellErrorCode::HandoffWrongState`]: the handoff's HTP-001-R1
+    /// state.
+    HandoffState { state: &'static str },
+    /// [`ShellErrorCode::ConsentNeeded`] and
+    /// [`ShellErrorCode::ConsentChanged`]: what to show the user (boxed,
+    /// so every `ShellError` stays small).
+    HandoffConsent { consent: Box<HandoffConsentDto> },
+    /// [`ShellErrorCode::HandoffNotApprovable`]: `blocked` or
+    /// `no-candidate`, and how many blocks remain.
+    HandoffNotApprovable {
+        reason: &'static str,
+        path_blocks: usize,
+        repository_blocks: usize,
+    },
+    /// [`ShellErrorCode::HandoffDrift`]: the binding parts that changed,
+    /// in order (`handoff`, `base`, `tree`, `manifest`).
+    HandoffDrift { changed: Vec<&'static str> },
+    /// [`ShellErrorCode::PushRejected`]: the rejection's token and, for a
+    /// remote's own refusal, its reason as the adapter scrubbed it.
+    HandoffPushRejected {
+        reason: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remote_message: Option<String>,
+    },
+    /// [`ShellErrorCode::GitFailed`] and
+    /// [`ShellErrorCode::FilterDriverUnsupported`]: the port's failure
+    /// kind and Git's message, scrubbed of secret-shaped values by the
+    /// adapter and capped at [`HANDOFF_GIT_MESSAGE_MAX_CHARS`].
+    HandoffGit {
+        kind: &'static str,
+        git_message: String,
+    },
 }
+
+/// The most characters of Git's scrubbed message a handoff error carries.
+pub const HANDOFF_GIT_MESSAGE_MAX_CHARS: usize = 2000;
 
 /// A failed IPC command's error payload. `message` is always a catalogue
 /// string, never the underlying error's own text -- see
@@ -3658,6 +3784,645 @@ pub struct SwitchCancelDto {
     pub schema: String,
     pub checkpoint_id: String,
     pub outcome: SwitchOutcomeTag,
+}
+
+// The portable-work handoff (`crate::ipc::handoff`). Every token is the
+// domain's or the application's own `as_str`, so the wire and the
+// manifest never disagree; the only paths are repository-relative ones
+// (HTP-001-R18), and the claim's worktree, shown for display.
+
+/// One manifest entry: its repository-relative path, where it came from
+/// (`tracked`, or `untracked` once the user selected it, S3), its change
+/// (`added`, `modified`, `deleted`, `type-change`) and, unless it is a
+/// deletion, the candidate's content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffEntryDto {
+    pub path: String,
+    pub origin: &'static str,
+    pub change: &'static str,
+    /// The Git mode (`100644`, `100755`, `120000`, `160000`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<&'static str>,
+    /// The blob, or a submodule pointer's commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary: Option<bool>,
+}
+
+impl HandoffEntryDto {
+    fn from_entry(entry: &omnifrons_domain::handoff::manifest::ManifestEntry) -> Self {
+        let content = entry.content();
+        Self {
+            path: entry.path().as_str().to_string(),
+            origin: entry.origin().as_str(),
+            change: entry.kind().as_str(),
+            mode: content.map(|content| content.mode.as_str()),
+            object: content.map(|content| content.object.as_str().to_string()),
+            size: content.map(|content| content.size),
+            binary: content.map(|content| content.binary),
+        }
+    }
+}
+
+/// A manifest's entries as the preview groups them (S2): tracked
+/// additions, modifications and type changes; deletions; and the
+/// untracked files the user selected. Each list is by path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffChangesDto {
+    pub tracked_changes: Vec<HandoffEntryDto>,
+    pub deletions: Vec<HandoffEntryDto>,
+    pub selected_untracked: Vec<HandoffEntryDto>,
+}
+
+impl HandoffChangesDto {
+    /// `manifest`'s entries, grouped as
+    /// `omnifrons_domain::handoff::candidate::Preview`'s
+    /// `tracked_changes`, `deletions` and `selected_untracked` group them.
+    #[must_use]
+    pub fn from_manifest(manifest: &omnifrons_domain::handoff::manifest::Manifest) -> Self {
+        use omnifrons_domain::handoff::manifest::{ChangeKind, Origin};
+        let entries = manifest.entries();
+        let pick = |keep: &dyn Fn(Origin, ChangeKind) -> bool| {
+            entries
+                .iter()
+                .filter(|entry| keep(entry.origin(), entry.kind()))
+                .map(HandoffEntryDto::from_entry)
+                .collect()
+        };
+        Self {
+            tracked_changes: pick(&|origin, kind| {
+                origin == Origin::Tracked && kind != ChangeKind::Deleted
+            }),
+            deletions: pick(&|_, kind| kind == ChangeKind::Deleted),
+            selected_untracked: pick(&|origin, _| origin == Origin::SelectedUntracked),
+        }
+    }
+}
+
+/// A path left out of the candidate, with its class (`ignored`, `outbox`,
+/// `product-directory`, `untracked-not-selected`, `binary-not-selected`,
+/// `special-file`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffExclusionDto {
+    pub path: String,
+    pub class: &'static str,
+}
+
+/// One reason a path blocks approval (S4): `nested-repository`,
+/// `dirty-submodule`, `unreachable-submodule-pointer`,
+/// `symlink-escapes-root`, `lfs`, `filter`, `oversized` (with `size` and
+/// `limit`), `suspected-secret` (with the `rule` that matched: a
+/// credential path rule or `secret-shaped-content`), `content-not-scanned`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffBlockReasonDto {
+    pub reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
+impl From<omnifrons_domain::handoff::candidate::PathBlockReason> for HandoffBlockReasonDto {
+    fn from(reason: omnifrons_domain::handoff::candidate::PathBlockReason) -> Self {
+        use omnifrons_domain::handoff::candidate::PathBlockReason;
+        let (rule, size, limit) = match reason {
+            PathBlockReason::Oversized { size, limit } => (None, Some(size), Some(limit)),
+            PathBlockReason::SuspectedSecret(rule) => (Some(rule.as_str()), None, None),
+            _ => (None, None, None),
+        };
+        Self {
+            reason: reason.as_str(),
+            rule,
+            size,
+            limit,
+        }
+    }
+}
+
+/// A path that blocks approval, with every reason (never empty).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffPathBlockDto {
+    pub path: String,
+    pub reasons: Vec<HandoffBlockReasonDto>,
+}
+
+/// A block on the whole repository: `no-head`, `no-upstream`,
+/// `divergent-state` (with its `state`: `merge`, `rebase`, `cherry-pick`,
+/// `revert`, `bisect`, `conflicted-index`) or `unrepresentable-paths`
+/// (with their `count`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffRepositoryBlockDto {
+    pub block: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+}
+
+impl From<omnifrons_domain::handoff::candidate::RepositoryBlock> for HandoffRepositoryBlockDto {
+    fn from(block: omnifrons_domain::handoff::candidate::RepositoryBlock) -> Self {
+        use omnifrons_domain::handoff::candidate::RepositoryBlock;
+        let (state, count) = match block {
+            RepositoryBlock::Divergent(state) => (Some(state.as_str()), None),
+            RepositoryBlock::UnrepresentablePaths { count } => (None, Some(count)),
+            RepositoryBlock::NoHead | RepositoryBlock::NoUpstream => (None, None),
+        };
+        Self {
+            block: block.as_str(),
+            state,
+            count,
+        }
+    }
+}
+
+/// The preview the user approves (S2): the candidate's base, tree and
+/// manifest digest (absent when no candidate could be built), every
+/// change, and every exclusion and block, each path in exactly one place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffPreviewDto {
+    pub handoff_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_digest: Option<String>,
+    #[serde(flatten)]
+    pub changes: HandoffChangesDto,
+    pub exclusions: Vec<HandoffExclusionDto>,
+    pub path_blocks: Vec<HandoffPathBlockDto>,
+    pub repository_blocks: Vec<HandoffRepositoryBlockDto>,
+    /// Whether any block remains: approval is refused while it does.
+    pub blocked: bool,
+}
+
+impl HandoffPreviewDto {
+    /// The wire form of `preview`.
+    #[must_use]
+    pub fn from_preview(preview: &omnifrons_domain::handoff::candidate::Preview) -> Self {
+        let manifest = preview.manifest();
+        Self {
+            handoff_id: preview.handoff().as_str().to_string(),
+            base: manifest.map(|manifest| manifest.base().as_str().to_string()),
+            tree: manifest.map(|manifest| manifest.tree().as_str().to_string()),
+            manifest_digest: preview
+                .manifest_digest()
+                .map(omnifrons_domain::handoff::ids::ManifestDigest::to_hex),
+            changes: HandoffChangesDto {
+                tracked_changes: preview
+                    .tracked_changes()
+                    .map(HandoffEntryDto::from_entry)
+                    .collect(),
+                deletions: preview
+                    .deletions()
+                    .map(HandoffEntryDto::from_entry)
+                    .collect(),
+                selected_untracked: preview
+                    .selected_untracked()
+                    .map(HandoffEntryDto::from_entry)
+                    .collect(),
+            },
+            exclusions: preview
+                .exclusions()
+                .iter()
+                .map(|exclusion| HandoffExclusionDto {
+                    path: exclusion.path.as_str().to_string(),
+                    class: exclusion.class.as_str(),
+                })
+                .collect(),
+            path_blocks: preview
+                .path_blocks()
+                .iter()
+                .map(|block| HandoffPathBlockDto {
+                    path: block.path.as_str().to_string(),
+                    reasons: block.reasons.iter().copied().map(Into::into).collect(),
+                })
+                .collect(),
+            repository_blocks: preview
+                .repository_blocks()
+                .iter()
+                .copied()
+                .map(Into::into)
+                .collect(),
+            blocked: preview.is_blocked(),
+        }
+    }
+}
+
+/// `handoff_prepare`'s payload: the preview, the remote it would publish
+/// to (the branch's upstream, S5), and whether a record was stored (only
+/// a built candidate is; `handoff_approve` needs one).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffPrepareDto {
+    pub schema: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    pub recorded: bool,
+    pub preview: HandoffPreviewDto,
+}
+
+impl HandoffPrepareDto {
+    /// The wire form of `prepared`.
+    #[must_use]
+    pub fn from_prepared(prepared: &omnifrons_app::handoff::Prepared) -> Self {
+        Self {
+            schema: "omnifrons.handoff-prepare/1".to_string(),
+            remote: prepared.remote.clone(),
+            recorded: prepared.recorded,
+            preview: HandoffPreviewDto::from_preview(&prepared.preview),
+        }
+    }
+}
+
+/// `handoff_approve`'s payload: what the approval binds (S2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffApproveDto {
+    pub schema: String,
+    pub handoff_id: String,
+    pub base: String,
+    pub tree: String,
+    pub manifest_digest: String,
+}
+
+impl HandoffApproveDto {
+    /// The wire form of `binding`.
+    #[must_use]
+    pub fn from_binding(binding: &omnifrons_domain::handoff::candidate::ApprovalBinding) -> Self {
+        Self {
+            schema: "omnifrons.handoff-approve/1".to_string(),
+            handoff_id: binding.handoff().as_str().to_string(),
+            base: binding.base().as_str().to_string(),
+            tree: binding.tree().as_str().to_string(),
+            manifest_digest: binding.manifest().to_hex(),
+        }
+    }
+}
+
+/// One consent-requiring Git configuration entry (S6), display-safe:
+/// where it came from, its key and value redacted, and its class
+/// (`execution-capable` or `security-relevant`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffConfigFindingDto {
+    pub scope: String,
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub class: &'static str,
+}
+
+/// What the user consents to before Git reaches a remote (S6): the
+/// remote, its URL with any credential redacted, every finding, and the
+/// digest `handoff_consent_grant` takes back, so a configuration changed
+/// in between is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffConsentDto {
+    pub remote: String,
+    pub url: String,
+    pub findings: Vec<HandoffConfigFindingDto>,
+    pub digest: String,
+}
+
+impl HandoffConsentDto {
+    /// The wire form of `request`.
+    #[must_use]
+    pub fn from_request(request: &omnifrons_app::handoff::ConsentRequest) -> Self {
+        Self {
+            remote: request.remote.clone(),
+            url: request.url.clone(),
+            findings: request
+                .findings
+                .iter()
+                .map(|finding| HandoffConfigFindingDto {
+                    scope: finding.scope.clone(),
+                    key: finding.key.clone(),
+                    value: finding.value.clone(),
+                    class: if finding.execution_capable {
+                        "execution-capable"
+                    } else {
+                        "security-relevant"
+                    },
+                })
+                .collect(),
+            digest: request.digest.to_hex(),
+        }
+    }
+}
+
+/// `handoff_consent_check`'s payload: `granted` for the upstream remote's
+/// current configuration, or the request to show when it is not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffConsentCheckDto {
+    pub schema: String,
+    pub remote: String,
+    pub granted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consent: Option<HandoffConsentDto>,
+}
+
+impl HandoffConsentCheckDto {
+    /// The wire form of `check`.
+    #[must_use]
+    pub fn from_check(check: &omnifrons_app::handoff::ConsentCheck) -> Self {
+        use omnifrons_app::handoff::ConsentCheck;
+        let (remote, consent) = match check {
+            ConsentCheck::Granted { remote } => (remote.clone(), None),
+            ConsentCheck::Needed(request) => (
+                request.remote.clone(),
+                Some(HandoffConsentDto::from_request(request)),
+            ),
+        };
+        Self {
+            schema: "omnifrons.handoff-consent-check/1".to_string(),
+            remote,
+            granted: consent.is_none(),
+            consent,
+        }
+    }
+}
+
+/// `handoff_consent_grant`'s payload: the remote now consented to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffConsentGrantDto {
+    pub schema: String,
+    pub remote: String,
+}
+
+/// `handoff_confirm_public_remote`'s payload (HTP-001-R17).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffConfirmDto {
+    pub schema: String,
+    pub handoff_id: String,
+}
+
+/// `handoff_publish`'s payload: the managed ref, the handoff commit, and
+/// the state, `published-unverified`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffPublishDto {
+    pub schema: String,
+    pub handoff_id: String,
+    pub managed_ref: String,
+    pub commit: String,
+    pub state: &'static str,
+}
+
+impl HandoffPublishDto {
+    /// The wire form of `published`.
+    #[must_use]
+    pub fn from_published(published: &omnifrons_app::handoff::Published) -> Self {
+        Self {
+            schema: "omnifrons.handoff-publish/1".to_string(),
+            handoff_id: published.handoff.as_str().to_string(),
+            managed_ref: published.managed_ref.to_string(),
+            commit: published.commit.as_str().to_string(),
+            state: published.state.as_str(),
+        }
+    }
+}
+
+/// What a cancel did with one ref: `deleted`, `absent` (never created or
+/// already gone) or `not-at-expected` (left alone).
+#[must_use]
+pub const fn handoff_ref_cleanup_token(
+    cleanup: &omnifrons_app::handoff::RefCleanup,
+) -> &'static str {
+    use omnifrons_app::handoff::RefCleanup;
+    match cleanup {
+        RefCleanup::Deleted => "deleted",
+        RefCleanup::Absent => "absent",
+        RefCleanup::NotAtExpected => "not-at-expected",
+    }
+}
+
+/// `handoff_cancel`'s payload: what became of the local and the remote
+/// managed ref, and the state, `aborted`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffCancelDto {
+    pub schema: String,
+    pub handoff_id: String,
+    pub local_ref: &'static str,
+    pub remote_ref: &'static str,
+    pub state: &'static str,
+}
+
+impl HandoffCancelDto {
+    /// The wire form of `cancelled`, for `handoff`.
+    #[must_use]
+    pub fn from_cancelled(
+        handoff: &omnifrons_domain::handoff::ids::HandoffId,
+        cancelled: &omnifrons_app::handoff::Cancelled,
+    ) -> Self {
+        Self {
+            schema: "omnifrons.handoff-cancel/1".to_string(),
+            handoff_id: handoff.as_str().to_string(),
+            local_ref: handoff_ref_cleanup_token(&cancelled.local_ref),
+            remote_ref: handoff_ref_cleanup_token(&cancelled.remote_ref),
+            state: omnifrons_domain::handoff::state::HandoffState::Aborted.as_str(),
+        }
+    }
+}
+
+/// One handoff this device prepared: its managed ref, its state (terminal
+/// ones included), why it is `uncertain`, its commit once created, and
+/// when it was prepared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffSentDto {
+    pub handoff_id: String,
+    pub agent: String,
+    pub managed_ref: String,
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    pub created_unix_seconds: u64,
+}
+
+/// `handoff_list_sent`'s payload: this project's sent handoffs, ascending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffSentListDto {
+    pub schema: String,
+    pub handoffs: Vec<HandoffSentDto>,
+}
+
+impl HandoffSentListDto {
+    /// The wire form of `sent`.
+    #[must_use]
+    pub fn from_sent(sent: &[omnifrons_app::handoff::SentSummary]) -> Self {
+        use omnifrons_domain::handoff::ids::ManagedRef;
+        Self {
+            schema: "omnifrons.handoff-sent/1".to_string(),
+            handoffs: sent
+                .iter()
+                .map(|summary| HandoffSentDto {
+                    handoff_id: summary.handoff.as_str().to_string(),
+                    agent: summary.agent.as_str().to_string(),
+                    managed_ref: ManagedRef::new(summary.agent.clone(), summary.handoff.clone())
+                        .to_string(),
+                    state: summary.state.as_str(),
+                    reason: summary
+                        .reason
+                        .map(omnifrons_app::handoff::UncertainReason::as_str),
+                    commit: summary
+                        .commit
+                        .as_ref()
+                        .map(|commit| commit.as_str().to_string()),
+                    created_unix_seconds: summary.created_unix_seconds,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// One handoff ref the upstream remote advertises: its managed ref and
+/// components, its commit, when it was prepared, whether it is past the
+/// 7-day cleanup age (S8), and this device's state for it once previewed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffRemoteDto {
+    pub managed_ref: String,
+    pub agent: String,
+    pub handoff_id: String,
+    pub commit: String,
+    pub created_unix_seconds: u64,
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub received: Option<&'static str>,
+}
+
+/// `handoff_list_remote`'s payload: the remote listed, its handoff refs
+/// by name, and how many refs under the namespace are not managed refs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffRemoteListDto {
+    pub schema: String,
+    pub remote: String,
+    pub handoffs: Vec<HandoffRemoteDto>,
+    pub unrecognized: usize,
+}
+
+impl HandoffRemoteListDto {
+    /// The wire form of `listing`.
+    #[must_use]
+    pub fn from_listing(listing: &omnifrons_app::handoff::RemoteListing) -> Self {
+        Self {
+            schema: "omnifrons.handoff-remote/1".to_string(),
+            remote: listing.remote.clone(),
+            handoffs: listing
+                .handoffs
+                .iter()
+                .map(|handoff| HandoffRemoteDto {
+                    managed_ref: handoff.managed_ref.to_string(),
+                    agent: handoff.managed_ref.agent().as_str().to_string(),
+                    handoff_id: handoff.managed_ref.handoff().as_str().to_string(),
+                    commit: handoff.commit.as_str().to_string(),
+                    created_unix_seconds: handoff.created_unix_seconds,
+                    stale: handoff.stale,
+                    received: handoff
+                        .received
+                        .map(omnifrons_domain::handoff::state::HandoffState::as_str),
+                })
+                .collect(),
+            unrecognized: listing.unrecognized,
+        }
+    }
+}
+
+/// `handoff_receive_preview`'s payload: a validated handoff before any
+/// change to the checkout (S7; HTP-001-R4). `project` is the root commits,
+/// comma-separated; `remote` and `remoteUrl` (any credential redacted)
+/// tell forks apart (S9). `state` is `published-unverified` on first
+/// contact (HTP-001-R10), or how an earlier claim ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffReceivePreviewDto {
+    pub schema: String,
+    pub handoff_id: String,
+    pub agent: String,
+    pub managed_ref: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predecessor: Option<String>,
+    pub project: String,
+    pub remote: String,
+    pub remote_url: String,
+    pub base: String,
+    pub commit: String,
+    pub manifest_digest: String,
+    #[serde(flatten)]
+    pub changes: HandoffChangesDto,
+    pub state: &'static str,
+}
+
+impl HandoffReceivePreviewDto {
+    /// The wire form of `preview`.
+    #[must_use]
+    pub fn from_preview(preview: &omnifrons_app::handoff::ReceivePreview) -> Self {
+        use omnifrons_domain::handoff::ids::ManagedRef;
+        Self {
+            schema: "omnifrons.handoff-receive-preview/1".to_string(),
+            handoff_id: preview.handoff.as_str().to_string(),
+            agent: preview.agent.as_str().to_string(),
+            managed_ref: ManagedRef::new(preview.agent.clone(), preview.handoff.clone())
+                .to_string(),
+            predecessor: preview
+                .predecessor
+                .as_ref()
+                .map(|predecessor| predecessor.as_str().to_string()),
+            project: preview.project.to_string(),
+            remote: preview.remote.clone(),
+            remote_url: preview.remote_url.clone(),
+            base: preview.base.as_str().to_string(),
+            commit: preview.commit.as_str().to_string(),
+            manifest_digest: preview.manifest_digest.to_hex(),
+            changes: HandoffChangesDto::from_manifest(&preview.manifest),
+            state: preview.state.as_str(),
+        }
+    }
+}
+
+/// `handoff_claim`'s payload: the new worktree, detached at the handoff
+/// commit, and the state, `claimed`. `worktree_display_path` is the
+/// worktree's filesystem path, for display only, like
+/// [`WorkspaceDto::display_path`]: the user works in that directory (S7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffClaimDto {
+    pub schema: String,
+    pub handoff_id: String,
+    pub worktree_display_path: String,
+    pub state: &'static str,
+}
+
+/// `handoff_cleanup_stale`'s payload: `deleted`, or `not-at-expected`
+/// when the ref was gone or elsewhere and nothing was deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffCleanupDto {
+    pub schema: String,
+    pub managed_ref: String,
+    pub result: &'static str,
 }
 
 #[cfg(test)]

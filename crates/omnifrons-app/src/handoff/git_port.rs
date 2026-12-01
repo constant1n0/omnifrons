@@ -37,6 +37,10 @@ pub enum GitFailure {
     /// A path the adapter would not read (missing, too large, behind a
     /// link): the worktree changed under the call.
     PathRefused,
+    /// A configured filter driver the adapter cannot turn off for the
+    /// call, which was refused rather than run: S4's filter block for the
+    /// whole repository, not one path.
+    UnsupportedFilterDriver,
     /// Any other failure.
     Failed,
 }
@@ -50,6 +54,7 @@ impl GitFailure {
             Self::RemoteUnavailable => "remote-unavailable",
             Self::TimedOut => "timed-out",
             Self::PathRefused => "path-refused",
+            Self::UnsupportedFilterDriver => "unsupported-filter-driver",
             Self::Failed => "failed",
         }
     }

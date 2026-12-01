@@ -8,6 +8,7 @@
 mod adapter_state;
 mod device_log;
 mod executable_state;
+mod handoff_state;
 mod harness_log;
 mod health;
 mod ipc;
@@ -33,6 +34,12 @@ use ipc::definition::{
 use ipc::guidance::{
     guidance_apply, guidance_pin, guidance_preview, guidance_remove, guidance_restore,
     guidance_snapshots, guidance_status,
+};
+use ipc::handoff::{
+    handoff_approve, handoff_cancel, handoff_claim, handoff_cleanup_stale,
+    handoff_confirm_public_remote, handoff_consent_check, handoff_consent_grant,
+    handoff_list_remote, handoff_list_sent, handoff_prepare, handoff_publish,
+    handoff_receive_preview,
 };
 use ipc::publication::{artifact_approve, artifact_publish, publications_list};
 use ipc::recovery::{recovery_approve, recovery_list};
@@ -126,6 +133,11 @@ pub fn run() {
             app.manage(SwitchCheckpoints(
                 omnifrons_adapters::FsCheckpointStore::under(&store_dir),
             ));
+            // The portable-work handoff's store sits beside them too
+            // (`crate::ipc::handoff`), created owner-only on the first
+            // record; Git is located on the first handoff command, so a
+            // device without Git still starts.
+            app.manage(handoff_state::HandoffShellState::under(&store_dir));
             app.manage(ExecutableState::open(store_dir)?);
 
             // The closed, built-in adapter catalog and the single active-
@@ -188,6 +200,18 @@ pub fn run() {
             switch_prepare,
             switch_restart,
             switch_cancel,
+            handoff_prepare,
+            handoff_approve,
+            handoff_consent_check,
+            handoff_consent_grant,
+            handoff_confirm_public_remote,
+            handoff_publish,
+            handoff_cancel,
+            handoff_list_sent,
+            handoff_list_remote,
+            handoff_receive_preview,
+            handoff_claim,
+            handoff_cleanup_stale,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Omnifrons Tauri application");

@@ -1,0 +1,2143 @@
+//! The portable-work handoff's IPC commands (S2-S10 of
+//! `odd/tasks/portable-work-handoff.md`; HTP-001), over the application
+//! coordinators in `omnifrons_app::handoff`. Every command is `async` and
+//! runs its Git and store work on the blocking pool; every answer is a
+//! DTO (`crate::ipc::dto`) or a typed [`ShellError`] whose code is fixed
+//! per refusal ([`handoff_error`]).
+//!
+//! # Commands
+//!
+//! Sender: `handoff_prepare` (the untracked and binary paths the user
+//! opted in, S3), `handoff_approve`, `handoff_consent_check`,
+//! `handoff_consent_grant` (the digest the user was shown, so a
+//! configuration changed in between is refused), `handoff_confirm_public_remote`,
+//! `handoff_publish`, `handoff_cancel`, `handoff_list_sent`. Receiver:
+//! `handoff_list_remote`, `handoff_receive_preview`, `handoff_claim` (an
+//! optional worktree path; by default `<repo>-handoffs/<handoff-id>` beside
+//! the repository), `handoff_cleanup_stale`.
+//!
+//! The preview/apply pair is `handoff_prepare` then `handoff_approve`: the
+//! handoff id is the plan id. Each prepare mints a new id whose record
+//! holds the binding the preview showed (handoff, base, tree, manifest
+//! digest), and approve rebuilds the candidate and refuses any drift from
+//! it, so an approval only ever binds what was previewed under that id.
+//!
+//! # Repository and run state
+//!
+//! The repository is the active workspace, canonical as `WorkspaceRoot`
+//! is; without one every command but `handoff_confirm_public_remote`
+//! answers `workspace-unavailable`. `handoff_prepare` and
+//! `handoff_approve` read the worktree, so each holds the shell's launch
+//! slot for its whole run (`crate::adapter_state::RunTracker`): it is
+//! refused `run-active` while a launch, a workspace pick, a switch step
+//! or another handoff step holds it, and while a supervised process runs;
+//! no launch or pick can start until it ends. The harness run handed to
+//! `prepare` is read from the run tracker as the switch reads it: the
+//! workspace's live run (whose end is not yet observed, so stop-first
+//! refuses it `harness-not-stopped`), else its last finished run with the
+//! terminal state its forwarder observed, else none.
+//!
+//! # Assumptions
+//!
+//! - The logical agent id (S5's ref component) is the active adapter's
+//!   id, as the renderer names it to `handoff_prepare`: it must be one of
+//!   the built-in adapters (`unknown-adapter`) and a valid
+//!   `LogicalAgentId` (`invalid-request`). ADR-0005's agent definition id
+//!   replaces it once definitions carry one.
+//! - A launch refused while a handoff step holds the slot is answered
+//!   with the switch's own wording ("a model switch is in progress"): the
+//!   slot does not say which step holds it.
+//! - A claim's worktree path must be absolute with no `.` or `..`
+//!   component; the coordinator then refuses one inside the repository.
+//!
+//! # Paths and secrets
+//!
+//! The only paths that cross the wire are repository-relative ones
+//! (HTP-001-R18), the claim's worktree (for display, as the workspace's
+//! own path is) and, inside `git-failed`, Git's own message as the
+//! adapter scrubbed it of secret-shaped values. Messages are fixed text.
+
+use std::path::{Component, PathBuf};
+
+use omnifrons_app::WorkspaceRoot;
+use omnifrons_app::handoff::git_port::GitFailure;
+use omnifrons_app::handoff::message::MessageError;
+use omnifrons_app::handoff::{
+    ClaimRequest, GitPortError, HandoffError, HandoffPorts, HarnessRun, InvalidHandoff,
+    PrepareRequest, RemoteRejection, StaleCleanup, approve, cancel, check_consent, claim,
+    cleanup_stale, confirm_public_remote, grant_consent, list_remote, list_sent, prepare, publish,
+    receive_preview,
+};
+use omnifrons_domain::adapter::AdapterId;
+use omnifrons_domain::executable::Sha256Digest;
+use omnifrons_domain::handoff::candidate::{BindingPart, NotApprovable};
+use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, LogicalAgentId, ManagedRef};
+use omnifrons_domain::handoff::manifest::{Manifest, RepoPath};
+use omnifrons_domain::handoff::remote::RemoteUrlError;
+use omnifrons_domain::outbox::OutboxPath;
+use omnifrons_supervisor::TokioProcessSupervisor;
+use tauri::{AppHandle, Manager as _};
+
+use crate::adapter_state::{AdapterState, RunTracker, SlotRefusal, SwitchTicket};
+use crate::handoff_state::HandoffShellState;
+use crate::ipc::commands::{run_blocking, task_panicked};
+use crate::ipc::dto::{
+    HANDOFF_GIT_MESSAGE_MAX_CHARS, HandoffApproveDto, HandoffCancelDto, HandoffClaimDto,
+    HandoffCleanupDto, HandoffConfirmDto, HandoffConsentCheckDto, HandoffConsentDto,
+    HandoffConsentGrantDto, HandoffPrepareDto, HandoffPublishDto, HandoffReceivePreviewDto,
+    HandoffRemoteListDto, HandoffSentListDto, ShellError, ShellErrorCode, ShellErrorDetail,
+};
+use crate::ipc::publication::RunActivity;
+use crate::outbox_state::OutboxState;
+
+/// The most characters a remote name from the wire may hold.
+const MAX_REMOTE_NAME_CHARS: usize = 255;
+
+/// The refusal while a supervised process runs: the handoff is
+/// stop-first (HTP :148).
+fn process_running() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::RunActive,
+        "a run is still active; stop it before handing off",
+    )
+}
+
+/// The `run-active` refusal of the launch slot for one handoff step.
+pub(crate) fn slot_refused(refusal: SlotRefusal) -> ShellError {
+    let message = match refusal {
+        SlotRefusal::SwitchInProgress => {
+            "a model switch or another handoff step is in progress; hand off once it has finished"
+        }
+        SlotRefusal::LaunchInFlight => "a run is being launched; hand off once it has stopped",
+        SlotRefusal::WorkspaceChanging => {
+            "the active workspace is changing; hand off once it is picked"
+        }
+    };
+    ShellError::new(ShellErrorCode::RunActive, message)
+}
+
+/// Take the launch slot for one handoff step.
+fn begin_step(tracker: &RunTracker) -> Result<SwitchTicket, ShellError> {
+    tracker.begin_switch().map_err(slot_refused)
+}
+
+/// The active workspace, or `workspace-unavailable`.
+pub(crate) fn workspace_in(state: &AdapterState) -> Result<WorkspaceRoot, ShellError> {
+    crate::lock_recovery::lock(&state.active_workspace, "active_workspace")
+        .clone()
+        .ok_or_else(|| {
+            ShellError::new(
+                ShellErrorCode::WorkspaceUnavailable,
+                "no workspace has been picked yet; pick the repository to hand off",
+            )
+        })
+}
+
+/// The harness run of `workspace`, as the switch reads it: its live run,
+/// whose end is not observed yet; else its last finished run, with the
+/// terminal state the forwarder observed; else none.
+pub(crate) fn harness_run(tracker: &RunTracker, workspace: &WorkspaceRoot) -> HarnessRun {
+    if let Some(live) = tracker.latest_live_in(workspace) {
+        return HarnessRun {
+            run: Some(live.run_id),
+            terminal: None,
+        };
+    }
+    tracker.last_finished_in(workspace).map_or(
+        HarnessRun {
+            run: None,
+            terminal: None,
+        },
+        |finished| HarnessRun {
+            run: Some(finished.run.run_id),
+            terminal: finished.terminal,
+        },
+    )
+}
+
+fn invalid_request(message: &str) -> ShellError {
+    ShellError::new(ShellErrorCode::InvalidRequest, message)
+}
+
+/// The logical agent of `adapter_id`, the active adapter (see the
+/// module's assumptions).
+///
+/// # Errors
+///
+/// `unknown-adapter` outside the built-in set; `invalid-request` for an
+/// id that is not a logical agent id.
+pub(crate) fn parse_agent(adapter_id: &str) -> Result<LogicalAgentId, ShellError> {
+    let adapter = AdapterId::parse(adapter_id).ok_or_else(|| {
+        ShellError::new(
+            ShellErrorCode::UnknownAdapter,
+            "the requested adapter is not recognized",
+        )
+    })?;
+    LogicalAgentId::new(adapter.as_str())
+        .map_err(|_| invalid_request("the adapter id is not a valid logical agent id"))
+}
+
+/// The paths the user opted in (S3), each a repository-relative path.
+///
+/// # Errors
+///
+/// `invalid-request` for a path that is not repository-relative, a path
+/// named twice, or more paths than a manifest holds.
+pub(crate) fn parse_selection(selected: Vec<String>) -> Result<Vec<RepoPath>, ShellError> {
+    if selected.len() > Manifest::MAX_ENTRIES {
+        return Err(invalid_request("too many paths are selected"));
+    }
+    let mut paths = Vec::with_capacity(selected.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for text in selected {
+        let path = RepoPath::new(text)
+            .map_err(|_| invalid_request("a selected path is not repository-relative"))?;
+        if !seen.insert(path.clone()) {
+            return Err(invalid_request("a selected path is named twice"));
+        }
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
+/// A handoff id from the wire.
+pub(crate) fn parse_handoff_id(token: &str) -> Result<HandoffId, ShellError> {
+    HandoffId::parse(token).map_err(|_| invalid_request("the handoff id is malformed"))
+}
+
+/// A managed ref from the wire.
+pub(crate) fn parse_managed_ref(token: &str) -> Result<ManagedRef, ShellError> {
+    ManagedRef::parse(token).map_err(|_| invalid_request("the handoff ref is malformed"))
+}
+
+/// A commit id from the wire.
+pub(crate) fn parse_commit(token: &str) -> Result<GitObjectId, ShellError> {
+    GitObjectId::parse(token).map_err(|_| invalid_request("the commit id is malformed"))
+}
+
+/// A consent digest from the wire: the hex `handoff_consent_check` gave.
+pub(crate) fn parse_digest(token: &str) -> Result<Sha256Digest, ShellError> {
+    Sha256Digest::from_hex(token).ok_or_else(|| invalid_request("the consent digest is malformed"))
+}
+
+/// A remote name from the wire: what `handoff_consent_check` named.
+pub(crate) fn parse_remote(name: String) -> Result<String, ShellError> {
+    let refused = name.is_empty()
+        || name.chars().count() > MAX_REMOTE_NAME_CHARS
+        || name.starts_with('-')
+        || name.chars().any(|ch| ch.is_control() || ch.is_whitespace());
+    if refused {
+        return Err(invalid_request("the remote name is malformed"));
+    }
+    Ok(name)
+}
+
+/// A claim's worktree path from the wire: absolute, with no `.` or `..`
+/// component, so the coordinator's inside-the-repository check compares
+/// the path that will be used.
+pub(crate) fn parse_worktree(path: Option<String>) -> Result<Option<PathBuf>, ShellError> {
+    let Some(text) = path else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(&text);
+    let normal = path
+        .components()
+        .all(|component| !matches!(component, Component::CurDir | Component::ParentDir));
+    if text.contains('\0') || !path.is_absolute() || !normal {
+        return Err(invalid_request(
+            "the worktree path must be absolute, with no `.` or `..` component",
+        ));
+    }
+    Ok(Some(path))
+}
+
+/// The token of the URL rule a refused remote breaks (S6).
+const fn remote_rule(error: &RemoteUrlError) -> &'static str {
+    match error {
+        RemoteUrlError::Empty => "empty",
+        RemoteUrlError::ControlOrWhitespace => "control-or-whitespace",
+        RemoteUrlError::DisallowedScheme(_) => "disallowed-scheme",
+        RemoteUrlError::RemoteHelper => "remote-helper",
+        RemoteUrlError::LocalPath => "local-path",
+        RemoteUrlError::CredentialInUrl => "credential-in-url",
+        RemoteUrlError::MissingHost => "missing-host",
+        RemoteUrlError::InvalidHost => "invalid-host",
+        RemoteUrlError::MissingPath => "missing-path",
+    }
+}
+
+/// The token of the check a received handoff failed (HTP-001-R4).
+const fn invalid_reason(invalid: &InvalidHandoff) -> &'static str {
+    match invalid {
+        InvalidHandoff::Message(MessageError::Malformed) => "malformed-message",
+        InvalidHandoff::Message(MessageError::Envelope(_)) => "invalid-envelope",
+        InvalidHandoff::Message(MessageError::Manifest(_)) => "invalid-manifest",
+        InvalidHandoff::RefMismatch => "ref-mismatch",
+        InvalidHandoff::ParentMismatch => "parent-mismatch",
+        InvalidHandoff::TreeMismatch => "tree-mismatch",
+        InvalidHandoff::ProjectClaimMismatch => "project-claim-mismatch",
+        InvalidHandoff::ManifestMismatch => "manifest-mismatch",
+        InvalidHandoff::RefMoved => "ref-moved",
+    }
+}
+
+/// The token of one approval binding part.
+const fn binding_part(part: BindingPart) -> &'static str {
+    match part {
+        BindingPart::Handoff => "handoff",
+        BindingPart::Base => "base",
+        BindingPart::Tree => "tree",
+        BindingPart::Manifest => "manifest",
+    }
+}
+
+/// `text`, at most [`HANDOFF_GIT_MESSAGE_MAX_CHARS`] characters of it.
+fn capped(text: &str) -> String {
+    text.chars().take(HANDOFF_GIT_MESSAGE_MAX_CHARS).collect()
+}
+
+/// The typed error of a failed Git port call: `filter-driver-unsupported`
+/// for a filter driver the adapter cannot turn off (S4's filter block,
+/// L12), else `git-failed`. Both carry the kind and Git's scrubbed
+/// message.
+pub(crate) fn git_failed(error: &GitPortError) -> ShellError {
+    let detail = ShellErrorDetail::HandoffGit {
+        kind: error.kind.as_str(),
+        git_message: capped(&error.detail),
+    };
+    let (code, message) = match error.kind {
+        GitFailure::UnsupportedFilterDriver => (
+            ShellErrorCode::FilterDriverUnsupported,
+            "the handoff is blocked by a Git filter: a configured filter driver cannot be \
+             turned off, so Git was not run",
+        ),
+        GitFailure::Authentication => (
+            ShellErrorCode::GitFailed,
+            "Git could not authenticate with the remote",
+        ),
+        GitFailure::RemoteUnavailable => {
+            (ShellErrorCode::GitFailed, "the remote could not be reached")
+        }
+        GitFailure::TimedOut => (
+            ShellErrorCode::GitFailed,
+            "a Git call ran past its deadline",
+        ),
+        GitFailure::PathRefused => (
+            ShellErrorCode::GitFailed,
+            "a path changed while Git read it; prepare again",
+        ),
+        GitFailure::Failed => (ShellErrorCode::GitFailed, "a Git call failed"),
+    };
+    ShellError::with_detail(code, message, detail)
+}
+
+/// The typed IPC error of a handoff coordinator's error: one fixed code
+/// and message per variant, a reason, state or consent in the detail.
+#[allow(clippy::too_many_lines)] // one exhaustive table, an arm per variant
+pub(crate) fn handoff_error(error: HandoffError) -> ShellError {
+    use ShellErrorCode as Code;
+    let reason = |code, message: &str, reason| {
+        ShellError::with_detail(code, message, ShellErrorDetail::HandoffReason { reason })
+    };
+    let state = |code, message: &str, state| {
+        ShellError::with_detail(code, message, ShellErrorDetail::HandoffState { state })
+    };
+    let consent = |code, message: &str, request: &omnifrons_app::handoff::ConsentRequest| {
+        let consent = Box::new(HandoffConsentDto::from_request(request));
+        ShellError::with_detail(code, message, ShellErrorDetail::HandoffConsent { consent })
+    };
+    match error {
+        HandoffError::HarnessActive(unproven) => reason(
+            Code::HarnessNotStopped,
+            "the harness run is not proven stopped; stop it and let it end before handing off",
+            unproven.as_str(),
+        ),
+        HandoffError::NotRepositoryRoot => ShellError::new(
+            Code::NotRepositoryRoot,
+            "the workspace is not the root of a Git worktree",
+        ),
+        HandoffError::ShallowRepository => ShellError::new(
+            Code::ShallowRepository,
+            "a shallow clone cannot hand off: its root commits are not the project's",
+        ),
+        HandoffError::NoUpstream => ShellError::new(
+            Code::NoUpstream,
+            "the current branch has no upstream remote to hand off through",
+        ),
+        HandoffError::RemoteRefused(rule) => reason(
+            Code::RemoteRefused,
+            "the remote is refused: only https and ssh URLs without a credential are allowed",
+            remote_rule(&rule),
+        ),
+        HandoffError::ConsentNeeded(request) => consent(
+            Code::ConsentNeeded,
+            "Git needs your consent before it reaches this remote",
+            &request,
+        ),
+        HandoffError::ConsentChanged(request) => consent(
+            Code::ConsentChanged,
+            "the remote's Git configuration changed since it was shown; review it again",
+            &request,
+        ),
+        HandoffError::NotFound => {
+            ShellError::new(Code::HandoffUnknown, "no handoff is recorded under that id")
+        }
+        HandoffError::Concluded(terminal) => state(
+            Code::HandoffConcluded,
+            "the handoff has already ended",
+            terminal.as_str(),
+        ),
+        HandoffError::WrongState(current) => state(
+            Code::HandoffWrongState,
+            "the handoff's state does not allow this step",
+            current.as_str(),
+        ),
+        HandoffError::NotApprovable(refusal) => {
+            let (reason, path_blocks, repository_blocks) = match refusal {
+                NotApprovable::Blocked { paths, repository } => ("blocked", paths, repository),
+                NotApprovable::NoCandidate => ("no-candidate", 0, 0),
+            };
+            ShellError::with_detail(
+                Code::HandoffNotApprovable,
+                "the handoff cannot be approved while a block remains or without a candidate",
+                ShellErrorDetail::HandoffNotApprovable {
+                    reason,
+                    path_blocks,
+                    repository_blocks,
+                },
+            )
+        }
+        HandoffError::Drift(drift) => ShellError::with_detail(
+            Code::HandoffDrift,
+            "the candidate changed after the preview; prepare and approve it again",
+            ShellErrorDetail::HandoffDrift {
+                changed: drift.changed().iter().copied().map(binding_part).collect(),
+            },
+        ),
+        HandoffError::NotApproved => ShellError::new(
+            Code::HandoffNotApproved,
+            "approve the handoff before publishing it",
+        ),
+        HandoffError::PublicRemoteNotConfirmed => ShellError::new(
+            Code::PublicRemoteUnconfirmed,
+            "confirm publishing this handoff to a possibly public remote first",
+        ),
+        HandoffError::PushRejected(rejection) => ShellError::with_detail(
+            Code::PushRejected,
+            "the remote refused the push; the handoff is kept for a retry",
+            ShellErrorDetail::HandoffPushRejected {
+                reason: rejection.as_str(),
+                remote_message: match &rejection {
+                    RemoteRejection::Refused(text) => Some(capped(text)),
+                    RemoteRejection::NonFastForward | RemoteRejection::StaleLease => None,
+                },
+            },
+        ),
+        HandoffError::Uncertain(why) => reason(
+            Code::HandoffUncertain,
+            "the handoff is uncertain and needs review",
+            why.as_str(),
+        ),
+        HandoffError::WorktreeChanged => ShellError::new(
+            Code::WorktreeChanged,
+            "the worktree changed while the candidate was built; prepare again",
+        ),
+        HandoffError::NotOnRemote => ShellError::new(
+            Code::HandoffNotOnRemote,
+            "the handoff is no longer on the remote",
+        ),
+        HandoffError::Invalid(invalid) => reason(
+            Code::HandoffInvalid,
+            "the handoff failed validation; nothing was previewed or claimed",
+            invalid_reason(&invalid),
+        ),
+        HandoffError::ProjectMismatch => ShellError::new(
+            Code::ProjectMismatch,
+            "the handoff belongs to another project",
+        ),
+        HandoffError::WorktreePathRefused => ShellError::new(
+            Code::WorktreePathRefused,
+            "the worktree must be an absolute path outside the repository",
+        ),
+        HandoffError::WorktreePathTaken => ShellError::new(
+            Code::WorktreePathTaken,
+            "another checkout is already at the worktree path",
+        ),
+        HandoffError::NotPreviewed => ShellError::new(
+            Code::HandoffNotPreviewed,
+            "preview the handoff before claiming it",
+        ),
+        HandoffError::NotStale => ShellError::new(
+            Code::HandoffNotStale,
+            "the handoff is not old enough to clean up",
+        ),
+        HandoffError::RecordCorrupt => ShellError::new(
+            Code::HandoffRecordCorrupt,
+            "the handoff record is malformed",
+        ),
+        HandoffError::Store(_) => ShellError::new(
+            Code::HandoffStoreUnavailable,
+            "the handoff store could not be read or written",
+        ),
+        HandoffError::Git(error) => git_failed(&error),
+    }
+}
+
+/// What `handoff_prepare` asks for, once validated.
+#[derive(Debug, Clone)]
+pub(crate) struct PrepareInput {
+    pub workspace: WorkspaceRoot,
+    pub outbox: OutboxPath,
+    pub agent: LogicalAgentId,
+    pub selected: Vec<RepoPath>,
+}
+
+/// Prepare a handoff of `input.workspace` within the launch slot `_slot`
+/// holds: refuse while a supervised process runs, then hand the harness
+/// run the tracker holds to the stop-first coordinator.
+///
+/// # Errors
+///
+/// `run-active` while a process runs, before anything is read; the mapped
+/// coordinator error ([`handoff_error`]), `harness-not-stopped` among
+/// them. Blocks are not errors: the preview lists them.
+pub(crate) fn prepare_for(
+    activity: &(impl RunActivity + ?Sized),
+    tracker: &RunTracker,
+    _slot: &SwitchTicket,
+    ports: &HandoffPorts<'_>,
+    input: PrepareInput,
+) -> Result<HandoffPrepareDto, ShellError> {
+    if activity.any_running() {
+        return Err(process_running());
+    }
+    let harness = harness_run(tracker, &input.workspace);
+    let request = PrepareRequest {
+        repo: input.workspace.path().to_path_buf(),
+        agent: input.agent,
+        harness,
+        outbox: input.outbox,
+        selected: input.selected,
+    };
+    let prepared = prepare(ports, request).map_err(handoff_error)?;
+    Ok(HandoffPrepareDto::from_prepared(&prepared))
+}
+
+/// Approve the prepared `handoff` within the launch slot `_slot` holds:
+/// the candidate is rebuilt and checked against the previewed binding.
+///
+/// # Errors
+///
+/// `run-active` while a process runs; the mapped coordinator error.
+pub(crate) fn approve_for(
+    activity: &(impl RunActivity + ?Sized),
+    _slot: &SwitchTicket,
+    ports: &HandoffPorts<'_>,
+    workspace: &WorkspaceRoot,
+    handoff: &HandoffId,
+) -> Result<HandoffApproveDto, ShellError> {
+    if activity.any_running() {
+        return Err(process_running());
+    }
+    let binding = approve(ports, workspace.path(), handoff).map_err(handoff_error)?;
+    Ok(HandoffApproveDto::from_binding(&binding))
+}
+
+/// Whether consent holds for the upstream remote, and what to show when
+/// it does not (S6).
+///
+/// # Errors
+///
+/// The mapped coordinator error.
+pub(crate) fn consent_check_for(
+    ports: &HandoffPorts<'_>,
+    workspace: &WorkspaceRoot,
+) -> Result<HandoffConsentCheckDto, ShellError> {
+    check_consent(ports, workspace.path())
+        .map(|check| HandoffConsentCheckDto::from_check(&check))
+        .map_err(handoff_error)
+}
+
+/// Grant consent for `remote`'s configuration as it was shown, `shown`
+/// being the digest `handoff_consent_check` gave.
+///
+/// # Errors
+///
+/// `consent-changed`, with the configuration as it is now, when it
+/// changed since; the mapped coordinator error.
+pub(crate) fn consent_grant_for(
+    ports: &HandoffPorts<'_>,
+    workspace: &WorkspaceRoot,
+    remote: &str,
+    shown: &Sha256Digest,
+) -> Result<HandoffConsentGrantDto, ShellError> {
+    grant_consent(ports, workspace.path(), remote, shown).map_err(handoff_error)?;
+    Ok(HandoffConsentGrantDto {
+        schema: "omnifrons.handoff-consent-grant/1".to_string(),
+        remote: remote.to_string(),
+    })
+}
+
+/// Confirm publishing `handoff` to a possibly public remote (R17).
+pub(crate) fn confirm_for(
+    ports: &HandoffPorts<'_>,
+    handoff: &HandoffId,
+) -> Result<HandoffConfirmDto, ShellError> {
+    confirm_public_remote(ports, handoff).map_err(handoff_error)?;
+    Ok(HandoffConfirmDto {
+        schema: "omnifrons.handoff-confirm-public-remote/1".to_string(),
+        handoff_id: handoff.as_str().to_string(),
+    })
+}
+
+/// Publish (or resume publishing) the approved `handoff`.
+pub(crate) fn publish_for(
+    ports: &HandoffPorts<'_>,
+    workspace: &WorkspaceRoot,
+    handoff: &HandoffId,
+) -> Result<HandoffPublishDto, ShellError> {
+    publish(ports, workspace.path(), handoff)
+        .map(|published| HandoffPublishDto::from_published(&published))
+        .map_err(handoff_error)
+}
+
+/// Cancel `handoff` before it is claimed.
+pub(crate) fn cancel_for(
+    ports: &HandoffPorts<'_>,
+    workspace: &WorkspaceRoot,
+    handoff: &HandoffId,
+) -> Result<HandoffCancelDto, ShellError> {
+    cancel(ports, workspace.path(), handoff)
+        .map(|cancelled| HandoffCancelDto::from_cancelled(handoff, &cancelled))
+        .map_err(handoff_error)
+}
+
+/// The handoffs this device prepared in the workspace's project.
+pub(crate) fn list_sent_for(
+    ports: &HandoffPorts<'_>,
+    workspace: &WorkspaceRoot,
+) -> Result<HandoffSentListDto, ShellError> {
+    list_sent(ports, workspace.path())
+        .map(|sent| HandoffSentListDto::from_sent(&sent))
+        .map_err(handoff_error)
+}
+
+/// The upstream remote's handoff refs.
+pub(crate) fn list_remote_for(
+    ports: &HandoffPorts<'_>,
+    workspace: &WorkspaceRoot,
+) -> Result<HandoffRemoteListDto, ShellError> {
+    list_remote(ports, workspace.path())
+        .map(|listing| HandoffRemoteListDto::from_listing(&listing))
+        .map_err(handoff_error)
+}
+
+/// Fetch, validate and preview `managed_ref`; the checkout is untouched.
+pub(crate) fn receive_preview_for(
+    ports: &HandoffPorts<'_>,
+    workspace: &WorkspaceRoot,
+    managed_ref: &ManagedRef,
+) -> Result<HandoffReceivePreviewDto, ShellError> {
+    receive_preview(ports, workspace.path(), managed_ref)
+        .map(|preview| HandoffReceivePreviewDto::from_preview(&preview))
+        .map_err(handoff_error)
+}
+
+/// Claim the previewed `managed_ref` into a new worktree.
+pub(crate) fn claim_for(
+    ports: &HandoffPorts<'_>,
+    workspace: &WorkspaceRoot,
+    managed_ref: ManagedRef,
+    worktree: Option<PathBuf>,
+) -> Result<HandoffClaimDto, ShellError> {
+    let handoff_id = managed_ref.handoff().as_str().to_string();
+    let request = ClaimRequest {
+        repo: workspace.path().to_path_buf(),
+        managed_ref,
+        worktree,
+    };
+    let claimed = claim(ports, request).map_err(handoff_error)?;
+    Ok(HandoffClaimDto {
+        schema: "omnifrons.handoff-claim/1".to_string(),
+        handoff_id,
+        worktree_display_path: claimed.worktree.to_string_lossy().into_owned(),
+        state: claimed.state.as_str(),
+    })
+}
+
+/// Delete the stale `managed_ref` from the remote, under a lease on
+/// `expected`.
+pub(crate) fn cleanup_for(
+    ports: &HandoffPorts<'_>,
+    workspace: &WorkspaceRoot,
+    managed_ref: &ManagedRef,
+    expected: &GitObjectId,
+) -> Result<HandoffCleanupDto, ShellError> {
+    let cleaned =
+        cleanup_stale(ports, workspace.path(), managed_ref, expected).map_err(handoff_error)?;
+    Ok(HandoffCleanupDto {
+        schema: "omnifrons.handoff-cleanup/1".to_string(),
+        managed_ref: managed_ref.to_string(),
+        result: match cleaned {
+            StaleCleanup::Deleted => "deleted",
+            StaleCleanup::NotAtExpected => "not-at-expected",
+        },
+    })
+}
+
+/// The active workspace of `app`'s shell state.
+fn workspace(app: &AppHandle) -> Result<WorkspaceRoot, ShellError> {
+    workspace_in(&app.state::<AdapterState>())
+}
+
+/// Run `work` over the handoff's ports on the blocking pool, Git located
+/// there on first use.
+///
+/// # Errors
+///
+/// `git-unavailable`, `work`'s own errors, and `handoff-store-unavailable`
+/// naming `what` when the task panicked: it may have stopped partway, and
+/// a retry resumes every step it journaled.
+async fn with_ports<T, Work>(
+    app: AppHandle,
+    what: &'static str,
+    work: Work,
+) -> Result<T, ShellError>
+where
+    Work: FnOnce(&HandoffPorts<'_>) -> Result<T, ShellError> + Send + 'static,
+    T: Send + 'static,
+{
+    run_blocking(
+        task_panicked(ShellErrorCode::HandoffStoreUnavailable, what),
+        move || {
+            let state = app.state::<HandoffShellState>();
+            let ports = state.ports()?;
+            work(&ports)
+        },
+    )
+    .await?
+}
+
+/// Prepare a handoff of the active workspace (S2): the candidate built
+/// from worktree bytes in a temporary index, every path classified, and
+/// `prepared` recorded when a candidate was built. `adapter_id` is the
+/// active adapter (the logical agent); `selected` the untracked and binary
+/// paths the user opted in (S3).
+///
+/// # Errors
+///
+/// `unknown-adapter`, `invalid-request`, `run-active` (the slot is taken
+/// or a process runs), `workspace-unavailable`, the outbox policy's error,
+/// `git-unavailable`, [`handoff_error`]'s codes, and
+/// `handoff-store-unavailable` when its task panicked.
+#[tauri::command]
+pub async fn handoff_prepare(
+    app: AppHandle,
+    adapter_id: String,
+    selected: Vec<String>,
+) -> Result<HandoffPrepareDto, ShellError> {
+    use omnifrons_app::outbox_policy::OutboxPolicyStore as _;
+    let agent = parse_agent(&adapter_id)?;
+    let selected = parse_selection(selected)?;
+    let tracker = app.state::<AdapterState>().runs.clone();
+    let slot = begin_step(&tracker)?;
+    let workspace = workspace(&app)?;
+    let policy = app.state::<OutboxState>().policy_store.load(&workspace)?;
+    let outbox = policy.outbox().clone();
+    let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
+    with_ports(app, "the handoff could not be prepared", move |ports| {
+        let input = PrepareInput {
+            workspace,
+            outbox,
+            agent,
+            selected,
+        };
+        prepare_for(&supervisor, &tracker, &slot, ports, input)
+    })
+    .await
+}
+
+/// Approve the prepared handoff `handoff_id` (the plan id): the candidate
+/// is rebuilt, and refused while a block remains or on any drift from the
+/// preview.
+///
+/// # Errors
+///
+/// `invalid-request`, `run-active`, `workspace-unavailable`,
+/// `git-unavailable`, [`handoff_error`]'s codes (`handoff-not-approvable`,
+/// `handoff-drift` among them), `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_approve(
+    app: AppHandle,
+    handoff_id: String,
+) -> Result<HandoffApproveDto, ShellError> {
+    let handoff = parse_handoff_id(&handoff_id)?;
+    let tracker = app.state::<AdapterState>().runs.clone();
+    let slot = begin_step(&tracker)?;
+    let workspace = workspace(&app)?;
+    let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
+    with_ports(app, "the handoff could not be approved", move |ports| {
+        approve_for(&supervisor, &slot, ports, &workspace, &handoff)
+    })
+    .await
+}
+
+/// Whether consent holds for the upstream remote's current Git
+/// configuration (S6), and what to show when it does not.
+///
+/// # Errors
+///
+/// `workspace-unavailable`, `git-unavailable`, [`handoff_error`]'s codes
+/// (`no-upstream`, `remote-refused`), `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_consent_check(app: AppHandle) -> Result<HandoffConsentCheckDto, ShellError> {
+    let workspace = workspace(&app)?;
+    with_ports(app, "the consent could not be checked", move |ports| {
+        consent_check_for(ports, &workspace)
+    })
+    .await
+}
+
+/// Grant consent for `remote`'s configuration as it was shown: `digest`
+/// is the hex `handoff_consent_check` gave.
+///
+/// # Errors
+///
+/// `invalid-request`, `workspace-unavailable`, `git-unavailable`,
+/// `consent-changed` when the configuration changed since it was shown,
+/// [`handoff_error`]'s other codes, `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_consent_grant(
+    app: AppHandle,
+    remote: String,
+    digest: String,
+) -> Result<HandoffConsentGrantDto, ShellError> {
+    let remote = parse_remote(remote)?;
+    let shown = parse_digest(&digest)?;
+    let workspace = workspace(&app)?;
+    with_ports(app, "the consent could not be granted", move |ports| {
+        consent_grant_for(ports, &workspace, &remote, &shown)
+    })
+    .await
+}
+
+/// Confirm publishing `handoff_id` to a remote that may be public
+/// (HTP-001-R17). Only the store is written: no workspace is needed.
+///
+/// # Errors
+///
+/// `invalid-request`, `git-unavailable`, [`handoff_error`]'s codes,
+/// `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_confirm_public_remote(
+    app: AppHandle,
+    handoff_id: String,
+) -> Result<HandoffConfirmDto, ShellError> {
+    let handoff = parse_handoff_id(&handoff_id)?;
+    with_ports(
+        app,
+        "the public remote could not be confirmed",
+        move |ports| confirm_for(ports, &handoff),
+    )
+    .await
+}
+
+/// Publish the approved `handoff_id`, resuming from its journal: the
+/// commit, the create-only local ref, the exact non-forced push, then
+/// `published-unverified` (S5).
+///
+/// # Errors
+///
+/// `invalid-request`, `workspace-unavailable`, `git-unavailable`,
+/// [`handoff_error`]'s codes (`consent-needed`, `public-remote-unconfirmed`,
+/// `push-rejected`, `handoff-uncertain`...), `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_publish(
+    app: AppHandle,
+    handoff_id: String,
+) -> Result<HandoffPublishDto, ShellError> {
+    let handoff = parse_handoff_id(&handoff_id)?;
+    let workspace = workspace(&app)?;
+    with_ports(app, "the handoff could not be published", move |ports| {
+        publish_for(ports, &workspace, &handoff)
+    })
+    .await
+}
+
+/// Cancel `handoff_id` before it is claimed: the remote ref deleted under
+/// a lease, then the local ref, then `aborted` (S8).
+///
+/// # Errors
+///
+/// `invalid-request`, `workspace-unavailable`, `git-unavailable`,
+/// [`handoff_error`]'s codes, `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_cancel(
+    app: AppHandle,
+    handoff_id: String,
+) -> Result<HandoffCancelDto, ShellError> {
+    let handoff = parse_handoff_id(&handoff_id)?;
+    let workspace = workspace(&app)?;
+    with_ports(app, "the handoff could not be cancelled", move |ports| {
+        cancel_for(ports, &workspace, &handoff)
+    })
+    .await
+}
+
+/// The handoffs this device prepared in the active workspace's project.
+///
+/// # Errors
+///
+/// `workspace-unavailable`, `git-unavailable`, [`handoff_error`]'s codes,
+/// `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_list_sent(app: AppHandle) -> Result<HandoffSentListDto, ShellError> {
+    let workspace = workspace(&app)?;
+    with_ports(app, "the sent handoffs could not be listed", move |ports| {
+        list_sent_for(ports, &workspace)
+    })
+    .await
+}
+
+/// The upstream remote's handoff refs, the stale ones marked (S8).
+///
+/// # Errors
+///
+/// `workspace-unavailable`, `git-unavailable`, [`handoff_error`]'s codes
+/// (`consent-needed` among them), `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_list_remote(app: AppHandle) -> Result<HandoffRemoteListDto, ShellError> {
+    let workspace = workspace(&app)?;
+    with_ports(
+        app,
+        "the remote handoffs could not be listed",
+        move |ports| list_remote_for(ports, &workspace),
+    )
+    .await
+}
+
+/// Fetch `managed_ref` into the private namespace, validate and preview
+/// it (S7); the checkout is untouched.
+///
+/// # Errors
+///
+/// `invalid-request`, `workspace-unavailable`, `git-unavailable`,
+/// [`handoff_error`]'s codes (`handoff-invalid`, `project-mismatch`,
+/// `handoff-not-on-remote`...), `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_receive_preview(
+    app: AppHandle,
+    managed_ref: String,
+) -> Result<HandoffReceivePreviewDto, ShellError> {
+    let managed_ref = parse_managed_ref(&managed_ref)?;
+    let workspace = workspace(&app)?;
+    with_ports(app, "the handoff could not be previewed", move |ports| {
+        receive_preview_for(ports, &workspace, &managed_ref)
+    })
+    .await
+}
+
+/// Claim the previewed `managed_ref` (S7, an explicit user action): a new
+/// worktree detached at the handoff commit, at `worktree` or by default
+/// `<repo>-handoffs/<handoff-id>` beside the repository, then the remote
+/// ref deleted under a lease (S8).
+///
+/// # Errors
+///
+/// `invalid-request`, `workspace-unavailable`, `git-unavailable`,
+/// [`handoff_error`]'s codes (`handoff-not-previewed`,
+/// `worktree-path-refused`, `worktree-path-taken`, `handoff-uncertain`...),
+/// `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_claim(
+    app: AppHandle,
+    managed_ref: String,
+    worktree: Option<String>,
+) -> Result<HandoffClaimDto, ShellError> {
+    let managed_ref = parse_managed_ref(&managed_ref)?;
+    let worktree = parse_worktree(worktree)?;
+    let workspace = workspace(&app)?;
+    with_ports(app, "the handoff could not be claimed", move |ports| {
+        claim_for(ports, &workspace, managed_ref, worktree)
+    })
+    .await
+}
+
+/// Delete a stale handoff ref (older than 7 days, S8) from the remote,
+/// under a lease on `commit`, the one the listing showed.
+///
+/// # Errors
+///
+/// `invalid-request`, `workspace-unavailable`, `git-unavailable`,
+/// [`handoff_error`]'s codes (`handoff-not-stale`...),
+/// `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_cleanup_stale(
+    app: AppHandle,
+    managed_ref: String,
+    commit: String,
+) -> Result<HandoffCleanupDto, ShellError> {
+    let managed_ref = parse_managed_ref(&managed_ref)?;
+    let expected = parse_commit(&commit)?;
+    let workspace = workspace(&app)?;
+    with_ports(
+        app,
+        "the stale handoff could not be cleaned up",
+        move |ports| cleanup_for(ports, &workspace, &managed_ref, &expected),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use omnifrons_adapters::git_cli::{GitCliOptions, GitEnv};
+    use omnifrons_adapters::{FsHandoffStore, GitCli, Sha2Hasher};
+    use omnifrons_app::handoff::git_port::GitFailure;
+    use omnifrons_app::handoff::{
+        ConsentRequest, GitPortError, HandoffError, HandoffPorts, HandoffStoreError,
+        InvalidHandoff, RemoteRejection, Terminal, UncertainReason,
+    };
+    use omnifrons_app::{ProcessId, ProcessTerminalState, WorkspaceRoot};
+    use omnifrons_domain::adapter::{AdapterId, AgentPrompt};
+    use omnifrons_domain::executable::Sha256Digest;
+    use omnifrons_domain::handoff::candidate::{ApprovalBinding, NotApprovable};
+    use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, ManifestDigest};
+    use omnifrons_domain::handoff::remote::RemoteUrlError;
+    use omnifrons_domain::handoff::state::HandoffState;
+    use omnifrons_domain::outbox::{OutboxPath, RunId};
+    use omnifrons_domain::switch_checkpoint::Unproven;
+    use serde_json::{Value, json};
+
+    use super::{
+        PrepareInput, approve_for, begin_step, consent_check_for, consent_grant_for, git_failed,
+        handoff_error, harness_run, parse_agent, parse_commit, parse_digest, parse_handoff_id,
+        parse_managed_ref, parse_remote, parse_selection, parse_worktree, prepare_for,
+        slot_refused, workspace_in,
+    };
+    use crate::adapter_state::{AdapterState, RunTracker, SlotRefusal, TrackedRun};
+    use crate::executable_state::SystemClock;
+    use crate::ipc::dto::{HANDOFF_GIT_MESSAGE_MAX_CHARS, ShellError, ShellErrorCode};
+    use crate::ipc::publication::RunActivity;
+
+    fn json_of(value: &impl serde::Serialize) -> Value {
+        serde_json::to_value(value).expect("serialization must succeed")
+    }
+
+    /// No supervised process is running.
+    struct Idle;
+
+    impl RunActivity for Idle {
+        fn any_running(&self) -> bool {
+            false
+        }
+    }
+
+    /// A supervised process is running.
+    struct Busy;
+
+    impl RunActivity for Busy {
+        fn any_running(&self) -> bool {
+            true
+        }
+    }
+
+    fn oid(fill: char) -> GitObjectId {
+        GitObjectId::parse(&fill.to_string().repeat(40)).expect("object id")
+    }
+
+    fn handoff_id() -> HandoffId {
+        HandoffId::new(1_790_000_000, [1, 2, 3, 4, 5, 6, 7, 8]).expect("handoff id")
+    }
+
+    fn digest(fill: u8) -> Sha256Digest {
+        Sha256Digest([fill; 32])
+    }
+
+    /// Every coordinator error answers its own fixed code, and the detail
+    /// carries its token, state, consent or counts; no message holds the
+    /// error's own text.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one table of cases
+    fn every_handoff_error_answers_its_code_and_detail() {
+        let request = ConsentRequest {
+            remote: "origin".to_string(),
+            url: "https://example.invalid/repo.git".to_string(),
+            findings: vec![omnifrons_app::handoff::ConfigFindingView {
+                scope: "local".to_string(),
+                key: "credential.helper".to_string(),
+                value: Some("store".to_string()),
+                execution_capable: true,
+            }],
+            digest: digest(0xab),
+        };
+        let consent = json!({
+            "consent": {
+                "remote": "origin",
+                "url": "https://example.invalid/repo.git",
+                "findings": [{
+                    "scope": "local",
+                    "key": "credential.helper",
+                    "value": "store",
+                    "class": "execution-capable",
+                }],
+                "digest": "ab".repeat(32),
+            }
+        });
+        let approved = ApprovalBinding::new(
+            handoff_id(),
+            oid('a'),
+            oid('b'),
+            ManifestDigest::from_sha256(digest(1)),
+        );
+        let rebuilt = ApprovalBinding::new(
+            handoff_id(),
+            oid('a'),
+            oid('c'),
+            ManifestDigest::from_sha256(digest(2)),
+        );
+        let drift = approved
+            .check(&rebuilt)
+            .expect_err("the tree and manifest differ");
+        let cases: Vec<(HandoffError, &str, Value)> = vec![
+            (
+                HandoffError::HarnessActive(Unproven::DescendantsUnproven),
+                "harness-not-stopped",
+                json!({ "reason": "descendants-unproven" }),
+            ),
+            (
+                HandoffError::NotRepositoryRoot,
+                "not-repository-root",
+                Value::Null,
+            ),
+            (
+                HandoffError::ShallowRepository,
+                "shallow-repository",
+                Value::Null,
+            ),
+            (HandoffError::NoUpstream, "no-upstream", Value::Null),
+            (
+                HandoffError::RemoteRefused(RemoteUrlError::DisallowedScheme("file".into())),
+                "remote-refused",
+                json!({ "reason": "disallowed-scheme" }),
+            ),
+            (
+                HandoffError::RemoteRefused(RemoteUrlError::CredentialInUrl),
+                "remote-refused",
+                json!({ "reason": "credential-in-url" }),
+            ),
+            (
+                HandoffError::ConsentNeeded(Box::new(request.clone())),
+                "consent-needed",
+                consent.clone(),
+            ),
+            (
+                HandoffError::ConsentChanged(Box::new(request)),
+                "consent-changed",
+                consent,
+            ),
+            (HandoffError::NotFound, "handoff-unknown", Value::Null),
+            (
+                HandoffError::Concluded(Terminal::Claimed),
+                "handoff-concluded",
+                json!({ "state": "claimed" }),
+            ),
+            (
+                HandoffError::WrongState(HandoffState::PublishedUnverified),
+                "handoff-wrong-state",
+                json!({ "state": "published-unverified" }),
+            ),
+            (
+                HandoffError::NotApprovable(NotApprovable::Blocked {
+                    paths: 2,
+                    repository: 1,
+                }),
+                "handoff-not-approvable",
+                json!({ "reason": "blocked", "pathBlocks": 2, "repositoryBlocks": 1 }),
+            ),
+            (
+                HandoffError::NotApprovable(NotApprovable::NoCandidate),
+                "handoff-not-approvable",
+                json!({ "reason": "no-candidate", "pathBlocks": 0, "repositoryBlocks": 0 }),
+            ),
+            (
+                HandoffError::Drift(drift),
+                "handoff-drift",
+                json!({ "changed": ["tree", "manifest"] }),
+            ),
+            (
+                HandoffError::NotApproved,
+                "handoff-not-approved",
+                Value::Null,
+            ),
+            (
+                HandoffError::PublicRemoteNotConfirmed,
+                "public-remote-unconfirmed",
+                Value::Null,
+            ),
+            (
+                HandoffError::PushRejected(RemoteRejection::Refused("hook declined".into())),
+                "push-rejected",
+                json!({ "reason": "refused", "remoteMessage": "hook declined" }),
+            ),
+            (
+                HandoffError::PushRejected(RemoteRejection::StaleLease),
+                "push-rejected",
+                json!({ "reason": "stale-lease" }),
+            ),
+            (
+                HandoffError::Uncertain(UncertainReason::ClaimRaced),
+                "handoff-uncertain",
+                json!({ "reason": "claim-raced" }),
+            ),
+            (
+                HandoffError::WorktreeChanged,
+                "worktree-changed",
+                Value::Null,
+            ),
+            (
+                HandoffError::NotOnRemote,
+                "handoff-not-on-remote",
+                Value::Null,
+            ),
+            (
+                HandoffError::Invalid(InvalidHandoff::RefMoved),
+                "handoff-invalid",
+                json!({ "reason": "ref-moved" }),
+            ),
+            (
+                HandoffError::Invalid(InvalidHandoff::Message(
+                    omnifrons_app::handoff::message::MessageError::Malformed,
+                )),
+                "handoff-invalid",
+                json!({ "reason": "malformed-message" }),
+            ),
+            (
+                HandoffError::ProjectMismatch,
+                "project-mismatch",
+                Value::Null,
+            ),
+            (
+                HandoffError::WorktreePathRefused,
+                "worktree-path-refused",
+                Value::Null,
+            ),
+            (
+                HandoffError::WorktreePathTaken,
+                "worktree-path-taken",
+                Value::Null,
+            ),
+            (
+                HandoffError::NotPreviewed,
+                "handoff-not-previewed",
+                Value::Null,
+            ),
+            (HandoffError::NotStale, "handoff-not-stale", Value::Null),
+            (
+                HandoffError::RecordCorrupt,
+                "handoff-record-corrupt",
+                Value::Null,
+            ),
+            (
+                HandoffError::Store(HandoffStoreError::Unavailable),
+                "handoff-store-unavailable",
+                Value::Null,
+            ),
+            (
+                HandoffError::Git(GitPortError::new(
+                    GitFailure::TimedOut,
+                    "git push timed out",
+                )),
+                "git-failed",
+                json!({ "kind": "timed-out", "gitMessage": "git push timed out" }),
+            ),
+        ];
+        for (error, code, detail) in cases {
+            let text = error.to_string();
+            let wire = json_of(&handoff_error(error));
+            assert_eq!(wire["code"], json!(code), "{text}");
+            assert_eq!(
+                wire.get("detail").cloned().unwrap_or(Value::Null),
+                detail,
+                "{text}"
+            );
+            let message = wire["message"].as_str().expect("message");
+            assert!(!message.is_empty(), "{code}");
+            for dynamic in [
+                "origin",
+                "example.invalid",
+                "file",
+                "hook declined",
+                "git push",
+            ] {
+                assert!(!message.contains(dynamic), "{code}: {message}");
+            }
+        }
+    }
+
+    /// L12: a filter driver the adapter cannot turn off is S4's filter
+    /// block, its own code, never a generic Git failure.
+    #[test]
+    fn an_unsupported_filter_driver_is_its_own_refusal() {
+        let error = GitPortError::new(
+            GitFailure::UnsupportedFilterDriver,
+            "filter driver \"a=b\" cannot be turned off for this call, so it was refused",
+        );
+        let wire = json_of(&handoff_error(HandoffError::Git(error)));
+        assert_eq!(wire["code"], json!("filter-driver-unsupported"));
+        assert_eq!(wire["detail"]["kind"], json!("unsupported-filter-driver"));
+        assert!(
+            wire["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("filter")),
+            "{wire}"
+        );
+    }
+
+    /// Git's scrubbed message is capped, and stays out of the fixed text.
+    #[test]
+    fn a_git_message_is_capped_and_kept_out_of_the_message() {
+        let long = "x".repeat(HANDOFF_GIT_MESSAGE_MAX_CHARS + 50);
+        let wire = json_of(&git_failed(&GitPortError::new(GitFailure::Failed, long)));
+        assert_eq!(wire["code"], json!("git-failed"));
+        assert_eq!(wire["message"], json!("a Git call failed"));
+        let carried = wire["detail"]["gitMessage"].as_str().expect("git message");
+        assert_eq!(carried.chars().count(), HANDOFF_GIT_MESSAGE_MAX_CHARS);
+    }
+
+    /// A slot held by a launch, a pick, a switch step or another handoff
+    /// step refuses a handoff step `run-active`, in handoff words.
+    #[test]
+    fn a_taken_launch_slot_refuses_a_handoff_step_run_active() {
+        for refusal in [
+            SlotRefusal::SwitchInProgress,
+            SlotRefusal::LaunchInFlight,
+            SlotRefusal::WorkspaceChanging,
+        ] {
+            let error = slot_refused(refusal);
+            assert_eq!(error.code, ShellErrorCode::RunActive);
+            assert!(error.message.contains("hand off"), "{}", error.message);
+        }
+        let tracker = RunTracker::default();
+        let held = begin_step(&tracker).expect("the first step takes the slot");
+        let refused = begin_step(&tracker).expect_err("the slot is held");
+        assert_eq!(refused.code, ShellErrorCode::RunActive);
+        drop(held);
+        assert!(begin_step(&tracker).is_ok(), "the slot is free again");
+    }
+
+    /// Without an active workspace every repository command is refused
+    /// `workspace-unavailable`.
+    #[test]
+    fn no_active_workspace_answers_workspace_unavailable() {
+        let state = AdapterState::new();
+        let error = workspace_in(&state).expect_err("no workspace");
+        assert_eq!(error.code, ShellErrorCode::WorkspaceUnavailable);
+    }
+
+    /// Wire inputs are validated before any work: a malformed one is
+    /// `invalid-request`, an adapter outside the built-in set
+    /// `unknown-adapter`.
+    #[test]
+    fn wire_inputs_are_validated() {
+        let code = |result: Result<(), ShellError>| result.expect_err("refused").code;
+        let invalid = ShellErrorCode::InvalidRequest;
+        assert_eq!(
+            parse_agent("claude-code").expect("agent").as_str(),
+            "claude-code"
+        );
+        assert_eq!(
+            code(parse_agent("nope").map(drop)),
+            ShellErrorCode::UnknownAdapter
+        );
+        assert_eq!(code(parse_handoff_id("nope").map(drop)), invalid);
+        assert!(parse_handoff_id(handoff_id().as_str()).is_ok());
+        assert_eq!(
+            code(parse_managed_ref("refs/heads/main").map(drop)),
+            invalid
+        );
+        let managed = format!("refs/omnifrons/handoffs/claude-code/{}", handoff_id());
+        assert!(parse_managed_ref(&managed).is_ok());
+        assert_eq!(code(parse_commit("abc").map(drop)), invalid);
+        assert_eq!(code(parse_digest("abc").map(drop)), invalid);
+        assert!(parse_digest(&"0f".repeat(32)).is_ok());
+        for remote in ["", "-origin", "or igin", "a\nb"] {
+            assert_eq!(code(parse_remote(remote.to_string()).map(drop)), invalid);
+        }
+        assert_eq!(
+            parse_remote("origin".to_string()).expect("remote"),
+            "origin"
+        );
+        for selected in [vec!["../x"], vec!["/abs"], vec!["a.txt", "a.txt"]] {
+            let selected = selected.into_iter().map(String::from).collect();
+            assert_eq!(code(parse_selection(selected).map(drop)), invalid);
+        }
+        assert_eq!(
+            parse_selection(vec!["b.txt".into(), "a.txt".into()])
+                .expect("selection")
+                .iter()
+                .map(omnifrons_domain::handoff::manifest::RepoPath::as_str)
+                .collect::<Vec<_>>(),
+            ["b.txt", "a.txt"]
+        );
+        assert_eq!(parse_worktree(None).expect("default"), None);
+        let absolute = std::env::temp_dir().join("handoff-worktree");
+        let parent = std::env::temp_dir().join("x").join("..").join("y");
+        for refused in ["relative/path".to_string(), parent.display().to_string()] {
+            assert_eq!(code(parse_worktree(Some(refused)).map(drop)), invalid);
+        }
+        assert_eq!(
+            parse_worktree(Some(absolute.display().to_string())).expect("absolute"),
+            Some(absolute)
+        );
+    }
+
+    fn tracked(workspace: &WorkspaceRoot, run: &str) -> TrackedRun {
+        TrackedRun {
+            process: ProcessId(4242),
+            run_id: RunId::new(run).expect("run id"),
+            adapter: AdapterId::parse("claude-code").expect("adapter"),
+            prompt: AgentPrompt::new("fix the parser").expect("prompt"),
+            workspace: workspace.clone(),
+        }
+    }
+
+    /// The harness run is read from the tracker as the switch reads it:
+    /// none, the live run with no terminal state, or the last finished run
+    /// with the state its forwarder observed.
+    #[test]
+    fn the_harness_run_is_read_from_the_tracker() {
+        let scratch = Scratch::new("harness-run");
+        let workspace = scratch.workspace();
+        let tracker = RunTracker::default();
+        let none = harness_run(&tracker, &workspace);
+        assert_eq!((none.run, none.terminal), (None, None));
+        let run = tracked(&workspace, "run-1790000000-0-1");
+        tracker.record_live(run.clone());
+        let live = harness_run(&tracker, &workspace);
+        assert_eq!((live.run, live.terminal), (Some(run.run_id.clone()), None));
+        let exited = ProcessTerminalState::Exited { code: Some(0) };
+        tracker.record_finished(&run.run_id, Some(exited));
+        let finished = harness_run(&tracker, &workspace);
+        assert_eq!(
+            (finished.run, finished.terminal),
+            (Some(run.run_id), Some(exited))
+        );
+        assert!(harness_run(&tracker, &workspace).quiescence().is_ok());
+    }
+
+    /// A temporary root holding a repository, a sandboxed `HOME` and the
+    /// app data directory, removed on drop. Neither the test-side `git`
+    /// nor the adapter reads the user's global configuration.
+    struct Scratch {
+        root: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "omnifrons-handoff-ipc-{}-{label}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            for dir in ["home", "xdg", "scratch", "data", "repo"] {
+                std::fs::create_dir_all(root.join(dir)).expect("scratch dir");
+            }
+            Self { root }
+        }
+
+        fn repo(&self) -> PathBuf {
+            self.root.join("repo")
+        }
+
+        fn workspace(&self) -> WorkspaceRoot {
+            WorkspaceRoot::new(self.repo()).expect("workspace")
+        }
+
+        fn data(&self) -> PathBuf {
+            self.root.join("data")
+        }
+
+        fn write(&self, path: &str, bytes: &str) {
+            std::fs::write(self.repo().join(path), bytes).expect("write");
+        }
+
+        fn git(&self, args: &[&str]) {
+            let output = Command::new("git")
+                .current_dir(self.repo())
+                .env("HOME", self.root.join("home"))
+                .env("USERPROFILE", self.root.join("home"))
+                .env("XDG_CONFIG_HOME", self.root.join("xdg"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .args(["-c", "init.defaultBranch=main", "-c", "user.name=Test"])
+                .args(["-c", "user.email=test@example.invalid"])
+                .args(["-c", "commit.gpgSign=false", "-c", "core.autocrlf=false"])
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        /// A repository whose `main` has an upstream on an https remote,
+        /// with `files` committed. Nothing reaches the remote.
+        fn init(&self, files: &[(&str, &str)]) {
+            self.git(&["init", "-q"]);
+            self.git(&[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git",
+            ]);
+            self.git(&["config", "branch.main.remote", "origin"]);
+            self.git(&["config", "branch.main.merge", "refs/heads/main"]);
+            for (path, bytes) in files {
+                self.write(path, bytes);
+            }
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "-q", "--allow-empty", "-m", "initial"]);
+        }
+
+        fn ports(&self) -> Real {
+            let mut env = GitEnv::from_process();
+            assert!(env.set("HOME", self.root.join("home")));
+            assert!(env.set("USERPROFILE", self.root.join("home")));
+            assert!(env.set("XDG_CONFIG_HOME", self.root.join("xdg")));
+            env.remove("HOMEDRIVE");
+            env.remove("HOMEPATH");
+            let git = GitCli::locate(GitCliOptions {
+                env,
+                scratch_root: self.root.join("scratch"),
+                ..GitCliOptions::default()
+            })
+            .expect("git on PATH");
+            Real {
+                git,
+                store: FsHandoffStore::under(&self.data()),
+                hasher: Sha2Hasher::new(),
+                clock: SystemClock,
+            }
+        }
+
+        fn store_dir(&self) -> PathBuf {
+            self.data().join(FsHandoffStore::DIR_NAME)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// The real ports, over a sandboxed Git and a store in the scratch.
+    struct Real {
+        git: GitCli,
+        store: FsHandoffStore,
+        hasher: Sha2Hasher,
+        clock: SystemClock,
+    }
+
+    impl Real {
+        fn ports(&self) -> HandoffPorts<'_> {
+            HandoffPorts {
+                git: &self.git,
+                store: &self.store,
+                hasher: &self.hasher,
+                clock: &self.clock,
+            }
+        }
+    }
+
+    fn input(scratch: &Scratch, selected: &[&str]) -> PrepareInput {
+        PrepareInput {
+            workspace: scratch.workspace(),
+            outbox: OutboxPath::default_path(),
+            agent: parse_agent("claude-code").expect("agent"),
+            selected: parse_selection(selected.iter().map(|path| (*path).to_string()).collect())
+                .expect("selection"),
+        }
+    }
+
+    fn is_dir(path: &Path) -> bool {
+        path.is_dir()
+    }
+
+    /// A prepare or approve while a supervised process runs is refused
+    /// `run-active` before anything is read or recorded.
+    #[test]
+    fn a_running_process_refuses_prepare_and_approve_run_active() {
+        let scratch = Scratch::new("busy");
+        scratch.init(&[("a.txt", "a\n")]);
+        let real = scratch.ports();
+        let tracker = RunTracker::default();
+        let slot = begin_step(&tracker).expect("slot");
+        let refused = prepare_for(&Busy, &tracker, &slot, &real.ports(), input(&scratch, &[]))
+            .expect_err("a process runs");
+        assert_eq!(refused.code, ShellErrorCode::RunActive);
+        let refused = approve_for(
+            &Busy,
+            &slot,
+            &real.ports(),
+            &scratch.workspace(),
+            &handoff_id(),
+        )
+        .expect_err("a process runs");
+        assert_eq!(refused.code, ShellErrorCode::RunActive);
+        assert!(!is_dir(&scratch.store_dir()), "nothing was recorded");
+    }
+
+    /// A run of the workspace whose end is not observed yet is not proven
+    /// stopped: `harness-not-stopped`, with the switch's token, nothing
+    /// recorded.
+    #[test]
+    fn a_live_run_refuses_prepare_harness_not_stopped() {
+        let scratch = Scratch::new("live");
+        scratch.init(&[("a.txt", "a\n")]);
+        let real = scratch.ports();
+        let tracker = RunTracker::default();
+        tracker.record_live(tracked(&scratch.workspace(), "run-1790000000-0-2"));
+        let slot = begin_step(&tracker).expect("slot");
+        let refused = prepare_for(&Idle, &tracker, &slot, &real.ports(), input(&scratch, &[]))
+            .expect_err("the run has not ended");
+        assert_eq!(
+            json_of(&refused),
+            json!({
+                "code": "harness-not-stopped",
+                "message": "the harness run is not proven stopped; stop it and let it end before handing off",
+                "detail": { "reason": "run-not-terminal" },
+            })
+        );
+        assert!(!is_dir(&scratch.store_dir()), "nothing was recorded");
+    }
+
+    /// L12 end to end: the adapter's refusal of a filter driver it cannot
+    /// turn off reaches `handoff_prepare` as `filter-driver-unsupported`.
+    #[test]
+    fn prepare_over_an_unsupported_filter_driver_is_the_filter_block() {
+        let scratch = Scratch::new("filter");
+        scratch.init(&[("a.txt", "a\n")]);
+        scratch.git(&["config", "filter.a=b.clean", "cat"]);
+        let real = scratch.ports();
+        let tracker = RunTracker::default();
+        let slot = begin_step(&tracker).expect("slot");
+        let refused = prepare_for(&Idle, &tracker, &slot, &real.ports(), input(&scratch, &[]))
+            .expect_err("the filter driver is refused");
+        assert_eq!(refused.code, ShellErrorCode::FilterDriverUnsupported);
+        assert_eq!(
+            json_of(&refused)["detail"]["kind"],
+            json!("unsupported-filter-driver")
+        );
+    }
+
+    /// `handoff_prepare` previews every class the worktree holds, and
+    /// `handoff_approve` refuses while a block remains, then binds exactly
+    /// what a block-free preview showed.
+    #[test]
+    fn prepare_previews_the_worktree_and_approve_binds_the_preview() {
+        let scratch = Scratch::new("prepare");
+        scratch.init(&[
+            (".gitignore", "*.log\n"),
+            ("a.txt", "a\n"),
+            ("b.txt", "b\n"),
+        ]);
+        scratch.write("a.txt", "a changed\n");
+        std::fs::remove_file(scratch.repo().join("b.txt")).expect("delete");
+        scratch.write("c.txt", "selected\n");
+        scratch.write("d.txt", "not selected\n");
+        scratch.write("x.log", "ignored\n");
+        scratch.write(".env", "TOKEN=1\n");
+        let real = scratch.ports();
+        let tracker = RunTracker::default();
+        let slot = begin_step(&tracker).expect("slot");
+
+        let blocked = prepare_for(
+            &Idle,
+            &tracker,
+            &slot,
+            &real.ports(),
+            input(&scratch, &["c.txt", ".env"]),
+        )
+        .expect("prepared");
+        let wire = json_of(&blocked);
+        assert_eq!(wire["schema"], json!("omnifrons.handoff-prepare/1"));
+        assert_eq!(wire["remote"], json!("origin"));
+        assert_eq!(wire["recorded"], json!(true));
+        let preview = &wire["preview"];
+        let paths = |list: &str| -> Vec<Value> {
+            preview[list]
+                .as_array()
+                .expect("list")
+                .iter()
+                .map(|entry| entry["path"].clone())
+                .collect()
+        };
+        assert_eq!(paths("trackedChanges"), [json!("a.txt")]);
+        assert_eq!(preview["trackedChanges"][0]["change"], json!("modified"));
+        assert_eq!(preview["trackedChanges"][0]["mode"], json!("100644"));
+        assert_eq!(paths("deletions"), [json!("b.txt")]);
+        assert_eq!(preview["deletions"][0]["change"], json!("deleted"));
+        assert_eq!(paths("selectedUntracked"), [json!("c.txt")]);
+        assert_eq!(
+            preview["selectedUntracked"][0]["origin"],
+            json!("untracked")
+        );
+        assert_eq!(
+            preview["exclusions"],
+            json!([
+                { "path": "d.txt", "class": "untracked-not-selected" },
+                { "path": "x.log", "class": "ignored" },
+            ])
+        );
+        assert_eq!(
+            preview["pathBlocks"],
+            json!([{
+                "path": ".env",
+                "reasons": [{ "reason": "suspected-secret", "rule": "dot-env" }],
+            }])
+        );
+        assert_eq!(preview["repositoryBlocks"], json!([]));
+        assert_eq!(preview["blocked"], json!(true));
+        let id = parse_handoff_id(preview["handoffId"].as_str().expect("id")).expect("id");
+        let refused = approve_for(&Idle, &slot, &real.ports(), &scratch.workspace(), &id)
+            .expect_err("a block remains");
+        assert_eq!(
+            json_of(&refused)["detail"],
+            json!({ "reason": "blocked", "pathBlocks": 1, "repositoryBlocks": 0 })
+        );
+
+        let clean = prepare_for(
+            &Idle,
+            &tracker,
+            &slot,
+            &real.ports(),
+            input(&scratch, &["c.txt"]),
+        )
+        .expect("prepared");
+        let preview = json_of(&clean)["preview"].clone();
+        assert_eq!(preview["blocked"], json!(false));
+        let id = parse_handoff_id(preview["handoffId"].as_str().expect("id")).expect("id");
+        let approved =
+            approve_for(&Idle, &slot, &real.ports(), &scratch.workspace(), &id).expect("approved");
+        let approved = json_of(&approved);
+        assert_eq!(approved["schema"], json!("omnifrons.handoff-approve/1"));
+        for field in ["handoffId", "base", "tree", "manifestDigest"] {
+            assert_eq!(approved[field], preview[field], "{field}");
+        }
+    }
+
+    /// S6's consent round trip: the digest `handoff_consent_check` shows
+    /// is the one `handoff_consent_grant` takes back; a configuration
+    /// changed in between is refused with the configuration as it is now,
+    /// and consent holds only for the configuration granted.
+    #[test]
+    fn the_consent_digest_round_trips_and_a_change_is_refused() {
+        let scratch = Scratch::new("consent");
+        scratch.init(&[("a.txt", "a\n")]);
+        let real = scratch.ports();
+        let workspace = scratch.workspace();
+
+        let needed = json_of(&consent_check_for(&real.ports(), &workspace).expect("check"));
+        assert_eq!(needed["schema"], json!("omnifrons.handoff-consent-check/1"));
+        assert_eq!(needed["granted"], json!(false));
+        assert_eq!(needed["remote"], json!("origin"));
+        assert_eq!(
+            needed["consent"]["url"],
+            json!("https://example.invalid/repo.git")
+        );
+        let first = needed["consent"]["digest"]
+            .as_str()
+            .expect("digest")
+            .to_string();
+        let shown = parse_digest(&first).expect("digest");
+        let granted =
+            consent_grant_for(&real.ports(), &workspace, "origin", &shown).expect("granted");
+        assert_eq!(
+            json_of(&granted),
+            json!({ "schema": "omnifrons.handoff-consent-grant/1", "remote": "origin" })
+        );
+        let holds = json_of(&consent_check_for(&real.ports(), &workspace).expect("check"));
+        assert_eq!(holds["granted"], json!(true));
+        assert!(holds.get("consent").is_none(), "{holds}");
+
+        scratch.git(&["config", "credential.helper", "store"]);
+        let changed = json_of(&consent_check_for(&real.ports(), &workspace).expect("check"));
+        assert_eq!(changed["granted"], json!(false));
+        let second = changed["consent"]["digest"].as_str().expect("digest");
+        assert_ne!(second, first);
+        let findings = changed["consent"]["findings"].as_array().expect("findings");
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding["key"] == json!("credential.helper")
+                    && finding["class"] == json!("execution-capable")),
+            "{findings:?}"
+        );
+        let refused = consent_grant_for(&real.ports(), &workspace, "origin", &shown)
+            .expect_err("the configuration changed");
+        let refused = json_of(&refused);
+        assert_eq!(refused["code"], json!("consent-changed"));
+        assert_eq!(refused["detail"]["consent"]["digest"], json!(second));
+        let still = json_of(&consent_check_for(&real.ports(), &workspace).expect("check"));
+        assert_eq!(still["granted"], json!(false), "nothing was granted");
+    }
+
+    fn path(text: &str) -> omnifrons_domain::handoff::manifest::RepoPath {
+        omnifrons_domain::handoff::manifest::RepoPath::new(text).expect("path")
+    }
+
+    fn manifest() -> omnifrons_domain::handoff::manifest::Manifest {
+        use omnifrons_domain::handoff::manifest::{
+            Change, Content, FileMode, Manifest, ManifestEntry, Origin,
+        };
+        let content = |mode, fill, size, binary| Content {
+            mode,
+            object: oid(fill),
+            size,
+            binary,
+        };
+        let entry = |text: &str, origin, change| {
+            ManifestEntry::new(path(text), origin, change).expect("entry")
+        };
+        Manifest::new(
+            oid('a'),
+            oid('b'),
+            vec![
+                entry(
+                    "added.txt",
+                    Origin::Tracked,
+                    Change::Added(content(FileMode::Regular, '1', 3, false)),
+                ),
+                entry(
+                    "run.sh",
+                    Origin::Tracked,
+                    Change::Modified(content(FileMode::Executable, '2', 10, false)),
+                ),
+                entry(
+                    "link",
+                    Origin::Tracked,
+                    Change::TypeChange(content(FileMode::Symlink, '3', 7, false)),
+                ),
+                entry("gone.txt", Origin::Tracked, Change::Deleted),
+                entry(
+                    "new.bin",
+                    Origin::SelectedUntracked,
+                    Change::Added(content(FileMode::Regular, '4', 5, true)),
+                ),
+                entry(
+                    "sub",
+                    Origin::Tracked,
+                    Change::Modified(content(FileMode::Gitlink, '5', 0, false)),
+                ),
+            ],
+        )
+        .expect("manifest")
+    }
+
+    fn entries_json() -> Value {
+        json!({
+            "trackedChanges": [
+                { "path": "added.txt", "origin": "tracked", "change": "added",
+                  "mode": "100644", "object": "1".repeat(40), "size": 3, "binary": false },
+                { "path": "link", "origin": "tracked", "change": "type-change",
+                  "mode": "120000", "object": "3".repeat(40), "size": 7, "binary": false },
+                { "path": "run.sh", "origin": "tracked", "change": "modified",
+                  "mode": "100755", "object": "2".repeat(40), "size": 10, "binary": false },
+                { "path": "sub", "origin": "tracked", "change": "modified",
+                  "mode": "160000", "object": "5".repeat(40), "size": 0, "binary": false },
+            ],
+            "deletions": [
+                { "path": "gone.txt", "origin": "tracked", "change": "deleted" },
+            ],
+            "selectedUntracked": [
+                { "path": "new.bin", "origin": "untracked", "change": "added",
+                  "mode": "100644", "object": "4".repeat(40), "size": 5, "binary": true },
+            ],
+        })
+    }
+
+    /// The preview DTO mirrors the domain preview completely: every change
+    /// group, every exclusion class, every path block reason (the
+    /// oversized sizes and the secret rule included) and every repository
+    /// block, each as the domain's own token.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one preview holding every class
+    fn the_preview_carries_every_class_as_the_domains_token() {
+        use omnifrons_domain::handoff::candidate::{
+            DivergentState, Exclusion, ExclusionClass, PathBlock, PathBlockReason, Preview,
+            PreviewParts, RepositoryBlock, SecretRule,
+        };
+        use omnifrons_domain::handoff::credential_scan::CredentialPathRule;
+
+        use crate::ipc::dto::HandoffPreviewDto;
+
+        let exclusion = |text: &str, class| Exclusion {
+            path: path(text),
+            class,
+        };
+        let block = |text: &str, reasons: Vec<PathBlockReason>| PathBlock {
+            path: path(text),
+            reasons,
+        };
+        let preview = Preview::new(PreviewParts {
+            handoff: handoff_id(),
+            candidate: Some((manifest(), ManifestDigest::from_sha256(digest(0xcd)))),
+            exclusions: vec![
+                exclusion("x.log", ExclusionClass::Ignored),
+                exclusion("outbox/a.png", ExclusionClass::Outbox),
+                exclusion(".omnifrons/state", ExclusionClass::ProductDirectory),
+                exclusion("d.txt", ExclusionClass::UntrackedNotSelected),
+                exclusion("pic.png", ExclusionClass::BinaryNotSelected),
+                exclusion("fifo", ExclusionClass::SpecialFile),
+            ],
+            path_blocks: vec![
+                block("b/a", vec![PathBlockReason::NestedRepository]),
+                block(
+                    "b/b",
+                    vec![
+                        PathBlockReason::DirtySubmodule,
+                        PathBlockReason::UnreachableSubmodulePointer,
+                    ],
+                ),
+                block("b/c", vec![PathBlockReason::SymlinkEscapesRoot]),
+                block(
+                    "b/d",
+                    vec![PathBlockReason::LfsPointer, PathBlockReason::Filter],
+                ),
+                block(
+                    "b/e",
+                    vec![PathBlockReason::Oversized {
+                        size: 6_000_000,
+                        limit: 5_242_880,
+                    }],
+                ),
+                block(
+                    "b/f",
+                    vec![
+                        PathBlockReason::SuspectedSecret(SecretRule::CredentialPath(
+                            CredentialPathRule::SshPrivateKey,
+                        )),
+                        PathBlockReason::SuspectedSecret(SecretRule::SecretShapedContent),
+                    ],
+                ),
+                block("b/g", vec![PathBlockReason::ContentNotScanned]),
+            ],
+            repository_blocks: vec![
+                RepositoryBlock::NoHead,
+                RepositoryBlock::NoUpstream,
+                RepositoryBlock::Divergent(DivergentState::CherryPick),
+                RepositoryBlock::UnrepresentablePaths { count: 2 },
+            ],
+        })
+        .expect("preview");
+        let mut expected = json!({
+            "handoffId": handoff_id().as_str(),
+            "base": "a".repeat(40),
+            "tree": "b".repeat(40),
+            "manifestDigest": "cd".repeat(32),
+            "exclusions": [
+                { "path": ".omnifrons/state", "class": "product-directory" },
+                { "path": "d.txt", "class": "untracked-not-selected" },
+                { "path": "fifo", "class": "special-file" },
+                { "path": "outbox/a.png", "class": "outbox" },
+                { "path": "pic.png", "class": "binary-not-selected" },
+                { "path": "x.log", "class": "ignored" },
+            ],
+            "pathBlocks": [
+                { "path": "b/a", "reasons": [{ "reason": "nested-repository" }] },
+                { "path": "b/b", "reasons": [
+                    { "reason": "dirty-submodule" },
+                    { "reason": "unreachable-submodule-pointer" },
+                ] },
+                { "path": "b/c", "reasons": [{ "reason": "symlink-escapes-root" }] },
+                { "path": "b/d", "reasons": [{ "reason": "lfs" }, { "reason": "filter" }] },
+                { "path": "b/e", "reasons": [
+                    { "reason": "oversized", "size": 6_000_000, "limit": 5_242_880 },
+                ] },
+                { "path": "b/f", "reasons": [
+                    { "reason": "suspected-secret", "rule": "ssh-private-key" },
+                    { "reason": "suspected-secret", "rule": "secret-shaped-content" },
+                ] },
+                { "path": "b/g", "reasons": [{ "reason": "content-not-scanned" }] },
+            ],
+            "repositoryBlocks": [
+                { "block": "no-head" },
+                { "block": "no-upstream" },
+                { "block": "divergent-state", "state": "cherry-pick" },
+                { "block": "unrepresentable-paths", "count": 2 },
+            ],
+            "blocked": true,
+        });
+        for (key, value) in entries_json().as_object().expect("entries") {
+            expected[key] = value.clone();
+        }
+        assert_eq!(
+            json_of(&HandoffPreviewDto::from_preview(&preview)),
+            expected
+        );
+
+        let none = Preview::new(PreviewParts {
+            handoff: handoff_id(),
+            candidate: None,
+            exclusions: Vec::new(),
+            path_blocks: Vec::new(),
+            repository_blocks: vec![RepositoryBlock::NoHead],
+        })
+        .expect("preview");
+        let wire = json_of(&HandoffPreviewDto::from_preview(&none));
+        for absent in ["base", "tree", "manifestDigest"] {
+            assert!(wire.get(absent).is_none(), "{absent}: {wire}");
+        }
+        assert_eq!(wire["trackedChanges"], json!([]));
+    }
+
+    /// The receiver's preview and the listings carry every field the
+    /// renderer shows, with the HTP-001-R1 state tokens.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one literal per payload
+    fn the_receive_preview_and_listings_carry_every_field() {
+        use omnifrons_app::handoff::{
+            Cancelled, Published, ReceivePreview, RefCleanup, RemoteHandoff, RemoteListing,
+            SentSummary,
+        };
+        use omnifrons_domain::handoff::ids::{LogicalAgentId, ManagedRef, ProjectIdentity};
+
+        use crate::ipc::dto::{
+            HandoffCancelDto, HandoffPublishDto, HandoffReceivePreviewDto, HandoffRemoteListDto,
+            HandoffSentListDto,
+        };
+
+        let agent = LogicalAgentId::new("claude-code").expect("agent");
+        let managed = ManagedRef::new(agent.clone(), handoff_id());
+        let ref_name = format!("refs/omnifrons/handoffs/claude-code/{}", handoff_id());
+        let preview = ReceivePreview {
+            handoff: handoff_id(),
+            agent: agent.clone(),
+            predecessor: None,
+            project: ProjectIdentity::from_roots([oid('9'), oid('8')]).expect("project"),
+            remote: "origin".to_string(),
+            remote_url: "ssh://example.invalid/repo.git".to_string(),
+            base: oid('a'),
+            commit: oid('c'),
+            manifest: manifest(),
+            manifest_digest: ManifestDigest::from_sha256(digest(0xcd)),
+            state: HandoffState::PublishedUnverified,
+        };
+        let mut expected = json!({
+            "schema": "omnifrons.handoff-receive-preview/1",
+            "handoffId": handoff_id().as_str(),
+            "agent": "claude-code",
+            "managedRef": ref_name,
+            "project": format!("{},{}", "8".repeat(40), "9".repeat(40)),
+            "remote": "origin",
+            "remoteUrl": "ssh://example.invalid/repo.git",
+            "base": "a".repeat(40),
+            "commit": "c".repeat(40),
+            "manifestDigest": "cd".repeat(32),
+            "state": "published-unverified",
+        });
+        for (key, value) in entries_json().as_object().expect("entries") {
+            expected[key] = value.clone();
+        }
+        assert_eq!(
+            json_of(&HandoffReceivePreviewDto::from_preview(&preview)),
+            expected
+        );
+
+        let listing = RemoteListing {
+            remote: "origin".to_string(),
+            handoffs: vec![RemoteHandoff {
+                managed_ref: managed.clone(),
+                commit: oid('c'),
+                created_unix_seconds: 1_790_000_000,
+                stale: true,
+                received: Some(HandoffState::Claimed),
+            }],
+            unrecognized: 1,
+        };
+        assert_eq!(
+            json_of(&HandoffRemoteListDto::from_listing(&listing)),
+            json!({
+                "schema": "omnifrons.handoff-remote/1",
+                "remote": "origin",
+                "handoffs": [{
+                    "managedRef": ref_name,
+                    "agent": "claude-code",
+                    "handoffId": handoff_id().as_str(),
+                    "commit": "c".repeat(40),
+                    "createdUnixSeconds": 1_790_000_000,
+                    "stale": true,
+                    "received": "claimed",
+                }],
+                "unrecognized": 1,
+            })
+        );
+
+        let sent = [SentSummary {
+            handoff: handoff_id(),
+            agent: agent.clone(),
+            state: HandoffState::Uncertain,
+            reason: Some(UncertainReason::RemoteRefElsewhere),
+            commit: Some(oid('c')),
+            created_unix_seconds: 1_790_000_000,
+        }];
+        assert_eq!(
+            json_of(&HandoffSentListDto::from_sent(&sent)),
+            json!({
+                "schema": "omnifrons.handoff-sent/1",
+                "handoffs": [{
+                    "handoffId": handoff_id().as_str(),
+                    "agent": "claude-code",
+                    "managedRef": ref_name,
+                    "state": "uncertain",
+                    "reason": "remote-ref-elsewhere",
+                    "commit": "c".repeat(40),
+                    "createdUnixSeconds": 1_790_000_000,
+                }],
+            })
+        );
+
+        let published = Published {
+            handoff: handoff_id(),
+            managed_ref: managed,
+            commit: oid('c'),
+            state: HandoffState::PublishedUnverified,
+        };
+        assert_eq!(
+            json_of(&HandoffPublishDto::from_published(&published)),
+            json!({
+                "schema": "omnifrons.handoff-publish/1",
+                "handoffId": handoff_id().as_str(),
+                "managedRef": ref_name,
+                "commit": "c".repeat(40),
+                "state": "published-unverified",
+            })
+        );
+
+        let cancelled = Cancelled {
+            local_ref: RefCleanup::Deleted,
+            remote_ref: RefCleanup::NotAtExpected,
+        };
+        assert_eq!(
+            json_of(&HandoffCancelDto::from_cancelled(&handoff_id(), &cancelled)),
+            json!({
+                "schema": "omnifrons.handoff-cancel/1",
+                "handoffId": handoff_id().as_str(),
+                "localRef": "deleted",
+                "remoteRef": "not-at-expected",
+                "state": "aborted",
+            })
+        );
+    }
+}
