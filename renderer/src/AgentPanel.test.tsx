@@ -15818,6 +15818,29 @@ describe('a refused or accepted launch and the outgoing run\'s late answers', ()
     expect(screen.queryByRole('region', { name: 'Candidates' })).toBeNull()
   })
 
+  it("drops the outgoing run's kept error when a frame of the refused launch already took the screen, as that run's transcript does not come back (S2)", async () => {
+    const p = await heldPanel(() => Promise.reject(LIST_FAILURE))
+    await startStopAndHoldNext()
+    deliverCandidates(p.channels[0]!)
+    await waitFor(() => {
+      expect(p.listCalls).toHaveLength(1)
+    })
+    await tick()
+    act(() => {
+      p.channels[1]!.onmessage({
+        stream: 'event',
+        body: { id: 8, seq: 0, droppedBefore: 0, kind: 'diagnostic', payload: { text: 'spawn diagnostics' } },
+      })
+    })
+
+    await refuse(p)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('agent-error-banner').textContent).toBe(REFUSAL_LINE)
+    })
+    expect(screen.getByLabelText('Agent transcript').textContent).toContain('diagnostic: spawn diagnostics')
+  })
+
   it("keeps the error of the outgoing run's publication that fails while the launch is pending, and shows it below the refusal's message when the launch is refused, the row's Publish enabled again (S2)", async () => {
     const { p, rejectPublish } = await heldPublication()
     fireEvent.click(screen.getByRole('button', { name: 'Start' }))

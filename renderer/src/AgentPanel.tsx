@@ -3863,9 +3863,11 @@ export function AgentPanel() {
       // And the error that run's candidates fetch or publication met while
       // the launch was pending (S2), kept with it like its transcript: the
       // banner shows it below its own error, which the caller then sets to
-      // the refusal's message when the refusal carries one.
+      // the refusal's message when the refusal carries one. Only when that
+      // run is back on screen: once a frame of the refused launch took the
+      // transcript, the error goes with the run, as its transcript did.
       const kept = outgoing.error
-      if (kept !== null) {
+      if (restored && kept !== null) {
         setError((current) => ({
           error: current !== null && isRestoredRunError(current) ? current.error : current,
           restored: kept,
