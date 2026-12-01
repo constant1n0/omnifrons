@@ -8,7 +8,9 @@ use std::fmt::{self, Write as _};
 use crate::executable::Sha256Digest;
 use crate::publication::is_reserved_device_name;
 
-/// A handoff's id: the UTC time it was prepared and a random suffix,
+/// A handoff's id: the UTC time it was prepared and a caller-supplied
+/// suffix that keeps ids prepared in the same second apart (the app
+/// derives it from a SHA-256 over the time, process id and a counter),
 /// `YYYYMMDDTHHMMSSZ-<16 lowercase hex>` (for example
 /// `20261201T103000Z-0123456789abcdef`).
 ///

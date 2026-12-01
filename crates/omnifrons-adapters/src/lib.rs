@@ -2,9 +2,10 @@
 //!
 //! This crate is where the ports named in the target architecture's
 //! component diagram get concrete implementations (docs/target-architecture.md
-//! § Components and trust boundaries): `GitCoordinator`, `MemoryCoordinator`
-//! (Engram), `KnowledgePort` (Markdown/Obsidian), and `SecretStore` remain
-//! unimplemented placeholders. As of the spike slice-2 spike, this crate
+//! § Components and trust boundaries): `MemoryCoordinator` (Engram),
+//! `KnowledgePort` (Markdown/Obsidian), and `SecretStore` remain
+//! unimplemented placeholders; the Git coordinator is [`GitCli`] (see
+//! below). As of the spike slice-2 spike, this crate
 //! also implements the executable-identity ports: [`FsExecutableProber`]
 //! (`omnifrons_app::ExecutableProber`) and [`JsonlApprovalStore`]
 //! (`omnifrons_app::ApprovalStore`), which is why this crate now depends on

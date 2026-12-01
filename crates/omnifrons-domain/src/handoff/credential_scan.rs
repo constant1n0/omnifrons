@@ -27,8 +27,10 @@
 //!
 //! Detection cannot prove absence (RSP-001 D6): the heuristic flags some
 //! harmless values (any run of 40 or more token characters that is not a
-//! lowercase SHA-256 digest, such as a 40-digit SHA-1 commit id) and
-//! misses secrets of other shapes. The threat model discloses that gap.
+//! lowercase SHA-256 digest) and misses secrets of other shapes. Git
+//! object ids (40 lowercase hex characters) and subresource-integrity
+//! values are set aside before it runs (user choice), so a credential of
+//! exactly that hex shape passes. The threat model discloses both gaps.
 
 use crate::redaction::scrub_secrets;
 
