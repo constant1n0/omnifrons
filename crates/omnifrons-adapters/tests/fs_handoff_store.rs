@@ -1,0 +1,243 @@
+//! `FsHandoffStore` (S5, S10, T3): records replaced atomically and kept
+//! per role, a terminal state written once (first-wins, even racing),
+//! consent kept as a digest, owner-only files, and retention that never
+//! prunes a handoff that has not ended.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use omnifrons_adapters::FsHandoffStore;
+use omnifrons_app::handoff::store::{ConsentKey, HandoffStore, HandoffStoreError, Role, Terminal};
+use omnifrons_domain::executable::Sha256Digest;
+use omnifrons_domain::handoff::ids::HandoffId;
+
+/// A drop-guard temp directory, outside the worktree.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "omnifrons-handoff-store-{}-{label}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        Self(dir)
+    }
+
+    fn store(&self) -> FsHandoffStore {
+        FsHandoffStore::under(&self.0)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn id(n: u64) -> HandoffId {
+    HandoffId::new(1_796_121_000 + n, [7; 8]).expect("id")
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_record_is_replaced_whole_and_kept_apart_per_role() {
+    let temp = TempDir::new("records");
+    let store = temp.store();
+    assert_eq!(
+        store.load(Role::Sender, &id(1)),
+        Err(HandoffStoreError::NotFound)
+    );
+    assert_eq!(store.list(Role::Sender), Ok(Vec::new()));
+
+    store.save(Role::Sender, &id(2), "first").expect("save");
+    store.save(Role::Sender, &id(1), "other").expect("save");
+    store.save(Role::Sender, &id(2), "second").expect("replace");
+    store
+        .save(Role::Receiver, &id(2), "received")
+        .expect("save");
+
+    assert_eq!(store.load(Role::Sender, &id(2)).as_deref(), Ok("second"));
+    assert_eq!(
+        store.load(Role::Receiver, &id(2)).as_deref(),
+        Ok("received")
+    );
+    assert_eq!(store.list(Role::Sender), Ok(vec![id(1), id(2)]));
+    assert_eq!(store.list(Role::Receiver), Ok(vec![id(2)]));
+    // No temporary file is left behind.
+    let sent = store.dir().join("sent");
+    assert_eq!(
+        names(&sent),
+        [format!("{}.record", id(1)), format!("{}.record", id(2))]
+    );
+}
+
+#[test]
+fn a_terminal_state_is_written_once_and_needs_a_record() {
+    let temp = TempDir::new("terminal");
+    let store = temp.store();
+    assert_eq!(
+        store.record_terminal(Role::Sender, &id(1), Terminal::Aborted),
+        Err(HandoffStoreError::NotFound)
+    );
+    store.save(Role::Sender, &id(1), "record").expect("save");
+    assert_eq!(store.terminal(Role::Sender, &id(1)), Ok(None));
+
+    store
+        .record_terminal(Role::Sender, &id(1), Terminal::Aborted)
+        .expect("record");
+    store
+        .record_terminal(Role::Sender, &id(1), Terminal::Aborted)
+        .expect("acknowledged");
+    assert_eq!(
+        store.record_terminal(Role::Sender, &id(1), Terminal::Claimed),
+        Err(HandoffStoreError::Concluded(Terminal::Aborted))
+    );
+    assert_eq!(
+        store.terminal(Role::Sender, &id(1)),
+        Ok(Some(Terminal::Aborted))
+    );
+    // The receiver's record of the same id has its own state.
+    store.save(Role::Receiver, &id(1), "record").expect("save");
+    assert_eq!(store.terminal(Role::Receiver, &id(1)), Ok(None));
+}
+
+#[test]
+fn racing_terminal_states_record_exactly_one() {
+    for round in 0..16 {
+        let temp = TempDir::new("race");
+        let store = temp.store();
+        store
+            .save(Role::Receiver, &id(round), "record")
+            .expect("save");
+        let outcomes: Vec<Result<(), HandoffStoreError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = [Terminal::Claimed, Terminal::Aborted]
+                .into_iter()
+                .map(|terminal| {
+                    let store = store.clone();
+                    scope.spawn(move || store.record_terminal(Role::Receiver, &id(round), terminal))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("thread"))
+                .collect()
+        });
+        let won = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+        assert_eq!(won, 1, "{outcomes:?}");
+        let recorded = store.terminal(Role::Receiver, &id(round)).expect("read");
+        let loser = outcomes.iter().find_map(|outcome| outcome.err());
+        assert!(
+            matches!((recorded, loser), (Some(r), Some(HandoffStoreError::Concluded(c))) if r == c),
+            "{recorded:?} {loser:?}"
+        );
+    }
+}
+
+#[test]
+fn consent_is_kept_as_a_digest_and_replaced() {
+    let temp = TempDir::new("consent");
+    let store = temp.store();
+    let key = ConsentKey::from_digest(&Sha256Digest([1; 32]));
+    assert_eq!(store.consent(&key), Ok(None));
+    store
+        .save_consent(&key, &Sha256Digest([2; 32]))
+        .expect("grant");
+    store
+        .save_consent(&key, &Sha256Digest([3; 32]))
+        .expect("replace");
+    assert_eq!(store.consent(&key), Ok(Some(Sha256Digest([3; 32]))));
+    let file = store
+        .dir()
+        .join("consent")
+        .join(format!("{}.consent", key.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(file).expect("file"),
+        Sha256Digest([3; 32]).to_hex()
+    );
+}
+
+#[test]
+fn retention_prunes_only_ended_handoffs_oldest_first() {
+    let temp = TempDir::new("retention");
+    let store = temp.store();
+    let open = id(0);
+    store
+        .save(Role::Sender, &open, "pending publish")
+        .expect("save");
+    let ended = FsHandoffStore::RETAINED as u64 + 2;
+    for n in 1..=ended {
+        store.save(Role::Sender, &id(n), "ended").expect("save");
+        store
+            .record_terminal(Role::Sender, &id(n), Terminal::Aborted)
+            .expect("end");
+    }
+    let listed = store.list(Role::Sender).expect("list");
+    assert_eq!(listed.len(), FsHandoffStore::RETAINED + 1);
+    assert_eq!(listed[0], open, "an open handoff is never pruned");
+    assert_eq!(listed[1], id(3), "the two oldest ended ones are gone");
+    assert_eq!(
+        store.load(Role::Sender, &id(1)),
+        Err(HandoffStoreError::NotFound)
+    );
+    assert_eq!(
+        store.terminal(Role::Sender, &id(2)),
+        Err(HandoffStoreError::NotFound)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn every_directory_and_file_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if nix::unistd::Uid::effective().is_root() {
+        return; // root reads everything whatever the bits say
+    }
+    let temp = TempDir::new("modes");
+    let store = temp.store();
+    store.save(Role::Sender, &id(1), "record").expect("save");
+    store
+        .record_terminal(Role::Sender, &id(1), Terminal::Aborted)
+        .expect("end");
+    let key = ConsentKey::from_digest(&Sha256Digest([1; 32]));
+    store
+        .save_consent(&key, &Sha256Digest([2; 32]))
+        .expect("grant");
+    let mode = |path: &Path| {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    for dir in ["sent", "consent"] {
+        assert_eq!(mode(&store.dir().join(dir)), 0o700, "{dir}");
+    }
+    for file in [
+        store.dir().join("sent").join(format!("{}.record", id(1))),
+        store.dir().join("sent").join(format!("{}.terminal", id(1))),
+        store
+            .dir()
+            .join("consent")
+            .join(format!("{}.consent", key.as_str())),
+    ] {
+        assert_eq!(mode(&file), 0o600, "{}", file.display());
+    }
+}

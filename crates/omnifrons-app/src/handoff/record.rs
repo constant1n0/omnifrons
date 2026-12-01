@@ -1,0 +1,355 @@
+//! The device-local handoff records the coordinators journal into the
+//! [`super::store::HandoffStore`]: one [`SentRecord`] per prepared
+//! handoff, one [`ReceivedRecord`] per previewed one.
+//!
+//! A record is replaced whole at every step, so its fields are the
+//! journal: a publish that stops anywhere resumes from the last step the
+//! record holds (HTP-001-R15). Records stay on the device; they may name
+//! repository-relative paths (the user's selections, the manifest) and
+//! the claim's worktree, never a secret: consent is a digest elsewhere.
+//!
+//! # Encoding
+//!
+//! The switch checkpoint's record framing, `key=<byte length>:<value>\n`,
+//! first `schema=<name>/1.0`; a repeated key is a list (`selected`), and
+//! a key this version does not know is ignored.
+
+use std::path::PathBuf;
+
+use omnifrons_domain::handoff::candidate::ApprovalBinding;
+use omnifrons_domain::handoff::ids::{
+    GitObjectId, HandoffId, LogicalAgentId, ManifestDigest, ProjectIdentity,
+};
+use omnifrons_domain::handoff::manifest::{Manifest, RepoPath};
+use omnifrons_domain::handoff::state::HandoffState;
+use omnifrons_domain::outbox::OutboxPath;
+
+/// Why a handoff ended `uncertain`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UncertainReason {
+    /// The local managed ref points at another commit than the journaled one.
+    LocalRefElsewhere,
+    /// The remote managed ref holds another commit.
+    RemoteRefElsewhere,
+    /// The journaled commit is not the approved tree on the base.
+    CommitMismatch,
+    /// The remote ref was gone or moved when the claim deleted it: another
+    /// claim or a cancel may have raced this one.
+    ClaimRaced,
+}
+
+impl UncertainReason {
+    const ALL: [Self; 4] = [
+        Self::LocalRefElsewhere,
+        Self::RemoteRefElsewhere,
+        Self::CommitMismatch,
+        Self::ClaimRaced,
+    ];
+
+    /// The reason's stable token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalRefElsewhere => "local-ref-elsewhere",
+            Self::RemoteRefElsewhere => "remote-ref-elsewhere",
+            Self::CommitMismatch => "commit-mismatch",
+            Self::ClaimRaced => "claim-raced",
+        }
+    }
+
+    /// The reason `token` names, or `None`.
+    #[must_use]
+    pub fn parse(token: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|reason| reason.as_str() == token)
+    }
+}
+
+/// A stored text that is not a record this version reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the handoff record is malformed")]
+pub struct RecordError;
+
+/// A handoff this device prepared: its approval binding and the publish
+/// journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // independent facts, each saved at its own step
+pub struct SentRecord {
+    /// The handoff.
+    pub handoff: HandoffId,
+    /// The logical agent handing off.
+    pub agent: LogicalAgentId,
+    /// The project, by its root commits.
+    pub project: ProjectIdentity,
+    /// The current, non-terminal state (the store keeps a terminal one).
+    pub state: HandoffState,
+    /// Why the state is `uncertain`.
+    pub reason: Option<UncertainReason>,
+    /// What the preview bound: handoff, base, tree, manifest digest.
+    pub binding: ApprovalBinding,
+    /// The project's declared outbox at prepare.
+    pub outbox: OutboxPath,
+    /// The branch's upstream remote at prepare.
+    pub remote: Option<String>,
+    /// The untracked and binary paths the user opted in (S3).
+    pub selected: Vec<RepoPath>,
+    /// The user approved the binding.
+    pub approved: bool,
+    /// The user confirmed publishing to a possibly public remote (R17).
+    pub public_confirmed: bool,
+    /// Journal: the handoff commit, once created.
+    pub commit: Option<GitObjectId>,
+    /// Journal: the local managed ref points at the commit.
+    pub ref_created: bool,
+    /// Journal: the remote managed ref points at the commit.
+    pub pushed: bool,
+    /// The candidate's manifest, kept for a retry (R12).
+    pub manifest: Manifest,
+}
+
+/// A handoff this device fetched and previewed, and its claim journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceivedRecord {
+    /// The handoff.
+    pub handoff: HandoffId,
+    /// The logical agent that handed off.
+    pub agent: LogicalAgentId,
+    /// The project, by its root commits.
+    pub project: ProjectIdentity,
+    /// The current, non-terminal state.
+    pub state: HandoffState,
+    /// Why the state is `uncertain`.
+    pub reason: Option<UncertainReason>,
+    /// The remote it was fetched from.
+    pub remote: String,
+    /// The base commit.
+    pub base: GitObjectId,
+    /// The handoff commit.
+    pub commit: GitObjectId,
+    /// The validated manifest digest.
+    pub manifest: ManifestDigest,
+    /// Journal: the worktree the claim created.
+    pub worktree: Option<PathBuf>,
+    /// Journal: the claim deleted the remote ref.
+    pub remote_deleted: bool,
+}
+
+const SENT_SCHEMA: &str = "omnifrons.handoff-sent/1.0";
+const RECEIVED_SCHEMA: &str = "omnifrons.handoff-received/1.0";
+
+impl SentRecord {
+    /// The record's text.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        push(&mut out, "schema", SENT_SCHEMA);
+        push(&mut out, "handoff", self.handoff.as_str());
+        push(&mut out, "agent", self.agent.as_str());
+        push(&mut out, "project", &self.project.to_string());
+        push(&mut out, "state", self.state.as_str());
+        if let Some(reason) = self.reason {
+            push(&mut out, "reason", reason.as_str());
+        }
+        push(&mut out, "base", self.binding.base().as_str());
+        push(&mut out, "tree", self.binding.tree().as_str());
+        push(
+            &mut out,
+            "manifest-digest",
+            &self.binding.manifest().to_hex(),
+        );
+        push(&mut out, "outbox", &self.outbox.to_string());
+        if let Some(remote) = &self.remote {
+            push(&mut out, "remote", remote);
+        }
+        for path in &self.selected {
+            push(&mut out, "selected", path.as_str());
+        }
+        push(&mut out, "approved", flag(self.approved));
+        push(&mut out, "public-confirmed", flag(self.public_confirmed));
+        if let Some(commit) = &self.commit {
+            push(&mut out, "commit", commit.as_str());
+        }
+        push(&mut out, "ref-created", flag(self.ref_created));
+        push(&mut out, "pushed", flag(self.pushed));
+        let manifest = String::from_utf8_lossy(&self.manifest.canonical_bytes()).into_owned();
+        push(&mut out, "manifest", &manifest);
+        out
+    }
+
+    /// Read a record [`Self::encode`] wrote.
+    ///
+    /// # Errors
+    /// [`RecordError`] for any other text.
+    pub fn decode(text: &str) -> Result<Self, RecordError> {
+        let fields = Fields::parse(text, SENT_SCHEMA)?;
+        let handoff = HandoffId::parse(fields.one("handoff")?).map_err(|_| RecordError)?;
+        let base = object(fields.one("base")?)?;
+        let tree = object(fields.one("tree")?)?;
+        let digest = ManifestDigest::from_hex(fields.one("manifest-digest")?).ok_or(RecordError)?;
+        Ok(Self {
+            binding: ApprovalBinding::new(handoff.clone(), base, tree, digest),
+            handoff,
+            agent: LogicalAgentId::new(fields.one("agent")?).map_err(|_| RecordError)?,
+            project: ProjectIdentity::parse(fields.one("project")?).map_err(|_| RecordError)?,
+            state: state(fields.one("state")?)?,
+            reason: fields.optional("reason").map(reason).transpose()?,
+            outbox: OutboxPath::new(fields.one("outbox")?).map_err(|_| RecordError)?,
+            remote: fields.optional("remote").map(str::to_owned),
+            selected: fields
+                .all("selected")
+                .map(|path| RepoPath::new(path).map_err(|_| RecordError))
+                .collect::<Result<_, _>>()?,
+            approved: read_flag(fields.one("approved")?)?,
+            public_confirmed: read_flag(fields.one("public-confirmed")?)?,
+            commit: fields.optional("commit").map(object).transpose()?,
+            ref_created: read_flag(fields.one("ref-created")?)?,
+            pushed: read_flag(fields.one("pushed")?)?,
+            manifest: Manifest::decode(fields.one("manifest")?.as_bytes())
+                .map_err(|_| RecordError)?,
+        })
+    }
+}
+
+impl ReceivedRecord {
+    /// The record's text.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        let mut out = String::new();
+        push(&mut out, "schema", RECEIVED_SCHEMA);
+        push(&mut out, "handoff", self.handoff.as_str());
+        push(&mut out, "agent", self.agent.as_str());
+        push(&mut out, "project", &self.project.to_string());
+        push(&mut out, "state", self.state.as_str());
+        if let Some(reason) = self.reason {
+            push(&mut out, "reason", reason.as_str());
+        }
+        push(&mut out, "remote", &self.remote);
+        push(&mut out, "base", self.base.as_str());
+        push(&mut out, "commit", self.commit.as_str());
+        push(&mut out, "manifest-digest", &self.manifest.to_hex());
+        if let Some(worktree) = &self.worktree {
+            push(&mut out, "worktree", &worktree.to_string_lossy());
+        }
+        push(&mut out, "remote-deleted", flag(self.remote_deleted));
+        out
+    }
+
+    /// Read a record [`Self::encode`] wrote.
+    ///
+    /// # Errors
+    /// [`RecordError`] for any other text.
+    pub fn decode(text: &str) -> Result<Self, RecordError> {
+        let fields = Fields::parse(text, RECEIVED_SCHEMA)?;
+        Ok(Self {
+            handoff: HandoffId::parse(fields.one("handoff")?).map_err(|_| RecordError)?,
+            agent: LogicalAgentId::new(fields.one("agent")?).map_err(|_| RecordError)?,
+            project: ProjectIdentity::parse(fields.one("project")?).map_err(|_| RecordError)?,
+            state: state(fields.one("state")?)?,
+            reason: fields.optional("reason").map(reason).transpose()?,
+            remote: fields.one("remote")?.to_owned(),
+            base: object(fields.one("base")?)?,
+            commit: object(fields.one("commit")?)?,
+            manifest: ManifestDigest::from_hex(fields.one("manifest-digest")?)
+                .ok_or(RecordError)?,
+            worktree: fields.optional("worktree").map(PathBuf::from),
+            remote_deleted: read_flag(fields.one("remote-deleted")?)?,
+        })
+    }
+}
+
+/// Append `key=<len>:<value>\n`.
+pub(super) fn push(out: &mut String, key: &str, value: &str) {
+    out.push_str(key);
+    out.push('=');
+    out.push_str(&value.len().to_string());
+    out.push(':');
+    out.push_str(value);
+    out.push('\n');
+}
+
+/// Every `(key, value)` of a framed text, in order.
+pub(super) fn parse_framed(text: &str) -> Result<Vec<(&str, &str)>, RecordError> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (key, after) = rest.split_once('=').ok_or(RecordError)?;
+        let (len, after) = after.split_once(':').ok_or(RecordError)?;
+        let canonical = !len.is_empty()
+            && len.bytes().all(|byte| byte.is_ascii_digit())
+            && (len == "0" || !len.starts_with('0'));
+        let len: usize = canonical
+            .then(|| len.parse().ok())
+            .flatten()
+            .ok_or(RecordError)?;
+        let value = after.get(..len).ok_or(RecordError)?;
+        rest = after[len..].strip_prefix('\n').ok_or(RecordError)?;
+        let key_ok = !key.is_empty()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'));
+        if !key_ok {
+            return Err(RecordError);
+        }
+        out.push((key, value));
+    }
+    Ok(out)
+}
+
+/// A decoded record's fields.
+struct Fields<'a>(Vec<(&'a str, &'a str)>);
+
+impl<'a> Fields<'a> {
+    fn parse(text: &'a str, schema: &str) -> Result<Self, RecordError> {
+        let fields = parse_framed(text)?;
+        if fields.first() != Some(&("schema", schema)) {
+            return Err(RecordError);
+        }
+        Ok(Self(fields))
+    }
+
+    fn all(&self, key: &'a str) -> impl Iterator<Item = &'a str> + '_ {
+        self.0
+            .iter()
+            .filter(move |(name, _)| *name == key)
+            .map(|(_, value)| *value)
+    }
+
+    fn optional(&self, key: &'a str) -> Option<&'a str> {
+        self.all(key).next()
+    }
+
+    fn one(&self, key: &'a str) -> Result<&'a str, RecordError> {
+        let mut values = self.all(key);
+        match (values.next(), values.next()) {
+            (Some(value), None) => Ok(value),
+            _ => Err(RecordError),
+        }
+    }
+}
+
+const fn flag(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
+}
+
+fn read_flag(text: &str) -> Result<bool, RecordError> {
+    match text {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(RecordError),
+    }
+}
+
+fn object(text: &str) -> Result<GitObjectId, RecordError> {
+    GitObjectId::parse(text).map_err(|_| RecordError)
+}
+
+fn state(text: &str) -> Result<HandoffState, RecordError> {
+    HandoffState::parse(text)
+        .filter(|state| !state.is_terminal())
+        .ok_or(RecordError)
+}
+
+fn reason(text: &str) -> Result<UncertainReason, RecordError> {
+    UncertainReason::parse(text).ok_or(RecordError)
+}

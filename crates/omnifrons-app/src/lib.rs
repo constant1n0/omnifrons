@@ -18,6 +18,7 @@ pub mod definition_tree;
 pub mod definition_writer;
 pub mod executable_prober;
 pub mod guidance;
+pub mod handoff;
 pub mod harness_adapter;
 mod harness_catalog;
 pub mod ignore_ledger;
