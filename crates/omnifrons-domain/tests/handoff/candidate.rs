@@ -2,9 +2,9 @@
 
 use omnifrons_domain::handoff::candidate::{
     ApprovalBinding, BindingPart, CandidatePolicy, DEFAULT_MAX_FILE_BYTES, Disposition,
-    DivergentState, Exclusion, ExclusionClass, FilterFinding, NotApprovable, PRODUCT_DIRECTORY,
-    PathBlock, PathBlockReason, PathFacts, PathKind, PathStatus, Preview, PreviewError,
-    PreviewParts, RepositoryBlock, SecretRule, classify,
+    DivergentState, Exclusion, ExclusionClass, FilterFinding, LinkTarget, NotApprovable,
+    PRODUCT_DIRECTORY, PathBlock, PathBlockReason, PathFacts, PathKind, PathStatus, Preview,
+    PreviewError, PreviewParts, RepositoryBlock, SecretRule, classify, link_target,
 };
 use omnifrons_domain::handoff::credential_scan::{ContentScan, CredentialPathRule};
 use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, ManifestDigest};
@@ -214,10 +214,23 @@ fn every_block_on_an_included_path_is_reported_in_a_fixed_order() {
         ),
         (
             PathFacts {
-                kind: PathKind::Symlink { escapes_root: true },
+                kind: PathKind::Symlink {
+                    escapes_root: true,
+                    target_included: false,
+                },
                 ..file("link")
             },
             vec![PathBlockReason::SymlinkEscapesRoot],
+        ),
+        (
+            PathFacts {
+                kind: PathKind::Symlink {
+                    escapes_root: false,
+                    target_included: false,
+                },
+                ..file("dangling")
+            },
+            vec![PathBlockReason::SymlinkTargetNotIncluded],
         ),
         (
             PathFacts {
@@ -304,6 +317,36 @@ fn several_blocks_on_one_path_are_all_reported_in_order() {
     );
 }
 
+/// A link's target is read lexically from the link's directory: a path
+/// below the root, the root itself, or out of it.
+#[test]
+fn a_link_target_names_a_path_the_root_or_escapes() {
+    for (link, target, expected) in [
+        ("link", "a.txt", LinkTarget::Path(path("a.txt"))),
+        ("dir/link", "../a.txt", LinkTarget::Path(path("a.txt"))),
+        (
+            "dir/link",
+            "./sub/../b/c",
+            LinkTarget::Path(path("dir/b/c")),
+        ),
+        ("dir/link", "sub/", LinkTarget::Path(path("dir/sub"))),
+        ("dir/link", "..", LinkTarget::Root),
+        ("link", ".", LinkTarget::Root),
+        ("link", "../a.txt", LinkTarget::Escapes),
+        ("dir/link", "../../a.txt", LinkTarget::Escapes),
+        ("link", "/etc/passwd", LinkTarget::Escapes),
+        ("link", "C:/x", LinkTarget::Escapes),
+        ("link", "a\\b", LinkTarget::Escapes),
+        ("link", "", LinkTarget::Escapes),
+    ] {
+        assert_eq!(
+            link_target(&path(link), target),
+            expected,
+            "{link} -> {target}"
+        );
+    }
+}
+
 #[test]
 fn clean_submodule_pointers_internal_links_and_files_at_the_limit_are_included() {
     let policy = policy();
@@ -318,6 +361,7 @@ fn clean_submodule_pointers_internal_links_and_files_at_the_limit_are_included()
         PathFacts {
             kind: PathKind::Symlink {
                 escapes_root: false,
+                target_included: true,
             },
             ..file("link")
         },
@@ -366,6 +410,10 @@ fn classes_and_reasons_have_stable_tokens() {
             "unreachable-submodule-pointer",
         ),
         (PathBlockReason::SymlinkEscapesRoot, "symlink-escapes-root"),
+        (
+            PathBlockReason::SymlinkTargetNotIncluded,
+            "symlink-target-not-included",
+        ),
         (PathBlockReason::LfsPointer, "lfs"),
         (PathBlockReason::Filter, "filter"),
         (

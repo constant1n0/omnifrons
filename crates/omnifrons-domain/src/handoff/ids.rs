@@ -15,8 +15,9 @@ use crate::publication::is_reserved_device_name;
 /// This form is the feature document's assumption until RSP-001's writer
 /// epochs exist. The domain only formats and validates: the caller hands in
 /// the time and the random bytes. Ids order chronologically, then by
-/// suffix, because every field is fixed-width (HTP-001-R10 compares ids).
-/// Every character is valid in a Git ref-name component.
+/// suffix, because every field is fixed-width (HTP-001-R10 compares ids);
+/// [`HandoffId::after`] mints one that sorts after every id a device
+/// already issued. Every character is valid in a Git ref-name component.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HandoffId(String);
 
@@ -57,6 +58,44 @@ impl HandoffId {
             let _ = write!(text, "{byte:02x}");
         }
         Ok(Self(text))
+    }
+
+    /// A new id that sorts strictly after `floor`, the greatest id this
+    /// device already issued, so a later handoff never gets a smaller id
+    /// than an earlier one (HTP-001-R10 compares them), even in the same
+    /// second or after the clock went back. The form is [`Self::new`]'s:
+    ///
+    /// - without a floor, or when it already sorts after it, the id of
+    ///   `unix_seconds` and `suffix`;
+    /// - else `floor`'s second with a larger suffix: `floor`'s plus one
+    ///   plus the new suffix's high 32 bits, so ids stay hard to guess;
+    /// - else, when that second has no larger suffix left, the next second
+    ///   with `suffix`.
+    ///
+    /// # Errors
+    ///
+    /// [`HandoffIdError::OutOfRange`] when that id would fall past the year
+    /// 9999.
+    pub fn after(
+        floor: Option<&Self>,
+        unix_seconds: u64,
+        suffix: [u8; 8],
+    ) -> Result<Self, HandoffIdError> {
+        let id = Self::new(unix_seconds, suffix)?;
+        let Some(floor) = floor.filter(|floor| id <= **floor) else {
+            return Ok(id);
+        };
+        let step = 1 + (u64::from_be_bytes(suffix) >> 32);
+        match floor.suffix().checked_add(step) {
+            Some(larger) => Self::new(floor.unix_seconds(), larger.to_be_bytes()),
+            None => Self::new(floor.unix_seconds() + 1, suffix),
+        }
+    }
+
+    /// The suffix, as the number its 16 hex digits write.
+    fn suffix(&self) -> u64 {
+        // The text was validated on the way in.
+        u64::from_str_radix(&self.0[17..], 16).unwrap_or(u64::MAX)
     }
 
     /// Read the form [`Self::new`] writes.

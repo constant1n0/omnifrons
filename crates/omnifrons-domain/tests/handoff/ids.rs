@@ -45,6 +45,47 @@ fn handoff_ids_order_chronologically() {
     assert!(a < earlier, "within one second the suffix decides");
 }
 
+/// An id minted after `floor` (the greatest this device already issued)
+/// always sorts after it: the clock's id when it already does, else one in
+/// `floor`'s second with a larger suffix, else the next second. The text
+/// form never changes.
+#[test]
+fn an_id_minted_after_a_floor_always_sorts_after_it() {
+    let t = 1_796_121_000;
+    let floor = HandoffId::new(t, [0x80, 0, 0, 0, 0, 0, 0, 0]).expect("floor");
+    let low = [0x10, 0, 0, 0, 0xff, 0xff, 0xff, 0xff];
+
+    assert_eq!(
+        HandoffId::after(None, t, low),
+        HandoffId::new(t, low),
+        "no floor: the clock's id"
+    );
+    let later = HandoffId::after(Some(&floor), t + 1, low).expect("a later second");
+    assert_eq!(later, HandoffId::new(t + 1, low).expect("id"));
+
+    for (seconds, suffix) in [
+        (t, low),
+        (t, [0x80, 0, 0, 0, 0, 0, 0, 0]),
+        (t - 60, [0xff; 8]),
+    ] {
+        let id = HandoffId::after(Some(&floor), seconds, suffix).expect("in range");
+        assert!(id > floor, "{id} after {floor}");
+        assert_eq!(id.unix_seconds(), t, "{id} keeps the floor's second");
+        assert_eq!(HandoffId::parse(id.as_str()), Ok(id.clone()));
+    }
+
+    let full = HandoffId::new(t, [0xff; 8]).expect("full second");
+    let next = HandoffId::after(Some(&full), t, low).expect("the next second");
+    assert!(next > full);
+    assert_eq!(next.unix_seconds(), t + 1);
+
+    let last = HandoffId::new(253_402_300_799, [0xff; 8]).expect("the last id");
+    assert_eq!(
+        HandoffId::after(Some(&last), t, low),
+        Err(HandoffIdError::OutOfRange)
+    );
+}
+
 #[test]
 fn a_handoff_id_past_year_9999_is_refused() {
     assert_eq!(

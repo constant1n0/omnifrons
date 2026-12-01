@@ -15,7 +15,8 @@
 //!    opt-in (S3 assumption);
 //! 5. every block that applies, all reported in a fixed order: a nested
 //!    repository; a dirty submodule; a submodule pointer not verified
-//!    reachable; a link escaping the root; an LFS pointer or a filter
+//!    reachable; a link escaping the root, or an internal link whose
+//!    target does not travel with it; an LFS pointer or a filter
 //!    (no verification exists yet); a credential path; unscanned or
 //!    secret-shaped content; a file over the size limit (5 MiB by default,
 //!    an assumption).
@@ -105,6 +106,12 @@ pub enum PathKind {
     Symlink {
         /// Whether the target resolves outside the worktree root.
         escapes_root: bool,
+        /// Whether what an internal target names ([`link_target`]) travels
+        /// in the candidate, as a path or as a directory holding one: a
+        /// link travels only with its target (target architecture §
+        /// Initial exclusions and blocks: "an internal target must be
+        /// independently tracked/selected"). Ignored when `escapes_root`.
+        target_included: bool,
     },
     /// A submodule pointer (gitlink).
     Submodule {
@@ -225,6 +232,10 @@ pub enum PathBlockReason {
     UnreachableSubmodulePointer,
     /// A link whose target escapes the worktree root.
     SymlinkEscapesRoot,
+    /// A link whose internal target does not travel in the candidate
+    /// (ignored, excluded, not selected, deleted or absent): the receiver
+    /// would get a broken link.
+    SymlinkTargetNotIncluded,
     /// LFS content, unverified.
     LfsPointer,
     /// A filter, unverified.
@@ -251,6 +262,7 @@ impl PathBlockReason {
             Self::DirtySubmodule => "dirty-submodule",
             Self::UnreachableSubmodulePointer => "unreachable-submodule-pointer",
             Self::SymlinkEscapesRoot => "symlink-escapes-root",
+            Self::SymlinkTargetNotIncluded => "symlink-target-not-included",
             Self::LfsPointer => "lfs",
             Self::Filter => "filter",
             Self::Oversized { .. } => "oversized",
@@ -349,8 +361,16 @@ fn block_reasons(facts: &PathFacts, policy: &CandidatePolicy) -> Vec<PathBlockRe
                 reasons.push(PathBlockReason::UnreachableSubmodulePointer);
             }
         }
-        PathKind::Symlink { escapes_root: true } => {
+        PathKind::Symlink {
+            escapes_root: true, ..
+        } => {
             reasons.push(PathBlockReason::SymlinkEscapesRoot);
+        }
+        PathKind::Symlink {
+            escapes_root: false,
+            target_included: false,
+        } => {
+            reasons.push(PathBlockReason::SymlinkTargetNotIncluded);
         }
         PathKind::File { .. } | PathKind::Symlink { .. } | PathKind::Special => {}
     }
@@ -380,6 +400,45 @@ fn block_reasons(facts: &PathFacts, policy: &CandidatePolicy) -> Vec<PathBlockRe
         });
     }
     reasons
+}
+
+/// What a link's target text names, read lexically from the link's
+/// directory (`.` and `..` resolved, nothing on disk consulted).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LinkTarget {
+    /// Outside the worktree root: an empty or absolute target, a drive or
+    /// a backslash, or more `..` than the link has parent directories.
+    Escapes,
+    /// The worktree root itself.
+    Root,
+    /// A path below the root (a file or a directory).
+    Path(RepoPath),
+}
+
+/// What the link at `link` whose target text is `target` names, read
+/// from the link's directory.
+#[must_use]
+pub fn link_target(link: &RepoPath, target: &str) -> LinkTarget {
+    if target.is_empty() || target.starts_with('/') || target.contains(['\\', ':']) {
+        return LinkTarget::Escapes;
+    }
+    let mut parts: Vec<&str> = link.as_str().split('/').collect();
+    parts.pop();
+    for component in target.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return LinkTarget::Escapes;
+                }
+            }
+            name => parts.push(name),
+        }
+    }
+    if parts.is_empty() {
+        return LinkTarget::Root;
+    }
+    RepoPath::new(parts.join("/")).map_or(LinkTarget::Escapes, LinkTarget::Path)
 }
 
 /// An unsupported repository state (S2 preconditions).

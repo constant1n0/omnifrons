@@ -357,6 +357,60 @@ pub enum ManifestError {
     /// The schema's major version is not [`Manifest::MAJOR`].
     #[error("the manifest's schema major {0} is not supported")]
     UnsupportedMajor(u32),
+    /// Validating the changes would read more than a receiver does: over
+    /// [`Manifest::MAX_VALIDATED_FILES`] files or
+    /// [`Manifest::MAX_VALIDATED_BYTES`] bytes ([`ValidationBudget`]).
+    #[error("the handoff's changes exceed what a receiver validates (10000 files or 256 MiB)")]
+    OverValidationBudget,
+}
+
+/// What a receiver may still read to validate a handoff's changes: every
+/// added, modified or retyped file (not a deletion, not a submodule
+/// pointer) is one blob read, at most [`Manifest::MAX_VALIDATED_FILES`] of
+/// them and [`Manifest::MAX_VALIDATED_BYTES`] bytes in all, whatever the
+/// remote sent, so one preview cannot be made to read without bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidationBudget {
+    files: usize,
+    bytes: u64,
+}
+
+impl Default for ValidationBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ValidationBudget {
+    /// The whole budget.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            files: Manifest::MAX_VALIDATED_FILES,
+            bytes: Manifest::MAX_VALIDATED_BYTES,
+        }
+    }
+
+    /// Spend one file of `size` bytes, before reading it.
+    ///
+    /// # Errors
+    ///
+    /// [`ManifestError::OverValidationBudget`] once the files or the bytes
+    /// run out; nothing is spent then.
+    pub fn spend(&mut self, size: u64) -> Result<(), ManifestError> {
+        if self.files == 0 || size > self.bytes {
+            return Err(ManifestError::OverValidationBudget);
+        }
+        self.files -= 1;
+        self.bytes -= size;
+        Ok(())
+    }
+
+    /// The bytes left, the most the next read may return.
+    #[must_use]
+    pub const fn bytes_left(&self) -> u64 {
+        self.bytes
+    }
 }
 
 /// A candidate's manifest: the base commit, the candidate tree, and every
@@ -379,6 +433,27 @@ impl Manifest {
     pub const MINOR: u32 = 0;
     /// The most entries a manifest holds.
     pub const MAX_ENTRIES: usize = 100_000;
+    /// The most files a receiver reads to validate one handoff
+    /// ([`ValidationBudget`]).
+    pub const MAX_VALIDATED_FILES: usize = 10_000;
+    /// The most bytes those reads total: 256 MiB.
+    pub const MAX_VALIDATED_BYTES: u64 = 256 * 1024 * 1024;
+
+    /// Refuse a manifest whose changes a receiver would not validate: more
+    /// files with content, or more bytes, than a [`ValidationBudget`].
+    ///
+    /// # Errors
+    ///
+    /// [`ManifestError::OverValidationBudget`].
+    pub fn check_validation_budget(&self) -> Result<(), ManifestError> {
+        let mut budget = ValidationBudget::new();
+        for content in self.entries.iter().filter_map(ManifestEntry::content) {
+            if content.mode != FileMode::Gitlink {
+                budget.spend(content.size)?;
+            }
+        }
+        Ok(())
+    }
 
     /// The manifest of `entries`, in any order, at [`Self::MINOR`].
     ///

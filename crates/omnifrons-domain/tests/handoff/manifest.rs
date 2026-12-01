@@ -5,7 +5,7 @@ use omnifrons_domain::handoff::FramingError;
 use omnifrons_domain::handoff::ids::GitObjectId;
 use omnifrons_domain::handoff::manifest::{
     Change, ChangeKind, Content, FileMode, Manifest, ManifestEntry, ManifestError, Origin,
-    RepoPath, RepoPathError,
+    RepoPath, RepoPathError, ValidationBudget,
 };
 use omnifrons_domain::switch_checkpoint::PathError;
 
@@ -261,6 +261,54 @@ fn a_manifest_refuses_a_duplicate_path_mixed_object_formats_and_too_many_entries
         Manifest::new(oid(BASE), oid(TREE), many),
         Err(ManifestError::TooManyEntries)
     );
+}
+
+/// A receiver reads at most 10,000 files and 256 MiB to validate one
+/// handoff; deletions and submodule pointers read nothing.
+#[test]
+fn a_manifest_over_the_validation_budget_is_refused() {
+    let file = |n: usize, size: u64| {
+        entry(
+            &format!("f/{n:05}"),
+            Origin::Tracked,
+            Change::Added(content(FileMode::Regular, BLOB_A, size, false)),
+        )
+    };
+    let at_limit: Vec<ManifestEntry> = (0..Manifest::MAX_VALIDATED_FILES)
+        .map(|n| file(n, 1))
+        .chain([
+            entry("gone.txt", Origin::Tracked, Change::Deleted),
+            entry(
+                "sub",
+                Origin::Tracked,
+                Change::Added(content(FileMode::Gitlink, BLOB_B, 0, false)),
+            ),
+        ])
+        .collect();
+    let manifest = Manifest::new(oid(BASE), oid(TREE), at_limit.clone()).expect("manifest");
+    assert_eq!(manifest.check_validation_budget(), Ok(()));
+    let mut over = at_limit;
+    over.push(file(Manifest::MAX_VALIDATED_FILES, 1));
+    let manifest = Manifest::new(oid(BASE), oid(TREE), over).expect("manifest");
+    assert_eq!(
+        manifest.check_validation_budget(),
+        Err(ManifestError::OverValidationBudget)
+    );
+    let half = Manifest::MAX_VALIDATED_BYTES / 2;
+    let heavy = vec![file(0, half), file(1, half), file(2, 1)];
+    let manifest = Manifest::new(oid(BASE), oid(TREE), heavy).expect("manifest");
+    assert_eq!(
+        manifest.check_validation_budget(),
+        Err(ManifestError::OverValidationBudget)
+    );
+    let mut budget = ValidationBudget::new();
+    assert_eq!(budget.spend(half), Ok(()));
+    assert_eq!(budget.bytes_left(), half);
+    assert_eq!(
+        budget.spend(half + 1),
+        Err(ManifestError::OverValidationBudget)
+    );
+    assert_eq!(budget.bytes_left(), half, "a refused spend spends nothing");
 }
 
 #[test]
