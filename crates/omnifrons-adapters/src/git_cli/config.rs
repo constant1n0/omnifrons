@@ -210,6 +210,12 @@ impl GitCli {
     /// `-c` options that turn every configured filter driver into a no-op
     /// for one call: an empty `clean`, `smudge`, and `process` command runs
     /// nothing, and `required=false` keeps Git from failing because of it.
+    ///
+    /// # Errors
+    /// [`GitError::UnsupportedFilterDriver`] when a driver's name cannot be
+    /// carried by `-c` (see `addressable_by_option`): the call must not
+    /// run at all, since that driver would stay live. Or a failed `git
+    /// config --list`.
     pub(super) fn filter_neutralizers(&self, repo: &Path) -> Result<Vec<OsString>, GitError> {
         let mut drivers: Vec<String> = self
             .list_config(repo)?
@@ -223,6 +229,11 @@ impl GitCli {
             .collect();
         drivers.sort();
         drivers.dedup();
+        if let Some(driver) = drivers.iter().find(|d| !addressable_by_option(d)) {
+            return Err(GitError::UnsupportedFilterDriver {
+                driver: redact_for_display(driver),
+            });
+        }
         let mut args = Vec::new();
         for driver in drivers {
             for (name, value) in [
@@ -237,6 +248,15 @@ impl GitCli {
         }
         Ok(args)
     }
+}
+
+/// Whether a `-c filter.<driver>.<name>=<value>` option reaches the driver
+/// named `driver`. Git splits a `-c` parameter at its first `=`, so an `=`
+/// in the name moves the rest into the value; a newline is not a valid key
+/// character; and a U+FFFD may stand for bytes that were not UTF-8 in the
+/// configuration (read lossily), which the option would not reproduce.
+fn addressable_by_option(driver: &str) -> bool {
+    !driver.contains(['=', '\n', '\0', char::REPLACEMENT_CHARACTER])
 }
 
 /// `key` as `(section, subsection, name)`: Git lowercases the section and

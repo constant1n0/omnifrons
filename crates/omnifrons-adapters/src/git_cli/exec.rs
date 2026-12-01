@@ -165,8 +165,11 @@ impl Drop for ScratchDir {
 
 /// The most stderr an error value keeps, after scrubbing.
 const STDERR_CAP: usize = 16 * 1024;
-/// How long a finished call waits for its output pipes to close after the
-/// deadline has passed (a grandchild may still hold them).
+/// How long a call whose `git` has exited waits for its output pipes to
+/// reach end-of-file. A process `git` started may outlive it and hold
+/// them open (an ssh `ControlPersist` master, a helper's background
+/// child); the call returns git's own result after this grace instead of
+/// waiting for that process.
 const PIPE_GRACE: Duration = Duration::from_secs(2);
 
 /// One Git invocation: the argv after the adapter's own hardening options,
@@ -299,8 +302,9 @@ impl Exec {
     }
 
     /// Run `call` to completion or to its deadline. A non-zero exit is an
-    /// `Ok(Finished)`; only a spawn/pipe failure or the deadline is an
-    /// error.
+    /// `Ok(Finished)`; only a spawn/pipe failure or `git` still running at
+    /// the deadline is an error. Once `git` has exited, its output is
+    /// collected for at most [`PIPE_GRACE`] more, whatever the deadline.
     pub(super) fn run(&self, call: Call<'_>) -> Result<Finished, GitError> {
         let operation = call.operation;
         let deadline = Instant::now() + call.timeout;
@@ -365,18 +369,14 @@ impl Exec {
                 }
             }
         };
-        let wait_until = deadline.max(Instant::now() + PIPE_GRACE);
-        let (Some(stdout), Some(stderr)) =
-            (collect(&stdout, wait_until), collect(&stderr, wait_until))
-        else {
-            // Git exited but something it started still holds its output.
-            #[cfg(unix)]
-            kill_group(&child);
-            return Err(GitError::TimedOut {
-                operation,
-                after: call.timeout,
-            });
-        };
+        // Git exited in time: its result stands, whatever still holds its
+        // output. Everything git wrote is already in the pipes.
+        let grace_until = Instant::now() + PIPE_GRACE;
+        let (stdout, stdout_closed) = collect(&stdout, grace_until);
+        let (stderr, stderr_closed) = collect(&stderr, grace_until);
+        if !(stdout_closed && stderr_closed) {
+            kill_leftovers(&child);
+        }
         Ok(Finished {
             operation,
             code,
@@ -396,25 +396,41 @@ impl Exec {
     }
 }
 
-/// A thread that reads `pipe` to its end and sends the bytes.
+/// A thread that reads `pipe` and sends each chunk as it arrives; the
+/// channel disconnects at end-of-file (at once without a pipe).
 fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> mpsc::Receiver<Vec<u8>> {
     let (sender, receiver) = mpsc::channel();
     if let Some(mut pipe) = pipe {
         thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = pipe.read_to_end(&mut bytes);
-            let _ = sender.send(bytes);
+            let mut buffer = vec![0; 64 * 1024];
+            loop {
+                match pipe.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if sender.send(buffer[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
         });
-    } else {
-        let _ = sender.send(Vec::new());
     }
     receiver
 }
 
-fn collect(receiver: &mpsc::Receiver<Vec<u8>>, until: Instant) -> Option<Vec<u8>> {
-    receiver
-        .recv_timeout(until.saturating_duration_since(Instant::now()))
-        .ok()
+/// Every chunk `receiver` delivers until end-of-file or `until`, and
+/// whether end-of-file came first.
+fn collect(receiver: &mpsc::Receiver<Vec<u8>>, until: Instant) -> (Vec<u8>, bool) {
+    let mut bytes = Vec::new();
+    loop {
+        match receiver.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(chunk) => bytes.extend_from_slice(&chunk),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return (bytes, true),
+            Err(mpsc::RecvTimeoutError::Timeout) => return (bytes, false),
+        }
+    }
 }
 
 /// Kill `child` and, on Unix, every process in its group (it leads its
@@ -425,6 +441,16 @@ fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     kill_group(child);
     let _ = child.kill();
+}
+
+/// After `git` itself has exited, end what is left of its process group
+/// on Unix (whatever still holds its output and did not leave the group).
+/// On Windows nothing is left to address (see [`kill_tree`]).
+fn kill_leftovers(child: &Child) {
+    #[cfg(unix)]
+    kill_group(child);
+    #[cfg(not(unix))]
+    let _ = child;
 }
 
 #[cfg(unix)]

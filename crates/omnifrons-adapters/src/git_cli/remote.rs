@@ -290,6 +290,7 @@ impl GitCli {
     /// Delete `refname` on `remote` only while it points at `expected`
     /// (`push --force-with-lease=<ref>:<expected> <remote> :<ref>`; the
     /// lease is the only force, and it guards a deletion, never an update).
+    /// No signing and no `pre-push` hook, as for [`GitCli::push_commit`].
     ///
     /// # Errors
     /// As for [`GitCli::push_commit`].
@@ -306,6 +307,7 @@ impl GitCli {
             "push",
             "--porcelain",
             "--no-verify",
+            "--no-signed",
             &format!("--force-with-lease={refname}:{expected}"),
             remote,
             &format!(":{refname}"),

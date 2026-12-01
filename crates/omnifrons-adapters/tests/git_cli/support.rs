@@ -55,25 +55,23 @@ impl Sandbox {
         for dir in [&home, &xdg, &scratch] {
             std::fs::create_dir_all(dir).expect("sandbox dir");
         }
-        let mut env = GitEnv::from_process();
-        assert!(env.set("HOME", &home));
-        assert!(env.set("XDG_CONFIG_HOME", &xdg));
-        assert!(env.set("USERPROFILE", &home));
-        env.remove("HOMEDRIVE");
-        env.remove("HOMEPATH");
-        let cli = GitCli::locate(GitCliOptions {
-            env,
-            scratch_root: scratch,
-            local_timeout: local,
-            network_timeout: network,
-        })
-        .expect("git on PATH");
+        let cli = cli(&home, &xdg, scratch, local, network, None);
         Self {
             root,
             home,
             xdg,
             cli,
         }
+    }
+
+    /// Another adapter for this sandbox whose `PATH` starts with `dir`, so
+    /// a `git` placed there (a wrapper) is the one it runs. Only the
+    /// Unix-only tests (shell-script wrappers) need it.
+    #[cfg(unix)]
+    pub fn cli_with_program_dir(&self, dir: &Path) -> GitCli {
+        let scratch = self.root.join("scratch");
+        let timeout = Duration::from_secs(30);
+        cli(&self.home, &self.xdg, scratch, timeout, timeout, Some(dir))
     }
 
     /// A path inside the sandbox (not created).
@@ -165,6 +163,37 @@ impl Sandbox {
         self.git(repo, &["commit", "-q", "-m", message]);
         self.oid(repo, "HEAD")
     }
+}
+
+fn cli(
+    home: &Path,
+    xdg: &Path,
+    scratch: PathBuf,
+    local: Duration,
+    network: Duration,
+    program_dir: Option<&Path>,
+) -> GitCli {
+    let mut env = GitEnv::from_process();
+    assert!(env.set("HOME", home));
+    assert!(env.set("XDG_CONFIG_HOME", xdg));
+    assert!(env.set("USERPROFILE", home));
+    env.remove("HOMEDRIVE");
+    env.remove("HOMEPATH");
+    if let Some(dir) = program_dir {
+        let inherited = env.get("PATH").map(std::env::split_paths);
+        let path = std::env::join_paths(
+            std::iter::once(dir.to_path_buf()).chain(inherited.into_iter().flatten()),
+        )
+        .expect("PATH");
+        assert!(env.set("PATH", path));
+    }
+    GitCli::locate(GitCliOptions {
+        env,
+        scratch_root: scratch,
+        local_timeout: local,
+        network_timeout: network,
+    })
+    .expect("git on PATH")
 }
 
 impl Drop for Sandbox {

@@ -178,6 +178,31 @@ fn a_remote_ref_is_deleted_only_under_its_lease() {
     );
 }
 
+/// `push.gpgSign=true` makes a plain `git push` demand a signed push the
+/// remote does not offer; neither the publish nor the guarded delete asks
+/// for one.
+#[test]
+fn a_configured_push_signature_never_blocks_the_publish_or_the_delete() {
+    let sandbox = Sandbox::new("delete-signed");
+    let (repo, _bare, first, _second) = publisher(&sandbox);
+    sandbox.git(&repo, &["config", "push.gpgSign", "true"]);
+    assert_eq!(
+        sandbox
+            .cli
+            .push_commit(&repo, "origin", &first, REF)
+            .expect("push"),
+        PushOutcome::Created
+    );
+    assert_eq!(
+        sandbox
+            .cli
+            .delete_remote_ref(&repo, "origin", REF, &first)
+            .expect("delete"),
+        DeleteOutcome::Deleted
+    );
+    assert!(remote_refs(&sandbox, &repo).is_empty());
+}
+
 #[test]
 fn a_detached_worktree_leaves_the_source_checkout_untouched() {
     let sandbox = Sandbox::new("worktree");
@@ -262,7 +287,9 @@ fn a_submodule_pointer_is_checked_against_its_own_remote() {
 mod unix {
     use std::path::Path;
 
-    use omnifrons_adapters::git_cli::{CandidateRequest, FetchOutcome, GitPath, PushOutcome};
+    use omnifrons_adapters::git_cli::{
+        CandidateRequest, FetchOutcome, GitError, GitPath, PushOutcome,
+    };
 
     use super::{REF, publisher};
     use crate::exec::unix::script;
@@ -433,6 +460,42 @@ mod unix {
             std::fs::read(target.join("new.dat")).unwrap(),
             b"process bytes\n"
         );
+        let ran = std::fs::read_to_string(&marker).unwrap_or_default();
+        assert!(ran.is_empty(), "filters ran: {ran}");
+    }
+
+    /// Git splits a `-c` option at its first `=`, so no `-c` can turn off
+    /// a filter driver whose name holds one: the calls that would run it
+    /// are refused instead.
+    #[test]
+    fn a_filter_driver_no_option_can_turn_off_refuses_the_call() {
+        let sandbox = Sandbox::new("filter-name");
+        let (repo, _bare, _first, _second) = publisher(&sandbox);
+        let marker = sandbox.path("filter-ran");
+        let m = marker.display();
+        let clean = format!("sh -c 'echo clean >> \"{m}\"; cat'");
+        let smudge = format!("sh -c 'echo smudge >> \"{m}\"; cat'");
+        sandbox.git(&repo, &["config", "filter.a=b.clean", clean.as_str()]);
+        sandbox.git(&repo, &["config", "filter.a=b.smudge", smudge.as_str()]);
+        write(&repo, ".gitattributes", b"*.txt filter=a=b\n");
+        sandbox.git(&repo, &["add", ".gitattributes"]);
+        sandbox.git(&repo, &["commit", "-q", "-m", "attributes"]);
+        // Positive control: the driver is live for plain Git.
+        sandbox.git(&repo, &["hash-object", "--path=a.txt", "a.txt"]);
+        assert!(marker.exists(), "the control filter did not run");
+        std::fs::remove_file(&marker).unwrap();
+        // Same bytes, new stat data, so a status must look at the content.
+        backdate(&repo.join("a.txt"));
+        let head = sandbox.oid(&repo, "HEAD");
+
+        let refused = |result: Result<(), GitError>| match result {
+            Err(GitError::UnsupportedFilterDriver { driver }) => assert_eq!(driver, "a=b"),
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        refused(sandbox.cli.status(&repo).map(drop));
+        let target = sandbox.path("filtered-worktree");
+        refused(sandbox.cli.add_detached_worktree(&repo, &target, &head));
+        assert!(!target.exists(), "a worktree was created");
         let ran = std::fs::read_to_string(&marker).unwrap_or_default();
         assert!(ran.is_empty(), "filters ran: {ran}");
     }

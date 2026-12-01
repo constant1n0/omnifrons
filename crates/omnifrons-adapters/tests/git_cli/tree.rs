@@ -180,6 +180,124 @@ fn unsafe_and_unsupported_paths_are_refused() {
     assert_eq!(refusal(include("big.txt"), 4), PathProblem::TooLarge);
 }
 
+/// A path named twice (two includes, an include and a delete) would give
+/// a tree that contradicts `CandidateTree.written`: it is refused before
+/// anything reaches the object store.
+#[test]
+fn a_path_selected_twice_is_refused_and_nothing_is_written() {
+    let sandbox = Sandbox::new("candidate-duplicate");
+    let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n"), ("b.txt", b"b\n")]);
+    write(&repo, "a.txt", b"changed, never hashed\n");
+    write(&repo, "b.txt", b"also changed, never hashed\n");
+    let base = sandbox.oid(&repo, "HEAD");
+    let index_before = index_bytes(&repo);
+    let cases = [
+        [include("b.txt"), include("a.txt"), include("a.txt")],
+        [include("b.txt"), include("a.txt"), delete("a.txt")],
+        [include("b.txt"), delete("a.txt"), include("a.txt")],
+    ];
+    for selections in cases {
+        let request = CandidateRequest {
+            base: &base,
+            selections: &selections,
+            max_file_bytes: 1024,
+        };
+        match sandbox.cli.build_candidate_tree(&repo, &request) {
+            Err(GitError::InvalidArgument { detail, .. }) => {
+                assert!(detail.contains("a.txt"), "{detail}");
+            }
+            other => panic!("expected a refusal for {selections:?}, got {other:?}"),
+        }
+    }
+    for path in ["a.txt", "b.txt"] {
+        let oid = sandbox.git(&repo, &["hash-object", path]);
+        let stored = sandbox.try_git(&repo, &["cat-file", "-e", oid.as_str()]);
+        assert!(!stored.status.success(), "{path}'s bytes were written");
+    }
+    assert_eq!(index_bytes(&repo), index_before, "the user's index changed");
+}
+
+/// Many files, each written as its own blob: the tree is the one Git
+/// itself builds from the same bytes, and `written` keeps selection order.
+#[test]
+fn a_candidate_of_many_files_is_the_tree_git_builds_from_the_same_bytes() {
+    let sandbox = Sandbox::new("candidate-many");
+    let repo = sandbox.init_repo("repo", &[("keep.txt", b"keep\n"), ("gone.txt", b"x\n")]);
+    let names: Vec<String> = (0..150)
+        .rev()
+        .map(|n| format!("dir{}/f{n}.txt", n % 7))
+        .collect();
+    for (n, name) in names.iter().enumerate() {
+        write(
+            &repo,
+            name,
+            format!("file {n}\n{}", "z".repeat(n)).as_bytes(),
+        );
+    }
+    let mut selections: Vec<CandidateSelection> = names.iter().map(|p| include(p)).collect();
+    selections.push(delete("gone.txt"));
+    let candidate = build(&sandbox, &repo, &selections);
+
+    let written: Vec<&GitPath> = candidate.written.iter().map(|e| &e.path).collect();
+    let expected: Vec<GitPath> = names.iter().map(|p| GitPath::from(p.as_str())).collect();
+    assert_eq!(written, expected.iter().collect::<Vec<_>>());
+    assert_eq!(candidate.deleted, [GitPath::from("gone.txt")]);
+    for (n, entry) in candidate.written.iter().enumerate() {
+        assert_eq!(entry.size, (format!("file {n}\n").len() + n) as u64);
+    }
+    // The same content staged and written by Git itself.
+    sandbox.git(&repo, &["rm", "-q", "gone.txt"]);
+    sandbox.git(&repo, &["add", "-A"]);
+    let tree = sandbox.git(&repo, &["write-tree"]);
+    assert_eq!(candidate.tree.as_str(), tree);
+}
+
+/// Peak memory stays at one file: each file is read only when its turn
+/// comes, after the previous one is in the object store. A `git` wrapper
+/// rewrites the second file while the first is hashed; the candidate holds
+/// the rewritten bytes.
+#[cfg(unix)]
+#[test]
+fn each_file_is_read_only_after_the_previous_one_is_hashed() {
+    let sandbox = Sandbox::new("candidate-streamed");
+    let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n"), ("b.txt", b"b\n")]);
+    write(&repo, "a.txt", b"first\n");
+    write(&repo, "b.txt", b"second, as selected\n");
+    let wrapper_dir = sandbox.path("wrapper");
+    std::fs::create_dir_all(&wrapper_dir).unwrap();
+    let flag = sandbox.path("rewritten");
+    crate::exec::unix::script(
+        &wrapper_dir.join("git"),
+        &format!(
+            "case \" $* \" in *\" hash-object \"*)\n  [ -e '{flag}' ] || {{ : > '{flag}'; \
+             printf 'second, rewritten\\n' > '{b}'; }} ;;\nesac\nexec '{git}' \"$@\"",
+            flag = flag.display(),
+            b = repo.join("b.txt").display(),
+            git = sandbox.cli.program().display(),
+        ),
+    );
+    let cli = sandbox.cli_with_program_dir(&wrapper_dir);
+    assert_eq!(cli.program(), wrapper_dir.join("git"));
+    let base = sandbox.oid(&repo, "HEAD");
+    let selections = [include("a.txt"), include("b.txt")];
+    let candidate = cli
+        .build_candidate_tree(
+            &repo,
+            &CandidateRequest {
+                base: &base,
+                selections: &selections,
+                max_file_bytes: 1024,
+            },
+        )
+        .expect("candidate");
+    assert!(flag.exists(), "the wrapper did not run");
+    assert_eq!(
+        blob_at(&sandbox, &repo, &candidate.tree, "b.txt"),
+        Some(b"second, rewritten\n".to_vec())
+    );
+    assert_eq!(candidate.written[1].size, 18);
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinks_and_executable_bits_are_recorded_and_symlinked_parents_refused() {

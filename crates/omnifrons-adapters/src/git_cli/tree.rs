@@ -1,10 +1,10 @@
 //! Building the candidate tree in a temporary index (S2), committing it,
 //! and creating its local ref, create-only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::error::{GitError, PathProblem};
 use super::exec::ScratchDir;
@@ -117,13 +117,6 @@ pub fn looks_like_lfs_pointer(bytes: &[u8]) -> bool {
             || bytes.starts_with(b"version https://hawser.github.com/spec/"))
 }
 
-/// One included path's bytes and mode, read before any Git call.
-struct ReadPath {
-    path: GitPath,
-    mode: FileMode,
-    bytes: Vec<u8>,
-}
-
 fn refuse(path: &GitPath, problem: PathProblem) -> GitError {
     GitError::UnsupportedPath {
         path: path.clone(),
@@ -139,23 +132,37 @@ fn format_of(oid: &ObjectId) -> ObjectFormat {
     }
 }
 
-/// Every included path of `request`, read; every path checked safe first.
-fn read_selections(repo: &Path, request: &CandidateRequest<'_>) -> Result<Vec<ReadPath>, GitError> {
-    let mut reads = Vec::new();
+/// Every selection of `request` checked, in order, before any Git call: a
+/// safe path, named once (a path twice would give a tree that contradicts
+/// [`CandidateTree::written`]), and for an include a file or symbolic link
+/// within the byte limit, judged from its metadata. The bytes are read,
+/// and checked again, only when the path's turn comes.
+fn check_selections(repo: &Path, request: &CandidateRequest<'_>) -> Result<(), GitError> {
+    let mut seen = BTreeSet::new();
     for selection in request.selections {
-        if !selection.path.is_safe_relative() {
-            return Err(refuse(&selection.path, PathProblem::Unsafe));
+        let path = &selection.path;
+        if !path.is_safe_relative() {
+            return Err(refuse(path, PathProblem::Unsafe));
+        }
+        if !seen.insert(path.as_bytes()) {
+            return Err(GitError::invalid(
+                "candidate",
+                format!("path {path} selected more than once"),
+            ));
         }
         if selection.action == CandidateAction::Include {
-            let (mode, bytes) = read_worktree_path(repo, &selection.path, request.max_file_bytes)?;
-            reads.push(ReadPath {
-                path: selection.path.clone(),
-                mode,
-                bytes,
-            });
+            let (_, meta) = locate_worktree_path(repo, path)?;
+            if !meta.file_type().is_symlink() {
+                if !meta.is_file() {
+                    return Err(refuse(path, PathProblem::NotAFileOrSymlink));
+                }
+                if meta.len() > request.max_file_bytes {
+                    return Err(refuse(path, PathProblem::TooLarge));
+                }
+            }
         }
     }
-    Ok(reads)
+    Ok(())
 }
 
 /// Whether `path`, or a directory above it, is a submodule pointer among
@@ -172,14 +179,12 @@ fn under_gitlink(base_modes: &BTreeMap<Vec<u8>, FileMode>, path: &GitPath) -> bo
         .any(|prefix| base_modes.get(prefix).is_some_and(|mode| mode.is_gitlink()))
 }
 
-/// Read `path` under `repo` without following a symbolic link anywhere on
-/// the way: a symlinked parent is refused, a symlink itself is read as its
-/// target text.
-fn read_worktree_path(
+/// `path` under `repo` and its own metadata (a symbolic link is not
+/// followed); a symbolic link or a non-directory above it is refused.
+fn locate_worktree_path(
     repo: &Path,
     path: &GitPath,
-    max_bytes: u64,
-) -> Result<(FileMode, Vec<u8>), GitError> {
+) -> Result<(PathBuf, std::fs::Metadata), GitError> {
     let full = path
         .under(repo)
         .ok_or_else(|| refuse(path, PathProblem::Unsafe))?;
@@ -208,6 +213,18 @@ fn read_worktree_path(
         }
         Err(error) => return Err(GitError::io("candidate", &error)),
     };
+    Ok((full, meta))
+}
+
+/// Read `path` under `repo` without following a symbolic link anywhere on
+/// the way: a symlinked parent is refused, a symlink itself is read as its
+/// target text.
+fn read_worktree_path(
+    repo: &Path,
+    path: &GitPath,
+    max_bytes: u64,
+) -> Result<(FileMode, Vec<u8>), GitError> {
+    let (full, meta) = locate_worktree_path(repo, path)?;
     if meta.file_type().is_symlink() {
         let target =
             std::fs::read_link(&full).map_err(|error| GitError::io("candidate", &error))?;
@@ -280,14 +297,20 @@ impl GitCli {
     /// index is removed. On a system without an executable bit, a path
     /// keeps the base's executable mode.
     ///
+    /// Every selection is checked before any Git call (see
+    /// `check_selections`). The files are then read and hashed one at a
+    /// time, each buffer dropped before the next file is read, so memory
+    /// holds one file, never the whole selection.
+    ///
     /// # Errors
-    /// A refused path ([`GitError::UnsupportedPath`]) or a failed Git call.
+    /// A refused path ([`GitError::UnsupportedPath`]), a path selected more
+    /// than once ([`GitError::InvalidArgument`]), or a failed Git call.
     pub fn build_candidate_tree(
         &self,
         repo: &Path,
         request: &CandidateRequest<'_>,
     ) -> Result<CandidateTree, GitError> {
-        let reads = read_selections(repo, request)?;
+        check_selections(repo, request)?;
         let scratch = ScratchDir::create(&self.scratch_root, "index")
             .map_err(|error| GitError::io("candidate", &error))?;
         let index: OsString = scratch.path().join("index").into_os_string();
@@ -298,33 +321,42 @@ impl GitCli {
         self.exec
             .run_ok(indexed("read-tree").args(["read-tree", request.base.as_str()]))?;
         let base_modes = self.staged_modes(indexed("ls-files"))?;
+        let includes = request
+            .selections
+            .iter()
+            .filter(|s| s.action == CandidateAction::Include)
+            .map(|s| &s.path);
+        if let Some(path) = includes.clone().find(|p| under_gitlink(&base_modes, p)) {
+            return Err(refuse(path, PathProblem::Gitlink));
+        }
         let mut index_info = Vec::new();
         let mut written = Vec::new();
-        for read in reads {
-            if under_gitlink(&base_modes, &read.path) {
-                return Err(refuse(&read.path, PathProblem::Gitlink));
-            }
-            let mode = if cfg!(unix) || read.mode.is_symlink() {
-                read.mode
+        for path in includes {
+            let (read_mode, bytes) = read_worktree_path(repo, path, request.max_file_bytes)?;
+            let mode = if cfg!(unix) || read_mode.is_symlink() {
+                read_mode
             } else {
                 base_modes
-                    .get(read.path.as_bytes())
+                    .get(path.as_bytes())
                     .copied()
                     .filter(|m| m.is_regular())
-                    .unwrap_or(read.mode)
+                    .unwrap_or(read_mode)
             };
-            let oid = self.hash_blob(repo, read.bytes.clone())?;
+            let size = bytes.len() as u64;
+            let binary = bytes[..bytes.len().min(BINARY_PROBE)].contains(&0);
+            let lfs_pointer = looks_like_lfs_pointer(&bytes);
+            // The buffer moves into the call and is gone before the next read.
+            let oid = self.hash_blob(repo, bytes)?;
             index_info.extend_from_slice(format!("{mode} {oid}\t").as_bytes());
-            index_info.extend_from_slice(read.path.as_bytes());
+            index_info.extend_from_slice(path.as_bytes());
             index_info.push(0);
-            let probe = &read.bytes[..read.bytes.len().min(BINARY_PROBE)];
             written.push(CandidateEntry {
-                path: read.path,
+                path: path.clone(),
                 mode,
                 oid,
-                size: read.bytes.len() as u64,
-                binary: probe.contains(&0),
-                lfs_pointer: looks_like_lfs_pointer(&read.bytes),
+                size,
+                binary,
+                lfs_pointer,
             });
         }
         let zero = ObjectId::zero(format_of(request.base));

@@ -130,6 +130,47 @@ pub mod unix {
         assert!(!alive(pid), "the ssh child {pid} outlived the timeout");
     }
 
+    /// `git` exits successfully, but a process it started keeps git's
+    /// stderr open (an ssh `ControlPersist` master would): the call still
+    /// returns git's own result and output, after a short grace rather
+    /// than at the deadline, and never as a timeout.
+    #[test]
+    fn a_call_whose_git_exited_returns_its_result_while_a_descendant_holds_stderr() {
+        let sandbox = Sandbox::with_timeouts(
+            "pipe-grace",
+            Duration::from_secs(30),
+            Duration::from_secs(8),
+        );
+        let bare = sandbox.init_bare("remote.git");
+        let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n")]);
+        sandbox.git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        sandbox.git(&repo, &["push", "-q", "origin", "main"]);
+        let upload_pack = sandbox.path("lingering-upload-pack.sh");
+        script(
+            &upload_pack,
+            "(sleep 30) </dev/null >/dev/null &\nexec git upload-pack \"$@\"",
+        );
+        sandbox.git(
+            &repo,
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                upload_pack.to_str().unwrap(),
+            ],
+        );
+        let started = Instant::now();
+        let refs = sandbox
+            .cli
+            .list_remote_refs(&repo, "origin", &["refs/heads/*"])
+            .expect("git exited successfully");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            refs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["refs/heads/main"]
+        );
+        assert!(elapsed < Duration::from_secs(6), "{elapsed:?}");
+    }
+
     #[test]
     fn git_sees_only_the_bounded_environment() {
         let sandbox = Sandbox::new("env");

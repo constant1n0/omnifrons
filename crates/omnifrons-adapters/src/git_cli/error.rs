@@ -60,6 +60,12 @@ pub enum GitError {
     },
     /// A candidate path the adapter cannot turn into a tree entry.
     UnsupportedPath { path: GitPath, problem: PathProblem },
+    /// A configured filter driver whose name no `-c` option can address
+    /// (Git splits `-c` at the first `=`; an `=`, a newline, or bytes that
+    /// are not UTF-8 in the name), so the adapter cannot turn it off. A
+    /// call that would run it (a status, a worktree checkout) is refused
+    /// instead. `driver` is redacted for display.
+    UnsupportedFilterDriver { driver: String },
 }
 
 /// Why [`GitError::UnsupportedPath`] refused a candidate path.
@@ -117,6 +123,10 @@ impl fmt::Display for GitError {
             Self::UnsupportedPath { path, problem } => {
                 write!(f, "candidate path {path} refused: {problem:?}")
             }
+            Self::UnsupportedFilterDriver { driver } => write!(
+                f,
+                "filter driver {driver:?} cannot be turned off for this call, so it was refused"
+            ),
         }
     }
 }
