@@ -1,0 +1,510 @@
+//! The sender's coordinators: prepare, approve, consent, the public-remote
+//! confirmation, publish, cancel, and the list of sent handoffs.
+
+use std::path::{Path, PathBuf};
+
+use omnifrons_domain::executable::Sha256Digest;
+use omnifrons_domain::handoff::candidate::{ApprovalBinding, CandidatePolicy};
+use omnifrons_domain::handoff::envelope::EnvelopeFields;
+use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, LogicalAgentId, ManagedRef};
+use omnifrons_domain::handoff::manifest::RepoPath;
+use omnifrons_domain::handoff::state::HandoffState;
+use omnifrons_domain::outbox::{OutboxPath, RunId};
+use omnifrons_domain::scope::ProcessTerminalState;
+use omnifrons_domain::switch_checkpoint::Unproven;
+
+use super::git_port::{PushResult, RefCreated, RefDeleted, RemoteDeleted, RemoteRejection};
+use super::record::{SentRecord, UncertainReason};
+use super::store::{Role, Terminal};
+use super::{
+    ConsentCheck, HandoffError, HandoffPorts, Preview, candidate, checked_remote, consent_key,
+    consent_request, message, new_handoff_id, project_of, repository, require_consent,
+};
+
+/// The harness run as the shell observed it after stopping it: the same
+/// facts the switch's `OutgoingRun` carries, without the adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessRun {
+    /// The run, or `None` when no run was live.
+    pub run: Option<RunId>,
+    /// Its terminal state, or `None` when it was not seen to end.
+    pub terminal: Option<ProcessTerminalState>,
+}
+
+impl HarnessRun {
+    /// Stop-first quiescence, as the switch checkpoint proves it: no run,
+    /// or a run that exited or was killed with every descendant stopped.
+    ///
+    /// # Errors
+    /// [`Unproven::RunNotTerminal`] or [`Unproven::DescendantsUnproven`].
+    pub const fn quiescence(&self) -> Result<(), Unproven> {
+        match (&self.run, self.terminal) {
+            (None, _) => Ok(()),
+            (Some(_), None) => Err(Unproven::RunNotTerminal),
+            (Some(_), Some(ProcessTerminalState::OrphanRiskUncertain)) => {
+                Err(Unproven::DescendantsUnproven)
+            }
+            (Some(_), Some(ProcessTerminalState::Exited { .. } | ProcessTerminalState::Killed)) => {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// What [`prepare`] needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrepareRequest {
+    /// The repository's worktree root.
+    pub repo: PathBuf,
+    /// The logical agent handing off (the agent definition's id).
+    pub agent: LogicalAgentId,
+    /// The harness run, stopped first.
+    pub harness: HarnessRun,
+    /// The project's declared outbox.
+    pub outbox: OutboxPath,
+    /// The untracked and binary paths the user opted in (S3).
+    pub selected: Vec<RepoPath>,
+}
+
+/// A prepared handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    /// The preview the user approves; its handoff id names the record.
+    pub preview: Preview,
+    /// The remote it would publish to, the branch's upstream.
+    pub remote: Option<String>,
+    /// Whether a record was stored: only a built candidate is.
+    pub recorded: bool,
+}
+
+/// A published handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published {
+    /// The handoff.
+    pub handoff: HandoffId,
+    /// The managed ref it is published on.
+    pub managed_ref: ManagedRef,
+    /// The handoff commit.
+    pub commit: GitObjectId,
+    /// `published-unverified`.
+    pub state: HandoffState,
+}
+
+/// What a cancel did with one ref.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefCleanup {
+    /// The ref was deleted.
+    Deleted,
+    /// Nothing to delete: never created, or already gone.
+    Absent,
+    /// The ref is absent or points elsewhere; it was left alone.
+    NotAtExpected,
+}
+
+/// A cancelled handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cancelled {
+    /// The local managed ref.
+    pub local_ref: RefCleanup,
+    /// The remote managed ref.
+    pub remote_ref: RefCleanup,
+}
+
+/// One handoff this device prepared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentSummary {
+    /// The handoff.
+    pub handoff: HandoffId,
+    /// The logical agent.
+    pub agent: LogicalAgentId,
+    /// Its state, terminal ones included.
+    pub state: HandoffState,
+    /// Why it is `uncertain`.
+    pub reason: Option<UncertainReason>,
+    /// The handoff commit, once created.
+    pub commit: Option<GitObjectId>,
+    /// When it was prepared, from its id.
+    pub created_unix_seconds: u64,
+}
+
+/// Prepare a handoff once the harness is stopped: build the candidate,
+/// classify and scan every path, and record `prepared` with the approval
+/// binding. The user's index, `HEAD` and branch are never touched.
+///
+/// # Errors
+/// [`HandoffError::HarnessActive`] while the run is not proven stopped;
+/// [`HandoffError::NotRepositoryRoot`], [`HandoffError::ShallowRepository`],
+/// [`HandoffError::WorktreeChanged`], or a Git or store failure. Blocks
+/// are not errors: the preview lists them.
+pub fn prepare(
+    ports: &HandoffPorts<'_>,
+    request: PrepareRequest,
+) -> Result<Prepared, HandoffError> {
+    request
+        .harness
+        .quiescence()
+        .map_err(HandoffError::HarnessActive)?;
+    let handoff = new_handoff_id(ports);
+    let policy = CandidatePolicy::new(request.outbox.clone());
+    let built = candidate::build(ports, &request.repo, &handoff, &policy, &request.selected)?;
+    let remote = built.facts.upstream_remote.clone();
+    let (Some(binding), Some(manifest), Some(project)) = (
+        built.preview.binding(),
+        built.preview.manifest().cloned(),
+        project_of(&built.facts.root_commits),
+    ) else {
+        return Ok(Prepared {
+            preview: built.preview,
+            remote,
+            recorded: false,
+        });
+    };
+    let record = SentRecord {
+        handoff: handoff.clone(),
+        agent: request.agent,
+        project,
+        state: HandoffState::INITIAL,
+        reason: None,
+        binding,
+        outbox: request.outbox,
+        remote: remote.clone(),
+        selected: request.selected,
+        approved: false,
+        public_confirmed: false,
+        commit: None,
+        ref_created: false,
+        pushed: false,
+        manifest,
+    };
+    save(ports, &record)?;
+    Ok(Prepared {
+        preview: built.preview,
+        remote,
+        recorded: true,
+    })
+}
+
+/// Approve a prepared handoff: rebuild its candidate and bind it.
+///
+/// # Errors
+/// [`HandoffError::NotApprovable`] while a block remains,
+/// [`HandoffError::Drift`] when the rebuilt candidate differs from the
+/// preview, [`HandoffError::WrongState`] past `prepared`,
+/// [`HandoffError::Concluded`] once ended, [`HandoffError::NotFound`].
+pub fn approve(
+    ports: &HandoffPorts<'_>,
+    repo: &Path,
+    handoff: &HandoffId,
+) -> Result<ApprovalBinding, HandoffError> {
+    let mut record = load_open(ports, handoff)?;
+    if record.state != HandoffState::Prepared {
+        return Err(HandoffError::WrongState(record.state));
+    }
+    let policy = CandidatePolicy::new(record.outbox.clone());
+    let built = candidate::build(ports, repo, handoff, &policy, &record.selected)?;
+    let binding = built
+        .preview
+        .approve()
+        .map_err(HandoffError::NotApprovable)?;
+    record
+        .binding
+        .check(&binding)
+        .map_err(HandoffError::Drift)?;
+    record.approved = true;
+    save(ports, &record)?;
+    Ok(binding)
+}
+
+/// Whether consent holds for the current branch's upstream remote, and
+/// what to show when it does not (S6).
+///
+/// # Errors
+/// [`HandoffError::NoUpstream`], [`HandoffError::RemoteRefused`], or a
+/// Git or store failure.
+pub fn check_consent(ports: &HandoffPorts<'_>, repo: &Path) -> Result<ConsentCheck, HandoffError> {
+    let facts = repository(ports, repo)?;
+    let remote = facts.upstream_remote.ok_or(HandoffError::NoUpstream)?;
+    let urls = checked_remote(ports, repo, &remote)?;
+    match require_consent(ports, repo, &facts.root_commits, &remote, &urls) {
+        Ok(()) => Ok(ConsentCheck::Granted { remote }),
+        Err(HandoffError::ConsentNeeded(request)) => Ok(ConsentCheck::Needed(*request)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Grant consent for `remote`'s configuration as it was shown: `shown`
+/// is the [`super::ConsentRequest::digest`] the user saw.
+///
+/// # Errors
+/// [`HandoffError::ConsentChanged`] when the configuration changed since,
+/// [`HandoffError::RemoteRefused`], or a Git or store failure.
+pub fn grant_consent(
+    ports: &HandoffPorts<'_>,
+    repo: &Path,
+    remote: &str,
+    shown: &Sha256Digest,
+) -> Result<(), HandoffError> {
+    let facts = repository(ports, repo)?;
+    let urls = checked_remote(ports, repo, remote)?;
+    let request = consent_request(ports, repo, remote, &urls)?;
+    if &request.digest != shown {
+        return Err(HandoffError::ConsentChanged(Box::new(request)));
+    }
+    let key = consent_key(ports, &facts.root_commits, remote);
+    ports.store.save_consent(&key, &request.digest)?;
+    Ok(())
+}
+
+/// Confirm publishing `handoff` to a remote that may be public
+/// (HTP-001-R17). Every remote counts as possibly public until a private
+/// mark exists (feature-document assumption).
+///
+/// # Errors
+/// [`HandoffError::WrongState`] once published, [`HandoffError::Concluded`],
+/// [`HandoffError::NotFound`], or a store failure.
+pub fn confirm_public_remote(
+    ports: &HandoffPorts<'_>,
+    handoff: &HandoffId,
+) -> Result<(), HandoffError> {
+    let mut record = load_open(ports, handoff)?;
+    if !matches!(
+        record.state,
+        HandoffState::Prepared | HandoffState::PublicationPending
+    ) {
+        return Err(HandoffError::WrongState(record.state));
+    }
+    record.public_confirmed = true;
+    save(ports, &record)
+}
+
+/// Publish an approved handoff, resuming from its journal: create the
+/// handoff commit (the approved tree on the base, its message the
+/// envelope and the manifest), create the local managed ref create-only,
+/// push the exact refspec without force, and only then record
+/// `published-unverified`. Each step is saved before the next runs, so an
+/// interruption anywhere is resumed by calling this again.
+///
+/// # Errors
+/// [`HandoffError::NotApproved`], [`HandoffError::ConsentNeeded`],
+/// [`HandoffError::PublicRemoteNotConfirmed`], [`HandoffError::RemoteRefused`]
+/// and [`HandoffError::NoUpstream`] before any change;
+/// [`HandoffError::PushRejected`] or a Git or store failure, which leave
+/// the handoff `publication-pending` with its local ref and manifest for a
+/// retry (R12); [`HandoffError::Uncertain`] when a ref holds another commit
+/// or the journaled commit is not the approved one; never
+/// `published-unverified` without the push (R15).
+pub fn publish(
+    ports: &HandoffPorts<'_>,
+    repo: &Path,
+    handoff: &HandoffId,
+) -> Result<Published, HandoffError> {
+    let mut record = load_open(ports, handoff)?;
+    let managed = ManagedRef::new(record.agent.clone(), handoff.clone());
+    match (record.state, &record.commit) {
+        (HandoffState::PublishedUnverified, Some(commit)) => {
+            return Ok(published(&record, managed, commit.clone()));
+        }
+        (HandoffState::Prepared | HandoffState::PublicationPending, _) => {}
+        (state, _) => return Err(HandoffError::WrongState(state)),
+    }
+    if !record.approved {
+        return Err(HandoffError::NotApproved);
+    }
+    let remote = record.remote.clone().ok_or(HandoffError::NoUpstream)?;
+    let facts = repository(ports, repo)?;
+    let urls = checked_remote(ports, repo, &remote)?;
+    require_consent(ports, repo, &facts.root_commits, &remote, &urls)?;
+    if !record.public_confirmed {
+        return Err(HandoffError::PublicRemoteNotConfirmed);
+    }
+    if record.state == HandoffState::Prepared {
+        record.state = transition(record.state, HandoffState::PublicationPending)?;
+        save(ports, &record)?;
+    }
+    let commit = if let Some(commit) = record.commit.clone() {
+        commit
+    } else {
+        let fields = EnvelopeFields {
+            handoff: handoff.clone(),
+            agent: record.agent.clone(),
+            project: record.project.clone(),
+            predecessor: None,
+            base: record.binding.base().clone(),
+            commit: record.binding.base().clone(),
+            manifest: *record.binding.manifest(),
+        };
+        let text =
+            message::encode(fields, &record.manifest).map_err(|_| HandoffError::RecordCorrupt)?;
+        let commit =
+            ports
+                .git
+                .create_commit(repo, record.binding.tree(), record.binding.base(), &text)?;
+        record.commit = Some(commit.clone());
+        save(ports, &record)?;
+        commit
+    };
+    let facts = ports.git.commit(repo, &commit)?;
+    if &facts.tree != record.binding.tree() || facts.parents != [record.binding.base().clone()] {
+        return uncertain(ports, record, UncertainReason::CommitMismatch);
+    }
+    if !record.ref_created {
+        match ports.git.create_ref(repo, &managed.to_string(), &commit)? {
+            RefCreated::Created => {}
+            RefCreated::Exists(Some(current)) if current == commit => {}
+            RefCreated::Exists(_) => {
+                return uncertain(ports, record, UncertainReason::LocalRefElsewhere);
+            }
+        }
+        record.ref_created = true;
+        save(ports, &record)?;
+    }
+    if !record.pushed {
+        match ports
+            .git
+            .push(repo, &remote, &commit, &managed.to_string())?
+        {
+            PushResult::Pushed => {}
+            PushResult::Rejected(RemoteRejection::NonFastForward) => {
+                return uncertain(ports, record, UncertainReason::RemoteRefElsewhere);
+            }
+            PushResult::Rejected(rejection) => return Err(HandoffError::PushRejected(rejection)),
+        }
+        record.pushed = true;
+        save(ports, &record)?;
+    }
+    record.state = transition(record.state, HandoffState::PublishedUnverified)?;
+    save(ports, &record)?;
+    Ok(published(&record, managed, commit))
+}
+
+fn published(record: &SentRecord, managed_ref: ManagedRef, commit: GitObjectId) -> Published {
+    Published {
+        handoff: record.handoff.clone(),
+        managed_ref,
+        commit,
+        state: record.state,
+    }
+}
+
+/// Cancel a handoff before it is claimed: delete the remote ref under a
+/// lease when a commit exists that a push may have carried, then the
+/// local ref, then record `aborted`. A ref that is absent or elsewhere is
+/// left alone. A cancel of an aborted handoff is acknowledged.
+///
+/// # Errors
+/// [`HandoffError::Concluded`] for a claimed one, a consent or Git
+/// failure (nothing recorded: retry), [`HandoffError::NotFound`].
+pub fn cancel(
+    ports: &HandoffPorts<'_>,
+    repo: &Path,
+    handoff: &HandoffId,
+) -> Result<Cancelled, HandoffError> {
+    let record = load(ports, handoff)?;
+    match ports.store.terminal(Role::Sender, handoff)? {
+        Some(Terminal::Aborted) => {
+            return Ok(Cancelled {
+                local_ref: RefCleanup::Absent,
+                remote_ref: RefCleanup::Absent,
+            });
+        }
+        Some(terminal) => return Err(HandoffError::Concluded(terminal)),
+        None => {}
+    }
+    transition(record.state, HandoffState::Aborted)?;
+    let managed = ManagedRef::new(record.agent.clone(), handoff.clone()).to_string();
+    let (mut local_ref, mut remote_ref) = (RefCleanup::Absent, RefCleanup::Absent);
+    if let Some(commit) = record.commit.as_ref().filter(|_| record.ref_created) {
+        let remote = record.remote.clone().ok_or(HandoffError::NoUpstream)?;
+        let facts = repository(ports, repo)?;
+        let urls = checked_remote(ports, repo, &remote)?;
+        require_consent(ports, repo, &facts.root_commits, &remote, &urls)?;
+        remote_ref = match ports
+            .git
+            .delete_remote_ref(repo, &remote, &managed, commit)?
+        {
+            RemoteDeleted::Deleted => RefCleanup::Deleted,
+            RemoteDeleted::Rejected(_) => RefCleanup::NotAtExpected,
+        };
+    }
+    if let Some(commit) = &record.commit {
+        local_ref = match ports.git.delete_ref(repo, &managed, commit)? {
+            RefDeleted::Deleted => RefCleanup::Deleted,
+            RefDeleted::NotAtExpected(None) => RefCleanup::Absent,
+            RefDeleted::NotAtExpected(Some(_)) => RefCleanup::NotAtExpected,
+        };
+    }
+    ports
+        .store
+        .record_terminal(Role::Sender, handoff, Terminal::Aborted)?;
+    Ok(Cancelled {
+        local_ref,
+        remote_ref,
+    })
+}
+
+/// Every handoff this device prepared in `repo`'s project, ascending.
+///
+/// # Errors
+/// [`HandoffError::NotRepositoryRoot`], or a Git or store failure.
+pub fn list_sent(ports: &HandoffPorts<'_>, repo: &Path) -> Result<Vec<SentSummary>, HandoffError> {
+    let facts = repository(ports, repo)?;
+    let Some(project) = project_of(&facts.root_commits) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for handoff in ports.store.list(Role::Sender)? {
+        let record = load(ports, &handoff)?;
+        if record.project != project {
+            continue;
+        }
+        let terminal = ports.store.terminal(Role::Sender, &handoff)?;
+        out.push(SentSummary {
+            created_unix_seconds: handoff.unix_seconds(),
+            handoff,
+            agent: record.agent,
+            state: terminal.map_or(record.state, Terminal::state),
+            reason: record.reason,
+            commit: record.commit,
+        });
+    }
+    Ok(out)
+}
+
+/// The sender record of `handoff`.
+fn load(ports: &HandoffPorts<'_>, handoff: &HandoffId) -> Result<SentRecord, HandoffError> {
+    let text = ports.store.load(Role::Sender, handoff)?;
+    Ok(SentRecord::decode(&text)?)
+}
+
+/// The sender record of `handoff`, refused once it ended.
+fn load_open(ports: &HandoffPorts<'_>, handoff: &HandoffId) -> Result<SentRecord, HandoffError> {
+    let record = load(ports, handoff)?;
+    if let Some(terminal) = ports.store.terminal(Role::Sender, handoff)? {
+        return Err(HandoffError::Concluded(terminal));
+    }
+    Ok(record)
+}
+
+fn save(ports: &HandoffPorts<'_>, record: &SentRecord) -> Result<(), HandoffError> {
+    Ok(ports
+        .store
+        .save(Role::Sender, &record.handoff, &record.encode())?)
+}
+
+/// `from -> to`, as the lifecycle allows it.
+fn transition(from: HandoffState, to: HandoffState) -> Result<HandoffState, HandoffError> {
+    from.transition(to)
+        .map_err(|_| HandoffError::WrongState(from))
+}
+
+/// Record `uncertain` for `reason` and refuse with it.
+fn uncertain<T>(
+    ports: &HandoffPorts<'_>,
+    mut record: SentRecord,
+    reason: UncertainReason,
+) -> Result<T, HandoffError> {
+    record.state = transition(record.state, HandoffState::Uncertain)?;
+    record.reason = Some(reason);
+    save(ports, &record)?;
+    Err(HandoffError::Uncertain(reason))
+}
