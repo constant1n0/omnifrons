@@ -4,7 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
-use omnifrons_adapters::git_cli::{DivergentState, FileMode, ObjectFormat};
+use omnifrons_adapters::git_cli::{
+    AttrValue, DivergentState, FileMode, GitPath, ObjectFormat, looks_like_lfs_pointer,
+};
 
 use crate::support::{Sandbox, write};
 
@@ -206,4 +208,57 @@ fn commits_trees_blobs_and_ancestry_are_read() {
             .expect("resolve"),
         None
     );
+}
+
+#[test]
+fn attributes_and_lfs_pointers_are_recognised() {
+    let sandbox = Sandbox::new("attributes");
+    let repo = sandbox.init_repo(
+        "repo",
+        &[(
+            ".gitattributes",
+            b"*.bin filter=lfs diff=lfs\n*.txt -diff\n",
+        )],
+    );
+    let paths = [
+        GitPath::from("x.bin"),
+        GitPath::from("y.txt"),
+        GitPath::from("z.md"),
+    ];
+    let attributes = sandbox
+        .cli
+        .check_attributes(&repo, &["filter", "diff"], &paths)
+        .expect("check-attr");
+    let shown: Vec<(String, Vec<(String, AttrValue)>)> = attributes
+        .into_iter()
+        .map(|path| (path.path.to_string(), path.values))
+        .collect();
+    let lfs = AttrValue::Value("lfs".to_owned());
+    assert_eq!(
+        shown,
+        [
+            (
+                "x.bin".to_owned(),
+                vec![("filter".to_owned(), lfs.clone()), ("diff".to_owned(), lfs)]
+            ),
+            (
+                "y.txt".to_owned(),
+                vec![
+                    ("filter".to_owned(), AttrValue::Unspecified),
+                    ("diff".to_owned(), AttrValue::Unset)
+                ]
+            ),
+            (
+                "z.md".to_owned(),
+                vec![
+                    ("filter".to_owned(), AttrValue::Unspecified),
+                    ("diff".to_owned(), AttrValue::Unspecified)
+                ]
+            ),
+        ]
+    );
+    let pointer = b"version https://git-lfs.github.com/spec/v1\noid sha256:4d7a\nsize 12345\n";
+    assert!(looks_like_lfs_pointer(pointer));
+    assert!(!looks_like_lfs_pointer(b"version 2 of my notes\n"));
+    assert!(!looks_like_lfs_pointer(b""));
 }

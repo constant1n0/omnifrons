@@ -1,6 +1,7 @@
-//! Execution: the located program and its version, and the spawn lock.
+//! Execution: the located program and its version, scrubbed stderr, and
+//! (Unix) the bounded environment and the deadline that kills the child.
 
-use omnifrons_adapters::git_cli::MINIMUM_GIT_VERSION;
+use omnifrons_adapters::git_cli::{GitError, MINIMUM_GIT_VERSION};
 
 use crate::support::Sandbox;
 
@@ -20,6 +21,144 @@ fn locate_records_an_absolute_program_and_a_supported_version() {
         )),
         "{reported} vs {version}"
     );
+}
+
+#[test]
+fn stderr_is_scrubbed_before_it_reaches_the_error() {
+    let sandbox = Sandbox::new("scrub");
+    let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n")]);
+    let token = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+    let remote = format!("{}/missing-{token}", sandbox.path("nowhere").display());
+    let error = sandbox
+        .cli
+        .list_remote_refs(&repo, &remote, &[])
+        .expect_err("a missing remote fails");
+    let text = format!("{error} {error:?}");
+    assert!(!text.contains(token), "token leaked: {text}");
+    assert!(text.contains("<redacted>"), "no redaction marker: {text}");
+}
+
+#[test]
+fn an_argument_that_reads_as_an_option_is_refused() {
+    let sandbox = Sandbox::new("option");
+    let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n")]);
+    let error = sandbox
+        .cli
+        .list_remote_refs(&repo, "--upload-pack=touch pwned", &[])
+        .expect_err("refused");
+    assert!(
+        matches!(error, GitError::InvalidArgument { .. }),
+        "{error:?}"
+    );
+    assert!(!repo.join("pwned").exists());
+}
+
+#[cfg(unix)]
+pub mod unix {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use omnifrons_adapters::git_cli::{FIXED_VARIABLES, GitError, INHERITED_VARIABLES};
+
+    use crate::support::Sandbox;
+
+    /// An executable shell script at `path`.
+    pub fn script(path: &Path, body: &str) {
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    fn alive(pid: i32) -> bool {
+        let running = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(") ")
+                    .map(|(_, rest)| rest.starts_with('Z'))
+            })
+            .unwrap_or(false);
+        running && !zombie
+    }
+
+    #[test]
+    fn a_timed_out_call_is_killed_with_everything_it_started() {
+        let sandbox =
+            Sandbox::with_timeouts("timeout", Duration::from_secs(30), Duration::from_secs(1));
+        let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n")]);
+        let pid_file = sandbox.path("ssh.pid");
+        let ssh = sandbox.path("slow-ssh.sh");
+        script(
+            &ssh,
+            &format!("echo $$ > '{}'\nexec sleep 60", pid_file.display()),
+        );
+        sandbox.git(&repo, &["config", "core.sshCommand", ssh.to_str().unwrap()]);
+        let started = Instant::now();
+        let error = sandbox
+            .cli
+            .fetch_ref(
+                &repo,
+                "ssh://omnifrons.invalid/x.git",
+                "refs/heads/main",
+                "refs/omnifrons/received/x",
+            )
+            .expect_err("the fake ssh never answers");
+        assert!(
+            matches!(
+                error,
+                GitError::TimedOut {
+                    operation: "fetch",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "{:?}",
+            started.elapsed()
+        );
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("the fake ssh ran")
+            .trim()
+            .parse()
+            .expect("pid");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(pid), "the ssh child {pid} outlived the timeout");
+    }
+
+    #[test]
+    fn git_sees_only_the_bounded_environment() {
+        let sandbox = Sandbox::new("env");
+        let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n")]);
+        let env_file = sandbox.path("ssh.env");
+        let ssh = sandbox.path("env-ssh.sh");
+        script(&ssh, &format!("env > '{}'\nexit 1", env_file.display()));
+        sandbox.git(&repo, &["config", "core.sshCommand", ssh.to_str().unwrap()]);
+        let _ = sandbox
+            .cli
+            .list_remote_refs(&repo, "ssh://omnifrons.invalid/x.git", &[]);
+        let dump = std::fs::read_to_string(&env_file).expect("the fake ssh ran");
+        let shell = ["PWD", "OLDPWD", "SHLVL", "_"];
+        for line in dump.lines().filter(|line| line.contains('=')) {
+            let key = line.split_once('=').unwrap().0;
+            let allowed = INHERITED_VARIABLES.contains(&key)
+                || FIXED_VARIABLES.iter().any(|(fixed, _)| *fixed == key)
+                || key.starts_with("GIT_")
+                || shell.contains(&key);
+            assert!(allowed, "{key} reached git's child:\n{dump}");
+        }
+        assert!(dump.lines().any(|line| line == "LC_ALL=C"), "{dump}");
+        assert!(
+            dump.lines().any(|line| line == "GIT_TERMINAL_PROMPT=0"),
+            "{dump}"
+        );
+        let home = format!("HOME={}", sandbox.home.display());
+        assert!(dump.lines().any(|line| line == home), "{dump}");
+    }
 }
 
 /// A Git call spawns only under the process-wide spawn lock, as every

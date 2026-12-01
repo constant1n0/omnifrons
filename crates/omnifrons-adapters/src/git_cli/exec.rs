@@ -206,8 +206,6 @@ impl<'a> Call<'a> {
         self
     }
 
-    // Used by the candidate-tree operations, added next.
-    #[allow(dead_code)]
     pub(super) fn env(mut self, key: &'static str, value: impl Into<OsString>) -> Self {
         self.env.push((key, value.into()));
         self

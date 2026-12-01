@@ -34,8 +34,10 @@
 mod config;
 mod error;
 mod exec;
+mod remote;
 mod repo;
 mod status;
+mod tree;
 mod types;
 mod version;
 
@@ -45,10 +47,18 @@ use std::time::Duration;
 pub use config::{ConfigClass, ConfigFinding, ConfigScope, RemoteConfig};
 pub use error::{GitError, PathProblem};
 pub use exec::{FIXED_VARIABLES, GitEnv, INHERITED_VARIABLES};
+pub use remote::{
+    DeleteOutcome, FetchOutcome, PushOutcome, Rejection, RemoteRef, SubmoduleReachability,
+};
 pub use repo::{
     AttrValue, CommitInfo, DivergentState, PathAttributes, RemoteUrls, RepositoryFacts, TreeEntry,
 };
 pub use status::{ChangeKind, ConflictedEntry, SubmoduleChange, TrackedChange, WorktreeStatus};
+pub use tree::{
+    CandidateAction, CandidateEntry, CandidateRequest, CandidateSelection, CandidateTree,
+    CommitIdentity, FALLBACK_IDENTITY_EMAIL, FALLBACK_IDENTITY_NAME, HandoffCommit, RefCreation,
+    RefDeletion, looks_like_lfs_pointer,
+};
 pub use types::{FileMode, GitPath, ObjectFormat, ObjectId, RemoteUrl, redact_for_display};
 pub use version::{GitVersion, MINIMUM_GIT_VERSION};
 
@@ -85,8 +95,6 @@ impl Default for GitCliOptions {
 pub struct GitCli {
     exec: Exec,
     version: GitVersion,
-    // Used by the candidate-tree and remote operations, added next.
-    #[allow(dead_code)]
     scratch_root: PathBuf,
     local_timeout: Duration,
     network_timeout: Duration,
@@ -152,8 +160,6 @@ impl GitCli {
         exec::Call::new(operation, repo, self.local_timeout)
     }
 
-    // Used by the candidate-tree and remote operations, added next.
-    #[allow(dead_code)]
     fn network<'a>(&self, operation: &'static str, repo: &'a Path) -> exec::Call<'a> {
         exec::Call::new(operation, repo, self.network_timeout)
     }
@@ -171,8 +177,6 @@ fn not_an_option(operation: &'static str, what: &str, value: &str) -> Result<(),
 /// component starting with `.` or ending with `.lock` (any case), or one
 /// that could change the meaning of a refspec or revision (`:`, `*`, `^`,
 /// `~`, `?`, `[`, `\`, `..`, `@{`, whitespace, control characters).
-// Used by the candidate-tree and remote operations, added next.
-#[allow(dead_code)]
 fn checked_ref<'r>(operation: &'static str, name: &'r str) -> Result<&'r str, GitError> {
     let bad_component = |component: &str| {
         component.is_empty()

@@ -16,7 +16,11 @@ mod support;
 mod config;
 #[path = "git_cli/exec.rs"]
 mod exec;
+#[path = "git_cli/remote.rs"]
+mod remote;
 #[path = "git_cli/repo.rs"]
 mod repo;
 #[path = "git_cli/status.rs"]
 mod status;
+#[path = "git_cli/tree.rs"]
+mod tree;

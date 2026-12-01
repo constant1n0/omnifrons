@@ -1,0 +1,566 @@
+//! Building the candidate tree in a temporary index (S2), committing it,
+//! and creating its local ref, create-only.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::Path;
+
+use super::error::{GitError, PathProblem};
+use super::exec::ScratchDir;
+use super::types::{FileMode, GitPath, ObjectFormat, ObjectId};
+use super::{GitCli, checked_ref};
+
+/// How many leading bytes the binary heuristic reads, as Git does.
+const BINARY_PROBE: usize = 8000;
+/// An LFS pointer is a small text file; anything larger is content.
+const LFS_POINTER_MAX: usize = 1024;
+
+/// The author and committer of a handoff commit when the repository has no
+/// configured `user.name`/`user.email`: fixed and non-personal, so Git
+/// never guesses one from the account and host name. Assumption.
+pub const FALLBACK_IDENTITY_NAME: &str = "Omnifrons handoff";
+pub const FALLBACK_IDENTITY_EMAIL: &str = "handoff@omnifrons.invalid";
+
+/// What a candidate does with one path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CandidateAction {
+    /// Write the path's current worktree bytes (file or symlink).
+    Include,
+    /// Remove the path from the base tree.
+    Delete,
+}
+
+/// One selected path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateSelection {
+    pub path: GitPath,
+    pub action: CandidateAction,
+}
+
+/// What [`GitCli::build_candidate_tree`] builds: the base tree with the
+/// selections applied.
+#[derive(Clone, Copy, Debug)]
+pub struct CandidateRequest<'a> {
+    pub base: &'a ObjectId,
+    pub selections: &'a [CandidateSelection],
+    /// A file above this many bytes is refused rather than read.
+    pub max_file_bytes: u64,
+}
+
+/// One path the candidate wrote, as hashed from the bytes the adapter read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateEntry {
+    pub path: GitPath,
+    pub mode: FileMode,
+    pub oid: ObjectId,
+    pub size: u64,
+    /// A NUL byte in the first 8000 bytes (Git's own heuristic).
+    pub binary: bool,
+    /// The bytes start like a Git LFS pointer.
+    pub lfs_pointer: bool,
+}
+
+/// The immutable candidate tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateTree {
+    pub base: ObjectId,
+    pub tree: ObjectId,
+    /// The included paths, in selection order.
+    pub written: Vec<CandidateEntry>,
+    /// The deleted paths that the base tree had.
+    pub deleted: Vec<GitPath>,
+}
+
+/// Whose identity a handoff commit carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitIdentity {
+    /// The repository's configured `user.name`/`user.email`.
+    Configured,
+    /// [`FALLBACK_IDENTITY_NAME`] and [`FALLBACK_IDENTITY_EMAIL`].
+    Fallback,
+}
+
+/// A created handoff commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoffCommit {
+    pub commit: ObjectId,
+    pub identity: CommitIdentity,
+}
+
+/// The result of a create-only ref update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefCreation {
+    Created,
+    /// The ref already existed and was left as it was.
+    AlreadyExists {
+        current: Option<ObjectId>,
+    },
+}
+
+/// The result of deleting a local ref at an expected commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefDeletion {
+    Deleted,
+    /// The ref was absent or pointed elsewhere; nothing was deleted.
+    NotAtExpected {
+        current: Option<ObjectId>,
+    },
+}
+
+/// Whether `bytes` start like a Git LFS pointer file (the current or the
+/// pre-release `version` line) and are small enough to be one.
+#[must_use]
+pub fn looks_like_lfs_pointer(bytes: &[u8]) -> bool {
+    bytes.len() < LFS_POINTER_MAX
+        && (bytes.starts_with(b"version https://git-lfs.github.com/spec/")
+            || bytes.starts_with(b"version https://hawser.github.com/spec/"))
+}
+
+/// One included path's bytes and mode, read before any Git call.
+struct ReadPath {
+    path: GitPath,
+    mode: FileMode,
+    bytes: Vec<u8>,
+}
+
+fn refuse(path: &GitPath, problem: PathProblem) -> GitError {
+    GitError::UnsupportedPath {
+        path: path.clone(),
+        problem,
+    }
+}
+
+fn format_of(oid: &ObjectId) -> ObjectFormat {
+    if oid.as_str().len() == ObjectFormat::Sha256.hex_len() {
+        ObjectFormat::Sha256
+    } else {
+        ObjectFormat::Sha1
+    }
+}
+
+/// Every included path of `request`, read; every path checked safe first.
+fn read_selections(repo: &Path, request: &CandidateRequest<'_>) -> Result<Vec<ReadPath>, GitError> {
+    let mut reads = Vec::new();
+    for selection in request.selections {
+        if !selection.path.is_safe_relative() {
+            return Err(refuse(&selection.path, PathProblem::Unsafe));
+        }
+        if selection.action == CandidateAction::Include {
+            let (mode, bytes) = read_worktree_path(repo, &selection.path, request.max_file_bytes)?;
+            reads.push(ReadPath {
+                path: selection.path.clone(),
+                mode,
+                bytes,
+            });
+        }
+    }
+    Ok(reads)
+}
+
+/// Whether `path`, or a directory above it, is a submodule pointer among
+/// `base_modes`: writing it would replace the submodule.
+fn under_gitlink(base_modes: &BTreeMap<Vec<u8>, FileMode>, path: &GitPath) -> bool {
+    let bytes = path.as_bytes();
+    let prefixes = bytes
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == b'/')
+        .map(|(end, _)| &bytes[..end]);
+    prefixes
+        .chain(std::iter::once(bytes))
+        .any(|prefix| base_modes.get(prefix).is_some_and(|mode| mode.is_gitlink()))
+}
+
+/// Read `path` under `repo` without following a symbolic link anywhere on
+/// the way: a symlinked parent is refused, a symlink itself is read as its
+/// target text.
+fn read_worktree_path(
+    repo: &Path,
+    path: &GitPath,
+    max_bytes: u64,
+) -> Result<(FileMode, Vec<u8>), GitError> {
+    let full = path
+        .under(repo)
+        .ok_or_else(|| refuse(path, PathProblem::Unsafe))?;
+    let bytes = path.as_bytes();
+    for (end, _) in bytes.iter().enumerate().filter(|&(_, &b)| b == b'/') {
+        let parent = GitPath::from_bytes(&bytes[..end]);
+        let parent = parent
+            .under(repo)
+            .ok_or_else(|| refuse(path, PathProblem::Unsafe))?;
+        match std::fs::symlink_metadata(&parent) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(refuse(path, PathProblem::BehindSymlink));
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(refuse(path, PathProblem::Missing)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(refuse(path, PathProblem::Missing));
+            }
+            Err(error) => return Err(GitError::io("candidate", &error)),
+        }
+    }
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(refuse(path, PathProblem::Missing));
+        }
+        Err(error) => return Err(GitError::io("candidate", &error)),
+    };
+    if meta.file_type().is_symlink() {
+        let target =
+            std::fs::read_link(&full).map_err(|error| GitError::io("candidate", &error))?;
+        return Ok((FileMode::SYMLINK, link_bytes(&target)));
+    }
+    if !meta.is_file() {
+        return Err(refuse(path, PathProblem::NotAFileOrSymlink));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+    }
+    let file = options
+        .open(&full)
+        .map_err(|error| GitError::io("candidate", &error))?;
+    let opened = file
+        .metadata()
+        .map_err(|error| GitError::io("candidate", &error))?;
+    if !opened.is_file() {
+        return Err(refuse(path, PathProblem::NotAFileOrSymlink));
+    }
+    let mut content = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut content)
+        .map_err(|error| GitError::io("candidate", &error))?;
+    if content.len() as u64 > max_bytes {
+        return Err(refuse(path, PathProblem::TooLarge));
+    }
+    Ok((regular_mode(&opened), content))
+}
+
+#[cfg(unix)]
+fn regular_mode(meta: &std::fs::Metadata) -> FileMode {
+    use std::os::unix::fs::PermissionsExt;
+    if meta.permissions().mode() & 0o111 == 0 {
+        FileMode::REGULAR
+    } else {
+        FileMode::EXECUTABLE
+    }
+}
+
+/// Without an executable bit to read, a path keeps the base's executable
+/// mode (see [`GitCli::build_candidate_tree`]); this is the default.
+#[cfg(not(unix))]
+fn regular_mode(_meta: &std::fs::Metadata) -> FileMode {
+    FileMode::REGULAR
+}
+
+#[cfg(unix)]
+fn link_bytes(target: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    target.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(not(unix))]
+fn link_bytes(target: &Path) -> Vec<u8> {
+    target.to_string_lossy().replace('\\', "/").into_bytes()
+}
+
+impl GitCli {
+    /// Build the candidate tree for `request` in a temporary index:
+    /// `read-tree <base>`, then each included path's worktree bytes (read
+    /// by the adapter, never through a symbolic link) hashed with
+    /// `hash-object -w --no-filters --stdin`, and each deletion, through
+    /// `update-index -z --index-info`, then `write-tree`. The user's index,
+    /// `HEAD`, and branch are not touched; no ref is created; the temporary
+    /// index is removed. On a system without an executable bit, a path
+    /// keeps the base's executable mode.
+    ///
+    /// # Errors
+    /// A refused path ([`GitError::UnsupportedPath`]) or a failed Git call.
+    pub fn build_candidate_tree(
+        &self,
+        repo: &Path,
+        request: &CandidateRequest<'_>,
+    ) -> Result<CandidateTree, GitError> {
+        let reads = read_selections(repo, request)?;
+        let scratch = ScratchDir::create(&self.scratch_root, "index")
+            .map_err(|error| GitError::io("candidate", &error))?;
+        let index: OsString = scratch.path().join("index").into_os_string();
+        let indexed = |operation| {
+            self.local(operation, repo)
+                .env("GIT_INDEX_FILE", index.clone())
+        };
+        self.exec
+            .run_ok(indexed("read-tree").args(["read-tree", request.base.as_str()]))?;
+        let base_modes = self.staged_modes(indexed("ls-files"))?;
+        let mut index_info = Vec::new();
+        let mut written = Vec::new();
+        for read in reads {
+            if under_gitlink(&base_modes, &read.path) {
+                return Err(refuse(&read.path, PathProblem::Gitlink));
+            }
+            let mode = if cfg!(unix) || read.mode.is_symlink() {
+                read.mode
+            } else {
+                base_modes
+                    .get(read.path.as_bytes())
+                    .copied()
+                    .filter(|m| m.is_regular())
+                    .unwrap_or(read.mode)
+            };
+            let oid = self.hash_blob(repo, read.bytes.clone())?;
+            index_info.extend_from_slice(format!("{mode} {oid}\t").as_bytes());
+            index_info.extend_from_slice(read.path.as_bytes());
+            index_info.push(0);
+            let probe = &read.bytes[..read.bytes.len().min(BINARY_PROBE)];
+            written.push(CandidateEntry {
+                path: read.path,
+                mode,
+                oid,
+                size: read.bytes.len() as u64,
+                binary: probe.contains(&0),
+                lfs_pointer: looks_like_lfs_pointer(&read.bytes),
+            });
+        }
+        let zero = ObjectId::zero(format_of(request.base));
+        let mut deleted = Vec::new();
+        for selection in request
+            .selections
+            .iter()
+            .filter(|s| s.action == CandidateAction::Delete)
+        {
+            if base_modes.contains_key(selection.path.as_bytes()) {
+                index_info.extend_from_slice(format!("0 {zero}\t").as_bytes());
+                index_info.extend_from_slice(selection.path.as_bytes());
+                index_info.push(0);
+                deleted.push(selection.path.clone());
+            }
+        }
+        if !index_info.is_empty() {
+            self.exec.run_ok(
+                indexed("update-index")
+                    .args(["update-index", "-z", "--index-info"])
+                    .stdin(index_info),
+            )?;
+        }
+        let stdout = self.exec.run_ok(indexed("write-tree").arg("write-tree"))?;
+        let tree = ObjectId::parse(String::from_utf8_lossy(&stdout).trim())
+            .ok_or_else(|| GitError::malformed("write-tree", "object name"))?;
+        drop(scratch);
+        Ok(CandidateTree {
+            base: request.base.clone(),
+            tree,
+            written,
+            deleted,
+        })
+    }
+
+    /// Write `bytes` as a blob, exactly as given (`hash-object -w
+    /// --no-filters --stdin`: no clean filter, no end-of-line conversion).
+    fn hash_blob(&self, repo: &Path, bytes: Vec<u8>) -> Result<ObjectId, GitError> {
+        let stdout = self.exec.run_ok(
+            self.local("hash-object", repo)
+                .args(["hash-object", "-w", "--no-filters", "-t", "blob", "--stdin"])
+                .stdin(bytes),
+        )?;
+        ObjectId::parse(String::from_utf8_lossy(&stdout).trim())
+            .ok_or_else(|| GitError::malformed("hash-object", "object name"))
+    }
+
+    /// Every stage-0 path of the index `call` names, with its mode.
+    fn staged_modes(
+        &self,
+        call: super::exec::Call<'_>,
+    ) -> Result<BTreeMap<Vec<u8>, FileMode>, GitError> {
+        let stdout = self.exec.run_ok(call.args(["ls-files", "--stage", "-z"]))?;
+        let mut modes = BTreeMap::new();
+        for record in stdout
+            .split(|&b| b == 0)
+            .filter(|record| !record.is_empty())
+        {
+            let tab = record
+                .iter()
+                .position(|&b| b == b'\t')
+                .ok_or_else(|| GitError::malformed("ls-files", "no tab"))?;
+            let meta = String::from_utf8_lossy(&record[..tab]);
+            let mode = meta
+                .split(' ')
+                .next()
+                .and_then(FileMode::parse_octal)
+                .ok_or_else(|| GitError::malformed("ls-files", meta.to_string()))?;
+            modes.insert(record[tab + 1..].to_vec(), mode);
+        }
+        Ok(modes)
+    }
+
+    /// Create a commit of `tree` parented to `base` (`commit-tree
+    /// --no-gpg-sign -F -`, so a configured signing program never runs).
+    /// The identity is the repository's configured `user.name`/`user.email`
+    /// (read with `user.useConfigOnly`, so Git never guesses one from the
+    /// account and host), or else [`FALLBACK_IDENTITY_NAME`] and
+    /// [`FALLBACK_IDENTITY_EMAIL`].
+    ///
+    /// # Errors
+    /// A failed Git call.
+    pub fn create_commit(
+        &self,
+        repo: &Path,
+        tree: &ObjectId,
+        base: &ObjectId,
+        message: &str,
+    ) -> Result<HandoffCommit, GitError> {
+        let configured = ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"]
+            .iter()
+            .try_fold(true, |all, ident| {
+                let finished = self.exec.run(self.local("var", repo).args([
+                    "-c",
+                    "user.useConfigOnly=true",
+                    "var",
+                    ident,
+                ]))?;
+                Ok::<_, GitError>(all && finished.success())
+            })?;
+        let mut call = self
+            .local("commit-tree", repo)
+            .args(["-c", "user.useConfigOnly=true"]);
+        if !configured {
+            for (key, value) in [
+                ("GIT_AUTHOR_NAME", FALLBACK_IDENTITY_NAME),
+                ("GIT_AUTHOR_EMAIL", FALLBACK_IDENTITY_EMAIL),
+                ("GIT_COMMITTER_NAME", FALLBACK_IDENTITY_NAME),
+                ("GIT_COMMITTER_EMAIL", FALLBACK_IDENTITY_EMAIL),
+            ] {
+                call = call.env(key, value);
+            }
+        }
+        let stdout = self.exec.run_ok(
+            call.args([
+                "commit-tree",
+                "--no-gpg-sign",
+                "-p",
+                base.as_str(),
+                "-F",
+                "-",
+                tree.as_str(),
+            ])
+            .stdin(message.as_bytes().to_vec()),
+        )?;
+        let commit = ObjectId::parse(String::from_utf8_lossy(&stdout).trim())
+            .ok_or_else(|| GitError::malformed("commit-tree", "object name"))?;
+        let identity = if configured {
+            CommitIdentity::Configured
+        } else {
+            CommitIdentity::Fallback
+        };
+        Ok(HandoffCommit { commit, identity })
+    }
+
+    /// Create `refname` at `commit` only if it does not exist yet
+    /// (`update-ref --no-deref <ref> <commit> <zero>`).
+    ///
+    /// # Errors
+    /// A refused ref name or a failed Git call.
+    pub fn create_ref(
+        &self,
+        repo: &Path,
+        refname: &str,
+        commit: &ObjectId,
+    ) -> Result<RefCreation, GitError> {
+        checked_ref("update-ref", refname)?;
+        let zero = ObjectId::zero(format_of(commit));
+        let finished = self.exec.run(self.local("update-ref", repo).args([
+            "update-ref",
+            "--no-deref",
+            refname,
+            commit.as_str(),
+            zero.as_str(),
+        ]))?;
+        if finished.success() {
+            return Ok(RefCreation::Created);
+        }
+        match self.resolve_ref(repo, refname)? {
+            Some(current) => Ok(RefCreation::AlreadyExists {
+                current: Some(current),
+            }),
+            None => Err(finished.into_failure()),
+        }
+    }
+
+    /// Delete `refname` only if it points at `expected`
+    /// (`update-ref -d --no-deref <ref> <expected>`).
+    ///
+    /// # Errors
+    /// A refused ref name or a failed Git call.
+    pub fn delete_ref(
+        &self,
+        repo: &Path,
+        refname: &str,
+        expected: &ObjectId,
+    ) -> Result<RefDeletion, GitError> {
+        checked_ref("update-ref", refname)?;
+        let finished = self.exec.run(self.local("update-ref", repo).args([
+            "update-ref",
+            "-d",
+            "--no-deref",
+            refname,
+            expected.as_str(),
+        ]))?;
+        if finished.success() {
+            return Ok(RefDeletion::Deleted);
+        }
+        match self.resolve_ref(repo, refname)? {
+            Some(current) if &current == expected => Err(finished.into_failure()),
+            current => Ok(RefDeletion::NotAtExpected { current }),
+        }
+    }
+
+    /// Every local ref under `prefix` (`refs/omnifrons/handoffs/`, say),
+    /// with the object it points at, sorted by name.
+    ///
+    /// # Errors
+    /// A refused prefix or a failed Git call.
+    pub fn list_refs(
+        &self,
+        repo: &Path,
+        prefix: &str,
+    ) -> Result<Vec<(String, ObjectId)>, GitError> {
+        checked_ref("for-each-ref", prefix.trim_end_matches('/'))?;
+        let stdout = self.exec.run_ok(self.local("for-each-ref", repo).args([
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            prefix,
+        ]))?;
+        String::from_utf8_lossy(&stdout)
+            .lines()
+            .map(|line| {
+                let (oid, name) = line
+                    .split_once(' ')
+                    .ok_or_else(|| GitError::malformed("for-each-ref", line.to_owned()))?;
+                let oid = ObjectId::parse(oid)
+                    .ok_or_else(|| GitError::malformed("for-each-ref", line.to_owned()))?;
+                Ok((name.to_owned(), oid))
+            })
+            .collect()
+    }
+
+    /// The object `refname` points at, unpeeled, or `None`.
+    fn resolve_ref(&self, repo: &Path, refname: &str) -> Result<Option<ObjectId>, GitError> {
+        let finished = self.exec.run(self.local("rev-parse", repo).args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            refname,
+        ]))?;
+        match finished.code {
+            Some(0) => Ok(ObjectId::parse(&finished.stdout_text())),
+            Some(1) => Ok(None),
+            _ => Err(finished.into_failure()),
+        }
+    }
+}

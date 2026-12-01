@@ -1,0 +1,346 @@
+//! S2: the candidate tree is the selected worktree bytes on the base, built
+//! in a temporary index; the user's index, `HEAD`, and branch never move;
+//! the commit has the base as parent; its ref is create-only.
+
+use std::path::Path;
+
+use omnifrons_adapters::git_cli::{
+    CandidateAction, CandidateRequest, CandidateSelection, CandidateTree, CommitIdentity,
+    FALLBACK_IDENTITY_EMAIL, FALLBACK_IDENTITY_NAME, FileMode, GitError, GitPath, ObjectId,
+    PathProblem, RefCreation, RefDeletion,
+};
+
+use crate::support::{Sandbox, index_bytes, write};
+
+pub fn include(path: &str) -> CandidateSelection {
+    CandidateSelection {
+        path: GitPath::from(path),
+        action: CandidateAction::Include,
+    }
+}
+
+pub fn delete(path: &str) -> CandidateSelection {
+    CandidateSelection {
+        path: GitPath::from(path),
+        action: CandidateAction::Delete,
+    }
+}
+
+pub fn build(sandbox: &Sandbox, repo: &Path, selections: &[CandidateSelection]) -> CandidateTree {
+    let base = sandbox.oid(repo, "HEAD");
+    sandbox
+        .cli
+        .build_candidate_tree(
+            repo,
+            &CandidateRequest {
+                base: &base,
+                selections,
+                max_file_bytes: 1024 * 1024,
+            },
+        )
+        .expect("candidate tree")
+}
+
+/// `path`'s blob in `tree`, as bytes.
+fn blob_at(sandbox: &Sandbox, repo: &Path, tree: &ObjectId, path: &str) -> Option<Vec<u8>> {
+    let entries = sandbox.cli.tree_entries(repo, tree).expect("tree entries");
+    let entry = entries
+        .iter()
+        .find(|entry| entry.path == GitPath::from(path))?;
+    Some(
+        sandbox
+            .cli
+            .read_blob(repo, &entry.oid, 1024 * 1024)
+            .expect("blob"),
+    )
+}
+
+#[test]
+fn the_candidate_holds_worktree_bytes_and_leaves_index_head_and_branch_alone() {
+    let sandbox = Sandbox::new("candidate");
+    let repo = sandbox.init_repo(
+        "repo",
+        &[
+            ("keep.txt", b"keep\n"),
+            ("modify.txt", b"before\n"),
+            ("staged.txt", b"base\n"),
+            ("delete.txt", b"delete me\n"),
+            ("other.txt", b"other at head\n"),
+        ],
+    );
+    write(&repo, "modify.txt", b"after\n");
+    write(&repo, "staged.txt", b"staged version\n");
+    sandbox.git(&repo, &["add", "staged.txt"]);
+    write(&repo, "staged.txt", b"worktree version\n");
+    std::fs::remove_file(repo.join("delete.txt")).unwrap();
+    write(&repo, "other.txt", b"changed but not selected\n");
+    write(&repo, "new/file.txt", b"brand new\n");
+    write(&repo, "skip.txt", b"untracked, not selected\n");
+    write(&repo, "img.bin", b"\x89PNG\0\0binary");
+    write(
+        &repo,
+        "pointer.dat",
+        b"version https://git-lfs.github.com/spec/v1\nsize 3\n",
+    );
+    let index_before = index_bytes(&repo);
+    let head_before = sandbox.oid(&repo, "HEAD");
+    let refs_before = sandbox.git(&repo, &["for-each-ref"]);
+
+    let selected = [
+        "modify.txt",
+        "staged.txt",
+        "new/file.txt",
+        "img.bin",
+        "pointer.dat",
+    ];
+    let mut selections: Vec<CandidateSelection> = selected.iter().map(|p| include(p)).collect();
+    selections.push(delete("delete.txt"));
+    let candidate = build(&sandbox, &repo, &selections);
+
+    assert_eq!(index_bytes(&repo), index_before, "the user's index changed");
+    assert_eq!(sandbox.oid(&repo, "HEAD"), head_before);
+    assert_eq!(
+        sandbox.git(&repo, &["symbolic-ref", "HEAD"]),
+        "refs/heads/main"
+    );
+    assert_eq!(
+        sandbox.git(&repo, &["for-each-ref"]),
+        refs_before,
+        "a ref was created"
+    );
+    assert_eq!(candidate.base, head_before);
+    for path in selected {
+        let worktree = std::fs::read(repo.join(path)).unwrap();
+        assert_eq!(
+            blob_at(&sandbox, &repo, &candidate.tree, path),
+            Some(worktree.clone()),
+            "{path}"
+        );
+        let entry = candidate
+            .written
+            .iter()
+            .find(|e| e.path == GitPath::from(path))
+            .unwrap();
+        assert_eq!(entry.size, worktree.len() as u64);
+        assert_eq!(entry.mode, FileMode::REGULAR);
+    }
+    let flags = |path: &str| {
+        let entry = candidate
+            .written
+            .iter()
+            .find(|e| e.path == GitPath::from(path))
+            .unwrap();
+        (entry.binary, entry.lfs_pointer)
+    };
+    assert_eq!(flags("img.bin"), (true, false));
+    assert_eq!(flags("pointer.dat"), (false, true));
+    assert_eq!(flags("modify.txt"), (false, false));
+    assert_eq!(candidate.deleted, [GitPath::from("delete.txt")]);
+    assert_eq!(
+        blob_at(&sandbox, &repo, &candidate.tree, "delete.txt"),
+        None
+    );
+    assert_eq!(blob_at(&sandbox, &repo, &candidate.tree, "skip.txt"), None);
+    assert_eq!(
+        blob_at(&sandbox, &repo, &candidate.tree, "other.txt"),
+        Some(b"other at head\n".to_vec())
+    );
+    assert_eq!(
+        blob_at(&sandbox, &repo, &candidate.tree, "keep.txt"),
+        Some(b"keep\n".to_vec())
+    );
+}
+
+#[test]
+fn unsafe_and_unsupported_paths_are_refused() {
+    let sandbox = Sandbox::new("candidate-refuse");
+    let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n"), ("dir/b.txt", b"b\n")]);
+    write(&repo, "big.txt", b"0123456789");
+    let base = sandbox.oid(&repo, "HEAD");
+    let refusal = |selection: CandidateSelection, limit: u64| {
+        let selections = [selection];
+        let request = CandidateRequest {
+            base: &base,
+            selections: &selections,
+            max_file_bytes: limit,
+        };
+        match sandbox.cli.build_candidate_tree(&repo, &request) {
+            Err(GitError::UnsupportedPath { problem, .. }) => problem,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    };
+    assert_eq!(refusal(include("../escape.txt"), 1024), PathProblem::Unsafe);
+    assert_eq!(refusal(include(".git/config"), 1024), PathProblem::Unsafe);
+    assert_eq!(refusal(delete("dir//b.txt"), 1024), PathProblem::Unsafe);
+    assert_eq!(refusal(include("missing.txt"), 1024), PathProblem::Missing);
+    assert_eq!(
+        refusal(include("dir"), 1024),
+        PathProblem::NotAFileOrSymlink
+    );
+    assert_eq!(refusal(include("big.txt"), 4), PathProblem::TooLarge);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_and_executable_bits_are_recorded_and_symlinked_parents_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new("candidate-unix");
+    let repo = sandbox.init_repo("repo", &[("target.txt", b"t\n")]);
+    std::os::unix::fs::symlink("target.txt", repo.join("link")).unwrap();
+    write(&repo, "run.sh", b"#!/bin/sh\n");
+    std::fs::set_permissions(repo.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(repo.join("real")).unwrap();
+    write(&repo, "real/inside.txt", b"inside\n");
+    std::os::unix::fs::symlink("real", repo.join("linkdir")).unwrap();
+
+    let candidate = build(&sandbox, &repo, &[include("link"), include("run.sh")]);
+    let mode = |path: &str| {
+        candidate
+            .written
+            .iter()
+            .find(|e| e.path == GitPath::from(path))
+            .unwrap()
+            .mode
+    };
+    assert_eq!(mode("link"), FileMode::SYMLINK);
+    assert_eq!(mode("run.sh"), FileMode::EXECUTABLE);
+    assert_eq!(
+        blob_at(&sandbox, &repo, &candidate.tree, "link"),
+        Some(b"target.txt".to_vec())
+    );
+
+    let base = sandbox.oid(&repo, "HEAD");
+    let selections = [include("linkdir/inside.txt")];
+    let request = CandidateRequest {
+        base: &base,
+        selections: &selections,
+        max_file_bytes: 1024,
+    };
+    match sandbox.cli.build_candidate_tree(&repo, &request) {
+        Err(GitError::UnsupportedPath { problem, .. }) => {
+            assert_eq!(problem, PathProblem::BehindSymlink);
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_commit_has_the_base_as_parent_and_the_configured_or_fallback_identity() {
+    let sandbox = Sandbox::new("commit");
+    let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n")]);
+    write(&repo, "a.txt", b"handoff\n");
+    let candidate = build(&sandbox, &repo, &[include("a.txt")]);
+    let base = candidate.base.clone();
+    let author = |commit: &ObjectId| {
+        sandbox.git(
+            &repo,
+            &["log", "-1", "--format=%an <%ae>|%cn <%ce>", commit.as_str()],
+        )
+    };
+
+    let fallback = sandbox
+        .cli
+        .create_commit(&repo, &candidate.tree, &base, "Omnifrons handoff\n")
+        .expect("commit");
+    assert_eq!(fallback.identity, CommitIdentity::Fallback);
+    let expected = format!("{FALLBACK_IDENTITY_NAME} <{FALLBACK_IDENTITY_EMAIL}>");
+    assert_eq!(author(&fallback.commit), format!("{expected}|{expected}"));
+    let info = sandbox
+        .cli
+        .commit_info(&repo, &fallback.commit)
+        .expect("info");
+    assert_eq!(
+        (info.tree, info.parents),
+        (candidate.tree.clone(), vec![base.clone()])
+    );
+    assert_eq!(
+        sandbox.git(
+            &repo,
+            &["log", "-1", "--format=%B", fallback.commit.as_str()]
+        ),
+        "Omnifrons handoff"
+    );
+
+    sandbox.git(&repo, &["config", "user.name", "Configured Person"]);
+    sandbox.git(
+        &repo,
+        &["config", "user.email", "configured@example.invalid"],
+    );
+    let configured = sandbox
+        .cli
+        .create_commit(&repo, &candidate.tree, &base, "Omnifrons handoff\n")
+        .expect("commit");
+    assert_eq!(configured.identity, CommitIdentity::Configured);
+    let expected = "Configured Person <configured@example.invalid>";
+    assert_eq!(author(&configured.commit), format!("{expected}|{expected}"));
+    assert_eq!(sandbox.oid(&repo, "HEAD"), base, "HEAD moved");
+}
+
+#[test]
+fn the_ref_is_create_only_and_deleted_only_at_the_expected_commit() {
+    let sandbox = Sandbox::new("refs");
+    let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n")]);
+    let first = sandbox.oid(&repo, "HEAD");
+    write(&repo, "a.txt", b"b\n");
+    let candidate = build(&sandbox, &repo, &[include("a.txt")]);
+    let second = sandbox
+        .cli
+        .create_commit(&repo, &candidate.tree, &first, "h")
+        .expect("commit")
+        .commit;
+    let name = "refs/omnifrons/handoffs/agent-1/h1";
+
+    assert_eq!(
+        sandbox
+            .cli
+            .create_ref(&repo, name, &second)
+            .expect("create"),
+        RefCreation::Created
+    );
+    assert_eq!(
+        sandbox
+            .cli
+            .create_ref(&repo, name, &first)
+            .expect("create again"),
+        RefCreation::AlreadyExists {
+            current: Some(second.clone())
+        }
+    );
+    assert_eq!(sandbox.oid(&repo, name), second, "an existing ref moved");
+    assert_eq!(
+        sandbox
+            .cli
+            .list_refs(&repo, "refs/omnifrons/handoffs/")
+            .expect("list"),
+        [(name.to_owned(), second.clone())]
+    );
+    assert_eq!(
+        sandbox.cli.delete_ref(&repo, name, &first).expect("delete"),
+        RefDeletion::NotAtExpected {
+            current: Some(second.clone())
+        }
+    );
+    assert_eq!(
+        sandbox
+            .cli
+            .delete_ref(&repo, name, &second)
+            .expect("delete"),
+        RefDeletion::Deleted
+    );
+    assert!(
+        sandbox
+            .cli
+            .list_refs(&repo, "refs/omnifrons/handoffs/")
+            .expect("list")
+            .is_empty()
+    );
+    for bad in ["HEAD", "refs/a:b", "refs/omnifrons/x/", "-d", "refs/a..b"] {
+        assert!(
+            matches!(
+                sandbox.cli.create_ref(&repo, bad, &second),
+                Err(GitError::InvalidArgument { .. })
+            ),
+            "{bad} accepted"
+        );
+    }
+}
