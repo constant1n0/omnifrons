@@ -18,15 +18,32 @@
 //!    interruption and never records `published-unverified` before the
 //!    push succeeded (R12, R15).
 //! 5. [`cancel`] and [`list_sent`].
+//!
+//! # Receiver
+//!
+//! [`list_remote`], [`receive_preview`] (fetch into a private namespace,
+//! validate, preview; the checkout is untouched), [`claim`] (a new
+//! detached worktree, then the remote ref deleted under a lease) and
+//! [`cleanup_stale`].
+//!
+//! # States
+//!
+//! Every non-terminal state is the record's; `claimed` and `aborted` are
+//! written once through [`HandoffStore::record_terminal`]. A manual claim
+//! moves a first-contact handoff from `published-unverified` straight to
+//! `claimed`, an edge the domain allows for that case: an unsigned
+//! envelope never becomes `claimable` (R9, R10). [`claim`] checks the
+//! transition before it records the terminal state.
 
 mod candidate;
 pub mod git_port;
 pub mod message;
+mod receiver;
 pub mod record;
 mod sender;
 pub mod store;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -42,12 +59,23 @@ use crate::content_hasher::ContentHasher;
 
 pub use git_port::{ConfigFindingView, GitPortError, HandoffGit, RemoteRejection};
 pub use omnifrons_domain::handoff::candidate::Preview;
+pub use receiver::{
+    Claim, ClaimRequest, ReceivePreview, RemoteHandoff, RemoteListing, StaleCleanup, claim,
+    cleanup_stale, list_remote, receive_preview,
+};
 pub use record::UncertainReason;
 pub use sender::{
     Cancelled, HarnessRun, PrepareRequest, Prepared, Published, RefCleanup, SentSummary, approve,
     cancel, check_consent, confirm_public_remote, grant_consent, list_sent, prepare, publish,
 };
 pub use store::{HandoffStore, HandoffStoreError, Role, Terminal};
+
+/// How long an unclaimed handoff ref stays before it is offered for
+/// cleanup (S8; HTP-001 D1's default).
+pub const CLEANUP_AFTER: Duration = Duration::from_hours(7 * 24);
+
+/// The local namespace a receiver fetches handoff refs into.
+pub const RECEIVED_PREFIX: &str = "refs/omnifrons/received/";
 
 /// The ports one handoff operation runs over.
 pub struct HandoffPorts<'a> {
@@ -85,6 +113,35 @@ pub enum ConsentCheck {
     },
     /// Never granted, or granted for a configuration that changed since.
     Needed(ConsentRequest),
+}
+
+/// Why a received handoff commit fails validation (HTP-001-R4): nothing
+/// is previewed and nothing can be claimed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidHandoff {
+    /// The message is not a handoff message, or its envelope or manifest
+    /// does not parse.
+    #[error("{0}")]
+    Message(message::MessageError),
+    /// The envelope names another handoff or agent than its ref.
+    #[error("the envelope does not belong to its ref")]
+    RefMismatch,
+    /// The commit is not parented to exactly the envelope's base.
+    #[error("the handoff commit is not parented to its base")]
+    ParentMismatch,
+    /// The manifest's base or tree is not the commit's.
+    #[error("the manifest does not describe the handoff commit")]
+    TreeMismatch,
+    /// The envelope's project is not the base's root commits.
+    #[error("the envelope's project identity is not the base's")]
+    ProjectClaimMismatch,
+    /// The manifest recomputed from base..commit does not match the
+    /// envelope's digest.
+    #[error("the manifest does not match the handoff commit")]
+    ManifestMismatch,
+    /// The local copy of the ref moved: the remote ref changed since.
+    #[error("the handoff ref changed on the remote")]
+    RefMoved,
 }
 
 /// Why a handoff operation was refused or failed. No message carries a
@@ -150,6 +207,27 @@ pub enum HandoffError {
     /// The worktree changed while the candidate was built; prepare again.
     #[error("the worktree changed while the candidate was built")]
     WorktreeChanged,
+    /// The remote no longer has the handoff ref.
+    #[error("the handoff is no longer on the remote")]
+    NotOnRemote,
+    /// The received commit failed validation.
+    #[error("the handoff failed validation: {0}")]
+    Invalid(InvalidHandoff),
+    /// The handoff belongs to another project (S9).
+    #[error("the handoff belongs to another project")]
+    ProjectMismatch,
+    /// The claim's worktree path is relative or inside the repository.
+    #[error("the worktree must be an absolute path outside the repository")]
+    WorktreePathRefused,
+    /// Another checkout is at the claim's worktree path.
+    #[error("another checkout is already at the worktree path")]
+    WorktreePathTaken,
+    /// Claim before a preview validated the handoff.
+    #[error("preview the handoff before claiming it")]
+    NotPreviewed,
+    /// The ref is younger than [`CLEANUP_AFTER`].
+    #[error("the handoff is not old enough to clean up")]
+    NotStale,
     /// A stored record is not one this version reads.
     #[error("the handoff record is malformed")]
     RecordCorrupt,
@@ -320,4 +398,17 @@ fn require_consent(
     } else {
         Err(HandoffError::ConsentNeeded(Box::new(request)))
     }
+}
+
+/// The worktree a claim creates by default: `<repo>-handoffs/<handoff>`
+/// beside the repository, never inside it.
+#[must_use]
+pub fn default_worktree(top_level: &Path, handoff: &HandoffId) -> PathBuf {
+    let name = top_level.file_name().map_or_else(
+        || "repository".into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    top_level
+        .with_file_name(format!("{name}-handoffs"))
+        .join(handoff.as_str())
 }

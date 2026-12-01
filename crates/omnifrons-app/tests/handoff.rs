@@ -18,3 +18,5 @@ mod consent;
 mod prepare;
 #[path = "handoff/publish.rs"]
 mod publish;
+#[path = "handoff/receive.rs"]
+mod receive;

@@ -1,0 +1,469 @@
+//! S7-S10 on the receiver: fetch the exact ref into a private namespace,
+//! validate it (envelope, parent, manifest recomputed from base..commit,
+//! project roots) and preview it without touching the checkout; claim it
+//! into a new detached worktree, delete the remote ref under a lease and
+//! record `claimed`; resume an interrupted claim; list and clean up.
+
+use std::path::PathBuf;
+
+use omnifrons_app::handoff::record::UncertainReason;
+use omnifrons_app::handoff::store::Terminal;
+use omnifrons_app::handoff::{
+    ClaimRequest, HandoffError, InvalidHandoff, RemoteRejection, StaleCleanup, claim,
+    cleanup_stale, list_remote, publish, receive_preview,
+};
+use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, ManagedRef};
+use omnifrons_domain::handoff::state::HandoffState;
+
+use crate::support::{
+    DAY, Device, FakeGit, NOW, When, World, absolute, agent, consent, oid, ready, sent,
+};
+
+/// A sender with a published handoff, and a receiving clone of the same
+/// project (its `HEAD` at the sender's base) with consent for `origin`.
+struct Pair {
+    sender: Device,
+    receiver: Device,
+    id: HandoffId,
+    commit: GitObjectId,
+}
+
+impl Pair {
+    fn new() -> Self {
+        Self::prepared_at(NOW)
+    }
+
+    fn prepared_at(unix_seconds: u64) -> Self {
+        let world = World::new();
+        let git = FakeGit::new(
+            &world,
+            &absolute("/work/sender"),
+            &[("a.txt", b"a\n"), ("old.txt", b"o\n")],
+        );
+        let receiver = Device::new(FakeGit::clone_of(&git, &absolute("/work/receiver")));
+        let sender = Device::at(git, unix_seconds);
+        sender.git.write("a.txt", b"changed\n");
+        sender.git.remove("old.txt");
+        sender.git.write("new.txt", b"new\n");
+        let id = ready(&sender, &["new.txt"]);
+        let commit = publish(&sender.ports(), sender.repo(), &id)
+            .expect("publish")
+            .commit;
+        consent(&receiver);
+        Self {
+            sender,
+            receiver,
+            id,
+            commit,
+        }
+    }
+
+    fn managed(&self) -> ManagedRef {
+        ManagedRef::new(agent(), self.id.clone())
+    }
+
+    fn claim_request(&self) -> ClaimRequest {
+        ClaimRequest {
+            repo: self.receiver.repo().to_owned(),
+            managed_ref: self.managed(),
+            worktree: None,
+        }
+    }
+
+    fn on_remote(&self) -> Option<GitObjectId> {
+        self.sender
+            .git
+            .world
+            .remote
+            .borrow()
+            .get(&self.managed().to_string())
+            .cloned()
+    }
+}
+
+fn received_ref(pair: &Pair) -> String {
+    format!("refs/omnifrons/received/agent-1/{}", pair.id)
+}
+
+#[test]
+fn the_receiver_previews_a_validated_handoff_without_touching_its_checkout() {
+    let pair = Pair::new();
+    let head = pair.receiver.git.head.borrow().clone();
+    let worktree = pair.receiver.git.worktree.borrow().clone();
+
+    let preview = receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+
+    let record = sent(&pair.sender, &pair.id);
+    assert_eq!(preview.handoff, pair.id);
+    assert_eq!(preview.agent, agent());
+    assert_eq!(preview.commit, pair.commit);
+    assert_eq!(&preview.base, record.binding.base());
+    assert_eq!(preview.project, record.project);
+    assert_eq!(&preview.manifest_digest, record.binding.manifest());
+    assert_eq!(preview.manifest, record.manifest);
+    assert_eq!(preview.remote, "origin");
+    assert_eq!(preview.remote_url, "https://example.invalid/project.git");
+    assert_eq!(preview.state, HandoffState::PublishedUnverified);
+    // Only the private namespace changed.
+    assert_eq!(*pair.receiver.git.head.borrow(), head);
+    assert_eq!(*pair.receiver.git.worktree.borrow(), worktree);
+    let refs: Vec<String> = pair.receiver.git.refs.borrow().keys().cloned().collect();
+    assert_eq!(refs, [received_ref(&pair)]);
+    assert!(pair.receiver.git.worktrees.borrow().is_empty());
+    // A second preview is the same.
+    let again = receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    );
+    assert_eq!(again, Ok(preview));
+}
+
+#[test]
+fn a_handoff_whose_manifest_does_not_match_its_commit_is_refused() {
+    let pair = Pair::new();
+    let world = &pair.sender.git.world;
+    let facts = world.commits.borrow()[&pair.commit].clone();
+    // The same message on another tree: the manifest no longer describes it.
+    let base = facts.parents[0].clone();
+    let other_tree = world
+        .files(&base)
+        .map(|files| world.tree(files))
+        .expect("tree");
+    let forged = world.commit(&other_tree, &[base], &facts.message);
+    world
+        .remote
+        .borrow_mut()
+        .insert(pair.managed().to_string(), forged);
+    let error = receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    );
+    assert_eq!(
+        error,
+        Err(HandoffError::Invalid(InvalidHandoff::TreeMismatch))
+    );
+    assert!(
+        pair.receiver.store.records.borrow().is_empty(),
+        "nothing recorded"
+    );
+}
+
+#[test]
+fn a_handoff_of_another_project_is_refused() {
+    let pair = Pair::new();
+    let stranger = Device::new(FakeGit::new(
+        &pair.sender.git.world,
+        &absolute("/work/stranger"),
+        &[("z", b"z")],
+    ));
+    consent(&stranger);
+    let error = receive_preview(&stranger.ports(), stranger.repo(), &pair.managed());
+    assert_eq!(error, Err(HandoffError::ProjectMismatch));
+}
+
+#[test]
+fn a_ref_missing_from_the_remote_is_reported() {
+    let pair = Pair::new();
+    let missing = ManagedRef::new(agent(), HandoffId::new(NOW, [9; 8]).expect("id"));
+    let error = receive_preview(&pair.receiver.ports(), pair.receiver.repo(), &missing);
+    assert_eq!(error, Err(HandoffError::NotOnRemote));
+}
+
+#[test]
+fn a_manifest_that_lies_about_the_change_is_refused() {
+    use omnifrons_app::content_hasher::ContentHasher as _;
+    use omnifrons_app::contract::publication::FakeHasher;
+    use omnifrons_app::handoff::message;
+    use omnifrons_domain::handoff::envelope::EnvelopeFields;
+    use omnifrons_domain::handoff::ids::ManifestDigest;
+    use omnifrons_domain::handoff::manifest::Manifest;
+
+    let pair = Pair::new();
+    let world = &pair.sender.git.world;
+    let facts = world.commits.borrow()[&pair.commit].clone();
+    let decoded = message::decode(&facts.message, &pair.commit).expect("decode");
+    // Drop one entry and re-sign nothing: the digest matches the lie.
+    let mut entries = decoded.manifest.entries().to_vec();
+    entries.pop();
+    let lie = Manifest::new(decoded.manifest.base().clone(), facts.tree.clone(), entries)
+        .expect("manifest");
+    let fields = EnvelopeFields {
+        manifest: ManifestDigest::from_sha256(FakeHasher.sha256(&lie.canonical_bytes())),
+        ..decoded.envelope.fields().clone()
+    };
+    let text = message::encode(fields, &lie).expect("message");
+    let forged = world.commit(&facts.tree, &facts.parents, &text);
+    world
+        .remote
+        .borrow_mut()
+        .insert(pair.managed().to_string(), forged);
+    let error = receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    );
+    assert_eq!(
+        error,
+        Err(HandoffError::Invalid(InvalidHandoff::ManifestMismatch))
+    );
+}
+
+#[test]
+fn claim_creates_a_detached_worktree_deletes_the_remote_ref_and_records_claimed() {
+    let pair = Pair::new();
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+    let head = pair.receiver.git.head.borrow().clone();
+
+    let claimed = claim(&pair.receiver.ports(), pair.claim_request()).expect("claim");
+
+    let expected = PathBuf::from(format!("/work/receiver-handoffs/{}", pair.id));
+    assert_eq!(claimed.worktree, expected);
+    assert_eq!(claimed.state, HandoffState::Claimed);
+    assert_eq!(
+        pair.receiver.git.worktrees.borrow().get(&expected),
+        Some(&pair.commit)
+    );
+    assert_eq!(
+        pair.on_remote(),
+        None,
+        "the receiver deleted the remote ref"
+    );
+    assert_eq!(*pair.receiver.git.head.borrow(), head);
+    let key = ("received", pair.id.clone());
+    assert_eq!(
+        pair.receiver.store.terminals.borrow().get(&key),
+        Some(&Terminal::Claimed)
+    );
+    // Claiming again is acknowledged and changes nothing.
+    assert_eq!(
+        claim(&pair.receiver.ports(), pair.claim_request()),
+        Ok(claimed)
+    );
+    assert_eq!(pair.receiver.git.count("add_worktree"), 1);
+    let preview = receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    );
+    assert_eq!(preview, Err(HandoffError::NotOnRemote));
+}
+
+#[test]
+fn claim_needs_a_preview_and_a_worktree_outside_the_repository() {
+    let pair = Pair::new();
+    assert_eq!(
+        claim(&pair.receiver.ports(), pair.claim_request()),
+        Err(HandoffError::NotPreviewed)
+    );
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+    for path in ["/work/receiver/inside", "relative/path"] {
+        let mut request = pair.claim_request();
+        request.worktree = Some(PathBuf::from(path));
+        assert_eq!(
+            claim(&pair.receiver.ports(), request),
+            Err(HandoffError::WorktreePathRefused),
+            "{path}"
+        );
+    }
+    let mut request = pair.claim_request();
+    let taken = PathBuf::from("/elsewhere/taken");
+    pair.receiver
+        .git
+        .worktrees
+        .borrow_mut()
+        .insert(taken.clone(), oid("commit", b"other"));
+    request.worktree = Some(taken);
+    assert_eq!(
+        claim(&pair.receiver.ports(), request),
+        Err(HandoffError::WorktreePathTaken)
+    );
+    assert_eq!(pair.on_remote(), Some(pair.commit.clone()));
+}
+
+#[test]
+fn a_claim_interrupted_after_its_worktree_exists_resumes() {
+    for (operation, when) in [
+        ("add_worktree", When::After),
+        ("delete_remote_ref", When::Before),
+    ] {
+        let pair = Pair::new();
+        receive_preview(
+            &pair.receiver.ports(),
+            pair.receiver.repo(),
+            &pair.managed(),
+        )
+        .expect("preview");
+        pair.receiver.git.fail_once(operation, when);
+        let error = claim(&pair.receiver.ports(), pair.claim_request()).expect_err(operation);
+        assert!(
+            matches!(error, HandoffError::Git(_)),
+            "{operation} {when:?}: {error:?}"
+        );
+        let key = ("received", pair.id.clone());
+        assert_eq!(
+            pair.receiver.store.terminals.borrow().get(&key),
+            None,
+            "not claimed yet"
+        );
+
+        let claimed = claim(&pair.receiver.ports(), pair.claim_request()).expect("resumed");
+
+        assert_eq!(claimed.state, HandoffState::Claimed);
+        assert_eq!(
+            pair.receiver.git.count("add_worktree"),
+            1,
+            "{operation} {when:?}"
+        );
+        assert_eq!(pair.on_remote(), None);
+    }
+}
+
+#[test]
+fn a_lost_answer_to_the_remote_delete_ends_uncertain_not_claimed() {
+    // The delete landed but its answer was lost: the retry finds the ref
+    // gone and cannot tell its own delete from another claim's.
+    let pair = Pair::new();
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+    pair.receiver
+        .git
+        .fail_once("delete_remote_ref", When::After);
+    assert!(matches!(
+        claim(&pair.receiver.ports(), pair.claim_request()),
+        Err(HandoffError::Git(_))
+    ));
+    assert_eq!(
+        claim(&pair.receiver.ports(), pair.claim_request()),
+        Err(HandoffError::Uncertain(UncertainReason::ClaimRaced))
+    );
+    assert_eq!(
+        pair.receiver.git.worktrees.borrow().len(),
+        1,
+        "the work is kept"
+    );
+    let key = ("received", pair.id.clone());
+    assert_eq!(pair.receiver.store.terminals.borrow().get(&key), None);
+}
+
+#[test]
+fn a_claim_whose_lease_fails_is_uncertain() {
+    let pair = Pair::new();
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+    pair.receiver
+        .git
+        .reject_once("delete_remote_ref", RemoteRejection::StaleLease);
+    assert_eq!(
+        claim(&pair.receiver.ports(), pair.claim_request()),
+        Err(HandoffError::Uncertain(UncertainReason::ClaimRaced))
+    );
+    let key = ("received", pair.id.clone());
+    assert_eq!(pair.receiver.store.terminals.borrow().get(&key), None);
+    let preview = receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    );
+    assert_eq!(preview.map(|p| p.state), Ok(HandoffState::Uncertain));
+}
+
+#[test]
+fn a_claim_of_a_handoff_gone_from_the_remote_creates_nothing() {
+    let pair = Pair::new();
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+    pair.sender.git.world.remote.borrow_mut().clear();
+    assert_eq!(
+        claim(&pair.receiver.ports(), pair.claim_request()),
+        Err(HandoffError::NotOnRemote)
+    );
+    assert!(pair.receiver.git.worktrees.borrow().is_empty());
+}
+
+#[test]
+fn the_remote_list_marks_unclaimed_refs_older_than_seven_days_for_cleanup() {
+    let old = Pair::prepared_at(NOW - 8 * DAY);
+    let fresh = Pair::prepared_at(NOW - DAY);
+    // Both on one remote: move the fresh pair's ref onto the old pair's world.
+    let world = &old.sender.git.world;
+    for (name, commit) in fresh.sender.git.world.remote.borrow().iter() {
+        world
+            .remote
+            .borrow_mut()
+            .insert(name.clone(), commit.clone());
+    }
+    world
+        .remote
+        .borrow_mut()
+        .insert("refs/omnifrons/handoffs/Bad/x".into(), old.commit.clone());
+    receive_preview(&old.receiver.ports(), old.receiver.repo(), &old.managed()).expect("preview");
+
+    let listing = list_remote(&old.receiver.ports(), old.receiver.repo()).expect("list");
+
+    assert_eq!(listing.remote, "origin");
+    assert_eq!(listing.unrecognized, 1);
+    let rows: Vec<(HandoffId, bool, Option<HandoffState>)> = listing
+        .handoffs
+        .iter()
+        .map(|h| (h.managed_ref.handoff().clone(), h.stale, h.received))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                old.id.clone(),
+                true,
+                Some(HandoffState::PublishedUnverified)
+            ),
+            (fresh.id.clone(), false, None),
+        ]
+    );
+    let receiver = old.receiver.ports();
+    assert_eq!(
+        cleanup_stale(
+            &receiver,
+            old.receiver.repo(),
+            &fresh.managed(),
+            &fresh.commit
+        ),
+        Err(HandoffError::NotStale)
+    );
+    assert_eq!(
+        cleanup_stale(&receiver, old.receiver.repo(), &old.managed(), &old.commit),
+        Ok(StaleCleanup::Deleted)
+    );
+    assert_eq!(old.on_remote(), None);
+    assert_eq!(
+        cleanup_stale(&receiver, old.receiver.repo(), &old.managed(), &old.commit),
+        Ok(StaleCleanup::NotAtExpected)
+    );
+}

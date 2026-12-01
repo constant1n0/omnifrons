@@ -85,7 +85,12 @@
 //! with an explicit argv, a bounded environment, hooks disabled, and a
 //! deadline per call; `git_cli`'s module docs). It uses `nix`'s existing
 //! `signal` feature to kill a timed-out call's process group. Dependency
-//! tables unchanged.
+//! tables unchanged. `GitCli` also implements the handoff coordinators'
+//! Git port (`omnifrons_app::handoff::git_port::HandoffGit`), and
+//! [`FsHandoffStore`] their store (`omnifrons_app::handoff::store::
+//! HandoffStore`; owner-only records under the app data directory's
+//! `handoffs/`, a terminal state written once). Dependency tables
+//! unchanged.
 
 mod apply_record_dto;
 mod catalog_record_dto;

@@ -473,8 +473,6 @@ pub(super) fn link_escapes(path: &RepoPath, target: &str) -> bool {
 
 /// Whether a blob's first bytes hold a NUL: the domain's binary test.
 #[must_use]
-// The receiver's preview, added next, recomputes binary flags with it.
-#[allow(dead_code)]
 pub(super) fn is_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(BINARY_SNIFF_BYTES)].contains(&0)
 }

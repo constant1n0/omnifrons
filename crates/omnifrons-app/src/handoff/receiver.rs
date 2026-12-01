@@ -1,0 +1,446 @@
+//! The receiver's coordinators: list the remote's handoffs, preview one
+//! (fetch into a private namespace and validate, HTP-001-R4), claim it
+//! into a new detached worktree (S7), and clean up stale refs (S8).
+
+use std::path::{Path, PathBuf};
+
+use omnifrons_domain::handoff::candidate::DEFAULT_MAX_FILE_BYTES;
+use omnifrons_domain::handoff::ids::{
+    GitObjectId, HandoffId, LogicalAgentId, ManagedRef, ManifestDigest, ProjectIdentity,
+};
+use omnifrons_domain::handoff::manifest::{Manifest, Origin};
+use omnifrons_domain::handoff::state::HandoffState;
+
+use super::candidate::{is_binary, manifest_entries};
+use super::git_port::{FetchResult, RemoteDeleted, RemoteUrls};
+use super::message::{self, Decoded};
+use super::record::{ReceivedRecord, UncertainReason};
+use super::store::{Role, Terminal};
+use super::{
+    CLEANUP_AFTER, HandoffError, HandoffPorts, InvalidHandoff, RECEIVED_PREFIX, checked_remote,
+    default_worktree, project_of, repository, require_consent,
+};
+
+/// A handoff ref the remote advertises.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteHandoff {
+    /// The managed ref.
+    pub managed_ref: ManagedRef,
+    /// The commit it points at.
+    pub commit: GitObjectId,
+    /// When it was prepared, from its id.
+    pub created_unix_seconds: u64,
+    /// Older than [`super::CLEANUP_AFTER`] and still unclaimed: offered
+    /// for cleanup (S8).
+    pub stale: bool,
+    /// This device's state for it, when previewed here.
+    pub received: Option<HandoffState>,
+}
+
+/// The remote's handoff refs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteListing {
+    /// The remote listed.
+    pub remote: String,
+    /// Every managed handoff ref, ascending by name.
+    pub handoffs: Vec<RemoteHandoff>,
+    /// Refs under the namespace that are not a managed ref.
+    pub unrecognized: usize,
+}
+
+/// A validated handoff, before any change to the checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceivePreview {
+    /// The handoff.
+    pub handoff: HandoffId,
+    /// The logical agent that handed off.
+    pub agent: LogicalAgentId,
+    /// The predecessor the envelope names.
+    pub predecessor: Option<HandoffId>,
+    /// The project; the local repository's own (S9).
+    pub project: ProjectIdentity,
+    /// The remote it came from (forks share roots, S9).
+    pub remote: String,
+    /// The remote's URL, any credential redacted.
+    pub remote_url: String,
+    /// The base commit.
+    pub base: GitObjectId,
+    /// The handoff commit.
+    pub commit: GitObjectId,
+    /// The validated manifest: every change and its origin.
+    pub manifest: Manifest,
+    /// Its digest.
+    pub manifest_digest: ManifestDigest,
+    /// This device's state: `published-unverified` on first contact
+    /// (HTP-001-R10), or how an earlier claim ended.
+    pub state: HandoffState,
+}
+
+/// What [`claim`] needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimRequest {
+    /// The receiving repository's worktree root.
+    pub repo: PathBuf,
+    /// The previewed handoff's ref.
+    pub managed_ref: ManagedRef,
+    /// Where to create the worktree: an absolute path outside the
+    /// repository; `None` for [`super::default_worktree`].
+    pub worktree: Option<PathBuf>,
+}
+
+/// A claimed handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Claim {
+    /// The new worktree, detached at the handoff commit.
+    pub worktree: PathBuf,
+    /// `claimed`.
+    pub state: HandoffState,
+}
+
+/// What a stale-ref cleanup did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaleCleanup {
+    /// The remote ref was deleted.
+    Deleted,
+    /// The ref was gone or elsewhere; nothing was deleted.
+    NotAtExpected,
+}
+
+/// The upstream remote's handoff refs, the stale ones marked (S8). Every
+/// ref on the branch's upstream is listed; its project is checked when it
+/// is previewed (S9), and [`RemoteHandoff::received`] says how that went.
+///
+/// # Errors
+/// [`HandoffError::NoUpstream`], [`HandoffError::RemoteRefused`],
+/// [`HandoffError::ConsentNeeded`], or a Git or store failure.
+pub fn list_remote(ports: &HandoffPorts<'_>, repo: &Path) -> Result<RemoteListing, HandoffError> {
+    let (remote, _) = upstream(ports, repo)?;
+    let pattern = format!("{}*", ManagedRef::PREFIX);
+    let now = now_seconds(ports);
+    let mut listing = RemoteListing {
+        remote: remote.clone(),
+        handoffs: Vec::new(),
+        unrecognized: 0,
+    };
+    for (name, commit) in ports.git.list_remote_refs(repo, &remote, &pattern)? {
+        let Ok(managed_ref) = ManagedRef::parse(&name) else {
+            listing.unrecognized += 1;
+            continue;
+        };
+        let created = managed_ref.handoff().unix_seconds();
+        let received = match ports.store.load(Role::Receiver, managed_ref.handoff()) {
+            Ok(text) => Some(state_of(ports, &ReceivedRecord::decode(&text)?)?),
+            Err(super::HandoffStoreError::NotFound) => None,
+            Err(error) => return Err(error.into()),
+        };
+        listing.handoffs.push(RemoteHandoff {
+            stale: now.saturating_sub(created) > CLEANUP_AFTER.as_secs(),
+            managed_ref,
+            commit,
+            created_unix_seconds: created,
+            received,
+        });
+    }
+    listing
+        .handoffs
+        .sort_by_key(|handoff| handoff.managed_ref.to_string());
+    Ok(listing)
+}
+
+/// Fetch `managed_ref` into the private namespace, validate it and
+/// preview it. Nothing in the checkout changes: `HEAD`, the branch, the
+/// index and the worktree stay as they are. The first preview records the
+/// handoff `published-unverified` on this device (first contact, R10).
+///
+/// # Errors
+/// [`HandoffError::NotOnRemote`], [`HandoffError::Invalid`],
+/// [`HandoffError::ProjectMismatch`], or as [`list_remote`].
+pub fn receive_preview(
+    ports: &HandoffPorts<'_>,
+    repo: &Path,
+    managed_ref: &ManagedRef,
+) -> Result<ReceivePreview, HandoffError> {
+    let (remote, urls) = upstream(ports, repo)?;
+    let local = received_ref(managed_ref);
+    let commit = match ports
+        .git
+        .fetch(repo, &remote, &managed_ref.to_string(), &local)?
+    {
+        FetchResult::Fetched(commit) => commit,
+        FetchResult::NotFound => return Err(HandoffError::NotOnRemote),
+        FetchResult::Rejected(_) => return Err(HandoffError::Invalid(InvalidHandoff::RefMoved)),
+    };
+    let decoded = validate(ports, repo, managed_ref, &commit)?;
+    let facts = repository(ports, repo)?;
+    let fields = decoded.envelope.fields();
+    if project_of(&facts.root_commits).as_ref() != Some(&fields.project) {
+        return Err(HandoffError::ProjectMismatch);
+    }
+    let record = match ports.store.load(Role::Receiver, &fields.handoff) {
+        Ok(text) => {
+            let record = ReceivedRecord::decode(&text)?;
+            if record.commit != commit {
+                return Err(HandoffError::Invalid(InvalidHandoff::RefMoved));
+            }
+            record
+        }
+        Err(super::HandoffStoreError::NotFound) => {
+            let record = ReceivedRecord {
+                handoff: fields.handoff.clone(),
+                agent: fields.agent.clone(),
+                project: fields.project.clone(),
+                state: HandoffState::PublishedUnverified,
+                reason: None,
+                remote: remote.clone(),
+                base: fields.base.clone(),
+                commit: commit.clone(),
+                manifest: fields.manifest,
+                worktree: None,
+                remote_deleted: false,
+            };
+            save(ports, &record)?;
+            record
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(ReceivePreview {
+        handoff: fields.handoff.clone(),
+        agent: fields.agent.clone(),
+        predecessor: fields.predecessor.clone(),
+        project: fields.project.clone(),
+        remote,
+        remote_url: urls.fetch.display,
+        base: fields.base.clone(),
+        commit,
+        manifest_digest: fields.manifest,
+        manifest: decoded.manifest,
+        state: state_of(ports, &record)?,
+    })
+}
+
+/// Claim a previewed handoff (S7, an explicit user action, R5): check the
+/// remote still holds it, create a new worktree detached at the handoff
+/// commit, delete the remote ref under a lease on that commit (S8), and
+/// record `claimed`. Each step is saved before the next, so a retry
+/// resumes; a claim of a claimed handoff is acknowledged.
+///
+/// # Errors
+/// [`HandoffError::NotPreviewed`], [`HandoffError::WorktreePathRefused`],
+/// [`HandoffError::WorktreePathTaken`], [`HandoffError::NotOnRemote`]
+/// (nothing created), [`HandoffError::Uncertain`] when the lease fails
+/// after the worktree exists (another claim or a cancel may have raced),
+/// a Git or store failure (retry), or as [`list_remote`].
+pub fn claim(ports: &HandoffPorts<'_>, request: ClaimRequest) -> Result<Claim, HandoffError> {
+    let handoff = request.managed_ref.handoff();
+    let mut record = match ports.store.load(Role::Receiver, handoff) {
+        Ok(text) => ReceivedRecord::decode(&text)?,
+        Err(super::HandoffStoreError::NotFound) => return Err(HandoffError::NotPreviewed),
+        Err(error) => return Err(error.into()),
+    };
+    if &record.agent != request.managed_ref.agent() {
+        return Err(HandoffError::NotPreviewed);
+    }
+    match ports.store.terminal(Role::Receiver, handoff)? {
+        Some(Terminal::Claimed) => {
+            let worktree = record.worktree.ok_or(HandoffError::RecordCorrupt)?;
+            return Ok(Claim {
+                worktree,
+                state: HandoffState::Claimed,
+            });
+        }
+        Some(terminal) => return Err(HandoffError::Concluded(terminal)),
+        None => {}
+    }
+    if record.state != HandoffState::PublishedUnverified {
+        return Err(HandoffError::WrongState(record.state));
+    }
+    let facts = repository(ports, &request.repo)?;
+    let repo = request.repo.as_path();
+    let path = match (&record.worktree, request.worktree) {
+        (Some(path), _) => path.clone(),
+        (None, Some(path)) => path,
+        (None, None) => default_worktree(&facts.top_level, handoff),
+    };
+    if !path.is_absolute() || path.starts_with(&facts.top_level) {
+        return Err(HandoffError::WorktreePathRefused);
+    }
+    let remote = record.remote.clone();
+    let urls = checked_remote(ports, repo, &remote)?;
+    require_consent(ports, repo, &facts.root_commits, &remote, &urls)?;
+    let name = request.managed_ref.to_string();
+    if record.worktree.is_none() {
+        let advertised = ports.git.list_remote_refs(repo, &remote, &name)?;
+        match advertised.iter().find(|(ref_name, _)| *ref_name == name) {
+            Some((_, commit)) if *commit == record.commit => {}
+            Some(_) => return Err(HandoffError::Invalid(InvalidHandoff::RefMoved)),
+            None => return Err(HandoffError::NotOnRemote),
+        }
+        match ports.git.worktree_head(&path)? {
+            Some(head) if head == record.commit => {}
+            Some(_) => return Err(HandoffError::WorktreePathTaken),
+            None => ports.git.add_worktree(repo, &path, &record.commit)?,
+        }
+        record.worktree = Some(path.clone());
+        save(ports, &record)?;
+    }
+    if !record.remote_deleted {
+        match ports
+            .git
+            .delete_remote_ref(repo, &remote, &name, &record.commit)?
+        {
+            RemoteDeleted::Deleted => {}
+            RemoteDeleted::Rejected(_) => {
+                record.state = record
+                    .state
+                    .transition(HandoffState::Uncertain)
+                    .map_err(|_| HandoffError::WrongState(record.state))?;
+                record.reason = Some(UncertainReason::ClaimRaced);
+                save(ports, &record)?;
+                return Err(HandoffError::Uncertain(UncertainReason::ClaimRaced));
+            }
+        }
+        record.remote_deleted = true;
+        save(ports, &record)?;
+    }
+    // The manual claim of an unsigned first-contact handoff, which never
+    // becomes `claimable` (S1; HTP R5, R10).
+    record
+        .state
+        .transition(HandoffState::Claimed)
+        .map_err(|_| HandoffError::WrongState(record.state))?;
+    ports
+        .store
+        .record_terminal(Role::Receiver, handoff, Terminal::Claimed)?;
+    Ok(Claim {
+        worktree: path,
+        state: HandoffState::Claimed,
+    })
+}
+
+/// Delete a stale handoff ref (older than [`CLEANUP_AFTER`]) from the
+/// remote, under a lease on `expected`.
+///
+/// # Errors
+/// [`HandoffError::NotStale`], or as [`list_remote`].
+pub fn cleanup_stale(
+    ports: &HandoffPorts<'_>,
+    repo: &Path,
+    managed_ref: &ManagedRef,
+    expected: &GitObjectId,
+) -> Result<StaleCleanup, HandoffError> {
+    let age = now_seconds(ports).saturating_sub(managed_ref.handoff().unix_seconds());
+    if age <= CLEANUP_AFTER.as_secs() {
+        return Err(HandoffError::NotStale);
+    }
+    let (remote, _) = upstream(ports, repo)?;
+    let name = managed_ref.to_string();
+    Ok(
+        match ports
+            .git
+            .delete_remote_ref(repo, &remote, &name, expected)?
+        {
+            RemoteDeleted::Deleted => StaleCleanup::Deleted,
+            RemoteDeleted::Rejected(_) => StaleCleanup::NotAtExpected,
+        },
+    )
+}
+
+/// Validate the fetched `commit` of `managed_ref` (HTP-001-R4, within
+/// this slice: no signature exists yet): its message is a handoff message
+/// for this ref, it is parented to exactly the envelope's base, the
+/// envelope's project is the base's root commits, and the manifest
+/// recomputed from base..commit, with the sender's origins, digests to
+/// the envelope's value, as do the sender's own manifest bytes.
+fn validate(
+    ports: &HandoffPorts<'_>,
+    repo: &Path,
+    managed_ref: &ManagedRef,
+    commit: &GitObjectId,
+) -> Result<Decoded, HandoffError> {
+    let invalid = HandoffError::Invalid;
+    let facts = ports.git.commit(repo, commit)?;
+    let decoded = message::decode(&facts.message, commit)
+        .map_err(|error| invalid(InvalidHandoff::Message(error)))?;
+    let fields = decoded.envelope.fields();
+    if &fields.handoff != managed_ref.handoff() || &fields.agent != managed_ref.agent() {
+        return Err(invalid(InvalidHandoff::RefMismatch));
+    }
+    if facts.parents != [fields.base.clone()] {
+        return Err(invalid(InvalidHandoff::ParentMismatch));
+    }
+    if decoded.manifest.base() != &fields.base || decoded.manifest.tree() != &facts.tree {
+        return Err(invalid(InvalidHandoff::TreeMismatch));
+    }
+    let roots = ports.git.root_commits(repo, &fields.base)?;
+    if project_of(&roots).as_ref() != Some(&fields.project) {
+        return Err(invalid(InvalidHandoff::ProjectClaimMismatch));
+    }
+    let origins: std::collections::BTreeMap<_, _> = decoded
+        .manifest
+        .entries()
+        .iter()
+        .map(|entry| (entry.path().clone(), entry.origin()))
+        .collect();
+    let base_files = ports.git.tree_files(repo, &fields.base)?;
+    let commit_files = ports.git.tree_files(repo, &facts.tree)?;
+    let entries = manifest_entries(
+        &base_files,
+        &commit_files,
+        |file| {
+            let bytes = ports
+                .git
+                .read_blob(repo, &file.object, DEFAULT_MAX_FILE_BYTES)?;
+            Ok(is_binary(&bytes))
+        },
+        |path| origins.get(path).copied().unwrap_or(Origin::Tracked),
+    )?;
+    let recomputed = Manifest::new(fields.base.clone(), facts.tree.clone(), entries)
+        .map_err(|_| invalid(InvalidHandoff::ManifestMismatch))?;
+    let matches = |bytes: &[u8]| ports.hasher.sha256(bytes) == *fields.manifest.as_sha256();
+    if !matches(&recomputed.canonical_bytes()) || !matches(&decoded.manifest_bytes) {
+        return Err(invalid(InvalidHandoff::ManifestMismatch));
+    }
+    Ok(decoded)
+}
+
+/// The branch's upstream remote, its URLs checked and consented to.
+fn upstream(ports: &HandoffPorts<'_>, repo: &Path) -> Result<(String, RemoteUrls), HandoffError> {
+    let facts = repository(ports, repo)?;
+    let remote = facts.upstream_remote.ok_or(HandoffError::NoUpstream)?;
+    let urls = checked_remote(ports, repo, &remote)?;
+    require_consent(ports, repo, &facts.root_commits, &remote, &urls)?;
+    Ok((remote, urls))
+}
+
+/// The local ref a receiver fetches `managed_ref` into:
+/// `refs/omnifrons/received/<agent>/<handoff>`.
+fn received_ref(managed_ref: &ManagedRef) -> String {
+    format!(
+        "{RECEIVED_PREFIX}{}/{}",
+        managed_ref.agent(),
+        managed_ref.handoff()
+    )
+}
+
+/// The record's state, or the terminal one the store holds.
+fn state_of(
+    ports: &HandoffPorts<'_>,
+    record: &ReceivedRecord,
+) -> Result<HandoffState, HandoffError> {
+    let terminal = ports.store.terminal(Role::Receiver, &record.handoff)?;
+    Ok(terminal.map_or(record.state, Terminal::state))
+}
+
+fn save(ports: &HandoffPorts<'_>, record: &ReceivedRecord) -> Result<(), HandoffError> {
+    Ok(ports
+        .store
+        .save(Role::Receiver, &record.handoff, &record.encode())?)
+}
+
+fn now_seconds(ports: &HandoffPorts<'_>) -> u64 {
+    ports
+        .clock
+        .now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
