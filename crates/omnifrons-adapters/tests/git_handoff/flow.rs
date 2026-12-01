@@ -7,9 +7,9 @@ use omnifrons_adapters::{FsHandoffStore, GitCli, Sha2Hasher};
 use omnifrons_app::clock::Clock;
 use omnifrons_app::handoff::store::{HandoffStore as _, Role, Terminal};
 use omnifrons_app::handoff::{
-    ClaimRequest, ConsentCheck, HandoffError, HandoffPorts, HarnessRun, PrepareRequest, Published,
-    approve, check_consent, claim, confirm_public_remote, grant_consent, list_remote, prepare,
-    publish, receive_preview,
+    Claim, ClaimRequest, ConsentCheck, HandoffError, HandoffPorts, HarnessRun, PrepareRequest,
+    Published, approve, check_consent, claim, confirm_public_remote, grant_consent, list_remote,
+    prepare, publish, receive_preview,
 };
 use omnifrons_domain::handoff::candidate::ExclusionClass;
 use omnifrons_domain::handoff::ids::{LogicalAgentId, ManagedRef};
@@ -97,7 +97,8 @@ fn a_handoff_travels_to_a_second_clone_without_moving_either_checkout() {
     let sandbox = Sandbox::new("handoff");
     let fixture = fixture(&sandbox);
     let published = send(&sandbox, &fixture);
-    receive(&sandbox, &fixture, &published);
+    let claimed = receive(&sandbox, &fixture, &published);
+    prepare_from_the_claim(&sandbox, &fixture, &claimed);
 }
 
 fn fixture(sandbox: &Sandbox) -> Fixture {
@@ -257,7 +258,7 @@ fn send(sandbox: &Sandbox, fixture: &Fixture) -> Published {
 }
 
 /// List, preview and claim on the receiver.
-fn receive(sandbox: &Sandbox, fixture: &Fixture, published: &Published) {
+fn receive(sandbox: &Sandbox, fixture: &Fixture, published: &Published) -> Claim {
     let Fixture {
         receiver_repo,
         bare,
@@ -351,7 +352,171 @@ fn receive(sandbox: &Sandbox, fixture: &Fixture, published: &Published) {
     );
     assert_eq!(
         claim(&receiver.ports(), request),
-        Ok(claimed),
+        Ok(claimed.clone()),
         "acknowledged again"
     );
+    claimed
+}
+
+/// The claimed worktree is a linked worktree of the receiver's clone: its
+/// `.git` file redirects to `<receiver>/.git/worktrees/<id>`, a
+/// registration that names this worktree back. That legitimate
+/// redirection is accepted, so the work continues there (on a branch
+/// tracking the upstream) and is handed back from it: prepared, approved
+/// and published, the main repository's configuration it shares going
+/// through the consent per remote, with its `HEAD` left where it was.
+fn prepare_from_the_claim(sandbox: &Sandbox, fixture: &Fixture, claimed: &Claim) {
+    let worktree = canonical(&claimed.worktree);
+    let dot_git = std::fs::read_to_string(worktree.join(".git")).expect(".git file");
+    assert!(dot_git.starts_with("gitdir: "), "{dot_git}");
+    sandbox.git(&worktree, &["switch", "-q", "-c", "continued"]);
+    sandbox.git(
+        &worktree,
+        &["branch", "-q", "--set-upstream-to", "origin/main"],
+    );
+    write(&worktree, "a.txt", b"returned\n");
+    let head = sandbox.git(&worktree, &["rev-parse", "HEAD"]);
+    let device = Device {
+        repo: worktree.clone(),
+        git: &sandbox.cli,
+        store: FsHandoffStore::under(&sandbox.path("receiver-data")),
+    };
+
+    let prepared = prepare(
+        &device.ports(),
+        PrepareRequest {
+            repo: worktree.clone(),
+            agent: LogicalAgentId::new("agent-1").expect("agent"),
+            harness: HarnessRun {
+                run: None,
+                terminal: None,
+            },
+            outbox: OutboxPath::default_path(),
+            selected: Vec::new(),
+        },
+    )
+    .expect("prepare from the claimed worktree");
+
+    let changed: Vec<String> = prepared
+        .preview
+        .tracked_changes()
+        .map(|e| e.path().to_string())
+        .collect();
+    assert_eq!(changed, ["a.txt"]);
+    assert!(!prepared.preview.is_blocked(), "{:?}", prepared.preview);
+    assert!(prepared.recorded);
+    assert_eq!(prepared.remote.as_deref(), Some("origin"));
+    let id = prepared.preview.handoff().clone();
+    approve(&device.ports(), &worktree, &id).expect("approve from the claimed worktree");
+    // The configuration is the main repository's, shared: the grant made
+    // in the receiver's checkout holds, and a change made there to it is
+    // asked for again from the worktree.
+    assert!(matches!(
+        check_consent(&device.ports(), &worktree),
+        Ok(ConsentCheck::Granted { .. })
+    ));
+    sandbox.git(
+        &fixture.receiver_repo,
+        &["config", "http.proxy", "http://proxy.example.invalid:3128"],
+    );
+    let ConsentCheck::Needed(request) =
+        check_consent(&device.ports(), &worktree).expect("check consent")
+    else {
+        panic!("a changed main configuration needs consent again");
+    };
+    let keys: Vec<&str> = request.findings.iter().map(|f| f.key.as_str()).collect();
+    assert!(keys.contains(&"http.proxy"), "{keys:?}");
+    grant_consent(&device.ports(), &worktree, &request.remote, &request.digest).expect("grant");
+    confirm_public_remote(&device.ports(), &id).expect("confirm");
+    let published = publish(&device.ports(), &worktree, &id).expect("publish back");
+
+    let commit = published.commit.to_string();
+    assert_eq!(
+        sandbox.git(
+            &fixture.bare,
+            &["rev-parse", &published.managed_ref.to_string()]
+        ),
+        commit
+    );
+    assert_eq!(
+        sandbox.git(&worktree, &["rev-parse", &format!("{commit}^@")]),
+        head
+    );
+    assert_eq!(
+        sandbox.git(&worktree, &["show", &format!("{commit}:a.txt")]),
+        "returned"
+    );
+    assert_eq!(sandbox.git(&worktree, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        sandbox.git(&worktree, &["symbolic-ref", "HEAD"]),
+        "refs/heads/continued"
+    );
+}
+
+/// A claim run from a linked worktree of the receiver's clone (accepted
+/// since L31): a path inside the main checkout is refused before
+/// anything is created (`git worktree add` would nest the new checkout
+/// inside it), and the default lands beside the linked worktree, outside
+/// every worktree of the repository.
+#[test]
+fn a_claim_from_a_linked_worktree_nests_inside_no_worktree() {
+    let sandbox = Sandbox::new("handoff-linked");
+    let fixture = fixture(&sandbox);
+    let published = send(&sandbox, &fixture);
+    let main = canonical(&fixture.receiver_repo);
+    let linked = sandbox.path("receiver-worktrees").join("linked");
+    sandbox.git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--track",
+            "-b",
+            "linked",
+            linked.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
+    let linked = canonical(&linked);
+    let receiver = Device {
+        repo: linked.clone(),
+        git: &sandbox.cli,
+        store: FsHandoffStore::under(&sandbox.path("receiver-data")),
+    };
+    receiver.consent();
+    receive_preview(&receiver.ports(), &linked, &published.managed_ref)
+        .expect("preview from the linked worktree");
+
+    let nested = main.join("nested");
+    let request = ClaimRequest {
+        repo: linked.clone(),
+        managed_ref: published.managed_ref.clone(),
+        worktree: Some(nested.clone()),
+    };
+    assert_eq!(
+        claim(&receiver.ports(), request.clone()),
+        Err(HandoffError::WorktreePathRefused)
+    );
+    assert!(!nested.exists(), "nothing was created");
+
+    let claimed = claim(
+        &receiver.ports(),
+        ClaimRequest {
+            worktree: None,
+            ..request
+        },
+    )
+    .expect("claim from the linked worktree");
+    let expected = linked
+        .with_file_name("linked-handoffs")
+        .join(published.handoff.as_str());
+    assert_eq!(claimed.worktree, expected);
+    assert_eq!(
+        sandbox.git(&expected, &["rev-parse", "HEAD"]),
+        published.commit.to_string()
+    );
+    for root in [&main, &linked] {
+        assert!(!expected.starts_with(root), "{}", root.display());
+    }
 }

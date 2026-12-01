@@ -4,7 +4,9 @@
 //! the adapter did not have (a commit's message, the roots reachable from
 //! a commit).
 //!
-//! The top level is canonicalized, as the shell's `WorkspaceRoot` is. A
+//! The top level is canonicalized, as the shell's `WorkspaceRoot` is, and
+//! the Git directory classified against it, resolved: the checkout's own,
+//! a linked worktree registered back to it, or any other redirection. A
 //! path that is not a domain `RepoPath` (not UTF-8, a backslash...) is
 //! counted in a status and refused in a tree listing; an object id the
 //! domain refuses (the null id) is a malformed answer. Every error keeps
@@ -37,11 +39,11 @@ impl GitCli {
     /// # Errors
     /// A failed Git call (no such commit included).
     pub fn commit_message(&self, repo: &Path, commit: &ObjectId) -> Result<String, GitError> {
-        let raw = self.exec.run_ok(self.local("commit message", repo).args([
-            "cat-file",
-            "commit",
-            commit.as_str(),
-        ]))?;
+        let raw = self.exec.run_ok(
+            self.local("commit message", repo)
+                .args(["cat-file", "commit", commit.as_str()])
+                .stdout_limit(super::exec::COMMIT_STDOUT_LIMIT),
+        )?;
         let text = String::from_utf8_lossy(&raw);
         let (_, message) = text
             .split_once("\n\n")
@@ -149,14 +151,69 @@ fn port_url(url: &super::RemoteUrl) -> PortUrl {
 /// How many leading bytes a worktree file is read for a NUL.
 const BINARY_PROBE: usize = 8000;
 
+/// The most bytes a linked worktree's `gitdir` registration is read for:
+/// it holds one path.
+const REGISTRATION_LIMIT: u64 = 64 * 1024;
+
+/// Where `top_level`'s Git directory lies, every directory resolved, links
+/// included; one that does not resolve counts as redirected (fail closed).
+fn git_directory(top_level: &Path, git_dir: &Path, common_dir: &Path) -> GitDirectory {
+    let (Ok(git_dir), Ok(common_dir)) = (
+        std::fs::canonicalize(git_dir),
+        std::fs::canonicalize(common_dir),
+    ) else {
+        return GitDirectory::Redirected;
+    };
+    if git_dir.starts_with(top_level) && common_dir.starts_with(top_level) {
+        GitDirectory::Own
+    } else if registered_back(top_level, &git_dir, &common_dir) {
+        GitDirectory::Linked
+    } else {
+        GitDirectory::Redirected
+    }
+}
+
+/// Whether `git_dir` is a linked worktree's registration,
+/// `<common_dir>/worktrees/<name>`, whose `gitdir` file names
+/// `<top_level>/.git`, a regular file, back: as `git worktree add` writes
+/// it, an absolute path or (`worktree.useRelativePaths`) one relative to
+/// the registration. Both sides are compared resolved; anything else,
+/// such as a `gitdir` that is not a regular file, is not.
+fn registered_back(top_level: &Path, git_dir: &Path, common_dir: &Path) -> bool {
+    let dot_git = top_level.join(".git");
+    let regular = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+    let registration = git_dir.join("gitdir");
+    if git_dir.parent() != Some(common_dir.join("worktrees").as_path())
+        || !regular(&dot_git)
+        || !regular(&registration)
+    {
+        return false;
+    }
+    let mut named = String::new();
+    let read = std::fs::File::open(&registration)
+        .and_then(|file| file.take(REGISTRATION_LIMIT).read_to_string(&mut named));
+    if read.is_err() {
+        return false;
+    }
+    let named = git_dir.join(named.trim_end_matches(['\r', '\n']));
+    match (
+        std::fs::canonicalize(named),
+        std::fs::canonicalize(&dot_git),
+    ) {
+        (Ok(named), Ok(own)) => named == own,
+        _ => false,
+    }
+}
+
 impl HandoffGit for GitCli {
     fn repository(&self, repo: &Path) -> Result<PortFacts, GitPortError> {
         let facts = self.repository_facts(repo).map_err(|error| port(&error))?;
         // Canonical, as the shell's `WorkspaceRoot` is, so the two compare
         // (Git prints `C:/...` on Windows, symlinks resolved elsewhere).
         let top_level = std::fs::canonicalize(&facts.top_level).unwrap_or(facts.top_level);
+        let git_dir = git_directory(&top_level, &facts.git_dir, &facts.common_dir);
         Ok(PortFacts {
-            git_dir: GitDirectory::Own,
+            git_dir,
             top_level,
             shallow: facts.shallow,
             head: facts.head.as_ref().map(domain_oid).transpose()?,
@@ -458,9 +515,10 @@ impl HandoffGit for GitCli {
             .push_commit(repo, remote, &adapter_oid(commit), dst)
             .map_err(|error| port(&error))?
         {
-            PushOutcome::Created | PushOutcome::FastForwarded | PushOutcome::UpToDate => {
-                Ok(PushResult::Pushed)
-            }
+            PushOutcome::Created | PushOutcome::UpToDate => Ok(PushResult::Pushed),
+            // The push is create-only, so Git never reports this; were it
+            // reported, a ref that was not this handoff's existed and moved.
+            PushOutcome::FastForwarded => Ok(PushResult::Rejected(RemoteRejection::StaleLease)),
             PushOutcome::Rejected(refused) => Ok(PushResult::Rejected(rejection(refused))),
         }
     }
@@ -540,5 +598,213 @@ impl HandoffGit for GitCli {
             .into_iter()
             .map(|root| std::fs::canonicalize(&root).unwrap_or(root))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use omnifrons_app::handoff::git_port::{GitDirectory, HandoffGit};
+
+    use super::super::{GitCli, GitCliOptions, GitEnv};
+
+    /// A repository under the system temporary directory with its own
+    /// `HOME`, removed on drop: neither the test-side `git` nor the
+    /// adapter reads the user's global configuration.
+    struct Scratch {
+        root: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "omnifrons-handoff-port-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            for dir in ["home", "xdg", "scratch", "repo"] {
+                std::fs::create_dir_all(root.join(dir)).expect("scratch dir");
+            }
+            Self { root }
+        }
+
+        fn repo(&self) -> PathBuf {
+            self.root.join("repo")
+        }
+
+        fn git(&self, cwd: &Path, args: &[&str]) {
+            let output = Command::new("git")
+                .current_dir(cwd)
+                .env("HOME", self.root.join("home"))
+                .env("USERPROFILE", self.root.join("home"))
+                .env("XDG_CONFIG_HOME", self.root.join("xdg"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .args(["-c", "init.defaultBranch=main"])
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn cli(&self) -> GitCli {
+            let mut env = GitEnv::from_process();
+            assert!(env.set("HOME", self.root.join("home")));
+            assert!(env.set("USERPROFILE", self.root.join("home")));
+            assert!(env.set("XDG_CONFIG_HOME", self.root.join("xdg")));
+            env.remove("HOMEDRIVE");
+            env.remove("HOMEPATH");
+            env.skip_system_config();
+            GitCli::locate(GitCliOptions {
+                env,
+                scratch_root: self.root.join("scratch"),
+                ..GitCliOptions::default()
+            })
+            .expect("git on PATH")
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// `path` initialized with one empty commit.
+    fn committed(scratch: &Scratch, path: &Path) {
+        std::fs::create_dir_all(path).expect("repo dir");
+        scratch.git(path, &["init", "-q"]);
+        scratch.git(
+            path,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "first",
+            ],
+        );
+    }
+
+    /// A linked worktree of `repo` at `path`, as `git worktree add` makes.
+    fn linked_worktree(scratch: &Scratch, repo: &Path, path: &Path) {
+        scratch.git(
+            repo,
+            &["worktree", "add", "-q", "--detach", path.to_str().unwrap()],
+        );
+    }
+
+    /// A linked worktree's `.git` file redirects to `<repo>/.git/worktrees/
+    /// <name>`, whose `gitdir` names this worktree back (an absolute path,
+    /// or a relative one with `worktree.useRelativePaths`, which a Git
+    /// older than 2.48 ignores): a legitimate redirection the coordinators
+    /// accept, like the main checkout that holds its own Git directory.
+    #[test]
+    fn a_linked_worktree_registered_back_to_it_is_accepted() {
+        let scratch = Scratch::new("gitdir-linked");
+        let repo = scratch.repo();
+        committed(&scratch, &repo);
+        let linked = scratch.root.join("linked");
+        linked_worktree(&scratch, &repo, &linked);
+        let relative = scratch.root.join("relative");
+        scratch.git(
+            &repo,
+            &[
+                "-c",
+                "worktree.useRelativePaths=true",
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                relative.to_str().unwrap(),
+            ],
+        );
+        let cli = scratch.cli();
+
+        let main = HandoffGit::repository(&cli, &repo).expect("main facts");
+        assert_eq!(main.git_dir, GitDirectory::Own, "{main:?}");
+        for dir in [&linked, &relative] {
+            let facts = HandoffGit::repository(&cli, dir).expect("linked facts");
+            assert_eq!(facts.git_dir, GitDirectory::Linked, "{dir:?}: {facts:?}");
+        }
+    }
+
+    /// Every other `.git` redirection outside the worktree is refused: a
+    /// hand-written `.git` file naming another repository's Git directory
+    /// (even one holding a `gitdir` file that names this worktree: it is
+    /// no `worktrees/<name>` registration), one naming another worktree's
+    /// registration, and a registration whose `gitdir` was rewritten to
+    /// name a different worktree (TM-001).
+    #[test]
+    fn any_other_redirection_outside_the_worktree_is_refused() {
+        let scratch = Scratch::new("gitdir-redirected");
+        let other = scratch.root.join("other");
+        committed(&scratch, &other);
+        let third = scratch.root.join("third");
+        committed(&scratch, &third);
+        let to_named_repository = scratch.root.join("to-named-repository");
+        std::fs::write(
+            third.join(".git").join("gitdir"),
+            format!("{}\n", to_named_repository.join(".git").display()),
+        )
+        .expect("gitdir in a main Git directory");
+        let elsewhere = scratch.root.join("elsewhere");
+        linked_worktree(&scratch, &other, &elsewhere);
+        let tampered = scratch.root.join("tampered");
+        linked_worktree(&scratch, &other, &tampered);
+        let registration = other.join(".git").join("worktrees").join("tampered");
+        std::fs::write(
+            registration.join("gitdir"),
+            format!("{}\n", elsewhere.join(".git").display()),
+        )
+        .expect("rewrite gitdir");
+        let to_repository = scratch.root.join("to-repository");
+        let to_registration = scratch.root.join("to-registration");
+        for (dir, target) in [
+            (&to_repository, other.join(".git")),
+            (
+                &to_registration,
+                other.join(".git").join("worktrees").join("elsewhere"),
+            ),
+            (&to_named_repository, third.join(".git")),
+        ] {
+            std::fs::create_dir_all(dir).expect("dir");
+            std::fs::write(dir.join(".git"), format!("gitdir: {}\n", target.display()))
+                .expect(".git file");
+        }
+        let cli = scratch.cli();
+
+        for dir in [
+            &to_repository,
+            &to_registration,
+            &to_named_repository,
+            &tampered,
+        ] {
+            let facts = HandoffGit::repository(&cli, dir).expect("facts");
+            assert_eq!(
+                facts.top_level,
+                std::fs::canonicalize(dir).expect("canonical"),
+                "{dir:?}"
+            );
+            assert_eq!(
+                facts.git_dir,
+                GitDirectory::Redirected,
+                "{dir:?}: {facts:?}"
+            );
+        }
     }
 }

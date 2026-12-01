@@ -8,12 +8,12 @@ use omnifrons_domain::handoff::candidate::DEFAULT_MAX_FILE_BYTES;
 use omnifrons_domain::handoff::ids::{
     GitObjectId, HandoffId, LogicalAgentId, ManagedRef, ManifestDigest, ProjectIdentity,
 };
-use omnifrons_domain::handoff::manifest::{Manifest, Origin};
+use omnifrons_domain::handoff::manifest::{Manifest, Origin, ValidationBudget};
 use omnifrons_domain::handoff::state::HandoffState;
 
 use super::candidate::{is_binary, manifest_entries};
 use super::git_port::{FetchResult, RemoteDeleted, RemoteUrls};
-use super::message::{self, Decoded};
+use super::message::{self, Decoded, MessageError};
 use super::record::{ReceivedRecord, UncertainReason};
 use super::store::{Role, Terminal};
 use super::{
@@ -84,7 +84,10 @@ pub struct ClaimRequest {
     /// The previewed handoff's ref.
     pub managed_ref: ManagedRef,
     /// Where to create the worktree: an absolute path outside the
-    /// repository; `None` for [`super::default_worktree`].
+    /// repository and inside none of its other worktrees (the main
+    /// checkout when `repo` is a linked one), also once its existing
+    /// ancestors are resolved (a link into one is refused); `None` for
+    /// [`super::default_worktree`], held to the same check.
     pub worktree: Option<PathBuf>,
 }
 
@@ -261,7 +264,8 @@ pub fn claim(ports: &HandoffPorts<'_>, request: ClaimRequest) -> Result<Claim, H
         (None, Some(path)) => path,
         (None, None) => default_worktree(&facts.top_level, handoff),
     };
-    if !path.is_absolute() || path.starts_with(&facts.top_level) {
+    let roots = ports.git.worktree_roots(repo)?;
+    if !worktree_path_outside(&path, &facts.top_level, &roots) {
         return Err(HandoffError::WorktreePathRefused);
     }
     let remote = record.remote.clone();
@@ -347,7 +351,10 @@ pub fn cleanup_stale(
 
 /// Validate the fetched `commit` of `managed_ref` (HTP-001-R4, within
 /// this slice: no signature exists yet): its message is a handoff message
-/// for this ref, it is parented to exactly the envelope's base, the
+/// for this ref whose manifest is within a receiver's validation budget
+/// (at most [`Manifest::MAX_VALIDATED_FILES`] files and
+/// [`Manifest::MAX_VALIDATED_BYTES`] bytes read, each read paid for
+/// before it runs), it is parented to exactly the envelope's base, the
 /// envelope's project is the base's root commits, and the manifest
 /// recomputed from base..commit, with the sender's origins, digests to
 /// the envelope's value, as do the sender's own manifest bytes.
@@ -361,6 +368,11 @@ fn validate(
     let facts = ports.git.commit(repo, commit)?;
     let decoded = message::decode(&facts.message, commit)
         .map_err(|error| invalid(InvalidHandoff::Message(error)))?;
+    let over_budget = |error| invalid(InvalidHandoff::Message(MessageError::Manifest(error)));
+    decoded
+        .manifest
+        .check_validation_budget()
+        .map_err(over_budget)?;
     let fields = decoded.envelope.fields();
     if &fields.handoff != managed_ref.handoff() || &fields.agent != managed_ref.agent() {
         return Err(invalid(InvalidHandoff::RefMismatch));
@@ -383,13 +395,16 @@ fn validate(
         .collect();
     let base_files = ports.git.tree_files(repo, &fields.base)?;
     let commit_files = ports.git.tree_files(repo, &facts.tree)?;
+    // Each blob read is paid for before it runs: the files and bytes a
+    // preview reads stay within the budget, whatever the tree holds.
+    let mut budget = ValidationBudget::new();
     let entries = manifest_entries(
         &base_files,
         &commit_files,
         |file| {
-            let bytes = ports
-                .git
-                .read_blob(repo, &file.object, DEFAULT_MAX_FILE_BYTES)?;
+            budget.spend(file.size).map_err(over_budget)?;
+            let max = DEFAULT_MAX_FILE_BYTES.min(file.size);
+            let bytes = ports.git.read_blob(repo, &file.object, max)?;
             Ok(is_binary(&bytes))
         },
         |path| origins.get(path).copied().unwrap_or(Origin::Tracked),
@@ -401,6 +416,72 @@ fn validate(
         return Err(invalid(InvalidHandoff::ManifestMismatch));
     }
     Ok(decoded)
+}
+
+/// Whether a claim may create its worktree at `path`: absolute, without a
+/// `.` or `..` component (Git would resolve one after this check),
+/// outside the worktree at `top_level` (canonical) and below none of the
+/// repository's registered worktree `roots` (the main checkout when the
+/// claim runs from a linked worktree, and every linked one), both as
+/// written and once its existing ancestors are resolved, links followed:
+/// a parent inside, or linked into, another checkout would otherwise nest
+/// the new one inside it. A root itself is not refused: a resumed
+/// claim's own worktree is one, which `worktree_head` tells from a taken
+/// one. Compared without regard to ASCII case where file systems usually
+/// ignore it (Windows, macOS).
+fn worktree_path_outside(path: &Path, top_level: &Path, roots: &[PathBuf]) -> bool {
+    use std::path::Component;
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return false;
+    }
+    let resolved = resolved(path);
+    [path, resolved.as_path()].iter().all(|candidate| {
+        !within(candidate, top_level) && !roots.iter().any(|root| below(candidate, root))
+    })
+}
+
+/// Whether `path` lies strictly below `root`.
+fn below(path: &Path, root: &Path) -> bool {
+    path.components().count() > root.components().count() && within(path, root)
+}
+
+/// `path` with its longest existing ancestor canonicalized (links
+/// followed) and the rest appended as written.
+fn resolved(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            return rest.iter().rev().fold(real, |acc, name| acc.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                existing = parent;
+            }
+            _ => return path.to_owned(),
+        }
+    }
+}
+
+/// Whether `path` is `root` or below it, component by component.
+fn within(path: &Path, root: &Path) -> bool {
+    let mut parts = path.components();
+    root.components().all(|expected| {
+        parts.next().is_some_and(|part| {
+            if cfg!(any(windows, target_os = "macos")) {
+                part.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&expected.as_os_str().to_string_lossy())
+            } else {
+                part == expected
+            }
+        })
+    })
 }
 
 /// The branch's upstream remote, its URLs checked and consented to.

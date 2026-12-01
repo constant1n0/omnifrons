@@ -4,7 +4,7 @@
 //! into a new detached worktree, delete the remote ref under a lease and
 //! record `claimed`; resume an interrupted claim; list and clean up.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use omnifrons_app::handoff::record::UncertainReason;
 use omnifrons_app::handoff::store::Terminal;
@@ -15,8 +15,18 @@ use omnifrons_app::handoff::{
 use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, ManagedRef};
 use omnifrons_domain::handoff::state::HandoffState;
 
+use omnifrons_app::content_hasher::ContentHasher;
+use omnifrons_app::contract::publication::FakeHasher;
+use omnifrons_app::handoff::git_port::TreeFile;
+use omnifrons_app::handoff::message::{self, MessageError};
+use omnifrons_domain::handoff::envelope::EnvelopeFields;
+use omnifrons_domain::handoff::ids::ManifestDigest;
+use omnifrons_domain::handoff::manifest::{
+    Change, Content, FileMode, Manifest, ManifestEntry, ManifestError, Origin,
+};
+
 use crate::support::{
-    DAY, Device, FakeGit, NOW, When, World, absolute, agent, consent, oid, ready, sent,
+    DAY, Device, FakeGit, NOW, When, World, absolute, agent, consent, oid, path, ready, sent,
 };
 
 /// A sender with a published handoff, and a receiving clone of the same
@@ -34,13 +44,18 @@ impl Pair {
     }
 
     fn prepared_at(unix_seconds: u64) -> Self {
+        Self::with_receiver_at(unix_seconds, &absolute("/work/receiver"))
+    }
+
+    /// A pair whose receiving repository's root is `receiver`.
+    fn with_receiver_at(unix_seconds: u64, receiver: &Path) -> Self {
         let world = World::new();
         let git = FakeGit::new(
             &world,
             &absolute("/work/sender"),
             &[("a.txt", b"a\n"), ("old.txt", b"o\n")],
         );
-        let receiver = Device::new(FakeGit::clone_of(&git, &absolute("/work/receiver")));
+        let receiver = Device::new(FakeGit::clone_of(&git, receiver));
         let sender = Device::at(git, unix_seconds);
         sender.git.write("a.txt", b"changed\n");
         sender.git.remove("old.txt");
@@ -215,6 +230,96 @@ fn a_manifest_that_lies_about_the_change_is_refused() {
     );
 }
 
+/// Publish on `pair`'s remote, in place of its handoff, a commit of
+/// `tree` whose message carries `manifest` (its digest made to match).
+fn forge(pair: &Pair, tree: &GitObjectId, manifest: &Manifest) {
+    let world = &pair.sender.git.world;
+    let facts = world.commits.borrow()[&pair.commit].clone();
+    let decoded = message::decode(&facts.message, &pair.commit).expect("decode");
+    let fields = EnvelopeFields {
+        manifest: ManifestDigest::from_sha256(FakeHasher.sha256(&manifest.canonical_bytes())),
+        ..decoded.envelope.fields().clone()
+    };
+    let text = message::encode(fields, manifest).expect("message");
+    let forged = world.commit(tree, &facts.parents, &text);
+    world
+        .remote
+        .borrow_mut()
+        .insert(pair.managed().to_string(), forged);
+}
+
+/// A receiver validates at most 10,000 files and 256 MiB per preview: a
+/// manifest listing more is refused before any blob is read, and a commit
+/// whose tree changes more files than its manifest admits is refused at
+/// the budget, without one read past it.
+#[test]
+fn a_handoff_over_the_validation_budget_is_refused_without_reading_past_it() {
+    let budget = Manifest::MAX_VALIDATED_FILES;
+    let over = Err(HandoffError::Invalid(InvalidHandoff::Message(
+        MessageError::Manifest(ManifestError::OverValidationBudget),
+    )));
+
+    let pair = Pair::new();
+    let world = &pair.sender.git.world;
+    let facts = world.commits.borrow()[&pair.commit].clone();
+    let base = facts.parents[0].clone();
+    let blob = world.blob(b"x");
+    let many: Vec<ManifestEntry> = (0..=budget)
+        .map(|n| {
+            let content = Content {
+                mode: FileMode::Regular,
+                object: blob.clone(),
+                size: 1,
+                binary: false,
+            };
+            ManifestEntry::new(
+                path(&format!("many/{n:05}")),
+                Origin::Tracked,
+                Change::Added(content),
+            )
+            .expect("entry")
+        })
+        .collect();
+    let listed = Manifest::new(base.clone(), facts.tree.clone(), many).expect("manifest");
+    forge(&pair, &facts.tree, &listed);
+    let preview = receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    );
+    assert_eq!(preview, over);
+    assert_eq!(pair.receiver.git.count("read_blob"), 0);
+
+    let pair = Pair::new();
+    let world = &pair.sender.git.world;
+    let facts = world.commits.borrow()[&pair.commit].clone();
+    let decoded = message::decode(&facts.message, &pair.commit).expect("decode");
+    let mut files = world.files(&facts.tree).expect("tree");
+    let blob = world.blob(b"x");
+    files.extend((0..=budget).map(|n| TreeFile {
+        path: path(&format!("many/{n:05}")),
+        mode: FileMode::Regular,
+        object: blob.clone(),
+        size: 1,
+    }));
+    let tree = world.tree(files);
+    let honest_entries = decoded.manifest.entries().to_vec();
+    let lie = Manifest::new(
+        decoded.manifest.base().clone(),
+        tree.clone(),
+        honest_entries,
+    )
+    .expect("manifest");
+    forge(&pair, &tree, &lie);
+    let preview = receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    );
+    assert_eq!(preview, over);
+    assert_eq!(pair.receiver.git.count("read_blob"), budget);
+}
+
 #[test]
 fn claim_creates_a_detached_worktree_deletes_the_remote_ref_and_records_claimed() {
     let pair = Pair::new();
@@ -228,7 +333,7 @@ fn claim_creates_a_detached_worktree_deletes_the_remote_ref_and_records_claimed(
 
     let claimed = claim(&pair.receiver.ports(), pair.claim_request()).expect("claim");
 
-    let expected = PathBuf::from(format!("/work/receiver-handoffs/{}", pair.id));
+    let expected = absolute(&format!("/work/receiver-handoffs/{}", pair.id));
     assert_eq!(claimed.worktree, expected);
     assert_eq!(claimed.state, HandoffState::Claimed);
     assert_eq!(
@@ -273,17 +378,21 @@ fn claim_needs_a_preview_and_a_worktree_outside_the_repository() {
         &pair.managed(),
     )
     .expect("preview");
-    for path in ["/work/receiver/inside", "relative/path"] {
+    for path in [
+        absolute("/work/receiver/inside"),
+        PathBuf::from("relative/path"),
+    ] {
         let mut request = pair.claim_request();
-        request.worktree = Some(PathBuf::from(path));
+        request.worktree = Some(path.clone());
         assert_eq!(
             claim(&pair.receiver.ports(), request),
             Err(HandoffError::WorktreePathRefused),
-            "{path}"
+            "{}",
+            path.display()
         );
     }
     let mut request = pair.claim_request();
-    let taken = PathBuf::from("/elsewhere/taken");
+    let taken = absolute("/elsewhere/taken");
     pair.receiver
         .git
         .worktrees
@@ -295,6 +404,163 @@ fn claim_needs_a_preview_and_a_worktree_outside_the_repository() {
         Err(HandoffError::WorktreePathTaken)
     );
     assert_eq!(pair.on_remote(), Some(pair.commit.clone()));
+}
+
+/// A directory under the system temporary directory, removed on drop.
+#[cfg(unix)]
+struct Scratch(PathBuf);
+
+#[cfg(unix)]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A claim's worktree path is checked once its existing ancestors are
+/// resolved: a path under a link into the repository, the default
+/// `<repo>-handoffs` when it is such a link, and a path with a `..`
+/// component are all refused before anything is created.
+#[cfg(unix)]
+#[test]
+fn a_claim_path_that_resolves_inside_the_repository_is_refused() {
+    let scratch =
+        Scratch(std::env::temp_dir().join(format!("omnifrons-claim-path-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&scratch.0);
+    let top = scratch.0.join("receiver");
+    std::fs::create_dir_all(top.join("handoffs")).expect("receiver root");
+    let top = top.canonicalize().expect("canonical root");
+    let root = top.parent().expect("parent").to_owned();
+    std::os::unix::fs::symlink(&top, root.join("link")).expect("link into the repository");
+    let pair = Pair::with_receiver_at(NOW, &top);
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+
+    for path in [
+        root.join("link").join("new"),
+        root.join("elsewhere")
+            .join("..")
+            .join("receiver")
+            .join("inside"),
+    ] {
+        let mut request = pair.claim_request();
+        request.worktree = Some(path.clone());
+        assert_eq!(
+            claim(&pair.receiver.ports(), request),
+            Err(HandoffError::WorktreePathRefused),
+            "{}",
+            path.display()
+        );
+    }
+    std::os::unix::fs::symlink(top.join("handoffs"), root.join("receiver-handoffs"))
+        .expect("default parent linked into the repository");
+    assert_eq!(
+        claim(&pair.receiver.ports(), pair.claim_request()),
+        Err(HandoffError::WorktreePathRefused),
+        "the default path"
+    );
+    assert_eq!(pair.receiver.git.count("add_worktree"), 0);
+    assert_eq!(pair.on_remote(), Some(pair.commit.clone()));
+}
+
+/// From a linked worktree (accepted since L31), a claim path inside the
+/// repository's main checkout or inside any other registered worktree is
+/// refused before anything is created: `git worktree add` would nest the
+/// new checkout inside that one. A custom path outside every worktree is
+/// accepted.
+#[test]
+fn from_a_linked_worktree_a_claim_path_inside_any_worktree_is_refused() {
+    let main = absolute("/work/receiver");
+    let other = absolute("/work/receiver-worktrees/other");
+    let pair = Pair::with_receiver_at(NOW, &absolute("/work/receiver-worktrees/linked"));
+    pair.receiver
+        .git
+        .registered
+        .borrow_mut()
+        .extend([main.clone(), other.clone()]);
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+
+    for path in [
+        main.join("inside"),
+        main.join("deep").join("inside"),
+        other.join("inside"),
+    ] {
+        let mut request = pair.claim_request();
+        request.worktree = Some(path.clone());
+        assert_eq!(
+            claim(&pair.receiver.ports(), request),
+            Err(HandoffError::WorktreePathRefused),
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(pair.receiver.git.count("add_worktree"), 0);
+    assert_eq!(pair.on_remote(), Some(pair.commit.clone()));
+
+    let outside = absolute("/work/elsewhere/claimed");
+    let mut request = pair.claim_request();
+    request.worktree = Some(outside.clone());
+    let claimed = claim(&pair.receiver.ports(), request).expect("a path outside every worktree");
+    assert_eq!(claimed.worktree, outside);
+    assert_eq!(
+        pair.receiver.git.worktrees.borrow().get(&outside),
+        Some(&pair.commit)
+    );
+    assert_eq!(pair.on_remote(), None);
+}
+
+/// From a linked worktree the default claim path lands beside it,
+/// outside every worktree; when that linked worktree is nested inside the
+/// main checkout, its default would land inside the main checkout too,
+/// and is refused.
+#[test]
+fn from_a_linked_worktree_the_default_claim_path_lands_outside_every_worktree() {
+    let main = absolute("/work/receiver");
+    let linked = absolute("/work/receiver-worktrees/linked");
+    let pair = Pair::with_receiver_at(NOW, &linked);
+    pair.receiver.git.registered.borrow_mut().push(main.clone());
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+
+    let claimed = claim(&pair.receiver.ports(), pair.claim_request()).expect("claim");
+
+    let expected = absolute(&format!(
+        "/work/receiver-worktrees/linked-handoffs/{}",
+        pair.id
+    ));
+    assert_eq!(claimed.worktree, expected);
+    for root in [&main, &linked] {
+        assert!(!claimed.worktree.starts_with(root), "{}", root.display());
+    }
+
+    let nested = Pair::with_receiver_at(NOW, &absolute("/work/receiver/.worktrees/linked"));
+    nested.receiver.git.registered.borrow_mut().push(main);
+    receive_preview(
+        &nested.receiver.ports(),
+        nested.receiver.repo(),
+        &nested.managed(),
+    )
+    .expect("preview");
+    assert_eq!(
+        claim(&nested.receiver.ports(), nested.claim_request()),
+        Err(HandoffError::WorktreePathRefused),
+        "the default path inside the main checkout"
+    );
+    assert_eq!(nested.receiver.git.count("add_worktree"), 0);
+    assert_eq!(nested.on_remote(), Some(nested.commit.clone()));
 }
 
 #[test]
