@@ -268,6 +268,38 @@ fn cancel_deletes_both_refs_and_records_aborted_once() {
 }
 
 #[test]
+fn a_remote_refusal_other_than_a_stale_lease_fails_the_cancel_and_records_nothing() {
+    let device = device();
+    let id = ready(&device, &["new.txt"]);
+    publish(&device.ports(), device.repo(), &id).expect("publish");
+    device.git.reject_once(
+        "delete_remote_ref",
+        RemoteRejection::Refused("hook declined".to_string()),
+    );
+
+    assert_eq!(
+        cancel(&device.ports(), device.repo(), &id),
+        Err(HandoffError::PushRejected(RemoteRejection::Refused(
+            "hook declined".to_string()
+        )))
+    );
+    assert!(
+        remote_ref(&device, &id).is_some(),
+        "the published ref stays"
+    );
+    let key = ("sent", id.clone());
+    assert_eq!(device.store.terminals.borrow().get(&key), None);
+
+    let retried = cancel(&device.ports(), device.repo(), &id).expect("retry");
+    assert_eq!(retried.remote_ref, RefCleanup::Deleted);
+    assert_eq!(remote_ref(&device, &id), None);
+    assert_eq!(
+        device.store.terminals.borrow().get(&key),
+        Some(&Terminal::Aborted)
+    );
+}
+
+#[test]
 fn cancel_before_any_commit_touches_no_remote() {
     let device = device();
     let id = prepared(&device, &[]).preview.handoff().clone();

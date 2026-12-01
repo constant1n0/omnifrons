@@ -393,7 +393,9 @@ fn published(record: &SentRecord, managed_ref: ManagedRef, commit: GitObjectId) 
 ///
 /// # Errors
 /// [`HandoffError::Concluded`] for a claimed one, a consent or Git
-/// failure (nothing recorded: retry), [`HandoffError::NotFound`].
+/// failure (nothing recorded: retry), [`HandoffError::PushRejected`] when
+/// the remote refuses the delete for a reason other than a stale lease
+/// (nothing recorded: retry), [`HandoffError::NotFound`].
 pub fn cancel(
     ports: &HandoffPorts<'_>,
     repo: &Path,
@@ -423,7 +425,10 @@ pub fn cancel(
             .delete_remote_ref(repo, &remote, &managed, commit)?
         {
             RemoteDeleted::Deleted => RefCleanup::Deleted,
-            RemoteDeleted::Rejected(_) => RefCleanup::NotAtExpected,
+            RemoteDeleted::Rejected(RemoteRejection::StaleLease) => RefCleanup::NotAtExpected,
+            RemoteDeleted::Rejected(rejection) => {
+                return Err(HandoffError::PushRejected(rejection));
+            }
         };
     }
     if let Some(commit) = &record.commit {
