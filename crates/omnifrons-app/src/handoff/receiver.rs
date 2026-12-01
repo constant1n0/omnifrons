@@ -12,13 +12,13 @@ use omnifrons_domain::handoff::manifest::{Manifest, Origin, ValidationBudget};
 use omnifrons_domain::handoff::state::HandoffState;
 
 use super::candidate::{is_binary, manifest_entries};
-use super::git_port::{FetchResult, RemoteDeleted, RemoteUrls};
+use super::git_port::{FetchResult, RemoteDeleted, RemoteRejection};
 use super::message::{self, Decoded, MessageError};
 use super::record::{ReceivedRecord, UncertainReason};
 use super::store::{Role, Terminal};
 use super::{
-    CLEANUP_AFTER, HandoffError, HandoffPorts, InvalidHandoff, RECEIVED_PREFIX, checked_remote,
-    default_worktree, project_of, repository, require_consent,
+    CLEANUP_AFTER, CheckedUrls, HandoffError, HandoffPorts, InvalidHandoff, RECEIVED_PREFIX,
+    checked_remote, default_worktree, project_of, repository, require_consent,
 };
 
 /// A handoff ref the remote advertises.
@@ -232,7 +232,9 @@ pub fn receive_preview(
 /// [`HandoffError::WorktreePathTaken`], [`HandoffError::NotOnRemote`]
 /// (nothing created), [`HandoffError::Uncertain`] when the lease fails
 /// after the worktree exists (another claim or a cancel may have raced),
-/// a Git or store failure (retry), or as [`list_remote`].
+/// [`HandoffError::PushRejected`] when the remote refuses the delete for
+/// another reason (the worktree kept: retry), a Git or store failure
+/// (retry), or as [`list_remote`].
 pub fn claim(ports: &HandoffPorts<'_>, request: ClaimRequest) -> Result<Claim, HandoffError> {
     let handoff = request.managed_ref.handoff();
     let mut record = match ports.store.load(Role::Receiver, handoff) {
@@ -293,7 +295,10 @@ pub fn claim(ports: &HandoffPorts<'_>, request: ClaimRequest) -> Result<Claim, H
             .delete_remote_ref(repo, &remote, &name, &record.commit)?
         {
             RemoteDeleted::Deleted => {}
-            RemoteDeleted::Rejected(_) => {
+            // Only a stale lease is a race (the ref is gone or elsewhere).
+            // Any other refusal, a server hook or a ref lock, leaves the
+            // worktree step journaled and nothing else: a retry deletes.
+            RemoteDeleted::Rejected(RemoteRejection::StaleLease) => {
                 record.state = record
                     .state
                     .transition(HandoffState::Uncertain)
@@ -301,6 +306,9 @@ pub fn claim(ports: &HandoffPorts<'_>, request: ClaimRequest) -> Result<Claim, H
                 record.reason = Some(UncertainReason::ClaimRaced);
                 save(ports, &record)?;
                 return Err(HandoffError::Uncertain(UncertainReason::ClaimRaced));
+            }
+            RemoteDeleted::Rejected(rejection) => {
+                return Err(HandoffError::PushRejected(rejection));
             }
         }
         record.remote_deleted = true;
@@ -322,10 +330,13 @@ pub fn claim(ports: &HandoffPorts<'_>, request: ClaimRequest) -> Result<Claim, H
 }
 
 /// Delete a stale handoff ref (older than [`CLEANUP_AFTER`]) from the
-/// remote, under a lease on `expected`.
+/// remote, under a lease on `expected`. A stale lease (the ref gone or
+/// elsewhere) is [`StaleCleanup::NotAtExpected`].
 ///
 /// # Errors
-/// [`HandoffError::NotStale`], or as [`list_remote`].
+/// [`HandoffError::NotStale`], [`HandoffError::PushRejected`] when the
+/// remote refuses the delete for another reason (the ref is still there),
+/// or as [`list_remote`].
 pub fn cleanup_stale(
     ports: &HandoffPorts<'_>,
     repo: &Path,
@@ -338,15 +349,14 @@ pub fn cleanup_stale(
     }
     let (remote, _) = upstream(ports, repo)?;
     let name = managed_ref.to_string();
-    Ok(
-        match ports
-            .git
-            .delete_remote_ref(repo, &remote, &name, expected)?
-        {
-            RemoteDeleted::Deleted => StaleCleanup::Deleted,
-            RemoteDeleted::Rejected(_) => StaleCleanup::NotAtExpected,
-        },
-    )
+    match ports
+        .git
+        .delete_remote_ref(repo, &remote, &name, expected)?
+    {
+        RemoteDeleted::Deleted => Ok(StaleCleanup::Deleted),
+        RemoteDeleted::Rejected(RemoteRejection::StaleLease) => Ok(StaleCleanup::NotAtExpected),
+        RemoteDeleted::Rejected(rejection) => Err(HandoffError::PushRejected(rejection)),
+    }
 }
 
 /// Validate the fetched `commit` of `managed_ref` (HTP-001-R4, within
@@ -485,7 +495,7 @@ fn within(path: &Path, root: &Path) -> bool {
 }
 
 /// The branch's upstream remote, its URLs checked and consented to.
-fn upstream(ports: &HandoffPorts<'_>, repo: &Path) -> Result<(String, RemoteUrls), HandoffError> {
+fn upstream(ports: &HandoffPorts<'_>, repo: &Path) -> Result<(String, CheckedUrls), HandoffError> {
     let facts = repository(ports, repo)?;
     let remote = facts.upstream_remote.ok_or(HandoffError::NoUpstream)?;
     let urls = checked_remote(ports, repo, &remote)?;

@@ -118,6 +118,43 @@ fn only_https_and_ssh_remotes_are_allowed() {
 }
 
 #[test]
+fn every_fetch_and_push_url_is_held_to_the_policy() {
+    // `git push <remote>` reaches every push URL, so a disallowed one in
+    // second place is refused like the first.
+    let device = device();
+    let ok = "ssh://example.invalid/mirror.git".to_owned();
+    for (fetch, push, expected) in [
+        (vec![], vec!["/srv/git/p.git"], RemoteUrlError::LocalPath),
+        (
+            vec![],
+            vec!["file:///srv/git/p.git"],
+            RemoteUrlError::DisallowedScheme("file".into()),
+        ),
+        (
+            vec!["http://example.invalid/p.git"],
+            vec![],
+            RemoteUrlError::DisallowedScheme("http".into()),
+        ),
+    ] {
+        *device.git.more_fetch_urls.borrow_mut() = fetch.iter().map(|u| (*u).into()).collect();
+        *device.git.more_push_urls.borrow_mut() = push.iter().map(|u| (*u).into()).collect();
+        assert_eq!(
+            check_consent(&device.ports(), device.repo()),
+            Err(HandoffError::RemoteRefused(expected)),
+            "{fetch:?} {push:?}"
+        );
+    }
+    assert_eq!(device.git.count("remote_config"), 0, "no consent asked");
+    *device.git.more_fetch_urls.borrow_mut() = vec![ok.clone()];
+    *device.git.more_push_urls.borrow_mut() = vec![ok];
+    let request = needed(&device);
+    assert_eq!(
+        request.url, "https://example.invalid/project.git",
+        "the first push URL is shown"
+    );
+}
+
+#[test]
 fn without_an_upstream_there_is_no_remote() {
     let device = device();
     *device.git.upstream.borrow_mut() = None;

@@ -13,6 +13,7 @@ use omnifrons_app::handoff::{
     publish,
 };
 use omnifrons_domain::handoff::ids::{HandoffId, ManagedRef};
+use omnifrons_domain::handoff::remote::RemoteUrlError;
 use omnifrons_domain::handoff::state::HandoffState;
 
 use crate::support::{
@@ -217,6 +218,21 @@ fn a_ref_already_elsewhere_makes_the_handoff_uncertain() {
     );
     assert_eq!(sent(&device, &id).state, HandoffState::Uncertain);
     assert_eq!(remote_ref(&device, &id), Some(other));
+}
+
+#[test]
+fn a_disallowed_second_push_url_refuses_the_publish_before_any_write() {
+    let device = device();
+    let id = ready(&device, &["new.txt"]);
+    *device.git.more_push_urls.borrow_mut() = vec!["/srv/git/p.git".into()];
+    assert_eq!(
+        publish(&device.ports(), device.repo(), &id),
+        Err(HandoffError::RemoteRefused(RemoteUrlError::LocalPath))
+    );
+    assert_eq!(sent(&device, &id).state, HandoffState::Prepared);
+    for write in ["create_commit", "create_ref", "push"] {
+        assert_eq!(device.git.count(write), 0, "{write}");
+    }
 }
 
 #[test]

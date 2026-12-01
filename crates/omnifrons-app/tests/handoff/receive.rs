@@ -659,6 +659,51 @@ fn a_claim_whose_lease_fails_is_uncertain() {
 }
 
 #[test]
+fn a_claim_whose_delete_is_refused_for_another_reason_stays_retryable() {
+    // A server hook or a transient ref lock refuses the delete: not a race,
+    // so nothing is recorded beyond the worktree and a retry finishes.
+    let pair = Pair::new();
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+    pair.receiver.git.reject_once(
+        "delete_remote_ref",
+        RemoteRejection::Refused("hook declined".into()),
+    );
+    assert_eq!(
+        claim(&pair.receiver.ports(), pair.claim_request()),
+        Err(HandoffError::PushRejected(RemoteRejection::Refused(
+            "hook declined".into()
+        )))
+    );
+    let key = ("received", pair.id.clone());
+    assert_eq!(pair.receiver.store.terminals.borrow().get(&key), None);
+    assert_eq!(pair.on_remote(), Some(pair.commit.clone()));
+    assert_eq!(pair.receiver.git.worktrees.borrow().len(), 1);
+    let preview = receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    );
+    assert_eq!(
+        preview.map(|p| p.state),
+        Ok(HandoffState::PublishedUnverified)
+    );
+
+    let claimed = claim(&pair.receiver.ports(), pair.claim_request()).expect("retry");
+    assert_eq!(claimed.state, HandoffState::Claimed);
+    assert_eq!(pair.on_remote(), None);
+    assert_eq!(pair.receiver.git.worktrees.borrow().len(), 1);
+    assert_eq!(
+        pair.receiver.store.terminals.borrow().get(&key),
+        Some(&Terminal::Claimed)
+    );
+}
+
+#[test]
 fn a_claim_of_a_handoff_gone_from_the_remote_creates_nothing() {
     let pair = Pair::new();
     receive_preview(
@@ -723,6 +768,18 @@ fn the_remote_list_marks_unclaimed_refs_older_than_seven_days_for_cleanup() {
         ),
         Err(HandoffError::NotStale)
     );
+    // A refusal other than a stale lease (a server hook) is not "gone".
+    old.receiver.git.reject_once(
+        "delete_remote_ref",
+        RemoteRejection::Refused("hook declined".into()),
+    );
+    assert_eq!(
+        cleanup_stale(&receiver, old.receiver.repo(), &old.managed(), &old.commit),
+        Err(HandoffError::PushRejected(RemoteRejection::Refused(
+            "hook declined".into()
+        )))
+    );
+    assert_eq!(old.on_remote(), Some(old.commit.clone()));
     assert_eq!(
         cleanup_stale(&receiver, old.receiver.repo(), &old.managed(), &old.commit),
         Ok(StaleCleanup::Deleted)

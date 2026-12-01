@@ -20,12 +20,15 @@ pub enum DivergentState {
     ConflictedIndex,
 }
 
-/// The fetch and push URLs of a remote, after `url.*.insteadOf` and
-/// `pushInsteadOf` rewriting.
+/// Every fetch and push URL of a remote, in Git's order, after
+/// `url.*.insteadOf` and `pushInsteadOf` rewriting. Neither list is empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteUrls {
-    pub fetch: RemoteUrl,
-    pub push: RemoteUrl,
+    /// Every `url`; a fetch or `ls-remote` goes to the first.
+    pub fetch: Vec<RemoteUrl>,
+    /// Every URL `git push <remote>` goes to: the `pushurl`s, or else the
+    /// `url`s as Git rewrites them for a push.
+    pub push: Vec<RemoteUrl>,
 }
 
 /// What a handoff's preconditions read from a repository.
@@ -246,31 +249,42 @@ impl GitCli {
 }
 
 impl GitCli {
-    /// The fetch and push URLs of `remote` (a name, or a URL or path), as
-    /// Git would use them after `insteadOf`/`pushInsteadOf` rewriting.
-    /// Nothing is sent to the remote.
+    /// Every fetch and push URL of `remote` (a name, or a URL or path), as
+    /// Git would use them after `insteadOf`/`pushInsteadOf` rewriting
+    /// (`remote get-url --all`, and with `--push`): `git push <remote>`
+    /// goes to each push URL, so a policy must see them all. Nothing is
+    /// sent to the remote.
     ///
     /// # Errors
     /// A refused remote, or a failed Git call.
     pub fn remote_urls(&self, repo: &Path, remote: &str) -> Result<RemoteUrls, GitError> {
         not_an_option("remote urls", "remote", remote)?;
-        let fetch = self.exec.run_ok(self.local("remote urls", repo).args([
-            "ls-remote",
-            "--get-url",
-            remote,
-        ]))?;
-        let fetch = RemoteUrl::new(String::from_utf8_lossy(&fetch).trim_end().to_owned());
-        let push = self.exec.run(
+        let fetch = self.exec.run(
             self.local("remote urls", repo)
-                .args(["remote", "get-url", "--push", remote]),
+                .args(["remote", "get-url", "--all", remote]),
         )?;
-        let push = if push.success() {
-            RemoteUrl::new(push.stdout_text())
-        } else {
-            // Not a configured remote: a URL used directly pushes there too.
-            fetch.clone()
-        };
-        Ok(RemoteUrls { fetch, push })
+        if !fetch.success() {
+            // Not a configured remote: a URL or path used directly is the
+            // one URL a fetch and a push use.
+            let direct = self.exec.run_ok(self.local("remote urls", repo).args([
+                "ls-remote",
+                "--get-url",
+                remote,
+            ]))?;
+            let url = RemoteUrl::new(String::from_utf8_lossy(&direct).trim_end().to_owned());
+            return Ok(RemoteUrls {
+                fetch: vec![url.clone()],
+                push: vec![url],
+            });
+        }
+        let push = self.exec.run_ok(
+            self.local("remote urls", repo)
+                .args(["remote", "get-url", "--push", "--all", remote]),
+        )?;
+        Ok(RemoteUrls {
+            fetch: url_lines(&fetch.stdout),
+            push: url_lines(&push),
+        })
     }
 
     /// The commit `revision` names, or `None` when it names none.
@@ -491,6 +505,18 @@ impl GitCli {
         }
         Ok(result)
     }
+}
+
+/// One URL per line, as `remote get-url --all` prints them (never none:
+/// an empty output is one empty URL, which a policy refuses). A URL with
+/// an embedded newline reads as two, each held to the policy; the first
+/// still carries the scheme, user and host Git uses.
+fn url_lines(stdout: &[u8]) -> Vec<RemoteUrl> {
+    let text = String::from_utf8_lossy(stdout);
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    text.split('\n')
+        .map(|line| RemoteUrl::new(line.to_owned()))
+        .collect()
 }
 
 fn parse_oid(operation: &'static str, text: &str) -> Result<ObjectId, GitError> {

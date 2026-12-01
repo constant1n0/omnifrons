@@ -481,8 +481,8 @@ impl HandoffGit for GitCli {
     fn remote_urls(&self, repo: &Path, remote: &str) -> Result<PortUrls, GitPortError> {
         let urls = GitCli::remote_urls(self, repo, remote).map_err(|error| port(&error))?;
         Ok(PortUrls {
-            fetch: port_url(&urls.fetch),
-            push: port_url(&urls.push),
+            fetch: urls.fetch.iter().map(port_url).collect(),
+            push: urls.push.iter().map(port_url).collect(),
         })
     }
 

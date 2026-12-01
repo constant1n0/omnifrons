@@ -335,17 +335,36 @@ fn project_of(roots: &[omnifrons_domain::handoff::ids::GitObjectId]) -> Option<P
     ProjectIdentity::from_roots(roots.iter().cloned()).ok()
 }
 
-/// `remote`'s URLs, refused unless both pass the https/ssh policy. The
-/// URLs checked are the ones Git uses, after `insteadOf` rewriting.
+/// A remote whose every URL passed the https/ssh policy: the first fetch
+/// and push URLs, which the UI shows.
+struct CheckedUrls {
+    fetch: git_port::PortUrl,
+    push: git_port::PortUrl,
+}
+
+/// `remote`'s URLs, refused unless every fetch and push URL passes the
+/// https/ssh policy: a push to a remote goes to each of its push URLs, so
+/// one local path or `http://` URL among them is refused before any
+/// network step. The URLs checked are the ones Git uses, after
+/// `insteadOf`/`pushInsteadOf` rewriting.
 fn checked_remote(
     ports: &HandoffPorts<'_>,
     repo: &Path,
     remote: &str,
-) -> Result<git_port::RemoteUrls, HandoffError> {
+) -> Result<CheckedUrls, HandoffError> {
     let urls = ports.git.remote_urls(repo, remote)?;
-    RemoteUrl::parse(&urls.fetch.raw).map_err(HandoffError::RemoteRefused)?;
-    RemoteUrl::parse(&urls.push.raw).map_err(HandoffError::RemoteRefused)?;
-    Ok(urls)
+    let check = |list: Vec<git_port::PortUrl>| {
+        for url in &list {
+            RemoteUrl::parse(&url.raw).map_err(HandoffError::RemoteRefused)?;
+        }
+        list.into_iter()
+            .next()
+            .ok_or(HandoffError::RemoteRefused(RemoteUrlError::Empty))
+    };
+    Ok(CheckedUrls {
+        fetch: check(urls.fetch)?,
+        push: check(urls.push)?,
+    })
 }
 
 /// The consent key of `remote` in the project whose roots are `roots`.
@@ -370,7 +389,7 @@ fn consent_request(
     ports: &HandoffPorts<'_>,
     repo: &Path,
     remote: &str,
-    urls: &git_port::RemoteUrls,
+    urls: &CheckedUrls,
 ) -> Result<ConsentRequest, HandoffError> {
     let config = ports.git.remote_config(repo, remote)?;
     let mut preimage = CONSENT_DOMAIN.to_vec();
@@ -389,7 +408,7 @@ fn require_consent(
     repo: &Path,
     roots: &[omnifrons_domain::handoff::ids::GitObjectId],
     remote: &str,
-    urls: &git_port::RemoteUrls,
+    urls: &CheckedUrls,
 ) -> Result<(), HandoffError> {
     let request = consent_request(ports, repo, remote, urls)?;
     let granted = ports.store.consent(&consent_key(ports, roots, remote))?;

@@ -181,6 +181,9 @@ pub struct FakeGit {
     pub head: RefCell<Option<GitObjectId>>,
     pub upstream: RefCell<Option<String>>,
     pub url: RefCell<String>,
+    /// URLs after `url` in the remote's fetch and push lists.
+    pub more_fetch_urls: RefCell<Vec<String>>,
+    pub more_push_urls: RefCell<Vec<String>>,
     pub config: RefCell<String>,
     pub shallow: Cell<bool>,
     /// Where the Git directory lies (a `.git` file can redirect it).
@@ -220,6 +223,8 @@ impl FakeGit {
             head: RefCell::new(None),
             upstream: RefCell::new(Some("origin".into())),
             url: RefCell::new("https://example.invalid/project.git".into()),
+            more_fetch_urls: RefCell::new(Vec::new()),
+            more_push_urls: RefCell::new(Vec::new()),
             config: RefCell::new("credential.helper=store".into()),
             shallow: Cell::new(false),
             git_dir: Cell::new(GitDirectory::Own),
@@ -584,13 +589,18 @@ impl HandoffGit for FakeGit {
 
     fn remote_urls(&self, _repo: &Path, _remote: &str) -> Result<RemoteUrls, GitPortError> {
         self.enter("remote_urls")?;
-        let url = PortUrl {
-            raw: self.url.borrow().clone(),
-            display: self.url.borrow().clone(),
+        let list = |more: &RefCell<Vec<String>>| {
+            std::iter::once(self.url.borrow().clone())
+                .chain(more.borrow().iter().cloned())
+                .map(|url| PortUrl {
+                    raw: url.clone(),
+                    display: url,
+                })
+                .collect()
         };
         Ok(RemoteUrls {
-            fetch: url.clone(),
-            push: url,
+            fetch: list(&self.more_fetch_urls),
+            push: list(&self.more_push_urls),
         })
     }
 

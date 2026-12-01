@@ -280,7 +280,9 @@ fn is_remote_url_key(key: &str, remote_lower: &str) -> bool {
 /// `remote_lower` (lowercased) whose URLs are `urls`, or `None` when the
 /// entry does not need consent. The lists are TM-001 § Git's two classes
 /// (open decision D2), plus a remote's `uploadpack`/`receivepack`/`vcs`
-/// and `core.gitProxy`, which also choose a program Git runs.
+/// and `core.gitProxy`, which also choose a program Git runs, and
+/// `ssh.variant`, which chooses how Git runs the SSH command (its options,
+/// and with `auto` a first `-G` run).
 fn classify(entry: &RawEntry, remote_lower: &str, urls: &[String]) -> Option<ConfigClass> {
     use ConfigClass::{ExecutionCapable as Exec, SecurityRelevant as Sec};
     let (section, subsection, name) = split_key(&entry.key)?;
@@ -291,6 +293,7 @@ fn classify(entry: &RawEntry, remote_lower: &str, urls: &[String]) -> Option<Con
             None,
             "sshcommand" | "gitproxy" | "fsmonitor" | "pager" | "editor" | "askpass",
         )
+        | ("ssh", None, "variant")
         | ("sequence", None, "editor")
         | ("diff", None, "external")
         | ("diff", Some(_), "command" | "textconv")

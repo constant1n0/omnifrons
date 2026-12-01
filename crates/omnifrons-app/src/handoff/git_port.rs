@@ -87,13 +87,15 @@ impl fmt::Debug for PortUrl {
     }
 }
 
-/// A remote's fetch and push URLs, after `insteadOf` rewriting.
+/// Every fetch and push URL of a remote, in Git's order, after
+/// `insteadOf`/`pushInsteadOf` rewriting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteUrls {
-    /// Where a fetch or `ls-remote` goes.
-    pub fetch: PortUrl,
-    /// Where a push goes.
-    pub push: PortUrl,
+    /// Every `url`; a fetch or `ls-remote` goes to the first.
+    pub fetch: Vec<PortUrl>,
+    /// Every URL a push goes to: each `pushurl`, or each `url` when the
+    /// remote has none. A push to the remote reaches all of them.
+    pub push: Vec<PortUrl>,
 }
 
 /// Where a worktree's Git directory lies, every path resolved (links
@@ -315,7 +317,8 @@ pub enum FetchResult {
 pub enum RemoteDeleted {
     /// Deleted.
     Deleted,
-    /// Refused (a stale lease: absent or elsewhere).
+    /// Refused: a stale lease (the ref absent or elsewhere), or another
+    /// refusal such as a server hook's.
     Rejected(RemoteRejection),
 }
 

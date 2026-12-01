@@ -19,3 +19,6 @@ mod support;
 
 #[path = "git_handoff/flow.rs"]
 mod flow;
+
+#[path = "git_handoff/probes.rs"]
+mod probes;

@@ -204,3 +204,32 @@ fn findings_hide_credentials_embedded_in_urls() {
         .digest_input();
     assert_ne!(before, after);
 }
+
+/// `ssh.variant` decides how Git runs the SSH command (which options it
+/// passes, and with `auto` a first `-G` run), so it is listed with
+/// `core.sshCommand` and changing it asks for consent again.
+#[test]
+fn the_ssh_variant_is_listed_with_the_ssh_command() {
+    let sandbox = Sandbox::new("config-ssh-variant");
+    let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n")]);
+    set(
+        &sandbox,
+        &repo,
+        "remote.origin.url",
+        "ssh://example.invalid/p.git",
+    );
+    set(&sandbox, &repo, "core.sshCommand", "ssh");
+    set(&sandbox, &repo, "ssh.variant", "simple");
+    let config = sandbox
+        .cli
+        .classify_config(&repo, "origin")
+        .expect("classify");
+    assert_eq!(finding(&config, "ssh.variant"), ["simple"]);
+    assert_eq!(class(&config, "ssh.variant"), ConfigClass::ExecutionCapable);
+    sandbox.git(&repo, &["config", "ssh.variant", "plink"]);
+    let changed = sandbox
+        .cli
+        .classify_config(&repo, "origin")
+        .expect("classify changed");
+    assert_ne!(config.digest_input(), changed.digest_input());
+}

@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use omnifrons_adapters::git_cli::{
-    AttrValue, DivergentState, FileMode, GitError, GitPath, ObjectFormat, ObjectId,
+    AttrValue, DivergentState, FileMode, GitError, GitPath, ObjectFormat, ObjectId, RemoteUrl,
     looks_like_lfs_pointer,
 };
 
@@ -49,8 +49,8 @@ fn facts_resolve_head_branch_upstream_rewritten_url_and_roots() {
     assert_eq!(facts.branch.as_deref(), Some("refs/heads/main"));
     assert_eq!(facts.upstream_remote.as_deref(), Some("origin"));
     let urls = facts.upstream_urls.expect("upstream urls");
-    assert_eq!(urls.fetch.as_str(), bare_url);
-    assert_eq!(urls.push.as_str(), bare_url);
+    assert_eq!(texts(&urls.fetch), [bare_url.as_str()]);
+    assert_eq!(texts(&urls.push), [bare_url.as_str()]);
     let mut roots = vec![first, island];
     roots.sort();
     assert_eq!(facts.root_commits, roots);
@@ -59,6 +59,55 @@ fn facts_resolve_head_branch_upstream_rewritten_url_and_roots() {
     sandbox.git(&repo, &["checkout", "-q", "--detach"]);
     let detached = sandbox.cli.repository_facts(&repo).expect("detached facts");
     assert_eq!((detached.branch, detached.upstream_remote), (None, None));
+}
+
+fn texts(urls: &[RemoteUrl]) -> Vec<&str> {
+    urls.iter().map(RemoteUrl::as_str).collect()
+}
+
+/// `git push <remote>` goes to every push URL: each one is listed, as Git
+/// rewrites it, so the URL policy can see them all.
+#[test]
+fn remote_urls_list_every_fetch_and_push_url_after_rewriting() {
+    let sandbox = Sandbox::new("remote-urls");
+    let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n")]);
+    let git = |args: &[&str]| sandbox.git(&repo, args);
+    git(&["remote", "add", "origin", "https://example.invalid/a.git"]);
+    git(&["config", "--add", "remote.origin.url", "alias:b.git"]);
+    git(&["config", "url.ssh://example.invalid/.insteadOf", "alias:"]);
+    let urls = sandbox.cli.remote_urls(&repo, "origin").expect("urls");
+    let both = [
+        "https://example.invalid/a.git",
+        "ssh://example.invalid/b.git",
+    ];
+    assert_eq!(texts(&urls.fetch), both);
+    assert_eq!(texts(&urls.push), both);
+
+    // A `pushInsteadOf` that matches only the first `url` makes it the
+    // only push URL (Git's rule), while fetches keep both.
+    git(&[
+        "config",
+        "url.ssh://push.invalid/.pushInsteadOf",
+        "https://example.invalid/",
+    ]);
+    let urls = sandbox.cli.remote_urls(&repo, "origin").expect("urls");
+    assert_eq!(texts(&urls.fetch), both);
+    assert_eq!(texts(&urls.push), ["ssh://push.invalid/a.git"]);
+
+    // `pushurl`s replace the `url`s for a push, every one of them listed.
+    git(&["config", "--add", "remote.origin.pushurl", "alias:p1.git"]);
+    git(&["config", "--add", "remote.origin.pushurl", "/srv/p2.git"]);
+    let urls = sandbox.cli.remote_urls(&repo, "origin").expect("urls");
+    assert_eq!(texts(&urls.fetch), both);
+    assert_eq!(
+        texts(&urls.push),
+        ["ssh://example.invalid/p1.git", "/srv/p2.git"]
+    );
+
+    // A URL used directly is its own only fetch and push URL.
+    let direct = sandbox.cli.remote_urls(&repo, "alias:x.git").expect("urls");
+    assert_eq!(texts(&direct.fetch), ["ssh://example.invalid/x.git"]);
+    assert_eq!(texts(&direct.push), ["ssh://example.invalid/x.git"]);
 }
 
 #[test]
