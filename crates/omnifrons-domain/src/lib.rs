@@ -12,6 +12,7 @@ pub mod definition_plan;
 pub mod executable;
 mod fences;
 pub mod guidance;
+pub mod handoff;
 pub mod hosts;
 pub mod nesting;
 pub mod outbox;
