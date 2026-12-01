@@ -3,6 +3,7 @@
 //! user opts untracked files in; every block is named and refuses
 //! approval; approval rebuilds and refuses on drift.
 
+use omnifrons_app::handoff::git_port::GitDirectory;
 use omnifrons_app::handoff::{HandoffError, HarnessRun, approve, prepare};
 use omnifrons_domain::handoff::candidate::{
     BindingPart, DivergentState, ExclusionClass, FilterFinding, NotApprovable, PathBlockReason,
@@ -15,10 +16,16 @@ use omnifrons_domain::outbox::{OutboxPath, RunId};
 use omnifrons_domain::scope::ProcessTerminalState;
 use omnifrons_domain::switch_checkpoint::Unproven;
 
-use crate::support::{Device, FakeGit, Node, World, path, prepared, request, sent};
+use std::time::{Duration, SystemTime};
+
+use omnifrons_app::contract::approval_store::FixedClock;
+
+use crate::support::{
+    DAY, Device, FakeGit, NOW, Node, World, absolute, path, prepared, request, sent,
+};
 
 fn device(files: &[(&str, &[u8])]) -> Device {
-    Device::new(FakeGit::new(&World::new(), "/work/repo", files))
+    Device::new(FakeGit::new(&World::new(), &absolute("/work/repo"), files))
 }
 
 fn paths<'a>(
@@ -140,6 +147,50 @@ fn the_preview_accounts_for_every_change_and_class_and_the_binding_is_recorded()
     }
 }
 
+/// A tracked file removed from the index (`git rm --cached`) but still in
+/// the worktree travels as the worktree's file: modified when its bytes
+/// changed, nothing at all when they did not; never a deletion.
+#[test]
+fn a_file_removed_from_the_index_but_kept_travels_as_the_worktree_file() {
+    let device = device(&[("kept.txt", b"same\n"), ("edited.txt", b"before\n")]);
+    device.git.write("edited.txt", b"after\n");
+    for name in ["kept.txt", "edited.txt"] {
+        device.git.index_removed.borrow_mut().insert(name.into());
+    }
+
+    let preview = prepared(&device, &[]).preview;
+
+    assert_eq!(paths(preview.deletions()), Vec::<String>::new());
+    assert_eq!(paths(preview.tracked_changes()), ["edited.txt"]);
+    assert!(
+        preview.exclusions().is_empty(),
+        "{:?}",
+        preview.exclusions()
+    );
+    let manifest = preview.manifest().expect("candidate");
+    let tree = device.git.world.trees.borrow()[manifest.tree()].clone();
+    let names: Vec<String> = tree.iter().map(|f| f.path.to_string()).collect();
+    assert_eq!(names, ["edited.txt", "kept.txt"]);
+}
+
+/// One device's handoff ids ascend: prepares in the same second, and one
+/// after the clock went back, each get an id greater than every id the
+/// store already holds.
+#[test]
+fn handoff_ids_ascend_within_a_second_and_after_the_clock_goes_back() {
+    let mut device = device(&[("a.txt", b"a\n")]);
+    device.git.write("a.txt", b"changed\n");
+    let mut ids = Vec::new();
+    for _ in 0..12 {
+        ids.push(prepared(&device, &[]).preview.handoff().clone());
+    }
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "{ids:?}");
+
+    device.clock = FixedClock::new(SystemTime::UNIX_EPOCH + Duration::from_secs(NOW - DAY));
+    let after_rewind = prepared(&device, &[]).preview.handoff().clone();
+    assert!(&after_rewind > ids.last().expect("ids"), "{after_rewind}");
+}
+
 #[test]
 fn an_untracked_file_travels_only_when_the_user_selects_it() {
     let device = device(&[("a.txt", b"a\n")]);
@@ -256,6 +307,112 @@ fn every_block_is_named_with_its_reasons_and_refuses_approval() {
     assert!(!sent(&device, preview.handoff()).approved);
 }
 
+/// A path is classified and scanned as the build captured it, never as an
+/// earlier look saw it: a link that became a file is scanned (and here
+/// blocks on secret-shaped content), and a file that became a link to
+/// outside the root is blocked as one.
+#[test]
+fn a_path_that_changes_type_before_the_build_is_classified_as_built() {
+    let device = device(&[("a.txt", b"a\n"), ("b.txt", b"b\n")]);
+    device.git.put("newlink", Node::Link("a.txt".into()));
+    device.git.write("b.txt", b"b, changed\n");
+    device.git.swap_on_build.borrow_mut().extend([
+        (
+            "newlink".to_owned(),
+            Node::File(b"token = ghp_abcdefghijkl\n".to_vec()),
+        ),
+        ("b.txt".to_owned(), Node::Link("../outside".into())),
+    ]);
+
+    let preview = prepared(&device, &["newlink"]).preview;
+
+    let blocks: Vec<(String, Vec<PathBlockReason>)> = preview
+        .path_blocks()
+        .iter()
+        .map(|b| (b.path.to_string(), b.reasons.clone()))
+        .collect();
+    assert_eq!(
+        blocks,
+        [
+            ("b.txt".into(), vec![PathBlockReason::SymlinkEscapesRoot]),
+            (
+                "newlink".into(),
+                vec![PathBlockReason::SuspectedSecret(
+                    SecretRule::SecretShapedContent
+                )]
+            ),
+        ]
+    );
+}
+
+/// A link travels only with what it names: a target that is not selected,
+/// ignored or deleted blocks the link with its own reason; a tracked file,
+/// a directory holding tracked files, or a selected file lets it travel.
+#[test]
+fn a_link_travels_only_with_its_target() {
+    let device = device(&[
+        ("a.txt", b"a\n"),
+        ("gone.txt", b"g\n"),
+        ("src/x.txt", b"x\n"),
+    ]);
+    device.git.remove("gone.txt");
+    device.git.write("notes.md", b"left\n");
+    device.git.write("picked.md", b"picked\n");
+    device.git.write("build.log", b"log\n");
+    device.git.ignored.borrow_mut().insert("build.log".into());
+    for (link, target) in [
+        ("to-unselected", "notes.md"),
+        ("to-ignored", "build.log"),
+        ("to-deleted", "gone.txt"),
+        ("to-nothing", "missing.txt"),
+        ("to-tracked", "a.txt"),
+        ("to-dir", "src"),
+        ("to-selected", "picked.md"),
+        ("to-root", "."),
+    ] {
+        device.git.put(link, Node::Link(target.into()));
+    }
+    let selected = [
+        "picked.md",
+        "to-unselected",
+        "to-ignored",
+        "to-deleted",
+        "to-nothing",
+        "to-tracked",
+        "to-dir",
+        "to-selected",
+        "to-root",
+    ];
+
+    let preview = prepared(&device, &selected).preview;
+
+    let blocked: Vec<(String, Vec<PathBlockReason>)> = preview
+        .path_blocks()
+        .iter()
+        .map(|b| (b.path.to_string(), b.reasons.clone()))
+        .collect();
+    let not_included = || vec![PathBlockReason::SymlinkTargetNotIncluded];
+    assert_eq!(
+        blocked,
+        [
+            ("to-deleted".into(), not_included()),
+            ("to-ignored".into(), not_included()),
+            ("to-nothing".into(), not_included()),
+            ("to-unselected".into(), not_included()),
+        ]
+    );
+    assert_eq!(
+        paths(preview.selected_untracked()),
+        [
+            "picked.md",
+            "to-dir",
+            "to-root",
+            "to-selected",
+            "to-tracked"
+        ]
+    );
+}
+
 #[test]
 fn a_tracked_binary_change_needs_the_same_opt_in() {
     let device = device(&[("logo.png", b"\x89PNG\0a")]);
@@ -324,6 +481,42 @@ fn prepare_refuses_a_folder_that_is_not_the_root_and_a_shallow_clone() {
         prepare(&device.ports(), request(&device, &[])),
         Err(HandoffError::ShallowRepository)
     );
+}
+
+/// A worktree whose Git directory is redirected outside it other than as
+/// a registered linked worktree (a `.git` file naming another repository:
+/// TM-001 lists it as execution-capable configuration) is refused before
+/// Git reads its status or writes an object, conservatively: no consent
+/// opens it.
+#[test]
+fn a_redirected_git_directory_is_refused_before_any_build() {
+    let device = device(&[("a.txt", b"a\n")]);
+    device.git.write("a.txt", b"changed\n");
+    device.git.git_dir.set(GitDirectory::Redirected);
+
+    assert_eq!(
+        prepare(&device.ports(), request(&device, &[])),
+        Err(HandoffError::NotRepositoryRoot)
+    );
+    for call in ["status", "build_candidate", "create_commit"] {
+        assert_eq!(device.git.count(call), 0, "{call}");
+    }
+    assert!(device.store.records.borrow().is_empty());
+}
+
+/// A linked worktree its repository registered back to it (a claim's
+/// worktree, say) is prepared from like a checkout that holds its own Git
+/// directory: the work can be handed back from it.
+#[test]
+fn a_linked_worktree_is_prepared_from() {
+    let device = device(&[("a.txt", b"a\n")]);
+    device.git.write("a.txt", b"changed\n");
+    device.git.git_dir.set(GitDirectory::Linked);
+
+    let prepared = prepared(&device, &[]);
+
+    assert_eq!(paths(prepared.preview.tracked_changes()), ["a.txt"]);
+    assert!(prepared.recorded);
 }
 
 #[test]

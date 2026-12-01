@@ -5,12 +5,12 @@
 use omnifrons_app::handoff::{ConsentCheck, HandoffError, check_consent, grant_consent};
 use omnifrons_domain::handoff::remote::RemoteUrlError;
 
-use crate::support::{Device, FakeGit, World};
+use crate::support::{Device, FakeGit, World, absolute};
 
 fn device() -> Device {
     Device::new(FakeGit::new(
         &World::new(),
-        "/work/repo",
+        &absolute("/work/repo"),
         &[("a.txt", b"a\n")],
     ))
 }

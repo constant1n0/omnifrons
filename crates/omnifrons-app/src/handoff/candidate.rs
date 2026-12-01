@@ -18,8 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use omnifrons_domain::handoff::candidate::{
-    CandidatePolicy, Disposition, Exclusion, FilterFinding, PathBlock, PathFacts, PathKind,
-    PathStatus, Preview, PreviewParts, RepositoryBlock, classify,
+    CandidatePolicy, Disposition, Exclusion, FilterFinding, LinkTarget, PathBlock, PathFacts,
+    PathKind, PathStatus, Preview, PreviewParts, RepositoryBlock, classify, link_target,
 };
 use omnifrons_domain::handoff::credential_scan::{BINARY_SNIFF_BYTES, ContentScan, scan_content};
 use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, ManifestDigest};
@@ -194,9 +194,13 @@ impl Context<'_> {
         )?)
     }
 
-    /// Classify every path with its scan (read from the blob the first
-    /// build wrote, so what is scanned is what would travel) and its
-    /// filter finding.
+    /// Classify every path. A path the first build wrote is classified as
+    /// the build captured it, never as the status pass saw it: its type
+    /// (file or link) is the written mode, its size the blob's, a file's
+    /// scan is read from that blob (so what is scanned is what would
+    /// travel) and a link's target from it. Then every internal link whose
+    /// target does not travel with it blocks (a second pass: whether a
+    /// target travels depends on every other path's disposition).
     fn classify_all(
         &self,
         first: &BuiltCandidate,
@@ -205,31 +209,78 @@ impl Context<'_> {
         let filters = self.ports.git.filters(self.repo, built)?;
         let filters: BTreeMap<&RepoPath, Option<FilterFinding>> =
             built.iter().zip(filters).collect();
+        let mut scans = BTreeMap::new();
+        let mut targets: BTreeMap<&RepoPath, LinkTarget> = BTreeMap::new();
+        let mut facts: BTreeMap<&RepoPath, PathFacts> = BTreeMap::new();
+        for (path, entry) in &self.gathered {
+            let mut entry = *entry;
+            let mut filter = filters.get(path).copied().flatten();
+            if let Some(written) = first.written.iter().find(|w| &w.path == path) {
+                let max = self.policy.max_file_bytes();
+                let bytes = self.ports.git.read_blob(self.repo, &written.object, max)?;
+                entry.size = bytes.len() as u64;
+                entry.kind = match written.mode {
+                    FileMode::Regular | FileMode::Executable => {
+                        let scan = scan_content(&bytes);
+                        scans.insert(path.clone(), scan);
+                        PathKind::File {
+                            content: Some(scan),
+                        }
+                    }
+                    FileMode::Symlink => {
+                        let target = String::from_utf8(bytes)
+                            .map_or(LinkTarget::Escapes, |text| link_target(path, &text));
+                        let escapes_root = target == LinkTarget::Escapes;
+                        targets.insert(path, target);
+                        PathKind::Symlink {
+                            escapes_root,
+                            target_included: true,
+                        }
+                    }
+                    // A build writes worktree bytes, never a pointer.
+                    FileMode::Gitlink => return Err(HandoffError::WorktreeChanged),
+                };
+                if written.lfs_pointer {
+                    filter = Some(FilterFinding::LfsPointer);
+                }
+            }
+            facts.insert(path, self.facts(path, &entry, filter));
+        }
+        let mut dispositions: BTreeMap<&RepoPath, Disposition> = facts
+            .iter()
+            .map(|(path, facts)| (*path, classify(facts, self.policy)))
+            .collect();
+        if targets.values().any(|t| matches!(t, LinkTarget::Path(_))) {
+            let travelling = self.travelling(&dispositions)?;
+            for (path, target) in &targets {
+                let LinkTarget::Path(target) = target else {
+                    continue;
+                };
+                if travels(&travelling, target) {
+                    continue;
+                }
+                let facts = facts.get_mut(path).unwrap_or_else(|| unreachable!());
+                if let PathKind::Symlink {
+                    ref mut target_included,
+                    ..
+                } = facts.kind
+                {
+                    *target_included = false;
+                }
+                dispositions.insert(path, classify(facts, self.policy));
+            }
+        }
         let mut out = Classified {
             include: Vec::new(),
             delete: Vec::new(),
             exclusions: Vec::new(),
             path_blocks: Vec::new(),
-            scans: BTreeMap::new(),
+            scans,
         };
-        for (path, entry) in &self.gathered {
-            let mut entry = *entry;
-            let mut filter = filters.get(path).copied().flatten();
-            if let Some(written) = first.written.iter().find(|w| &w.path == path) {
-                if matches!(entry.kind, PathKind::File { .. }) {
-                    let max = self.policy.max_file_bytes();
-                    let bytes = self.ports.git.read_blob(self.repo, &written.object, max)?;
-                    let scan = scan_content(&bytes);
-                    out.scans.insert(path.clone(), scan);
-                    entry = with_content(&entry, Some(scan));
-                }
-                if written.lfs_pointer {
-                    filter = Some(FilterFinding::LfsPointer);
-                }
-            }
-            match classify(&self.facts(path, &entry, filter), self.policy) {
+        for (path, disposition) in dispositions {
+            match disposition {
                 Disposition::Include
-                    if entry.status == PathStatus::Tracked(ChangeKind::Deleted) =>
+                    if facts[path].status == PathStatus::Tracked(ChangeKind::Deleted) =>
                 {
                     out.delete.push(path.clone());
                 }
@@ -242,6 +293,30 @@ impl Context<'_> {
                     path: path.clone(),
                     reasons,
                 }),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every path that travels as the worktree has it, given the
+    /// dispositions: the base's files not deleted, changed or left out,
+    /// and every included path.
+    fn travelling(
+        &self,
+        dispositions: &BTreeMap<&RepoPath, Disposition>,
+    ) -> Result<BTreeSet<RepoPath>, HandoffError> {
+        let mut out: BTreeSet<RepoPath> = self
+            .ports
+            .git
+            .tree_files(self.repo, self.base)?
+            .into_iter()
+            .map(|file| file.path)
+            .filter(|path| !dispositions.contains_key(path))
+            .collect();
+        for (path, disposition) in dispositions {
+            let deleted = self.gathered[*path].status == PathStatus::Tracked(ChangeKind::Deleted);
+            if *disposition == Disposition::Include && !deleted {
+                out.insert((*path).clone());
             }
         }
         Ok(out)
@@ -274,6 +349,17 @@ impl Context<'_> {
     }
 }
 
+/// Whether `target` travels: as a path, or as a directory holding one.
+fn travels(travelling: &BTreeSet<RepoPath>, target: &RepoPath) -> bool {
+    if travelling.contains(target) {
+        return true;
+    }
+    let prefix = format!("{}/", target.as_str());
+    travelling
+        .iter()
+        .any(|path| path.as_str().starts_with(&prefix))
+}
+
 /// `entry` with `content` for a file, kept binary when it already is.
 fn with_content(entry: &Gathered, content: Option<ContentScan>) -> Gathered {
     let kind = match entry.kind {
@@ -287,7 +373,11 @@ fn with_content(entry: &Gathered, content: Option<ContentScan>) -> Gathered {
 }
 
 /// Every path the status names, with what the worktree holds there; a
-/// path both tracked and untracked counts as tracked.
+/// path both tracked and untracked counts as tracked. A tracked deletion
+/// the status also lists as untracked was removed from the index only
+/// (`git rm --cached`): the worktree still holds it, and the worktree is
+/// what travels, so it is the worktree's content changed against the
+/// base, never a deletion.
 fn gather(
     ports: &HandoffPorts<'_>,
     repo: &Path,
@@ -295,9 +385,15 @@ fn gather(
 ) -> Result<BTreeMap<RepoPath, Gathered>, HandoffError> {
     let mut out: BTreeMap<RepoPath, Gathered> = BTreeMap::new();
     let unscanned = PathKind::File { content: None };
+    let untracked: BTreeSet<&RepoPath> = status.untracked.iter().collect();
     for (path, kind) in &status.tracked {
-        let status = PathStatus::Tracked(*kind);
-        let (kind, size) = if *kind == ChangeKind::Deleted {
+        let kind = if *kind == ChangeKind::Deleted && untracked.contains(path) {
+            ChangeKind::Modified
+        } else {
+            *kind
+        };
+        let status = PathStatus::Tracked(kind);
+        let (kind, size) = if kind == ChangeKind::Deleted {
             (unscanned, 0)
         } else {
             worktree_kind(ports, repo, path)?
@@ -368,23 +464,11 @@ fn worktree_kind(
 }
 
 /// Whether a link at `path` whose target is `target` resolves, lexically,
-/// outside the worktree root: an absolute target, a drive, a backslash,
-/// or more `..` than the link has parent directories.
+/// outside the worktree root ([`link_target`]): an absolute target, a
+/// drive, a backslash, or more `..` than the link has parent directories.
 #[must_use]
 pub(super) fn link_escapes(path: &RepoPath, target: &str) -> bool {
-    if target.is_empty() || target.starts_with('/') || target.contains(['\\', ':']) {
-        return true;
-    }
-    let mut depth = path.as_str().split('/').count() - 1;
-    for component in target.split('/') {
-        match component {
-            "" | "." => {}
-            ".." if depth == 0 => return true,
-            ".." => depth -= 1,
-            _ => depth += 1,
-        }
-    }
-    false
+    link_target(path, target) == LinkTarget::Escapes
 }
 
 /// Whether a blob's first bytes hold a NUL: the domain's binary test.

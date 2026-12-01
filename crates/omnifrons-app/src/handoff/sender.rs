@@ -144,7 +144,7 @@ pub fn prepare(
         .harness
         .quiescence()
         .map_err(HandoffError::HarnessActive)?;
-    let handoff = new_handoff_id(ports);
+    let handoff = new_handoff_id(ports)?;
     let policy = CandidatePolicy::new(request.outbox.clone());
     let built = candidate::build(ports, &request.repo, &handoff, &policy, &request.selected)?;
     let remote = built.facts.upstream_remote.clone();
@@ -280,7 +280,8 @@ pub fn confirm_public_remote(
 /// Publish an approved handoff, resuming from its journal: create the
 /// handoff commit (the approved tree on the base, its message the
 /// envelope and the manifest), create the local managed ref create-only,
-/// push the exact refspec without force, and only then record
+/// push the exact refspec without force and create-only (a remote ref
+/// that already exists is never moved), and only then record
 /// `published-unverified`. Each step is saved before the next runs, so an
 /// interruption anywhere is resumed by calling this again.
 ///
@@ -364,7 +365,9 @@ pub fn publish(
             .push(repo, &remote, &commit, &managed.to_string())?
         {
             PushResult::Pushed => {}
-            PushResult::Rejected(RemoteRejection::NonFastForward) => {
+            // The push is create-only: the ref already exists at another
+            // commit (or one it would fast-forward), and is left alone.
+            PushResult::Rejected(RemoteRejection::NonFastForward | RemoteRejection::StaleLease) => {
                 return uncertain(ports, record, UncertainReason::RemoteRefElsewhere);
             }
             PushResult::Rejected(rejection) => return Err(HandoffError::PushRejected(rejection)),

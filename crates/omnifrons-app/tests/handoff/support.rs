@@ -17,10 +17,10 @@ use omnifrons_app::contract::approval_store::FixedClock;
 use omnifrons_app::contract::publication::FakeHasher;
 use omnifrons_app::handoff::HandoffPorts;
 use omnifrons_app::handoff::git_port::{
-    BuiltCandidate, CandidateBuild, CommitFacts, ConfigFindingView, FetchResult, GitFailure,
-    GitPortError, HandoffGit, PortUrl, PushResult, RefCreated, RefDeleted, RemoteConfigFacts,
-    RemoteDeleted, RemoteRejection, RemoteUrls, RepositoryFacts, StatusFacts, SubmoduleFacts,
-    TreeFile, WorktreeEntry, WrittenPath,
+    BuiltCandidate, CandidateBuild, CommitFacts, ConfigFindingView, FetchResult, GitDirectory,
+    GitFailure, GitPortError, HandoffGit, PortUrl, PushResult, RefCreated, RefDeleted,
+    RemoteConfigFacts, RemoteDeleted, RemoteRejection, RemoteUrls, RepositoryFacts, StatusFacts,
+    SubmoduleFacts, TreeFile, WorktreeEntry, WrittenPath,
 };
 use omnifrons_app::handoff::store::{ConsentKey, HandoffStore, HandoffStoreError, Role, Terminal};
 use omnifrons_domain::executable::Sha256Digest;
@@ -34,6 +34,37 @@ pub const DAY: u64 = 86_400;
 
 pub fn path(text: &str) -> RepoPath {
     RepoPath::new(text).expect("repo path")
+}
+
+/// `unix`, an absolute path written Unix-style (`/work/repo`), as an
+/// absolute path on this platform: unchanged where it already is one,
+/// under `C:` on Windows, where a path without a drive is not absolute
+/// and the coordinators would refuse the repository before anything ran.
+pub fn absolute(unix: &str) -> PathBuf {
+    let path = PathBuf::from(unix);
+    if path.is_absolute() {
+        path
+    } else {
+        PathBuf::from(format!("C:{unix}"))
+    }
+}
+
+/// The test paths are absolute on every platform the CI runs.
+#[test]
+fn test_paths_are_absolute_on_every_platform() {
+    for unix in [
+        "/work/repo",
+        "/work/receiver-handoffs/id",
+        "/elsewhere/taken",
+    ] {
+        let path = absolute(unix);
+        assert!(path.is_absolute(), "{}", path.display());
+        assert!(
+            path.ends_with(unix.trim_start_matches('/')),
+            "{}",
+            path.display()
+        );
+    }
 }
 
 /// An object id from `bytes`, typed by `kind`, SHA-1 shaped.
@@ -152,14 +183,28 @@ pub struct FakeGit {
     pub url: RefCell<String>,
     pub config: RefCell<String>,
     pub shallow: Cell<bool>,
+    /// Where the Git directory lies (a `.git` file can redirect it).
+    pub git_dir: Cell<GitDirectory>,
     pub divergent: RefCell<Vec<DivergentState>>,
     pub worktree: RefCell<BTreeMap<String, Node>>,
     pub ignored: RefCell<BTreeSet<String>>,
+    /// Tracked paths removed from the index (`git rm --cached`): Git's
+    /// status reports each as a deletion and, while the worktree still
+    /// holds it, as untracked too.
+    pub index_removed: RefCell<BTreeSet<String>>,
     pub nested: RefCell<Vec<String>>,
     pub submodules: RefCell<Vec<(String, bool)>>,
     pub filters: RefCell<BTreeMap<String, FilterFinding>>,
+    /// Worktree changes made by the next candidate build just before it
+    /// reads the worktree: a path that changes type between the status
+    /// and the build.
+    pub swap_on_build: RefCell<Vec<(String, Node)>>,
     pub refs: RefCell<BTreeMap<String, GitObjectId>>,
     pub worktrees: RefCell<BTreeMap<PathBuf, GitObjectId>>,
+    /// The repository's other registered worktrees, besides `top_level`
+    /// and those `add_worktree` made: the main checkout when this one is
+    /// a linked worktree.
+    pub registered: RefCell<Vec<PathBuf>>,
     pub calls: RefCell<Vec<&'static str>>,
     pub failures: RefCell<Vec<(&'static str, When)>>,
     pub rejections: RefCell<BTreeMap<&'static str, RemoteRejection>>,
@@ -168,23 +213,27 @@ pub struct FakeGit {
 impl FakeGit {
     /// A repository at `top_level` whose `HEAD` is a root commit holding
     /// `files`, checked out, with `origin` as the upstream.
-    pub fn new(world: &Rc<World>, top_level: &str, files: &[(&str, &[u8])]) -> Self {
+    pub fn new(world: &Rc<World>, top_level: &Path, files: &[(&str, &[u8])]) -> Self {
         let git = Self {
             world: Rc::clone(world),
-            top_level: PathBuf::from(top_level),
+            top_level: top_level.to_owned(),
             head: RefCell::new(None),
             upstream: RefCell::new(Some("origin".into())),
             url: RefCell::new("https://example.invalid/project.git".into()),
             config: RefCell::new("credential.helper=store".into()),
             shallow: Cell::new(false),
+            git_dir: Cell::new(GitDirectory::Own),
             divergent: RefCell::new(Vec::new()),
             worktree: RefCell::new(BTreeMap::new()),
             ignored: RefCell::new(BTreeSet::new()),
+            index_removed: RefCell::new(BTreeSet::new()),
             nested: RefCell::new(Vec::new()),
             submodules: RefCell::new(Vec::new()),
             filters: RefCell::new(BTreeMap::new()),
+            swap_on_build: RefCell::new(Vec::new()),
             refs: RefCell::new(BTreeMap::new()),
             worktrees: RefCell::new(BTreeMap::new()),
+            registered: RefCell::new(Vec::new()),
             calls: RefCell::new(Vec::new()),
             failures: RefCell::new(Vec::new()),
             rejections: RefCell::new(BTreeMap::new()),
@@ -197,7 +246,7 @@ impl FakeGit {
     }
 
     /// A clone of `other` at `top_level`: same `HEAD`, worktree checked out.
-    pub fn clone_of(other: &Self, top_level: &str) -> Self {
+    pub fn clone_of(other: &Self, top_level: &Path) -> Self {
         let git = Self::new(&other.world, top_level, &[]);
         let head = other.head.borrow().clone();
         git.head.borrow_mut().clone_from(&head);
@@ -308,6 +357,7 @@ impl HandoffGit for FakeGit {
         let head = self.head.borrow().clone();
         Ok(RepositoryFacts {
             top_level: self.top_level.clone(),
+            git_dir: self.git_dir.get(),
             shallow: self.shallow.get(),
             root_commits: head
                 .as_ref()
@@ -325,9 +375,20 @@ impl HandoffGit for FakeGit {
         let base = self.world.files(&head).expect("head tree");
         let worktree = self.worktree.borrow();
         let ignored = self.ignored.borrow();
+        let index_removed = self.index_removed.borrow();
         let mut status = StatusFacts::default();
         let mut known = BTreeSet::new();
         for file in &base {
+            if index_removed.contains(file.path.as_str()) {
+                status
+                    .tracked
+                    .push((file.path.clone(), ChangeKind::Deleted));
+                if worktree.contains_key(file.path.as_str()) {
+                    status.untracked.push(file.path.clone());
+                }
+                known.insert(file.path.to_string());
+                continue;
+            }
             known.insert(file.path.to_string());
             let kind = match worktree.get(file.path.as_str()) {
                 None => ChangeKind::Deleted,
@@ -399,6 +460,9 @@ impl HandoffGit for FakeGit {
         build: &CandidateBuild<'_>,
     ) -> Result<BuiltCandidate, GitPortError> {
         self.enter("build_candidate")?;
+        for (name, node) in self.swap_on_build.borrow_mut().drain(..) {
+            self.put(&name, node);
+        }
         let mut files: BTreeMap<RepoPath, TreeFile> = self
             .world
             .files(build.base)
@@ -417,6 +481,7 @@ impl HandoffGit for FakeGit {
             let bytes = self.world.blobs.borrow()[&file.object].clone();
             written.push(WrittenPath {
                 path: include.clone(),
+                mode: file.mode,
                 object: file.object.clone(),
                 lfs_pointer: bytes.starts_with(b"version https://git-lfs.github.com/spec/"),
             });
@@ -555,10 +620,10 @@ impl HandoffGit for FakeGit {
             return Ok(PushResult::Rejected(rejection));
         }
         let mut remote = self.world.remote.borrow_mut();
+        // Create-only, as `GitCli` pushes under an empty lease: a ref
+        // that already exists at another commit refuses as a stale lease.
         let result = match remote.get(dst) {
-            Some(current) if current != commit => {
-                PushResult::Rejected(RemoteRejection::NonFastForward)
-            }
+            Some(current) if current != commit => PushResult::Rejected(RemoteRejection::StaleLease),
             _ => {
                 remote.insert(dst.to_owned(), commit.clone());
                 PushResult::Pushed
@@ -653,6 +718,14 @@ impl HandoffGit for FakeGit {
     fn worktree_head(&self, path: &Path) -> Result<Option<GitObjectId>, GitPortError> {
         self.enter("worktree_head")?;
         Ok(self.worktrees.borrow().get(path).cloned())
+    }
+
+    fn worktree_roots(&self, _repo: &Path) -> Result<Vec<PathBuf>, GitPortError> {
+        self.enter("worktree_roots")?;
+        let mut roots = vec![self.top_level.clone()];
+        roots.extend(self.registered.borrow().iter().cloned());
+        roots.extend(self.worktrees.borrow().keys().cloned());
+        Ok(roots)
     }
 }
 

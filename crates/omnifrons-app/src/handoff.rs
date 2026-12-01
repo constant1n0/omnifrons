@@ -94,8 +94,14 @@ pub enum HandoffError {
     /// The harness run is not proven stopped (stop-first, HTP :148).
     #[error("stop the harness first: {}", .0.as_str())]
     HarnessActive(Unproven),
-    /// The path is not the root of its Git worktree.
-    #[error("the folder is not the root of a Git worktree")]
+    /// The path is not the root of its Git worktree, or its Git directory
+    /// is redirected outside it other than as a linked worktree its
+    /// repository registered back to it ([`git_port::GitDirectory`]): a
+    /// `.git` file (or link) naming another repository or another
+    /// worktree's registration, a submodule checkout, `--separate-git-dir`.
+    /// TM-001 counts that redirection as execution-capable configuration;
+    /// it is refused conservatively, with no consent path.
+    #[error("the folder is not the root of a Git worktree, or its Git directory is redirected")]
     NotRepositoryRoot,
     /// A shallow clone: its root commits are not the project's.
     #[error("a shallow clone cannot hand off: its root commits are a boundary")]
@@ -184,14 +190,20 @@ const CONSENT_KEY_DOMAIN: &[u8] = b"omnifrons-handoff-consent-key-v1\0";
 /// The domain tag of a consent digest's preimage.
 const CONSENT_DOMAIN: &[u8] = b"omnifrons-handoff-consent-v1\0";
 
-/// A new handoff id: the clock's UTC second and an 8-byte suffix.
+/// A new handoff id: the clock's UTC second and an 8-byte suffix, made
+/// greater than every id this device's store holds as a sender
+/// ([`HandoffId::after`]), so a later prepare never gets a smaller id than
+/// an earlier one, even in the same second or after the clock went back
+/// (HTP-001-R10 compares one device's ids). Prepares are serialized by
+/// the shell, and only a stored record can ever be published, so the
+/// store is the floor; ids received from other devices are not mixed in.
 ///
 /// This crate has no random source, so the suffix is the first 8 bytes of
 /// `sha256(HANDOFF_ID_DOMAIN ‖ nanoseconds since the epoch ‖ process id ‖
 /// a process-wide counter)`: unique per process and call, unpredictable
 /// to no one. It only has to keep two handoffs of one agent apart; the
-/// create-only local ref and the non-forced push refuse a collision.
-fn new_handoff_id(ports: &HandoffPorts<'_>) -> HandoffId {
+/// create-only local ref and the create-only push refuse a collision.
+fn new_handoff_id(ports: &HandoffPorts<'_>) -> Result<HandoffId, HandoffError> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let since = ports
         .clock
@@ -205,14 +217,24 @@ fn new_handoff_id(ports: &HandoffPorts<'_>) -> HandoffId {
     let digest = ports.hasher.sha256(&preimage);
     let mut suffix = [0u8; 8];
     suffix.copy_from_slice(&digest.0[..8]);
+    let floor = ports.store.list(store::Role::Sender)?.into_iter().max();
     // Past the year 9999 the clock is wrong; the id keeps the last second
-    // its form can write rather than failing the handoff.
-    HandoffId::new(since.as_secs(), suffix)
-        .or_else(|_| HandoffId::new(253_402_300_799, suffix))
-        .unwrap_or_else(|_| unreachable!("9999-12-31T23:59:59Z is in range"))
+    // its form can write rather than failing the handoff. Only a floor at
+    // that very second with no larger suffix left (2^32 prepares there at
+    // the least) gives up the ordering, never the id.
+    let seconds = since.as_secs().min(LAST_ID_SECOND);
+    Ok(HandoffId::after(floor.as_ref(), seconds, suffix)
+        .or_else(|_| HandoffId::new(seconds, suffix))
+        .unwrap_or_else(|_| unreachable!("9999-12-31T23:59:59Z is in range")))
 }
 
-/// The repository's facts, refused unless `repo` is its worktree root.
+/// 9999-12-31T23:59:59Z, the last second a handoff id can write.
+const LAST_ID_SECOND: u64 = 253_402_300_799;
+
+/// The repository's facts, refused unless `repo` is its worktree root and
+/// holds its Git directory or is a linked worktree registered back to it
+/// (no other `.git` redirection outside it), before any other Git call
+/// reads or writes the repository.
 fn repository(
     ports: &HandoffPorts<'_>,
     repo: &Path,
@@ -221,7 +243,7 @@ fn repository(
         return Err(HandoffError::NotRepositoryRoot);
     }
     let facts = ports.git.repository(repo)?;
-    if facts.top_level != repo {
+    if facts.top_level != repo || facts.git_dir == git_port::GitDirectory::Redirected {
         return Err(HandoffError::NotRepositoryRoot);
     }
     if facts.shallow {

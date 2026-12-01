@@ -91,11 +91,36 @@ pub struct RemoteUrls {
     pub push: PortUrl,
 }
 
+/// Where a worktree's Git directory lies, every path resolved (links
+/// included).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitDirectory {
+    /// Inside the worktree, with its common directory: an ordinary
+    /// checkout's `.git` directory.
+    Own,
+    /// A linked worktree as `git worktree add` makes one (a claim's
+    /// included): its `.git` file redirects to `<common>/worktrees/<name>`
+    /// and that registration's `gitdir` names this worktree's `.git` file
+    /// back. The common directory is the main repository's, whose
+    /// configuration the consent per remote shows like any other.
+    Linked,
+    /// Any other redirection outside the worktree: a `.git` file or link
+    /// naming another repository's Git directory or another worktree's
+    /// registration, a submodule checkout, `--separate-git-dir`, or a
+    /// directory that does not resolve. TM-001 counts it as
+    /// execution-capable configuration; the coordinators refuse the
+    /// repository.
+    Redirected,
+}
+
 /// What a handoff reads from a repository before anything else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryFacts {
     /// The worktree root Git resolved.
     pub top_level: PathBuf,
+    /// Where its Git directory lies; the coordinators refuse
+    /// [`GitDirectory::Redirected`].
+    pub git_dir: GitDirectory,
     /// A shallow clone: its root commits are a boundary, not the roots.
     pub shallow: bool,
     /// `HEAD`'s commit, `None` on an unborn branch.
@@ -176,6 +201,9 @@ pub struct CandidateBuild<'a> {
 pub struct WrittenPath {
     /// The path.
     pub path: RepoPath,
+    /// The type the build captured (a file or a link): what the path was
+    /// when its bytes were read, which an earlier look may not have seen.
+    pub mode: FileMode,
     /// The blob it was written as.
     pub object: GitObjectId,
     /// Whether the bytes start like an LFS pointer.
@@ -238,7 +266,8 @@ pub enum RefDeleted {
 pub enum RemoteRejection {
     /// The remote ref exists at a commit the update does not descend from.
     NonFastForward,
-    /// A lease did not hold: the remote ref is absent or elsewhere.
+    /// A lease did not hold: for a delete, the remote ref is absent or
+    /// elsewhere; for a create-only push, the ref already exists.
     StaleLease,
     /// The remote refused it; its scrubbed reason.
     Refused(String),
@@ -438,7 +467,11 @@ pub trait HandoffGit {
     /// A failed Git call.
     fn remote_config(&self, repo: &Path, remote: &str) -> Result<RemoteConfigFacts, GitPortError>;
 
-    /// Push `commit` to `dst` on `remote`: the exact refspec, never forced.
+    /// Push `commit` to `dst` on `remote`: the exact refspec, never forced,
+    /// and create-only: a `dst` that already exists, even at an ancestor
+    /// of `commit`, is refused ([`RemoteRejection::StaleLease`], or
+    /// [`RemoteRejection::NonFastForward`]) and never moved; one already at
+    /// `commit` is [`PushResult::Pushed`] (a retried push).
     ///
     /// # Errors
     /// A failed Git call (authentication, network, deadline...).
@@ -503,4 +536,14 @@ pub trait HandoffGit {
     /// # Errors
     /// A failed Git call.
     fn worktree_head(&self, path: &Path) -> Result<Option<GitObjectId>, GitPortError>;
+
+    /// The root of every worktree registered to the repository whose
+    /// worktree `repo` is: the main checkout (a bare repository's
+    /// directory instead) and each linked worktree, one whose directory
+    /// is gone included; canonical where it exists. A claim run from a
+    /// linked worktree nests its new checkout inside none of them.
+    ///
+    /// # Errors
+    /// A failed Git call.
+    fn worktree_roots(&self, repo: &Path) -> Result<Vec<PathBuf>, GitPortError>;
 }

@@ -15,12 +15,14 @@ use omnifrons_app::handoff::{
 use omnifrons_domain::handoff::ids::{HandoffId, ManagedRef};
 use omnifrons_domain::handoff::state::HandoffState;
 
-use crate::support::{Device, FakeGit, When, World, agent, consent, oid, prepared, ready, sent};
+use crate::support::{
+    Device, FakeGit, When, World, absolute, agent, consent, oid, prepared, ready, sent,
+};
 
 fn device() -> Device {
     let device = Device::new(FakeGit::new(
         &World::new(),
-        "/work/repo",
+        &absolute("/work/repo"),
         &[("a.txt", b"a\n")],
     ));
     device.git.write("a.txt", b"changed\n");
@@ -91,7 +93,8 @@ fn publish_commits_the_approved_tree_pushes_the_exact_ref_and_carries_the_envelo
     assert_eq!(&fields.manifest, record.binding.manifest());
     assert_eq!(decoded.manifest, record.manifest);
     // No raw path, no consent configuration, no approval in the message.
-    assert!(!facts.message.contains("/work/repo"));
+    let raw = device.repo().display().to_string();
+    assert!(!facts.message.contains(&raw), "{raw}");
     assert!(!facts.message.contains("credential.helper"));
     assert!(!facts.message.contains("approved"));
     let record = sent(&device, &id);
@@ -327,7 +330,11 @@ fn the_sent_list_shows_every_handoff_of_the_project_with_its_state() {
     cancel(&device.ports(), device.repo(), &aborted).expect("cancel");
     let pending = prepared(&device, &[]).preview.handoff().clone();
     // Another project's handoff on the same device is not listed.
-    let elsewhere = Device::new(FakeGit::new(&World::new(), "/work/other", &[("b", b"b")]));
+    let elsewhere = Device::new(FakeGit::new(
+        &World::new(),
+        &absolute("/work/other"),
+        &[("b", b"b")],
+    ));
     let foreign = prepared(&elsewhere, &[]).preview.handoff().clone();
     let text = crate::support::sent(&elsewhere, &foreign).encode();
     device
