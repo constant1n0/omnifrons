@@ -349,6 +349,11 @@ pub enum ManifestError {
     /// The entries are not in strictly ascending path order.
     #[error("the manifest's entries are not in ascending path order")]
     Unsorted,
+    /// The records are not in canonical order (`schema`, `base`, `tree`,
+    /// the entries, then a newer minor's records), so re-encoding them
+    /// would not give the bytes that were hashed.
+    #[error("the manifest's records are not in canonical order")]
+    OutOfOrder,
     /// The schema's major version is not [`Manifest::MAJOR`].
     #[error("the manifest's schema major {0} is not supported")]
     UnsupportedMajor(u32),
@@ -468,7 +473,8 @@ impl Manifest {
     ///
     /// A [`ManifestError`] naming the first rule the bytes break: framing,
     /// `schema` not first, an unknown major, a missing or repeated `base`
-    /// or `tree`, a malformed value, entries out of order, or what
+    /// or `tree`, a malformed value, entries out of order, records out of
+    /// canonical order, or what
     /// [`Self::new`] refuses.
     pub fn decode(bytes: &[u8]) -> Result<Self, ManifestError> {
         let text = std::str::from_utf8(bytes).map_err(|_| ManifestError::NotUtf8)?;
@@ -512,6 +518,26 @@ impl Manifest {
         }
         let base = base.ok_or(ManifestError::MissingField("base"))?;
         let tree = tree.ok_or(ManifestError::MissingField("tree"))?;
+        // `canonical_bytes` writes base, tree, the entries, then the newer
+        // minor's records: any other order would re-encode to other bytes
+        // than the ones hashed into the digest.
+        let canonical = {
+            let mut keys = rest.iter().map(|record| record.key);
+            let mut extras_started = false;
+            keys.next() == Some("base")
+                && keys.next() == Some("tree")
+                && keys.all(|key| {
+                    if key == "entry" {
+                        !extras_started
+                    } else {
+                        extras_started = true;
+                        true
+                    }
+                })
+        };
+        if !canonical {
+            return Err(ManifestError::OutOfOrder);
+        }
         let mut manifest = Self::new(base, tree, entries)?;
         manifest.minor = minor;
         manifest.extra = extra;

@@ -286,6 +286,30 @@ fn a_newer_minor_decodes_and_keeps_its_unknown_fields() {
 }
 
 #[test]
+fn records_out_of_canonical_order_are_refused_since_re_encoding_would_change_the_digest() {
+    let schema = rec("schema", "omnifrons.handoff-manifest/1.7");
+    let (base, tree) = (rec("base", BASE), rec("tree", TREE));
+    let entry = rec("entry", "deleted tracked old.txt");
+    let extra = rec("future.field", "kept as is");
+    for records in [
+        [&schema, &base, &tree, &extra, &entry],
+        [&schema, &extra, &base, &tree, &entry],
+        [&schema, &tree, &base, &entry, &extra],
+        [&schema, &base, &entry, &tree, &extra],
+    ] {
+        let text: String = records.into_iter().cloned().collect();
+        assert_eq!(
+            Manifest::decode(text.as_bytes()),
+            Err(ManifestError::OutOfOrder),
+            "{text}"
+        );
+    }
+    let canonical = [schema, base, tree, entry, extra].concat();
+    let decoded = Manifest::decode(canonical.as_bytes()).expect("canonical order decodes");
+    assert_eq!(decoded.canonical_bytes(), canonical.as_bytes());
+}
+
+#[test]
 fn an_unknown_major_is_refused() {
     let text = sample_text().replace("handoff-manifest/1.0", "handoff-manifest/2.0");
     assert_eq!(
