@@ -1,7 +1,8 @@
 /**
- * The renderer's only import of `@tauri-apps/api/core`. Every other
- * renderer module reaches the demo-harness and executable-approval IPC
- * surface through this module's typed wrappers, never `invoke` directly
+ * With `./handoff.ts` (the portable-work handoff's wrappers), the
+ * renderer's only import of `@tauri-apps/api/core`. Every other renderer
+ * module reaches the demo-harness and executable-approval IPC surface
+ * through this module's typed wrappers, never `invoke` directly
  * (`docs/spike-log.md` § IPC contract).
  *
  * The types below mirror `src-tauri/src/ipc/dto.rs` field-for-field: the
@@ -22,6 +23,8 @@
  * is needed.
  */
 import { Channel, invoke } from '@tauri-apps/api/core'
+
+import type { HandoffDetailCode, HandoffDetailShellError, HandoffShellCode } from './handoff'
 
 /**
  * The closed set of harness kinds a caller may request, as it crosses IPC.
@@ -519,37 +522,10 @@ export type ShellErrorCode =
   | 'checkpoint-concluded'
   /**
    * The portable-work handoff's own codes, from `git-unavailable` to
-   * `filter-driver-unsupported` (`src-tauri/src/ipc/handoff.rs`); none
-   * carries a detail this module reads yet.
+   * `filter-driver-unsupported`: declared once in `./handoff.ts`, whose
+   * wrappers answer them, with their details there too.
    */
-  | 'git-unavailable'
-  | 'harness-not-stopped'
-  | 'not-repository-root'
-  | 'shallow-repository'
-  | 'no-upstream'
-  | 'remote-refused'
-  | 'consent-needed'
-  | 'consent-changed'
-  | 'handoff-unknown'
-  | 'handoff-concluded'
-  | 'handoff-wrong-state'
-  | 'handoff-not-approvable'
-  | 'handoff-drift'
-  | 'handoff-not-approved'
-  | 'public-remote-unconfirmed'
-  | 'push-rejected'
-  | 'handoff-uncertain'
-  | 'worktree-changed'
-  | 'handoff-not-on-remote'
-  | 'handoff-invalid'
-  | 'worktree-path-refused'
-  | 'worktree-path-taken'
-  | 'handoff-not-previewed'
-  | 'handoff-not-stale'
-  | 'handoff-record-corrupt'
-  | 'handoff-store-unavailable'
-  | 'git-failed'
-  | 'filter-driver-unsupported'
+  | HandoffShellCode
 
 /** `changed-since-approval`'s detail: both digests as short hex prefixes. */
 export interface ChangedSinceApprovalDetail {
@@ -609,6 +585,10 @@ export type ShellErrorDetail =
  * all. The two call sites genuinely disagree, so `scan-failed`'s detail
  * stays optional for a stronger reason than the wire's own blanket
  * `Option` every carrying code already has.
+ *
+ * The handoff codes that carry a detail take their arms from
+ * `./handoff.ts` ({@link HandoffDetailShellError}); the rest are in the
+ * first arm with every other code that carries none.
  */
 export type ShellError =
   | {
@@ -620,6 +600,7 @@ export type ShellError =
         | 'plan-stale'
         | 'scan-failed'
         | 'checkpoint-concluded'
+        | HandoffDetailCode
       >
       message: string
       detail?: undefined
@@ -630,6 +611,7 @@ export type ShellError =
   | { code: 'plan-stale'; message: string; detail?: DefinitionReasonDetail }
   | { code: 'scan-failed'; message: string; detail?: DefinitionReasonDetail }
   | { code: 'checkpoint-concluded'; message: string; detail?: CheckpointConcludedDetail }
+  | HandoffDetailShellError
 
 /** Type guard for a rejected `invoke`'s error value being a {@link ShellError}. */
 export function isShellError(error: unknown): error is ShellError {

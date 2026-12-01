@@ -1,0 +1,621 @@
+// The portable-work handoff's IPC wrappers (task T6 of
+// `odd/tasks/portable-work-handoff.md`): each command's argument shape,
+// the strict read of its answer, and how a rejection reads for display.
+// Mocked at the Tauri IPC boundary with `mockIPC`, like `harness.test.ts`.
+
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
+import { afterEach, describe, expect, it } from 'vitest'
+
+import {
+  HANDOFF_ERROR_CODES,
+  HandoffPayloadError,
+  handoffApprove,
+  handoffCancel,
+  handoffClaim,
+  handoffCleanupStale,
+  handoffConfirmPublicRemote,
+  handoffConsentCheck,
+  handoffConsentGrant,
+  handoffFailure,
+  handoffListRemote,
+  handoffListSent,
+  handoffPrepare,
+  handoffPublish,
+  handoffReceivePreview,
+  type HandoffApprove,
+  type HandoffCancel,
+  type HandoffClaim,
+  type HandoffCleanup,
+  type HandoffConfirm,
+  type HandoffConsent,
+  type HandoffConsentCheck,
+  type HandoffConsentGrant,
+  type HandoffPrepare,
+  type HandoffPublish,
+  type HandoffReceivePreview,
+  type HandoffRemoteList,
+  type HandoffSentList,
+} from './handoff'
+
+const HID = '20261201T120000Z-0123456789abcdef'
+const OLD_HID = '20261120T090000Z-fedcba9876543210'
+const REF = `refs/omnifrons/handoffs/claude-code/${HID}`
+const OLD_REF = `refs/omnifrons/handoffs/claude-code/${OLD_HID}`
+const BASE = 'a1'.repeat(20)
+const TREE = 'b2'.repeat(20)
+const COMMIT = 'c3'.repeat(20)
+const DIGEST = 'd4'.repeat(32)
+const BLOB = 'e5'.repeat(20)
+const ROOT = 'f6'.repeat(20)
+
+const PREPARED: HandoffPrepare = {
+  schema: 'omnifrons.handoff-prepare/1',
+  remote: 'origin',
+  recorded: true,
+  preview: {
+    handoffId: HID,
+    base: BASE,
+    tree: TREE,
+    manifestDigest: DIGEST,
+    trackedChanges: [
+      { path: 'src/lib.rs', origin: 'tracked', change: 'modified', mode: '100644', object: BLOB, size: 120, binary: false },
+    ],
+    deletions: [{ path: 'old.txt', origin: 'tracked', change: 'deleted' }],
+    selectedUntracked: [
+      { path: 'notes.md', origin: 'untracked', change: 'added', mode: '100644', object: BLOB, size: 8, binary: false },
+    ],
+    exclusions: [
+      { path: 'target/out.o', class: 'ignored' },
+      { path: 'scratch.txt', class: 'untracked-not-selected' },
+    ],
+    pathBlocks: [
+      { path: '.env', reasons: [{ reason: 'suspected-secret', rule: 'dot-env' }] },
+      { path: 'big.bin', reasons: [{ reason: 'oversized', size: 6_000_000, limit: 5_242_880 }] },
+    ],
+    repositoryBlocks: [
+      { block: 'divergent-state', state: 'rebase' },
+      { block: 'unrepresentable-paths', count: 2 },
+    ],
+    blocked: true,
+  },
+}
+
+const APPROVED: HandoffApprove = {
+  schema: 'omnifrons.handoff-approve/1',
+  handoffId: HID,
+  base: BASE,
+  tree: TREE,
+  manifestDigest: DIGEST,
+}
+
+const CONSENT: HandoffConsent = {
+  remote: 'origin',
+  url: 'https://example.invalid/repo.git',
+  findings: [
+    { scope: 'global', key: 'credential.helper', value: 'store', class: 'execution-capable' },
+    { scope: 'local', key: 'http.sslVerify', class: 'security-relevant' },
+  ],
+  digest: DIGEST,
+}
+
+const CONSENT_NEEDED: HandoffConsentCheck = {
+  schema: 'omnifrons.handoff-consent-check/1',
+  remote: 'origin',
+  granted: false,
+  consent: CONSENT,
+}
+
+const GRANTED: HandoffConsentGrant = { schema: 'omnifrons.handoff-consent-grant/1', remote: 'origin' }
+const CONFIRMED: HandoffConfirm = { schema: 'omnifrons.handoff-confirm-public-remote/1', handoffId: HID }
+
+const PUBLISHED: HandoffPublish = {
+  schema: 'omnifrons.handoff-publish/1',
+  handoffId: HID,
+  managedRef: REF,
+  commit: COMMIT,
+  state: 'published-unverified',
+}
+
+const CANCELLED: HandoffCancel = {
+  schema: 'omnifrons.handoff-cancel/1',
+  handoffId: HID,
+  localRef: 'deleted',
+  remoteRef: 'absent',
+  state: 'aborted',
+}
+
+const SENT: HandoffSentList = {
+  schema: 'omnifrons.handoff-sent/1',
+  handoffs: [
+    {
+      handoffId: HID,
+      agent: 'claude-code',
+      managedRef: REF,
+      state: 'uncertain',
+      reason: 'remote-ref-elsewhere',
+      commit: COMMIT,
+      createdUnixSeconds: 1_796_126_400,
+    },
+    { handoffId: OLD_HID, agent: 'claude-code', managedRef: OLD_REF, state: 'prepared', createdUnixSeconds: 1_795_165_200 },
+  ],
+}
+
+const REMOTE_LIST: HandoffRemoteList = {
+  schema: 'omnifrons.handoff-remote/1',
+  remote: 'origin',
+  handoffs: [
+    {
+      managedRef: OLD_REF,
+      agent: 'claude-code',
+      handoffId: OLD_HID,
+      commit: COMMIT,
+      createdUnixSeconds: 1_795_165_200,
+      stale: true,
+    },
+    {
+      managedRef: REF,
+      agent: 'claude-code',
+      handoffId: HID,
+      commit: COMMIT,
+      createdUnixSeconds: 1_796_126_400,
+      stale: false,
+      received: 'published-unverified',
+    },
+  ],
+  unrecognized: 1,
+}
+
+const RECEIVED: HandoffReceivePreview = {
+  schema: 'omnifrons.handoff-receive-preview/1',
+  handoffId: HID,
+  agent: 'claude-code',
+  managedRef: REF,
+  predecessor: OLD_HID,
+  // Ascending, as `ProjectIdentity` writes the roots.
+  project: `${BASE},${ROOT}`,
+  remote: 'origin',
+  remoteUrl: 'https://example.invalid/repo.git',
+  base: BASE,
+  commit: COMMIT,
+  manifestDigest: DIGEST,
+  trackedChanges: [{ path: 'src/lib.rs', origin: 'tracked', change: 'modified', mode: '100644', object: BLOB, size: 120, binary: false }],
+  deletions: [],
+  selectedUntracked: [],
+  state: 'published-unverified',
+}
+
+const CLAIMED: HandoffClaim = {
+  schema: 'omnifrons.handoff-claim/1',
+  handoffId: HID,
+  worktreeDisplayPath: `/home/user/repo-handoffs/${HID}`,
+  state: 'claimed',
+}
+
+const CLEANED: HandoffCleanup = { schema: 'omnifrons.handoff-cleanup/1', managedRef: OLD_REF, result: 'deleted' }
+
+interface Call {
+  cmd: string
+  args: Record<string, unknown>
+}
+
+/** Answers `cmd` with `answer` and records every call. */
+function answer(cmd: string, value: unknown): Call[] {
+  const calls: Call[] = []
+  mockIPC((command, rawArgs) => {
+    calls.push({ cmd: command, args: (rawArgs ?? {}) as Record<string, unknown> })
+    if (command === cmd) return value
+    throw new Error(`unexpected command: ${command}`)
+  })
+  return calls
+}
+
+/** A deep copy of `value` with `edit` applied, for one malformed answer. */
+function broken<T>(value: T, edit: (copy: Record<string, unknown>) => void): unknown {
+  const copy = structuredClone(value) as Record<string, unknown>
+  edit(copy)
+  return copy
+}
+
+async function malformedField(call: Promise<unknown>): Promise<string> {
+  const rejected: unknown = await call.then(
+    () => 'resolved',
+    (reason: unknown) => reason,
+  )
+  expect(rejected).toBeInstanceOf(HandoffPayloadError)
+  return (rejected as HandoffPayloadError).field
+}
+
+afterEach(() => {
+  clearMocks()
+})
+
+describe('handoffPrepare', () => {
+  it('invokes handoff_prepare with exactly { adapterId, selected } and returns the preview read in full', async () => {
+    const calls = answer('handoff_prepare', PREPARED)
+
+    await expect(handoffPrepare('claude-code', ['notes.md'])).resolves.toEqual(PREPARED)
+
+    expect(calls).toEqual([{ cmd: 'handoff_prepare', args: { adapterId: 'claude-code', selected: ['notes.md'] } }])
+  })
+
+  it('sends an empty selection as an empty list: nothing is opted in by default (S3)', async () => {
+    const calls = answer('handoff_prepare', PREPARED)
+
+    await handoffPrepare('claude-code', [])
+
+    expect(calls[0]?.args).toEqual({ adapterId: 'claude-code', selected: [] })
+  })
+
+  it('reads a preview without a candidate: no base, tree or digest, and no remote', async () => {
+    const bare = broken(PREPARED, (copy) => {
+      delete copy.remote
+      copy.recorded = false
+      const preview = copy.preview as Record<string, unknown>
+      delete preview.base
+      delete preview.tree
+      delete preview.manifestDigest
+    })
+    answer('handoff_prepare', bare)
+
+    const prepared = await handoffPrepare('claude-code', [])
+
+    expect(prepared.recorded).toBe(false)
+    expect(prepared).not.toHaveProperty('remote')
+    expect(prepared.preview).not.toHaveProperty('base')
+    expect(prepared.preview).not.toHaveProperty('manifestDigest')
+  })
+
+  it('drops a field this version does not know rather than passing it through', async () => {
+    answer(
+      'handoff_prepare',
+      broken(PREPARED, (copy) => {
+        copy.extra = 'from a newer shell'
+      }),
+    )
+
+    expect(await handoffPrepare('claude-code', [])).toEqual(PREPARED)
+  })
+
+  it.each([
+    ['schema', (copy: Record<string, unknown>) => (copy.schema = 'omnifrons.handoff-prepare/2')],
+    ['recorded', (copy: Record<string, unknown>) => delete copy.recorded],
+    ['remote', (copy: Record<string, unknown>) => (copy.remote = null)],
+    ['preview.handoffId', (copy: Record<string, unknown>) => ((copy.preview as Record<string, unknown>).handoffId = 'h-1')],
+    ['preview.blocked', (copy: Record<string, unknown>) => ((copy.preview as Record<string, unknown>).blocked = 'yes')],
+    [
+      'preview.exclusions[1].class',
+      (copy: Record<string, unknown>) =>
+        (((copy.preview as Record<string, unknown>).exclusions as Record<string, unknown>[])[1]!.class = 'hidden'),
+    ],
+    [
+      'preview.pathBlocks[0].reasons[0].rule',
+      (copy: Record<string, unknown>) =>
+        ((
+          ((copy.preview as Record<string, unknown>).pathBlocks as Record<string, unknown>[])[0]!.reasons as Record<
+            string,
+            unknown
+          >[]
+        )[0]!.rule = 'aws-key'),
+    ],
+    [
+      'preview.repositoryBlocks[0].state',
+      (copy: Record<string, unknown>) =>
+        (((copy.preview as Record<string, unknown>).repositoryBlocks as Record<string, unknown>[])[0]!.state = 'am'),
+    ],
+    [
+      'preview.trackedChanges[0].size',
+      (copy: Record<string, unknown>) =>
+        (((copy.preview as Record<string, unknown>).trackedChanges as Record<string, unknown>[])[0]!.size = -1),
+    ],
+    ['preview.tree', (copy: Record<string, unknown>) => ((copy.preview as Record<string, unknown>).tree = 'B2'.repeat(20))],
+  ])('refuses an answer malformed at %s', async (field, edit) => {
+    answer('handoff_prepare', broken(PREPARED, edit))
+
+    expect(await malformedField(handoffPrepare('claude-code', []))).toBe(field)
+  })
+})
+
+describe('handoffApprove', () => {
+  it('invokes handoff_approve with exactly { handoffId } and returns the binding', async () => {
+    const calls = answer('handoff_approve', APPROVED)
+
+    await expect(handoffApprove(HID)).resolves.toEqual(APPROVED)
+
+    expect(calls).toEqual([{ cmd: 'handoff_approve', args: { handoffId: HID } }])
+  })
+
+  it('refuses a binding whose manifest digest is not 64 hex characters', async () => {
+    answer('handoff_approve', { ...APPROVED, manifestDigest: 'd4'.repeat(20) })
+
+    expect(await malformedField(handoffApprove(HID))).toBe('manifestDigest')
+  })
+})
+
+describe('handoffConsentCheck', () => {
+  it('invokes handoff_consent_check with no arguments and returns the consent to show', async () => {
+    const calls = answer('handoff_consent_check', CONSENT_NEEDED)
+
+    await expect(handoffConsentCheck()).resolves.toEqual(CONSENT_NEEDED)
+
+    expect(calls).toEqual([{ cmd: 'handoff_consent_check', args: {} }])
+  })
+
+  it('reads a granted remote without a consent to show', async () => {
+    const granted = { schema: 'omnifrons.handoff-consent-check/1', remote: 'origin', granted: true }
+    answer('handoff_consent_check', granted)
+
+    await expect(handoffConsentCheck()).resolves.toEqual(granted)
+  })
+
+  it.each([
+    ['consent', { ...CONSENT_NEEDED, consent: undefined }],
+    ['consent', { ...CONSENT_NEEDED, granted: true }],
+    ['consent.findings[0].class', { ...CONSENT_NEEDED, consent: { ...CONSENT, findings: [{ ...CONSENT.findings[0], class: 'harmless' }] } }],
+    ['consent.digest', { ...CONSENT_NEEDED, consent: { ...CONSENT, digest: 'not hex' } }],
+  ])('refuses an answer malformed at %s', async (field, value) => {
+    answer('handoff_consent_check', value)
+
+    expect(await malformedField(handoffConsentCheck())).toBe(field)
+  })
+})
+
+describe('handoffConsentGrant', () => {
+  it('invokes handoff_consent_grant with exactly { remote, digest }: the digest the user was shown', async () => {
+    const calls = answer('handoff_consent_grant', GRANTED)
+
+    await expect(handoffConsentGrant('origin', DIGEST)).resolves.toEqual(GRANTED)
+
+    expect(calls).toEqual([{ cmd: 'handoff_consent_grant', args: { remote: 'origin', digest: DIGEST } }])
+  })
+
+  it('refuses an answer under another schema', async () => {
+    answer('handoff_consent_grant', { ...GRANTED, schema: 'omnifrons.handoff-consent/1' })
+
+    expect(await malformedField(handoffConsentGrant('origin', DIGEST))).toBe('schema')
+  })
+})
+
+describe('handoffConfirmPublicRemote', () => {
+  it('invokes handoff_confirm_public_remote with exactly { handoffId }', async () => {
+    const calls = answer('handoff_confirm_public_remote', CONFIRMED)
+
+    await expect(handoffConfirmPublicRemote(HID)).resolves.toEqual(CONFIRMED)
+
+    expect(calls).toEqual([{ cmd: 'handoff_confirm_public_remote', args: { handoffId: HID } }])
+  })
+
+  it('refuses a confirmation without a handoff id', async () => {
+    answer('handoff_confirm_public_remote', { schema: CONFIRMED.schema })
+
+    expect(await malformedField(handoffConfirmPublicRemote(HID))).toBe('handoffId')
+  })
+})
+
+describe('handoffPublish', () => {
+  it('invokes handoff_publish with exactly { handoffId } and returns the managed ref, commit and state', async () => {
+    const calls = answer('handoff_publish', PUBLISHED)
+
+    await expect(handoffPublish(HID)).resolves.toEqual(PUBLISHED)
+
+    expect(calls).toEqual([{ cmd: 'handoff_publish', args: { handoffId: HID } }])
+  })
+
+  it.each([
+    ['managedRef', { ...PUBLISHED, managedRef: `refs/heads/${HID}` }],
+    ['state', { ...PUBLISHED, state: 'published' }],
+    ['commit', { ...PUBLISHED, commit: '0'.repeat(40) }],
+  ])('refuses an answer malformed at %s', async (field, value) => {
+    answer('handoff_publish', value)
+
+    expect(await malformedField(handoffPublish(HID))).toBe(field)
+  })
+})
+
+describe('handoffCancel', () => {
+  it('invokes handoff_cancel with exactly { handoffId } and returns what became of each ref', async () => {
+    const calls = answer('handoff_cancel', CANCELLED)
+
+    await expect(handoffCancel(HID)).resolves.toEqual(CANCELLED)
+
+    expect(calls).toEqual([{ cmd: 'handoff_cancel', args: { handoffId: HID } }])
+  })
+
+  it('refuses a ref outcome this version does not know', async () => {
+    answer('handoff_cancel', { ...CANCELLED, remoteRef: 'kept' })
+
+    expect(await malformedField(handoffCancel(HID))).toBe('remoteRef')
+  })
+})
+
+describe('handoffListSent', () => {
+  it('invokes handoff_list_sent with no arguments and returns every sent handoff', async () => {
+    const calls = answer('handoff_list_sent', SENT)
+
+    await expect(handoffListSent()).resolves.toEqual(SENT)
+
+    expect(calls).toEqual([{ cmd: 'handoff_list_sent', args: {} }])
+  })
+
+  it.each([
+    ['handoffs[0].reason', broken(SENT, (copy) => ((copy.handoffs as Record<string, unknown>[])[0]!.reason = 'lost'))],
+    ['handoffs[1].createdUnixSeconds', broken(SENT, (copy) => ((copy.handoffs as Record<string, unknown>[])[1]!.createdUnixSeconds = 1.5))],
+    ['handoffs', broken(SENT, (copy) => (copy.handoffs = {}))],
+  ])('refuses an answer malformed at %s', async (field, value) => {
+    answer('handoff_list_sent', value)
+
+    expect(await malformedField(handoffListSent())).toBe(field)
+  })
+})
+
+describe('handoffListRemote', () => {
+  it('invokes handoff_list_remote with no arguments and returns the remote, its handoffs and the unrecognized count', async () => {
+    const calls = answer('handoff_list_remote', REMOTE_LIST)
+
+    await expect(handoffListRemote()).resolves.toEqual(REMOTE_LIST)
+
+    expect(calls).toEqual([{ cmd: 'handoff_list_remote', args: {} }])
+  })
+
+  it.each([
+    ['handoffs[0].stale', broken(REMOTE_LIST, (copy) => ((copy.handoffs as Record<string, unknown>[])[0]!.stale = 1))],
+    ['handoffs[1].received', broken(REMOTE_LIST, (copy) => ((copy.handoffs as Record<string, unknown>[])[1]!.received = 'seen'))],
+    ['handoffs[1].agent', broken(REMOTE_LIST, (copy) => ((copy.handoffs as Record<string, unknown>[])[1]!.agent = 'Claude Code'))],
+    ['unrecognized', broken(REMOTE_LIST, (copy) => delete copy.unrecognized)],
+  ])('refuses an answer malformed at %s', async (field, value) => {
+    answer('handoff_list_remote', value)
+
+    expect(await malformedField(handoffListRemote())).toBe(field)
+  })
+})
+
+describe('handoffReceivePreview', () => {
+  it('invokes handoff_receive_preview with exactly { managedRef } and returns the validated handoff', async () => {
+    const calls = answer('handoff_receive_preview', RECEIVED)
+
+    await expect(handoffReceivePreview(REF)).resolves.toEqual(RECEIVED)
+
+    expect(calls).toEqual([{ cmd: 'handoff_receive_preview', args: { managedRef: REF } }])
+  })
+
+  it.each([
+    ['project', { ...RECEIVED, project: 'not-a-root' }],
+    ['remoteUrl', { ...RECEIVED, remoteUrl: 7 }],
+    ['predecessor', { ...RECEIVED, predecessor: 'yesterday' }],
+    ['trackedChanges[0].origin', { ...RECEIVED, trackedChanges: [{ ...RECEIVED.trackedChanges[0], origin: 'staged' }] }],
+  ])('refuses an answer malformed at %s', async (field, value) => {
+    answer('handoff_receive_preview', value)
+
+    expect(await malformedField(handoffReceivePreview(REF))).toBe(field)
+  })
+})
+
+describe('handoffClaim', () => {
+  it('invokes handoff_claim with worktree null when no path is given: next to the repository', async () => {
+    const calls = answer('handoff_claim', CLAIMED)
+
+    await expect(handoffClaim(REF)).resolves.toEqual(CLAIMED)
+
+    expect(calls).toEqual([{ cmd: 'handoff_claim', args: { managedRef: REF, worktree: null } }])
+  })
+
+  it('invokes handoff_claim with the worktree path the user typed', async () => {
+    const calls = answer('handoff_claim', { ...CLAIMED, worktreeDisplayPath: '/work/elsewhere' })
+
+    await handoffClaim(REF, '/work/elsewhere')
+
+    expect(calls[0]?.args).toEqual({ managedRef: REF, worktree: '/work/elsewhere' })
+  })
+
+  it('refuses a claim answer without the worktree path', async () => {
+    answer('handoff_claim', { ...CLAIMED, worktreeDisplayPath: '' })
+
+    expect(await malformedField(handoffClaim(REF))).toBe('worktreeDisplayPath')
+  })
+})
+
+describe('handoffCleanupStale', () => {
+  it('invokes handoff_cleanup_stale with exactly { managedRef, commit }: the commit the listing showed', async () => {
+    const calls = answer('handoff_cleanup_stale', CLEANED)
+
+    await expect(handoffCleanupStale(OLD_REF, COMMIT)).resolves.toEqual(CLEANED)
+
+    expect(calls).toEqual([{ cmd: 'handoff_cleanup_stale', args: { managedRef: OLD_REF, commit: COMMIT } }])
+  })
+
+  it('refuses a cleanup result this version does not know', async () => {
+    answer('handoff_cleanup_stale', { ...CLEANED, result: 'archived' })
+
+    expect(await malformedField(handoffCleanupStale(OLD_REF, COMMIT))).toBe('result')
+  })
+})
+
+describe('a rejected call passes the shell error through untouched', () => {
+  it('rejects with the shell error object verbatim', async () => {
+    const refusal = { code: 'run-active', message: 'a run is still active; stop it before handing off' }
+    mockIPC(() => Promise.reject(refusal))
+
+    await expect(handoffPrepare('claude-code', [])).rejects.toEqual(refusal)
+  })
+})
+
+describe('handoffFailure', () => {
+  it.each([
+    ['git-unavailable', { reason: 'unsupported-version' }],
+    ['harness-not-stopped', { reason: 'run-not-terminal' }],
+    ['remote-refused', { reason: 'credential-in-url' }],
+    ['handoff-uncertain', { reason: 'claim-raced' }],
+    ['handoff-invalid', { reason: 'tree-mismatch' }],
+    ['handoff-concluded', { state: 'claimed' }],
+    ['handoff-wrong-state', { state: 'prepared' }],
+    ['consent-needed', { consent: CONSENT }],
+    ['consent-changed', { consent: CONSENT }],
+    ['handoff-not-approvable', { reason: 'blocked', pathBlocks: 2, repositoryBlocks: 1 }],
+    ['handoff-drift', { changed: ['tree', 'manifest'] }],
+    ['push-rejected', { reason: 'refused', remoteMessage: 'hook declined' }],
+    ['push-rejected', { reason: 'non-fast-forward' }],
+    ['git-failed', { kind: 'timed-out', gitMessage: 'fatal: unable to access' }],
+    ['filter-driver-unsupported', { kind: 'unsupported-filter-driver', gitMessage: '' }],
+  ])('reads %s with its detail checked and kept', (code, detail) => {
+    const error = { code, message: 'the shell says so', detail }
+
+    expect(handoffFailure(error)).toEqual({ kind: 'handoff', error })
+  })
+
+  it.each([
+    ['handoff-uncertain', { reason: 'cosmic-rays' }],
+    ['handoff-concluded', { state: 'finished' }],
+    ['consent-needed', { consent: { ...CONSENT, digest: 'short' } }],
+    ['handoff-not-approvable', { reason: 'blocked', pathBlocks: -1, repositoryBlocks: 0 }],
+    ['handoff-drift', { changed: ['tree', 'weather'] }],
+    ['push-rejected', { reason: 'refused', remoteMessage: 5 }],
+    ['git-failed', { kind: 'exploded', gitMessage: 'boom' }],
+    ['workspace-unavailable', { reason: 'not-found' }],
+  ])('drops a %s detail that does not check out, keeping the code and message', (code, detail) => {
+    expect(handoffFailure({ code, message: 'the shell says so', detail })).toEqual({
+      kind: 'handoff',
+      error: { code, message: 'the shell says so' },
+    })
+  })
+
+  it('reads a shell code that is not a handoff code with its own message', () => {
+    expect(handoffFailure({ code: 'checkpoint-unknown', message: 'no such checkpoint' })).toEqual({
+      kind: 'shell',
+      code: 'checkpoint-unknown',
+      message: 'no such checkpoint',
+    })
+  })
+
+  it('reads a malformed answer as malformed, naming the command and field', () => {
+    expect(handoffFailure(new HandoffPayloadError('handoff_publish', 'state'))).toEqual({
+      kind: 'malformed',
+      command: 'handoff_publish',
+      field: 'state',
+    })
+  })
+
+  it('reads anything else as unexpected', () => {
+    expect(handoffFailure(new Error('transport down'))).toEqual({ kind: 'unexpected' })
+    expect(handoffFailure('nope')).toEqual({ kind: 'unexpected' })
+  })
+})
+
+describe('HANDOFF_ERROR_CODES, read against the shell', () => {
+  /** The kebab-case tokens of `dto.rs`'s `ShellErrorCode` variants from `GitUnavailable` on: the handoff's own. */
+  function shellHandoffCodes(source: string): string[] {
+    const start = source.indexOf('pub enum ShellErrorCode {')
+    const end = source.indexOf('\n}', start)
+    const body = source.slice(start, end)
+    const handoff = body.slice(body.indexOf('    GitUnavailable,'))
+    return [...handoff.matchAll(/^\s{4}([A-Z]\w*),$/gm)].map((match) =>
+      (match[1] ?? '').replace(/(?<!^)([A-Z])/g, '-$1').toLowerCase(),
+    )
+  }
+
+  it('lists every handoff code dto.rs declares', async () => {
+    const { default: source } = await import('../../../src-tauri/src/ipc/dto.rs?raw')
+    const codes = shellHandoffCodes(source)
+
+    expect(codes.length).toBe(28)
+    expect(codes.filter((code) => !(HANDOFF_ERROR_CODES as readonly string[]).includes(code))).toEqual([])
+  })
+})

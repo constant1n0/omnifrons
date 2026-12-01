@@ -1,0 +1,930 @@
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+
+import { stripControlCharacters } from './controlCharacters'
+import { PlainTextLine } from './PlainTextLine'
+import {
+  HANDOFF_OPT_IN_CLASSES,
+  handoffApprove,
+  handoffCancel,
+  handoffClaim,
+  handoffCleanupStale,
+  handoffConfirmPublicRemote,
+  handoffConsentCheck,
+  handoffConsentGrant,
+  handoffFailure,
+  handoffListRemote,
+  handoffListSent,
+  handoffPrepare,
+  handoffPublish,
+  handoffReceivePreview,
+  type HandoffApprove,
+  type HandoffBlockReason,
+  type HandoffCancel,
+  type HandoffChanges,
+  type HandoffClaim,
+  type HandoffCleanupResult,
+  type HandoffConsent,
+  type HandoffConsentCheck,
+  type HandoffEntry,
+  type HandoffErrorCode,
+  type HandoffExclusionClass,
+  type HandoffFailure,
+  type HandoffPrepare,
+  type HandoffPublish,
+  type HandoffReceivePreview,
+  type HandoffRemoteList,
+  type HandoffRepositoryBlock,
+  type HandoffSecretRule,
+  type HandoffSentList,
+  type HandoffShellError,
+  type HandoffState,
+  type HandoffUncertainReason,
+} from './ipc/handoff'
+
+/** The fixed sentence for each handoff code: the shell's own message is never shown for these. */
+const ERROR_SENTENCES: Record<HandoffErrorCode, string> = {
+  'run-active': 'A run, a launch, a switch or another handoff step is in progress. Stop the run or wait, then try again.',
+  'workspace-unavailable': 'No workspace is picked. Pick the repository to hand off.',
+  'unknown-adapter': 'The adapter picked above is not a built-in adapter.',
+  'invalid-request': 'The shell refused the request as malformed.',
+  'project-mismatch': 'This handoff belongs to another project.',
+  'outbox-invalid':
+    'The outbox policy could not be loaded, so the outbox cannot be left out. Fix the outbox declaration, then try again.',
+  'git-unavailable': 'Git could not be used: it is not installed, is too old, or did not answer.',
+  'harness-not-stopped': 'The agent run is not proven stopped. Stop it and let it end before handing off.',
+  'not-repository-root': 'The workspace is not the root of a Git worktree.',
+  'shallow-repository': "A shallow clone cannot hand off: its root commits are not the project's.",
+  'no-upstream': 'The current branch has no upstream remote to hand off through.',
+  'remote-refused': 'The remote is refused: only https and ssh URLs without a credential are allowed.',
+  'consent-needed': 'Git needs your consent before it reaches this remote. Review it below.',
+  'consent-changed': "The remote's Git configuration changed since it was shown. Review it again below.",
+  'handoff-unknown': 'No handoff is recorded under that id.',
+  'handoff-concluded': 'This handoff has already ended.',
+  'handoff-wrong-state': "The handoff's state does not allow this step.",
+  'handoff-not-approvable': 'The handoff cannot be approved while a block remains or without a candidate.',
+  'handoff-drift': 'The candidate changed after the preview. Prepare and approve it again.',
+  'handoff-not-approved': 'Approve the handoff before publishing it.',
+  'public-remote-unconfirmed': 'Confirm publishing this handoff to a possibly public remote first.',
+  'push-rejected': 'The remote refused the push. The handoff is kept for a retry.',
+  'handoff-uncertain': 'The handoff is uncertain and needs review.',
+  'worktree-changed': 'The worktree changed while the candidate was built. Prepare again.',
+  'handoff-not-on-remote': 'The handoff is no longer on the remote.',
+  'handoff-invalid': 'The handoff failed validation. Nothing was previewed or claimed.',
+  'worktree-path-refused': 'The worktree path must be absolute and outside the repository.',
+  'worktree-path-taken': 'Another checkout is already at that worktree path.',
+  'handoff-not-previewed': 'Preview the handoff before claiming it.',
+  'handoff-not-stale': 'The handoff is not old enough to clean up.',
+  'handoff-record-corrupt': 'The handoff record cannot be read by this version.',
+  'handoff-store-unavailable': 'The handoff store could not be read or written. Try again: completed steps are resumed.',
+  'git-failed': 'A Git call failed.',
+  'filter-driver-unsupported': 'The handoff is blocked by a Git filter driver that cannot be turned off.',
+}
+
+/** After these, the open preview no longer stands for the worktree: Approve needs a new preparation. */
+const STALE_CODES: ReadonlySet<HandoffErrorCode> = new Set(['handoff-drift', 'worktree-changed', 'handoff-not-approvable'])
+
+const EXCLUSION_SENTENCES: Record<HandoffExclusionClass, string> = {
+  ignored: 'ignored by Git; it cannot be opted in',
+  outbox: 'the outbox; never handed off',
+  'product-directory': 'an Omnifrons product directory; never handed off',
+  'untracked-not-selected': 'untracked; not selected',
+  'binary-not-selected': 'binary; not selected',
+  'special-file': 'not a regular file, link or submodule; it cannot be handed off',
+}
+
+const SECRET_RULE_SENTENCES: Record<HandoffSecretRule, string> = {
+  'dot-env': 'a .env file',
+  'ssh-private-key': 'an SSH private key name',
+  'key-material': 'a key file name',
+  'credential-store': 'a credential store name',
+  'secret-shaped-content': 'secret-shaped content',
+}
+
+function blockReasonSentence({ reason, rule, size, limit }: HandoffBlockReason): string {
+  switch (reason) {
+    case 'nested-repository':
+      return 'a nested Git repository'
+    case 'dirty-submodule':
+      return 'a submodule with uncommitted changes'
+    case 'unreachable-submodule-pointer':
+      return 'a submodule pointer the remote may not have'
+    case 'symlink-escapes-root':
+      return 'a symbolic link that points outside the repository'
+    case 'lfs':
+      return 'a Git LFS pointer'
+    case 'filter':
+      return 'a file under a Git filter'
+    case 'oversized':
+      return `larger than the limit (${size ?? '?'} bytes; the limit is ${limit ?? '?'} bytes)`
+    case 'suspected-secret':
+      return `may hold a secret (${rule === undefined ? 'unnamed rule' : SECRET_RULE_SENTENCES[rule]})`
+    case 'content-not-scanned':
+      return 'its content could not be scanned for secrets'
+  }
+}
+
+function repositoryBlockSentence({ block, state, count }: HandoffRepositoryBlock): string {
+  switch (block) {
+    case 'no-head':
+      return 'the repository has no commit to hand off from'
+    case 'no-upstream':
+      return 'the current branch has no upstream remote'
+    case 'divergent-state':
+      return state === 'conflicted-index'
+        ? 'the index has unresolved conflicts'
+        : `a ${state ?? 'Git operation'} is in progress`
+    case 'unrepresentable-paths':
+      return `${count ?? 'some'} ${count === 1 ? 'path' : 'paths'} cannot be represented in a handoff`
+  }
+}
+
+const STATE_SENTENCES: Record<HandoffState, string> = {
+  prepared: 'prepared; not published',
+  'publication-pending': 'publishing started; publish again to resume it',
+  'published-unverified': 'published; not verified, so the claim is yours to make',
+  claimable: 'ready to claim',
+  claimed: 'claimed by a receiver',
+  aborted: 'cancelled',
+  uncertain: 'needs review',
+}
+
+const UNCERTAIN_SENTENCES: Record<HandoffUncertainReason, string> = {
+  'local-ref-elsewhere': 'the local ref points at another commit',
+  'remote-ref-elsewhere': 'the remote ref holds another commit',
+  'commit-mismatch': 'the recorded commit is not the approved tree',
+  'claim-raced': 'another claim or a cancel may have raced this one',
+}
+
+/** States a handoff has ended in: nothing can cancel it any more. */
+const ENDED: ReadonlySet<HandoffState> = new Set(['claimed', 'aborted'])
+
+/** `seconds` as a UTC timestamp to the second. */
+function formatInstant(seconds: number): string {
+  return new Date(seconds * 1000).toISOString().replace('.000Z', 'Z')
+}
+
+/** A commit's first 12 hex characters, for a list row. */
+function shortCommit(commit: string): string {
+  return commit.slice(0, 12)
+}
+
+/** What a manifest entry changes: its kind, size and anything unusual about its mode. */
+function entryFacts(entry: HandoffEntry): string {
+  const facts: string[] = [entry.change]
+  if (entry.size !== undefined) facts.push(`${entry.size} bytes`)
+  if (entry.binary === true) facts.push('binary')
+  if (entry.mode === '100755') facts.push('executable')
+  if (entry.mode === '120000') facts.push('symbolic link')
+  if (entry.mode === '160000') facts.push('submodule')
+  return facts.join(', ')
+}
+
+/** A labelled list, or one "none" item when it is empty. */
+function FactList({ label, children }: { label: string; children: ReactNode[] }) {
+  return <ul aria-label={label}>{children.length === 0 ? <li>none</li> : children}</ul>
+}
+
+/** The three change lists of a manifest (S2). */
+function ChangeLists({ changes }: { changes: HandoffChanges }) {
+  const list = (label: string, entries: HandoffEntry[]) => (
+    <FactList label={label}>
+      {entries.map((entry) => (
+        <li key={entry.path}>
+          <code>
+            <PlainTextLine text={entry.path} />
+          </code>
+          {` — ${entryFacts(entry)}`}
+        </li>
+      ))}
+    </FactList>
+  )
+  return (
+    <>
+      <h4>Tracked changes</h4>
+      {list('Tracked changes', changes.trackedChanges)}
+      <h4>Deletions</h4>
+      {list('Deletions', changes.deletions)}
+      <h4>Selected untracked files</h4>
+      {list('Selected untracked files', changes.selectedUntracked)}
+    </>
+  )
+}
+
+/** The detail a handoff code carries, after its sentence. Every value from the shell is plain text. */
+function ErrorDetail({ error }: { error: HandoffShellError }): ReactNode {
+  if (error.detail === undefined) return null
+  switch (error.code) {
+    case 'git-unavailable':
+    case 'harness-not-stopped':
+    case 'remote-refused':
+    case 'handoff-uncertain':
+    case 'handoff-invalid':
+      return ` (reason: ${error.detail.reason})`
+    case 'handoff-concluded':
+    case 'handoff-wrong-state':
+      return ` (state: ${error.detail.state})`
+    case 'consent-needed':
+    case 'consent-changed':
+      return (
+        <>
+          {' (remote: '}
+          <PlainTextLine text={error.detail.consent.remote} />
+          {')'}
+        </>
+      )
+    case 'handoff-not-approvable': {
+      const { reason, pathBlocks, repositoryBlocks } = error.detail
+      if (reason === 'no-candidate') return ' (no candidate was built)'
+      const paths = `${pathBlocks} path ${pathBlocks === 1 ? 'block' : 'blocks'}`
+      const repository = `${repositoryBlocks} repository ${repositoryBlocks === 1 ? 'block' : 'blocks'}`
+      return ` (${paths}, ${repository})`
+    }
+    case 'handoff-drift':
+      return ` Changed: ${error.detail.changed.join(', ')}.`
+    case 'push-rejected':
+      return (
+        <>
+          {` (reason: ${error.detail.reason})`}
+          {error.detail.remoteMessage !== undefined && error.detail.remoteMessage !== '' && (
+            <>
+              {' Remote: '}
+              <PlainTextLine text={error.detail.remoteMessage} />
+            </>
+          )}
+        </>
+      )
+    case 'git-failed':
+    case 'filter-driver-unsupported':
+      return (
+        <>
+          {` (kind: ${error.detail.kind})`}
+          {error.detail.gitMessage !== '' && (
+            <>
+              {' Git: '}
+              <PlainTextLine text={error.detail.gitMessage} />
+            </>
+          )}
+        </>
+      )
+    default:
+      return null
+  }
+}
+
+/** One error line: the code in `<strong>`, then its fixed sentence and detail, or the shell's message for another code. */
+function HandoffErrorLine({ failure }: { failure: HandoffFailure }) {
+  switch (failure.kind) {
+    case 'handoff':
+      return (
+        <>
+          <strong>{failure.error.code}</strong>
+          {`: ${ERROR_SENTENCES[failure.error.code]}`}
+          <ErrorDetail error={failure.error} />
+        </>
+      )
+    case 'shell':
+      return (
+        <>
+          <strong>
+            <PlainTextLine text={failure.code} />
+          </strong>
+          {': '}
+          <PlainTextLine text={failure.message} />
+        </>
+      )
+    case 'malformed':
+      return (
+        <>
+          <strong>malformed-answer</strong>
+          {`: The shell's ${failure.command} answer could not be read (at `}
+          <PlainTextLine text={failure.field} />
+          {'), so nothing of it is shown.'}
+        </>
+      )
+    default:
+      return <strong>unexpected error</strong>
+  }
+}
+
+/** What Git will run or trust to reach the remote (S6), and the grant of exactly what is shown. */
+function ConsentBlock({ consent, busy, onGrant }: { consent: HandoffConsent; busy: boolean; onGrant: () => void }) {
+  return (
+    <section aria-label="Remote consent">
+      <p aria-label="Consent remote">
+        {'Remote: '}
+        <PlainTextLine text={consent.remote} />
+        {' ('}
+        <PlainTextLine text={consent.url} />
+        {')'}
+      </p>
+      <p>Git reads this configuration to reach the remote. Allow it only if you trust each entry:</p>
+      <FactList label="Git configuration findings">
+        {consent.findings.map((finding, index) => (
+          <li key={`${index}-${finding.scope}-${finding.key}`}>
+            <PlainTextLine
+              text={`${finding.scope} ${finding.key}${finding.value === undefined ? '' : ` = ${finding.value}`}`}
+            />
+            {` (${finding.class})`}
+          </li>
+        ))}
+      </FactList>
+      <p>If this configuration changes, you are asked again.</p>
+      <button type="button" onClick={onGrant} disabled={busy}>
+        {`Allow Git to reach ${consent.remote}`}
+      </button>
+    </section>
+  )
+}
+
+interface PreviewBlockProps {
+  prepared: HandoffPrepare
+  /** The paths the user opted in, as this preview was prepared with them. */
+  selection: string[]
+  /** True while a step runs or a run is active: the opt-in checkboxes wait. */
+  locked: boolean
+  onToggle: (path: string) => void
+}
+
+/** The candidate the user approves (S2): its binding, every change, every exclusion with the opt-in ones (S3), and every block (S4). */
+function PreviewBlock({ prepared, selection, locked, onToggle }: PreviewBlockProps) {
+  const { preview } = prepared
+  const optIn = preview.exclusions.filter((exclusion) => HANDOFF_OPT_IN_CLASSES.includes(exclusion.class))
+  const excluded = preview.exclusions.filter((exclusion) => !HANDOFF_OPT_IN_CLASSES.includes(exclusion.class))
+  const binding =
+    preview.base === undefined || preview.tree === undefined || preview.manifestDigest === undefined
+      ? `Handoff ${preview.handoffId}: no candidate was built`
+      : `Handoff ${preview.handoffId}, base ${preview.base}, tree ${preview.tree}, manifest ${preview.manifestDigest}`
+  return (
+    <>
+      <p aria-label="Publish remote">
+        {'Remote: '}
+        {prepared.remote === undefined ? (
+          'none (the branch has no upstream)'
+        ) : (
+          <>
+            <PlainTextLine text={prepared.remote} />
+            {' (the branch upstream)'}
+          </>
+        )}
+      </p>
+      <p aria-label="Candidate binding">{binding}</p>
+      <ChangeLists changes={preview} />
+      <fieldset aria-label="Files to opt in">
+        <legend>Untracked and binary files are left out unless you opt them in, one at a time</legend>
+        {optIn.length === 0 && selection.length === 0 && <p>none</p>}
+        {selection.map((path) => (
+          <label key={`selected-${path}`}>
+            <input type="checkbox" checked disabled={locked} onChange={() => onToggle(path)} />
+            <code>
+              <PlainTextLine text={path} />
+            </code>
+            {' — selected'}
+          </label>
+        ))}
+        {optIn.map((exclusion) => (
+          <label key={`opt-in-${exclusion.path}`}>
+            <input type="checkbox" checked={false} disabled={locked} onChange={() => onToggle(exclusion.path)} />
+            <code>
+              <PlainTextLine text={exclusion.path} />
+            </code>
+            {` — ${EXCLUSION_SENTENCES[exclusion.class]}`}
+          </label>
+        ))}
+      </fieldset>
+      <h4>Excluded paths</h4>
+      <FactList label="Excluded paths">
+        {excluded.map((exclusion) => (
+          <li key={exclusion.path}>
+            <code>
+              <PlainTextLine text={exclusion.path} />
+            </code>
+            {` — ${EXCLUSION_SENTENCES[exclusion.class]}`}
+          </li>
+        ))}
+      </FactList>
+      <h4>Blocked paths</h4>
+      <FactList label="Blocked paths">
+        {preview.pathBlocks.map((block) => (
+          <li key={block.path}>
+            <code>
+              <PlainTextLine text={block.path} />
+            </code>
+            {`: ${block.reasons.map(blockReasonSentence).join('; ')}`}
+          </li>
+        ))}
+      </FactList>
+      <h4>Repository blocks</h4>
+      <FactList label="Repository blocks">
+        {preview.repositoryBlocks.map((block, index) => (
+          <li key={`${index}-${block.block}`}>{repositoryBlockSentence(block)}</li>
+        ))}
+      </FactList>
+    </>
+  )
+}
+
+/** A remote handoff validated before any change to the checkout (S7): the project's root commits and the remote tell forks apart (S9). */
+function ReceivedBlock({ received }: { received: HandoffReceivePreview }) {
+  return (
+    <>
+      <p aria-label="Project">{`Project root commits: ${received.project.split(',').join(', ')}`}</p>
+      <p aria-label="Received remote">
+        {'Remote: '}
+        <PlainTextLine text={received.remote} />
+        {' ('}
+        <PlainTextLine text={received.remoteUrl} />
+        {'). Forks of a project share its root commits: check the remote.'}
+      </p>
+      <p aria-label="Received binding">
+        {`Handoff ${received.handoffId} from ${received.agent}, base ${received.base}, commit ${received.commit}, manifest ${received.manifestDigest}`}
+        {received.predecessor !== undefined && `, after ${received.predecessor}`}
+      </p>
+      <p aria-label="Received state">{`State: ${received.state} — ${STATE_SENTENCES[received.state]}.`}</p>
+      <ChangeLists changes={received} />
+    </>
+  )
+}
+
+/** The sender's handoff from Prepare on: what the preview showed and how far it got. */
+interface OpenHandoff {
+  prepared: HandoffPrepare
+  /** The paths opted in when this preview was prepared. */
+  selection: string[]
+  /** The worktree no longer matches the preview: approve needs a new preparation. */
+  stale: boolean
+  approved: HandoffApprove | null
+  /** Publishing to a possibly public remote is confirmed for this handoff (S5). */
+  confirmed: boolean
+  published: HandoffPublish | null
+}
+
+type Step =
+  | 'idle'
+  | 'preparing'
+  | 'approving'
+  | 'checking consent'
+  | 'granting consent'
+  | 'confirming'
+  | 'publishing'
+  | 'cancelling'
+  | 'listing sent handoffs'
+  | 'listing remote handoffs'
+  | 'previewing'
+  | 'claiming'
+  | 'cleaning up'
+
+interface HandoffSectionProps {
+  /** The adapter picked on the panel: the handoff's logical agent. */
+  adapterId: string | null
+  /** A run is live or launching on the panel: the sender's actions wait for it to end (stop-first). */
+  runActive: boolean
+}
+
+/**
+ * The portable-work handoff (S2-S9): the sender prepares a candidate from
+ * the worktree, opts untracked and binary files in one at a time, approves
+ * the previewed binding, consents to the remote's Git configuration,
+ * confirms the possibly public remote and publishes; the receiver lists
+ * the remote's handoffs, previews one, claims it into a new worktree, and
+ * cleans up stale ones. Nothing runs on mount: every step is a click.
+ */
+export function HandoffSection({ adapterId, runActive }: HandoffSectionProps) {
+  const [step, setStep] = useState<Step>('idle')
+  const [failure, setFailure] = useState<HandoffFailure | null>(null)
+  const [open, setOpen] = useState<OpenHandoff | null>(null)
+  const [cancelled, setCancelled] = useState<HandoffCancel | null>(null)
+  const [consent, setConsent] = useState<HandoffConsent | null>(null)
+  const [grantedRemote, setGrantedRemote] = useState<string | null>(null)
+  const [sent, setSent] = useState<HandoffSentList | null>(null)
+  const [sentCancel, setSentCancel] = useState<HandoffCancel | null>(null)
+  const [remoteList, setRemoteList] = useState<HandoffRemoteList | null>(null)
+  const [cleanups, setCleanups] = useState<Record<string, HandoffCleanupResult>>({})
+  const [received, setReceived] = useState<HandoffReceivePreview | null>(null)
+  const [worktree, setWorktree] = useState('')
+  const [claimed, setClaimed] = useState<HandoffClaim | null>(null)
+
+  /** One step at a time, readable in the tick a second click lands in. */
+  const busyRef = useRef(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  /**
+   * Runs one step: `work` under the busy flag, `done` with its answer while
+   * mounted, and its rejection read into the error line. A consent the
+   * rejection carries opens the consent block (S6).
+   */
+  async function run<T>(next: Step, work: () => Promise<T>, done: (value: T) => void, refused?: (failure: HandoffFailure) => void) {
+    if (busyRef.current) return
+    busyRef.current = true
+    setStep(next)
+    setFailure(null)
+    try {
+      const value = await work()
+      if (mountedRef.current) done(value)
+    } catch (error: unknown) {
+      if (!mountedRef.current) return
+      const read = handoffFailure(error)
+      setFailure(read)
+      if (read.kind === 'handoff' && (read.error.code === 'consent-needed' || read.error.code === 'consent-changed')) {
+        if (read.error.detail !== undefined) setConsent(read.error.detail.consent)
+        setGrantedRemote(null)
+      }
+      refused?.(read)
+    } finally {
+      busyRef.current = false
+      if (mountedRef.current) setStep('idle')
+    }
+  }
+
+  function applyConsentCheck(check: HandoffConsentCheck) {
+    setConsent(check.consent ?? null)
+    setGrantedRemote(check.granted ? check.remote : null)
+  }
+
+  function prepareWith(selection: string[], fresh: boolean) {
+    if (busyRef.current || adapterId === null || runActive) return
+    const agent = adapterId
+    if (fresh) {
+      setOpen(null)
+      setCancelled(null)
+    }
+    void run(
+      'preparing',
+      () => handoffPrepare(agent, selection),
+      (prepared) => setOpen({ prepared, selection, stale: false, approved: null, confirmed: false, published: null }),
+    )
+  }
+
+  /** Opting a file in or out prepares again with the new selection (S3); a refusal keeps the shown preview. */
+  function toggle(path: string) {
+    if (open === null) return
+    const selection = open.selection.includes(path)
+      ? open.selection.filter((selected) => selected !== path)
+      : [...open.selection, path]
+    prepareWith(selection, false)
+  }
+
+  function handleApprove() {
+    if (open === null) return
+    const current = open
+    let approved: HandoffApprove | null = null
+    void run(
+      'approving',
+      async () => {
+        approved = await handoffApprove(current.prepared.preview.handoffId)
+        if (mountedRef.current) {
+          setOpen({ ...current, approved })
+          setStep('checking consent')
+        }
+        return handoffConsentCheck()
+      },
+      applyConsentCheck,
+      (read) => {
+        if (approved === null && read.kind === 'handoff' && STALE_CODES.has(read.error.code)) {
+          setOpen({ ...current, stale: true })
+        }
+      },
+    )
+  }
+
+  function handleGrant() {
+    if (consent === null) return
+    const shown = consent
+    void run(
+      'granting consent',
+      () => handoffConsentGrant(shown.remote, shown.digest),
+      (grant) => {
+        setGrantedRemote(grant.remote)
+        setConsent(null)
+      },
+    )
+  }
+
+  /** Updates the open handoff only while it is still `handoffId`'s. */
+  function updateOpen(handoffId: string, change: (current: OpenHandoff) => OpenHandoff) {
+    setOpen((current) => (current !== null && current.prepared.preview.handoffId === handoffId ? change(current) : current))
+  }
+
+  function handleConfirm(handoffId: string) {
+    void run(
+      'confirming',
+      () => handoffConfirmPublicRemote(handoffId),
+      () => updateOpen(handoffId, (current) => ({ ...current, confirmed: true })),
+    )
+  }
+
+  function handlePublish(handoffId: string) {
+    void run(
+      'publishing',
+      () => handoffPublish(handoffId),
+      (published) => updateOpen(handoffId, (current) => ({ ...current, published })),
+      (read) => {
+        if (read.kind === 'handoff' && read.error.code === 'public-remote-unconfirmed') {
+          updateOpen(handoffId, (current) => ({ ...current, confirmed: false }))
+        }
+      },
+    )
+  }
+
+  /** Cancels `handoffId` (S8); the open handoff closes when it is the one cancelled, and the sent list shows its new state. */
+  function handleCancel(handoffId: string, fromList: boolean) {
+    void run(
+      'cancelling',
+      () => handoffCancel(handoffId),
+      (result) => {
+        if (fromList) setSentCancel(result)
+        else setCancelled(result)
+        setOpen((current) => (current !== null && current.prepared.preview.handoffId === result.handoffId ? null : current))
+        setSent((list) =>
+          list === null
+            ? null
+            : {
+                ...list,
+                handoffs: list.handoffs.map((sentHandoff) =>
+                  sentHandoff.handoffId === result.handoffId
+                    ? { ...sentHandoff, state: result.state, reason: undefined }
+                    : sentHandoff,
+                ),
+              },
+        )
+      },
+    )
+  }
+
+  function handleListSent() {
+    void run('listing sent handoffs', handoffListSent, (list) => {
+      setSent(list)
+      setSentCancel(null)
+    })
+  }
+
+  function handleListRemote() {
+    void run('listing remote handoffs', handoffListRemote, (list) => {
+      setRemoteList(list)
+      setCleanups({})
+    })
+  }
+
+  function handleCleanup(managedRef: string, commit: string) {
+    void run(
+      'cleaning up',
+      () => handoffCleanupStale(managedRef, commit),
+      (result) => setCleanups((current) => ({ ...current, [result.managedRef]: result.result })),
+    )
+  }
+
+  function handleReceivePreview(managedRef: string) {
+    void run(
+      'previewing',
+      () => handoffReceivePreview(managedRef),
+      (preview) => {
+        setReceived(preview)
+        setClaimed(null)
+        setWorktree('')
+      },
+      () => setReceived(null),
+    )
+  }
+
+  function handleClaim() {
+    if (received === null) return
+    const managedRef = received.managedRef
+    const path = worktree.trim()
+    void run('claiming', () => handoffClaim(managedRef, path === '' ? undefined : path), setClaimed)
+  }
+
+  const busy = step !== 'idle'
+  const prepareNeeds = [...(adapterId === null ? ['an adapter'] : []), ...(runActive ? ['the run to end'] : [])]
+  const remote = open?.prepared.remote
+  const shownRemote = remote === undefined ? 'the remote' : stripControlCharacters(remote)
+  const approveNeeds =
+    open === null || open.approved !== null
+      ? []
+      : [
+          ...(open.prepared.recorded ? [] : ['a built candidate']),
+          ...(open.prepared.preview.blocked ? ['every block resolved'] : []),
+          ...(open.stale ? ['a new preparation'] : []),
+          ...(runActive ? ['the run to end'] : []),
+        ]
+  const publishNeeds =
+    open === null || open.published !== null
+      ? []
+      : [
+          ...(remote === undefined ? ['an upstream remote'] : grantedRemote === remote ? [] : [`consent for ${shownRemote}`]),
+          ...(open.confirmed ? [] : ['the public-remote confirmation']),
+          ...(runActive ? ['the run to end'] : []),
+        ]
+
+  return (
+    <section aria-label="Handoff">
+      <h3>Hand off work</h3>
+      <p>
+        Hand this workspace&apos;s changes to another device through the branch&apos;s upstream remote, on a ref of
+        their own: your branch, index and history are not touched.
+      </p>
+      {busy && <p role="status">{step}</p>}
+      {failure !== null && (
+        <p role="alert">
+          <HandoffErrorLine failure={failure} />
+        </p>
+      )}
+
+      <button
+        type="button"
+        onClick={() => prepareWith([], true)}
+        disabled={busy || prepareNeeds.length > 0}
+        aria-describedby={prepareNeeds.length > 0 ? 'handoff-prepare-needs' : undefined}
+      >
+        Prepare handoff
+      </button>
+      {prepareNeeds.length > 0 && <p id="handoff-prepare-needs">{`Prepare needs: ${prepareNeeds.join(', ')}.`}</p>}
+
+      {open !== null && (
+        <section aria-label="Handoff preview">
+          <PreviewBlock
+            prepared={open.prepared}
+            selection={open.selection}
+            locked={busy || runActive || open.published !== null}
+            onToggle={toggle}
+          />
+          <button
+            type="button"
+            onClick={handleApprove}
+            disabled={busy || open.approved !== null || approveNeeds.length > 0}
+            aria-describedby={approveNeeds.length > 0 ? 'handoff-approve-needs' : undefined}
+          >
+            Approve handoff
+          </button>
+          {approveNeeds.length > 0 && <p id="handoff-approve-needs">{`Approve needs: ${approveNeeds.join(', ')}.`}</p>}
+          {open.approved !== null && (
+            <>
+              <p aria-label="Approval">
+                {`Approved: handoff ${open.approved.handoffId}, base ${open.approved.base}, tree ${open.approved.tree}, manifest ${open.approved.manifestDigest}`}
+              </p>
+              {grantedRemote === null && consent === null && (
+                <button type="button" onClick={() => void run('checking consent', handoffConsentCheck, applyConsentCheck)} disabled={busy || runActive}>
+                  Check remote consent
+                </button>
+              )}
+              <section aria-label="Public remote confirmation">
+                <p>{`${shownRemote} may be public: anyone who can read it can read these changes.`}</p>
+                {open.confirmed ? (
+                  <p>Confirmed for this handoff.</p>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => handleConfirm(open.prepared.preview.handoffId)}
+                    disabled={busy || runActive || open.published !== null}
+                  >
+                    {`Confirm publishing to ${shownRemote}`}
+                  </button>
+                )}
+              </section>
+              <button
+                type="button"
+                onClick={() => handlePublish(open.prepared.preview.handoffId)}
+                disabled={busy || open.published !== null || publishNeeds.length > 0}
+                aria-describedby={publishNeeds.length > 0 ? 'handoff-publish-needs' : undefined}
+              >
+                Publish handoff
+              </button>
+              {publishNeeds.length > 0 && <p id="handoff-publish-needs">{`Publish needs: ${publishNeeds.join(', ')}.`}</p>}
+            </>
+          )}
+          {open.published !== null && (
+            <p aria-label="Published">
+              {`Published: ${open.published.managedRef} at commit ${open.published.commit}; state ${open.published.state}.`}
+            </p>
+          )}
+          <button type="button" onClick={() => handleCancel(open.prepared.preview.handoffId, false)} disabled={busy || runActive}>
+            Cancel handoff
+          </button>
+        </section>
+      )}
+      {cancelled !== null && <CancelledLine cancelled={cancelled} />}
+
+      {consent !== null && <ConsentBlock consent={consent} busy={busy} onGrant={handleGrant} />}
+      {grantedRemote !== null && <p>{`Git may reach ${stripControlCharacters(grantedRemote)}: consent granted.`}</p>}
+
+      <button type="button" onClick={handleListSent} disabled={busy}>
+        Show sent handoffs
+      </button>
+      {sent !== null && (
+        <section aria-label="Sent handoffs">
+          <FactList label="Sent handoff list">
+            {sent.handoffs.map((handoff) => (
+              <li key={handoff.handoffId}>
+                {`${handoff.handoffId} (${handoff.agent}, ${formatInstant(handoff.createdUnixSeconds)}${
+                  handoff.commit === undefined ? '' : `, commit ${shortCommit(handoff.commit)}`
+                }): ${handoff.state} — ${STATE_SENTENCES[handoff.state]}${
+                  handoff.reason === undefined ? '' : `; ${UNCERTAIN_SENTENCES[handoff.reason]} (${handoff.reason})`
+                }`}
+                {!ENDED.has(handoff.state) && (
+                  <button
+                    type="button"
+                    aria-label={`Cancel ${handoff.handoffId}`}
+                    onClick={() => handleCancel(handoff.handoffId, true)}
+                    disabled={busy || runActive}
+                  >
+                    Cancel
+                  </button>
+                )}
+              </li>
+            ))}
+          </FactList>
+          {sentCancel !== null && <CancelledLine cancelled={sentCancel} />}
+        </section>
+      )}
+
+      <h4>Receive</h4>
+      <button type="button" onClick={handleListRemote} disabled={busy}>
+        List remote handoffs
+      </button>
+      {remoteList !== null && (
+        <section aria-label="Remote handoffs">
+          <p>{`Remote: ${stripControlCharacters(remoteList.remote)}`}</p>
+          <FactList label="Remote handoff list">
+            {remoteList.handoffs.map((handoff) => {
+              const cleanup = cleanups[handoff.managedRef]
+              return (
+                <li key={handoff.managedRef}>
+                  {`${handoff.handoffId} (${handoff.agent}, ${formatInstant(handoff.createdUnixSeconds)}, commit ${shortCommit(handoff.commit)})`}
+                  {handoff.stale && ': older than 7 days, unclaimed'}
+                  {handoff.received !== undefined && `; received here: ${handoff.received}`}
+                  {cleanup === 'deleted' && ': deleted from the remote'}
+                  {cleanup === 'not-at-expected' && ': not deleted; the ref was gone or had moved'}
+                  {cleanup !== 'deleted' && (
+                    <button
+                      type="button"
+                      aria-label={`Preview ${handoff.handoffId}`}
+                      onClick={() => handleReceivePreview(handoff.managedRef)}
+                      disabled={busy}
+                    >
+                      Preview
+                    </button>
+                  )}
+                  {handoff.stale && cleanup === undefined && (
+                    <button
+                      type="button"
+                      aria-label={`Clean up ${handoff.handoffId}`}
+                      onClick={() => handleCleanup(handoff.managedRef, handoff.commit)}
+                      disabled={busy}
+                    >
+                      Clean up
+                    </button>
+                  )}
+                </li>
+              )
+            })}
+          </FactList>
+          {remoteList.unrecognized > 0 && (
+            <p>
+              {remoteList.unrecognized === 1
+                ? '1 ref under the handoff namespace is not a handoff and is not shown.'
+                : `${remoteList.unrecognized} refs under the handoff namespace are not handoffs and are not shown.`}
+            </p>
+          )}
+        </section>
+      )}
+
+      {received !== null && (
+        <section aria-label="Received handoff">
+          <ReceivedBlock received={received} />
+          <label htmlFor="handoff-worktree">Worktree path (optional)</label>
+          <input
+            id="handoff-worktree"
+            type="text"
+            value={worktree}
+            onChange={(event) => setWorktree(event.target.value)}
+            aria-describedby="handoff-worktree-help"
+          />
+          <p id="handoff-worktree-help">Leave it empty to create the worktree next to the repository.</p>
+          <button type="button" onClick={handleClaim} disabled={busy || ENDED.has(received.state) || claimed !== null}>
+            Claim handoff
+          </button>
+          {claimed !== null && (
+            <p aria-label="Claimed">
+              {`Claimed: work continues in the new worktree at ${stripControlCharacters(claimed.worktreeDisplayPath)}; state ${claimed.state}.`}
+            </p>
+          )}
+        </section>
+      )}
+    </section>
+  )
+}
+
+/** What a cancel did with each ref (S8). */
+function CancelledLine({ cancelled }: { cancelled: HandoffCancel }) {
+  return (
+    <p aria-label="Cancelled">
+      {`Cancelled ${cancelled.handoffId}: local ref ${cancelled.localRef}, remote ref ${cancelled.remoteRef}; state ${cancelled.state}.`}
+    </p>
+  )
+}
+
+export default HandoffSection

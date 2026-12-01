@@ -86,6 +86,7 @@ import {
   type WrongRootStatus,
 } from './ipc/harness'
 import { DefinitionSection } from './DefinitionSection'
+import { HandoffSection } from './HandoffSection'
 import { PlainTextLine } from './PlainTextLine'
 import { PROMPT_MAX_BYTES, promptByteLength } from './promptLimits'
 import { SwitchCheckLine } from './SwitchCheckLine'
@@ -5393,6 +5394,20 @@ export function AgentPanel() {
         launching={isSpawning}
         onPreparingChange={setSwitchPreparing}
         restart={handleSwitchRestart}
+      />
+
+      {/*
+        The portable-work handoff (T6 of `odd/tasks/portable-work-handoff.md`):
+        its logical agent is the adapter picked above, and the sender's
+        steps wait while a run is live, launching or being switched
+        (stop-first; the shell would refuse them `run-active`). Remounted
+        with `DefinitionSection` on a pick, so a handoff prepared in one
+        project is never offered under the next.
+      */}
+      <HandoffSection
+        key={`handoff-${definitionGeneration}`}
+        adapterId={adapterId}
+        runActive={runActive || switchPreparing}
       />
 
       <p>

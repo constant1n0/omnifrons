@@ -1,0 +1,966 @@
+/**
+ * The portable-work handoff's IPC wrappers (S2-S9 of
+ * `odd/tasks/portable-work-handoff.md`; HTP-001), over the twelve commands
+ * in `src-tauri/src/ipc/handoff.rs`. The types mirror
+ * `src-tauri/src/ipc/dto.rs` field for field.
+ *
+ * Unlike the older wrappers in `./harness.ts`, which return the shell's
+ * answer as typed, every wrapper here reads its answer strictly before it
+ * returns: the schema string, every field's type, every closed token set,
+ * and the hex and id forms of the values the renderer sends back
+ * (handoff ids, managed refs, commits, the consent digest). An answer that
+ * fails any check rejects with {@link HandoffPayloadError}, so nothing a
+ * newer or broken shell sent is shown as if this version understood it.
+ * Fields the shell sends and this version does not know are dropped.
+ *
+ * A rejected call passes the shell's error through untouched, as the other
+ * wrappers do; {@link handoffFailure} reads it for display: a handoff code
+ * with its detail checked, another shell code with its own message, a
+ * malformed answer, or an unexpected rejection.
+ */
+import { invoke } from '@tauri-apps/api/core'
+
+import { isShellError } from './harness'
+
+/** HTP-001-R1's handoff states. */
+export const HANDOFF_STATES = [
+  'prepared',
+  'publication-pending',
+  'published-unverified',
+  'claimable',
+  'claimed',
+  'aborted',
+  'uncertain',
+] as const
+export type HandoffState = (typeof HANDOFF_STATES)[number]
+
+/** A manifest entry's origin: `untracked` once the user selected it (S3). */
+export const HANDOFF_ORIGINS = ['tracked', 'untracked'] as const
+export type HandoffOrigin = (typeof HANDOFF_ORIGINS)[number]
+
+export const HANDOFF_CHANGES = ['added', 'modified', 'deleted', 'type-change'] as const
+export type HandoffChange = (typeof HANDOFF_CHANGES)[number]
+
+/** The Git modes a manifest entry carries. */
+export const HANDOFF_MODES = ['100644', '100755', '120000', '160000'] as const
+export type HandoffMode = (typeof HANDOFF_MODES)[number]
+
+/** Why a path is left out of the candidate. The last-but-one two are the opt-in classes (S3). */
+export const HANDOFF_EXCLUSION_CLASSES = [
+  'ignored',
+  'outbox',
+  'product-directory',
+  'untracked-not-selected',
+  'binary-not-selected',
+  'special-file',
+] as const
+export type HandoffExclusionClass = (typeof HANDOFF_EXCLUSION_CLASSES)[number]
+
+/** The exclusion classes the user may opt in, one file at a time (S3). */
+export const HANDOFF_OPT_IN_CLASSES: readonly HandoffExclusionClass[] = ['untracked-not-selected', 'binary-not-selected']
+
+/** Why a path blocks approval (S4). */
+export const HANDOFF_PATH_BLOCK_REASONS = [
+  'nested-repository',
+  'dirty-submodule',
+  'unreachable-submodule-pointer',
+  'symlink-escapes-root',
+  'lfs',
+  'filter',
+  'oversized',
+  'suspected-secret',
+  'content-not-scanned',
+] as const
+export type HandoffPathBlockReason = (typeof HANDOFF_PATH_BLOCK_REASONS)[number]
+
+/** The rule a suspected secret matched: a credential path rule, or secret-shaped content (S4). */
+export const HANDOFF_SECRET_RULES = [
+  'dot-env',
+  'ssh-private-key',
+  'key-material',
+  'credential-store',
+  'secret-shaped-content',
+] as const
+export type HandoffSecretRule = (typeof HANDOFF_SECRET_RULES)[number]
+
+/** A block on the whole repository (S2, S4, S5). */
+export const HANDOFF_REPOSITORY_BLOCKS = ['no-head', 'no-upstream', 'divergent-state', 'unrepresentable-paths'] as const
+export type HandoffRepositoryBlockKind = (typeof HANDOFF_REPOSITORY_BLOCKS)[number]
+
+/** The Git operation in progress behind `divergent-state`. */
+export const HANDOFF_DIVERGENT_STATES = ['merge', 'rebase', 'cherry-pick', 'revert', 'bisect', 'conflicted-index'] as const
+export type HandoffDivergentState = (typeof HANDOFF_DIVERGENT_STATES)[number]
+
+/** A consent finding's class (S6). */
+export const HANDOFF_FINDING_CLASSES = ['execution-capable', 'security-relevant'] as const
+export type HandoffFindingClass = (typeof HANDOFF_FINDING_CLASSES)[number]
+
+/** What a cancel did with one ref. */
+export const HANDOFF_REF_CLEANUPS = ['deleted', 'absent', 'not-at-expected'] as const
+export type HandoffRefCleanup = (typeof HANDOFF_REF_CLEANUPS)[number]
+
+/** What a stale cleanup did (S8). */
+export const HANDOFF_CLEANUP_RESULTS = ['deleted', 'not-at-expected'] as const
+export type HandoffCleanupResult = (typeof HANDOFF_CLEANUP_RESULTS)[number]
+
+/** Why a sent handoff is `uncertain` (HTP-001-R15). */
+export const HANDOFF_UNCERTAIN_REASONS = [
+  'local-ref-elsewhere',
+  'remote-ref-elsewhere',
+  'commit-mismatch',
+  'claim-raced',
+] as const
+export type HandoffUncertainReason = (typeof HANDOFF_UNCERTAIN_REASONS)[number]
+
+/** One manifest entry; a deletion carries no content. */
+export interface HandoffEntry {
+  path: string
+  origin: HandoffOrigin
+  change: HandoffChange
+  mode?: HandoffMode
+  /** The blob, or a submodule pointer's commit. */
+  object?: string
+  size?: number
+  binary?: boolean
+}
+
+/** A manifest's entries as the preview groups them (S2). */
+export interface HandoffChanges {
+  trackedChanges: HandoffEntry[]
+  deletions: HandoffEntry[]
+  selectedUntracked: HandoffEntry[]
+}
+
+export interface HandoffExclusion {
+  path: string
+  class: HandoffExclusionClass
+}
+
+/** One reason a path blocks: `oversized` carries `size` and `limit`, `suspected-secret` its `rule`. */
+export interface HandoffBlockReason {
+  reason: HandoffPathBlockReason
+  rule?: HandoffSecretRule
+  size?: number
+  limit?: number
+}
+
+export interface HandoffPathBlock {
+  path: string
+  /** Never empty. */
+  reasons: HandoffBlockReason[]
+}
+
+/** `divergent-state` carries its `state`; `unrepresentable-paths` its `count`. */
+export interface HandoffRepositoryBlock {
+  block: HandoffRepositoryBlockKind
+  state?: HandoffDivergentState
+  count?: number
+}
+
+/** The preview the user approves (S2): `base`, `tree` and `manifestDigest` are absent when no candidate was built. */
+export interface HandoffPreview extends HandoffChanges {
+  handoffId: string
+  base?: string
+  tree?: string
+  manifestDigest?: string
+  exclusions: HandoffExclusion[]
+  pathBlocks: HandoffPathBlock[]
+  repositoryBlocks: HandoffRepositoryBlock[]
+  /** Whether any block remains: approval is refused while it does. */
+  blocked: boolean
+}
+
+/** {@link handoffPrepare}'s payload, schema `"omnifrons.handoff-prepare/1"`. */
+export interface HandoffPrepare {
+  schema: 'omnifrons.handoff-prepare/1'
+  /** The branch's upstream remote it would publish to (S5); absent without one. */
+  remote?: string
+  /** Whether a record was stored: only a built candidate is, and approval needs one. */
+  recorded: boolean
+  preview: HandoffPreview
+}
+
+/** {@link handoffApprove}'s payload: what the approval binds (S2). */
+export interface HandoffApprove {
+  schema: 'omnifrons.handoff-approve/1'
+  handoffId: string
+  base: string
+  tree: string
+  manifestDigest: string
+}
+
+/** One consent-requiring Git configuration entry, display-safe (S6). */
+export interface HandoffConfigFinding {
+  scope: string
+  key: string
+  value?: string
+  class: HandoffFindingClass
+}
+
+/** What the user consents to before Git reaches a remote (S6); `digest` goes back with the grant. */
+export interface HandoffConsent {
+  remote: string
+  /** The remote's URL with any credential redacted. */
+  url: string
+  findings: HandoffConfigFinding[]
+  digest: string
+}
+
+/** {@link handoffConsentCheck}'s payload: `consent` is present exactly when `granted` is false. */
+export interface HandoffConsentCheck {
+  schema: 'omnifrons.handoff-consent-check/1'
+  remote: string
+  granted: boolean
+  consent?: HandoffConsent
+}
+
+export interface HandoffConsentGrant {
+  schema: 'omnifrons.handoff-consent-grant/1'
+  remote: string
+}
+
+export interface HandoffConfirm {
+  schema: 'omnifrons.handoff-confirm-public-remote/1'
+  handoffId: string
+}
+
+export interface HandoffPublish {
+  schema: 'omnifrons.handoff-publish/1'
+  handoffId: string
+  managedRef: string
+  commit: string
+  state: HandoffState
+}
+
+export interface HandoffCancel {
+  schema: 'omnifrons.handoff-cancel/1'
+  handoffId: string
+  localRef: HandoffRefCleanup
+  remoteRef: HandoffRefCleanup
+  state: HandoffState
+}
+
+/** One handoff this device prepared. */
+export interface HandoffSent {
+  handoffId: string
+  agent: string
+  managedRef: string
+  state: HandoffState
+  /** Why it is `uncertain`. */
+  reason?: HandoffUncertainReason
+  commit?: string
+  createdUnixSeconds: number
+}
+
+export interface HandoffSentList {
+  schema: 'omnifrons.handoff-sent/1'
+  handoffs: HandoffSent[]
+}
+
+/** One handoff ref the upstream remote advertises; `stale` past the 7-day cleanup age (S8). */
+export interface HandoffRemote {
+  managedRef: string
+  agent: string
+  handoffId: string
+  commit: string
+  createdUnixSeconds: number
+  stale: boolean
+  /** This device's state for it, once previewed. */
+  received?: HandoffState
+}
+
+export interface HandoffRemoteList {
+  schema: 'omnifrons.handoff-remote/1'
+  remote: string
+  handoffs: HandoffRemote[]
+  /** Refs under the namespace that are not managed refs. */
+  unrecognized: number
+}
+
+/** A validated handoff before any change to the checkout (S7); `project` is the root commits, comma-separated (S9). */
+export interface HandoffReceivePreview extends HandoffChanges {
+  schema: 'omnifrons.handoff-receive-preview/1'
+  handoffId: string
+  agent: string
+  managedRef: string
+  predecessor?: string
+  project: string
+  remote: string
+  remoteUrl: string
+  base: string
+  commit: string
+  manifestDigest: string
+  state: HandoffState
+}
+
+/** {@link handoffClaim}'s payload: the new worktree's path, for display only. */
+export interface HandoffClaim {
+  schema: 'omnifrons.handoff-claim/1'
+  handoffId: string
+  worktreeDisplayPath: string
+  state: HandoffState
+}
+
+export interface HandoffCleanup {
+  schema: 'omnifrons.handoff-cleanup/1'
+  managedRef: string
+  result: HandoffCleanupResult
+}
+
+/**
+ * The handoff's own error codes: `dto.rs` `ShellErrorCode` from
+ * `git-unavailable` on. `./harness.ts`'s `ShellErrorCode` union takes them
+ * from here, so the shell's whole code set is declared once.
+ */
+export const HANDOFF_SHELL_CODES = [
+  'git-unavailable',
+  'harness-not-stopped',
+  'not-repository-root',
+  'shallow-repository',
+  'no-upstream',
+  'remote-refused',
+  'consent-needed',
+  'consent-changed',
+  'handoff-unknown',
+  'handoff-concluded',
+  'handoff-wrong-state',
+  'handoff-not-approvable',
+  'handoff-drift',
+  'handoff-not-approved',
+  'public-remote-unconfirmed',
+  'push-rejected',
+  'handoff-uncertain',
+  'worktree-changed',
+  'handoff-not-on-remote',
+  'handoff-invalid',
+  'worktree-path-refused',
+  'worktree-path-taken',
+  'handoff-not-previewed',
+  'handoff-not-stale',
+  'handoff-record-corrupt',
+  'handoff-store-unavailable',
+  'git-failed',
+  'filter-driver-unsupported',
+] as const
+export type HandoffShellCode = (typeof HANDOFF_SHELL_CODES)[number]
+
+/**
+ * Every error code the twelve handoff commands answer: the handoff's own
+ * ({@link HANDOFF_SHELL_CODES}) and the existing codes they reuse
+ * (`run-active`, `workspace-unavailable`, `unknown-adapter`,
+ * `invalid-request`, `project-mismatch`, and `outbox-invalid` from the
+ * outbox policy `handoff_prepare` loads).
+ */
+export const HANDOFF_ERROR_CODES = [
+  'run-active',
+  'workspace-unavailable',
+  'unknown-adapter',
+  'invalid-request',
+  'project-mismatch',
+  'outbox-invalid',
+  ...HANDOFF_SHELL_CODES,
+] as const
+export type HandoffErrorCode = (typeof HANDOFF_ERROR_CODES)[number]
+
+/**
+ * The reason tokens each `HandoffReason`-carrying code may carry: a token
+ * outside its code's set drops the detail rather than showing a reason
+ * this version cannot describe.
+ */
+export const HANDOFF_REASON_TOKENS = {
+  'git-unavailable': ['not-found', 'unsupported-version', 'failed'],
+  'harness-not-stopped': ['run-not-terminal', 'descendants-unproven', 'inventory-incomplete'],
+  'remote-refused': [
+    'empty',
+    'control-or-whitespace',
+    'disallowed-scheme',
+    'remote-helper',
+    'local-path',
+    'credential-in-url',
+    'missing-host',
+    'invalid-host',
+    'missing-path',
+  ],
+  'handoff-uncertain': HANDOFF_UNCERTAIN_REASONS,
+  'handoff-invalid': [
+    'malformed-message',
+    'invalid-envelope',
+    'invalid-manifest',
+    'ref-mismatch',
+    'parent-mismatch',
+    'tree-mismatch',
+    'project-claim-mismatch',
+    'manifest-mismatch',
+    'ref-moved',
+  ],
+} as const satisfies Record<string, readonly string[]>
+export type HandoffReasonCode = keyof typeof HANDOFF_REASON_TOKENS
+
+/** The binding parts a drift names, in order (S2). */
+export const HANDOFF_BINDING_PARTS = ['handoff', 'base', 'tree', 'manifest'] as const
+export type HandoffBindingPart = (typeof HANDOFF_BINDING_PARTS)[number]
+
+export const HANDOFF_PUSH_REJECTIONS = ['non-fast-forward', 'stale-lease', 'refused'] as const
+export type HandoffPushRejection = (typeof HANDOFF_PUSH_REJECTIONS)[number]
+
+/** A failed Git port call's kind. */
+export const HANDOFF_GIT_FAILURES = [
+  'authentication-failed',
+  'remote-unavailable',
+  'timed-out',
+  'path-refused',
+  'unsupported-filter-driver',
+  'failed',
+] as const
+export type HandoffGitFailure = (typeof HANDOFF_GIT_FAILURES)[number]
+
+type StateCode = 'handoff-concluded' | 'handoff-wrong-state'
+type ConsentCode = 'consent-needed' | 'consent-changed'
+type GitCode = 'git-failed' | 'filter-driver-unsupported'
+/** The handoff codes whose catalogue entry carries a detail. */
+export type HandoffDetailCode =
+  | HandoffReasonCode
+  | StateCode
+  | ConsentCode
+  | GitCode
+  | 'handoff-not-approvable'
+  | 'handoff-drift'
+  | 'push-rejected'
+
+/**
+ * A handoff command's error, its detail checked against the catalogue:
+ * discriminated on `code`, so a banner that narrows on it sees the matching
+ * detail. A detail that does not check out is dropped, never guessed at.
+ */
+export type HandoffShellError =
+  | { code: Exclude<HandoffErrorCode, HandoffDetailCode>; message: string; detail?: undefined }
+  | { code: HandoffReasonCode; message: string; detail?: { reason: string } }
+  | { code: StateCode; message: string; detail?: { state: HandoffState } }
+  | { code: ConsentCode; message: string; detail?: { consent: HandoffConsent } }
+  | {
+      code: 'handoff-not-approvable'
+      message: string
+      detail?: { reason: 'blocked' | 'no-candidate'; pathBlocks: number; repositoryBlocks: number }
+    }
+  | { code: 'handoff-drift'; message: string; detail?: { changed: HandoffBindingPart[] } }
+  | { code: 'push-rejected'; message: string; detail?: { reason: HandoffPushRejection; remoteMessage?: string } }
+  | { code: GitCode; message: string; detail?: { kind: HandoffGitFailure; gitMessage: string } }
+
+/** The {@link HandoffShellError} arms that carry a detail: `./harness.ts`'s `ShellError` takes them as they are. */
+export type HandoffDetailShellError = Extract<HandoffShellError, { code: HandoffDetailCode }>
+
+/** A handoff answer that failed its strict read: nothing of it is shown. */
+export class HandoffPayloadError extends Error {
+  readonly command: string
+  readonly field: string
+
+  constructor(command: string, field: string) {
+    super(`the shell's ${command} answer is malformed at ${field}`)
+    this.name = 'HandoffPayloadError'
+    this.command = command
+    this.field = field
+  }
+}
+
+/** A rejected handoff call, as {@link handoffFailure} reads it for display. */
+export type HandoffFailure =
+  | { kind: 'handoff'; error: HandoffShellError }
+  /** A shell error whose code is not a handoff code: shown with the shell's own message. */
+  | { kind: 'shell'; code: string; message: string }
+  | { kind: 'malformed'; command: string; field: string }
+  | { kind: 'unexpected' }
+
+
+// -- The strict reader --
+
+const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+const DIGEST = /^[0-9a-f]{64}$/
+const HANDOFF_ID = /^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$/
+const AGENT = /^[a-z0-9][a-z0-9_-]{0,63}$/
+const MANAGED_REF_PREFIX = 'refs/omnifrons/handoffs/'
+
+/** A Git object id: 40 or 64 lowercase hex, never all zeros (`GitObjectId::parse`). */
+function isObjectId(text: string): boolean {
+  return OBJECT_ID.test(text) && !/^0+$/.test(text)
+}
+
+/** `refs/omnifrons/handoffs/<agent>/<handoff id>` (`ManagedRef::parse`). */
+function isManagedRef(text: string): boolean {
+  if (!text.startsWith(MANAGED_REF_PREFIX)) return false
+  const parts = text.slice(MANAGED_REF_PREFIX.length).split('/')
+  return parts.length === 2 && AGENT.test(parts[0] ?? '') && HANDOFF_ID.test(parts[1] ?? '')
+}
+
+/** The project identity: root commits, comma-separated and ascending (`ProjectIdentity::parse`). */
+function isProject(text: string): boolean {
+  const roots = text.split(',')
+  return roots.every(isObjectId) && roots.every((root, index) => index === 0 || (roots[index - 1] ?? '') < root)
+}
+
+type Json = Record<string, unknown>
+
+/** `value` without its `undefined` fields: an absent optional stays absent. */
+function compact<T extends object>(value: T): T {
+  return Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined)) as T
+}
+
+/**
+ * The checks one answer is read with: each throws
+ * {@link HandoffPayloadError} naming `command` and the field's path.
+ * Optional fields must be absent or valid: `null` is not absent.
+ */
+function reader(command: string) {
+  const fail = (field: string): never => {
+    throw new HandoffPayloadError(command, field)
+  }
+  const object = (value: unknown, field: string): Json =>
+    typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Json) : fail(field)
+  const text = (value: unknown, field: string, check?: (text: string) => boolean): string =>
+    typeof value === 'string' && value !== '' && (check === undefined || check(value)) ? value : fail(field)
+  const optional = <T>(value: unknown, read: () => T): T | undefined => (value === undefined ? undefined : read())
+  return {
+    fail,
+    object,
+    text,
+    /** Any string, the empty one included. */
+    anyText: (value: unknown, field: string): string => (typeof value === 'string' ? value : fail(field)),
+    optionalText: (value: unknown, field: string, check?: (text: string) => boolean) =>
+      optional(value, () => text(value, field, check)),
+    flag: (value: unknown, field: string): boolean => (typeof value === 'boolean' ? value : fail(field)),
+    count: (value: unknown, field: string): number =>
+      typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fail(field),
+    optional,
+    token: <T extends string>(value: unknown, field: string, tokens: readonly T[]): T =>
+      typeof value === 'string' && (tokens as readonly string[]).includes(value) ? (value as T) : fail(field),
+    list: <T>(value: unknown, field: string, item: (value: unknown, field: string) => T): T[] =>
+      Array.isArray(value) ? value.map((entry, index) => item(entry, `${field}[${index}]`)) : fail(field),
+    schema: (body: Json, expected: string) => {
+      if (body.schema !== expected) fail('schema')
+    },
+  }
+}
+
+type Reader = ReturnType<typeof reader>
+
+/** The field path under `parent`; the top level has none. */
+function at(parent: string, field: string): string {
+  return parent === '' ? field : `${parent}.${field}`
+}
+
+function readEntry(r: Reader, value: unknown, field: string): HandoffEntry {
+  const body = r.object(value, field)
+  return compact({
+    path: r.text(body.path, at(field, 'path')),
+    origin: r.token(body.origin, at(field, 'origin'), HANDOFF_ORIGINS),
+    change: r.token(body.change, at(field, 'change'), HANDOFF_CHANGES),
+    mode: r.optional(body.mode, () => r.token(body.mode, at(field, 'mode'), HANDOFF_MODES)),
+    object: r.optionalText(body.object, at(field, 'object'), isObjectId),
+    size: r.optional(body.size, () => r.count(body.size, at(field, 'size'))),
+    binary: r.optional(body.binary, () => r.flag(body.binary, at(field, 'binary'))),
+  })
+}
+
+/** The three change lists a preview carries at its own level (`#[serde(flatten)]`). */
+function readChanges(r: Reader, body: Json, parent: string): HandoffChanges {
+  const entries = (key: keyof HandoffChanges) =>
+    r.list(body[key], at(parent, key), (value, field) => readEntry(r, value, field))
+  return {
+    trackedChanges: entries('trackedChanges'),
+    deletions: entries('deletions'),
+    selectedUntracked: entries('selectedUntracked'),
+  }
+}
+
+function readBlockReason(r: Reader, value: unknown, field: string): HandoffBlockReason {
+  const body = r.object(value, field)
+  return compact({
+    reason: r.token(body.reason, at(field, 'reason'), HANDOFF_PATH_BLOCK_REASONS),
+    rule: r.optional(body.rule, () => r.token(body.rule, at(field, 'rule'), HANDOFF_SECRET_RULES)),
+    size: r.optional(body.size, () => r.count(body.size, at(field, 'size'))),
+    limit: r.optional(body.limit, () => r.count(body.limit, at(field, 'limit'))),
+  })
+}
+
+function readPreview(r: Reader, value: unknown, field: string): HandoffPreview {
+  const body = r.object(value, field)
+  return compact({
+    handoffId: r.text(body.handoffId, at(field, 'handoffId'), (id) => HANDOFF_ID.test(id)),
+    base: r.optionalText(body.base, at(field, 'base'), isObjectId),
+    tree: r.optionalText(body.tree, at(field, 'tree'), isObjectId),
+    manifestDigest: r.optionalText(body.manifestDigest, at(field, 'manifestDigest'), (hex) => DIGEST.test(hex)),
+    ...readChanges(r, body, field),
+    exclusions: r.list(body.exclusions, at(field, 'exclusions'), (entry, path) => {
+      const exclusion = r.object(entry, path)
+      return {
+        path: r.text(exclusion.path, at(path, 'path')),
+        class: r.token(exclusion.class, at(path, 'class'), HANDOFF_EXCLUSION_CLASSES),
+      }
+    }),
+    pathBlocks: r.list(body.pathBlocks, at(field, 'pathBlocks'), (entry, path) => {
+      const block = r.object(entry, path)
+      const reasons = r.list(block.reasons, at(path, 'reasons'), (reason, reasonPath) =>
+        readBlockReason(r, reason, reasonPath),
+      )
+      return { path: r.text(block.path, at(path, 'path')), reasons: reasons.length > 0 ? reasons : r.fail(at(path, 'reasons')) }
+    }),
+    repositoryBlocks: r.list(body.repositoryBlocks, at(field, 'repositoryBlocks'), (entry, path) => {
+      const block = r.object(entry, path)
+      return compact({
+        block: r.token(block.block, at(path, 'block'), HANDOFF_REPOSITORY_BLOCKS),
+        state: r.optional(block.state, () => r.token(block.state, at(path, 'state'), HANDOFF_DIVERGENT_STATES)),
+        count: r.optional(block.count, () => r.count(block.count, at(path, 'count'))),
+      })
+    }),
+    blocked: r.flag(body.blocked, at(field, 'blocked')),
+  })
+}
+
+function readConsent(r: Reader, value: unknown, field: string): HandoffConsent {
+  const body = r.object(value, field)
+  return {
+    remote: r.text(body.remote, at(field, 'remote')),
+    url: r.text(body.url, at(field, 'url')),
+    findings: r.list(body.findings, at(field, 'findings'), (entry, path) => {
+      const finding = r.object(entry, path)
+      return compact({
+        scope: r.text(finding.scope, at(path, 'scope')),
+        key: r.text(finding.key, at(path, 'key')),
+        value: r.optional(finding.value, () => r.anyText(finding.value, at(path, 'value'))),
+        class: r.token(finding.class, at(path, 'class'), HANDOFF_FINDING_CLASSES),
+      })
+    }),
+    digest: r.text(body.digest, at(field, 'digest'), (hex) => DIGEST.test(hex)),
+  }
+}
+
+const isHandoffId = (id: string) => HANDOFF_ID.test(id)
+const isAgent = (agent: string) => AGENT.test(agent)
+
+/** Invokes `command` and reads its answer with `read`; a rejection passes through untouched. */
+async function call<T>(
+  command: string,
+  args: Record<string, unknown> | undefined,
+  read: (r: Reader, body: Json) => T,
+): Promise<T> {
+  const answer: unknown = await invoke(command, args)
+  const r = reader(command)
+  return read(r, r.object(answer, 'payload'))
+}
+
+/**
+ * Prepare a handoff of the active workspace (S2): the shell stops nothing
+ * (a live run is refused `harness-not-stopped` or `run-active`), builds the
+ * candidate in a temporary index and previews it. `adapterId` is the
+ * adapter picked on the panel, the handoff's logical agent; `selected` the
+ * untracked and binary paths the user opted in (S3), none by default.
+ * Each call mints a new handoff id. Invokes `handoff_prepare` with
+ * `{ adapterId, selected }`.
+ *
+ * # Errors
+ * `unknown-adapter`, `invalid-request`, `run-active`,
+ * `workspace-unavailable`, `outbox-invalid`, `git-unavailable`,
+ * `harness-not-stopped`, `not-repository-root`, `shallow-repository`,
+ * `worktree-changed`, `git-failed`, `filter-driver-unsupported`,
+ * `handoff-store-unavailable`. Blocks are not errors: the preview lists them.
+ */
+export async function handoffPrepare(adapterId: string, selected: readonly string[]): Promise<HandoffPrepare> {
+  return call('handoff_prepare', { adapterId, selected: [...selected] }, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-prepare/1')
+    return compact({
+      schema: 'omnifrons.handoff-prepare/1' as const,
+      remote: r.optionalText(body.remote, 'remote'),
+      recorded: r.flag(body.recorded, 'recorded'),
+      preview: readPreview(r, body.preview, 'preview'),
+    })
+  })
+}
+
+/**
+ * Approve the prepared handoff: the shell rebuilds the candidate and
+ * refuses `handoff-not-approvable` while a block remains, or
+ * `handoff-drift` (naming the changed parts) when it differs from the
+ * preview. Invokes `handoff_approve` with `{ handoffId }`.
+ */
+export async function handoffApprove(handoffId: string): Promise<HandoffApprove> {
+  return call('handoff_approve', { handoffId }, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-approve/1')
+    return {
+      schema: 'omnifrons.handoff-approve/1' as const,
+      handoffId: r.text(body.handoffId, 'handoffId', isHandoffId),
+      base: r.text(body.base, 'base', isObjectId),
+      tree: r.text(body.tree, 'tree', isObjectId),
+      manifestDigest: r.text(body.manifestDigest, 'manifestDigest', (hex) => DIGEST.test(hex)),
+    }
+  })
+}
+
+/**
+ * Whether consent holds for the upstream remote's Git configuration (S6),
+ * and what to show when it does not. Invokes `handoff_consent_check` with
+ * no arguments. Errors: `no-upstream`, `remote-refused`,
+ * `workspace-unavailable`, `git-unavailable`, `handoff-store-unavailable`.
+ */
+export async function handoffConsentCheck(): Promise<HandoffConsentCheck> {
+  return call('handoff_consent_check', undefined, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-consent-check/1')
+    const granted = r.flag(body.granted, 'granted')
+    const consent = r.optional(body.consent, () => readConsent(r, body.consent, 'consent'))
+    if ((consent === undefined) !== granted) r.fail('consent')
+    return compact({
+      schema: 'omnifrons.handoff-consent-check/1' as const,
+      remote: r.text(body.remote, 'remote'),
+      granted,
+      consent,
+    })
+  })
+}
+
+/**
+ * Grant consent for `remote`'s configuration as it was shown: `digest` is
+ * the one the shown consent carried, so a configuration changed since is
+ * refused `consent-changed` with the configuration as it is now. Invokes
+ * `handoff_consent_grant` with `{ remote, digest }`.
+ */
+export async function handoffConsentGrant(remote: string, digest: string): Promise<HandoffConsentGrant> {
+  return call('handoff_consent_grant', { remote, digest }, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-consent-grant/1')
+    return { schema: 'omnifrons.handoff-consent-grant/1' as const, remote: r.text(body.remote, 'remote') }
+  })
+}
+
+/**
+ * Confirm publishing this handoff to a remote that may be public
+ * (HTP-001-R17): asked for every handoff. Invokes
+ * `handoff_confirm_public_remote` with `{ handoffId }`.
+ */
+export async function handoffConfirmPublicRemote(handoffId: string): Promise<HandoffConfirm> {
+  return call('handoff_confirm_public_remote', { handoffId }, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-confirm-public-remote/1')
+    return {
+      schema: 'omnifrons.handoff-confirm-public-remote/1' as const,
+      handoffId: r.text(body.handoffId, 'handoffId', isHandoffId),
+    }
+  })
+}
+
+/**
+ * Publish (or resume publishing) the approved handoff (S5): the commit,
+ * the create-only local ref, the exact non-forced push, then
+ * `published-unverified`. Invokes `handoff_publish` with `{ handoffId }`.
+ *
+ * # Errors
+ * `handoff-not-approved`, `consent-needed` (with the consent to show),
+ * `public-remote-unconfirmed`, `push-rejected` (kept for a retry),
+ * `handoff-uncertain`, `git-failed`, and the store's and Git's codes.
+ */
+export async function handoffPublish(handoffId: string): Promise<HandoffPublish> {
+  return call('handoff_publish', { handoffId }, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-publish/1')
+    return {
+      schema: 'omnifrons.handoff-publish/1' as const,
+      handoffId: r.text(body.handoffId, 'handoffId', isHandoffId),
+      managedRef: r.text(body.managedRef, 'managedRef', isManagedRef),
+      commit: r.text(body.commit, 'commit', isObjectId),
+      state: r.token(body.state, 'state', HANDOFF_STATES),
+    }
+  })
+}
+
+/**
+ * Cancel a handoff before it is claimed: the remote ref deleted under a
+ * lease, then the local ref, then `aborted` (S8). Invokes
+ * `handoff_cancel` with `{ handoffId }`.
+ */
+export async function handoffCancel(handoffId: string): Promise<HandoffCancel> {
+  return call('handoff_cancel', { handoffId }, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-cancel/1')
+    return {
+      schema: 'omnifrons.handoff-cancel/1' as const,
+      handoffId: r.text(body.handoffId, 'handoffId', isHandoffId),
+      localRef: r.token(body.localRef, 'localRef', HANDOFF_REF_CLEANUPS),
+      remoteRef: r.token(body.remoteRef, 'remoteRef', HANDOFF_REF_CLEANUPS),
+      state: r.token(body.state, 'state', HANDOFF_STATES),
+    }
+  })
+}
+
+/** The handoffs this device prepared in the workspace's project, ascending. Invokes `handoff_list_sent`. */
+export async function handoffListSent(): Promise<HandoffSentList> {
+  return call('handoff_list_sent', undefined, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-sent/1')
+    return {
+      schema: 'omnifrons.handoff-sent/1' as const,
+      handoffs: r.list(body.handoffs, 'handoffs', (value, field) => {
+        const sent = r.object(value, field)
+        return compact({
+          handoffId: r.text(sent.handoffId, at(field, 'handoffId'), isHandoffId),
+          agent: r.text(sent.agent, at(field, 'agent'), isAgent),
+          managedRef: r.text(sent.managedRef, at(field, 'managedRef'), isManagedRef),
+          state: r.token(sent.state, at(field, 'state'), HANDOFF_STATES),
+          reason: r.optional(sent.reason, () => r.token(sent.reason, at(field, 'reason'), HANDOFF_UNCERTAIN_REASONS)),
+          commit: r.optionalText(sent.commit, at(field, 'commit'), isObjectId),
+          createdUnixSeconds: r.count(sent.createdUnixSeconds, at(field, 'createdUnixSeconds')),
+        })
+      }),
+    }
+  })
+}
+
+/**
+ * The upstream remote's handoff refs, the stale ones marked (S8). Reaches
+ * the remote, so it may answer `consent-needed`. Invokes
+ * `handoff_list_remote` with no arguments.
+ */
+export async function handoffListRemote(): Promise<HandoffRemoteList> {
+  return call('handoff_list_remote', undefined, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-remote/1')
+    return {
+      schema: 'omnifrons.handoff-remote/1' as const,
+      remote: r.text(body.remote, 'remote'),
+      handoffs: r.list(body.handoffs, 'handoffs', (value, field) => {
+        const remote = r.object(value, field)
+        return compact({
+          managedRef: r.text(remote.managedRef, at(field, 'managedRef'), isManagedRef),
+          agent: r.text(remote.agent, at(field, 'agent'), isAgent),
+          handoffId: r.text(remote.handoffId, at(field, 'handoffId'), isHandoffId),
+          commit: r.text(remote.commit, at(field, 'commit'), isObjectId),
+          createdUnixSeconds: r.count(remote.createdUnixSeconds, at(field, 'createdUnixSeconds')),
+          stale: r.flag(remote.stale, at(field, 'stale')),
+          received: r.optional(remote.received, () => r.token(remote.received, at(field, 'received'), HANDOFF_STATES)),
+        })
+      }),
+      unrecognized: r.count(body.unrecognized, 'unrecognized'),
+    }
+  })
+}
+
+/**
+ * Fetch, validate and preview a remote handoff (S7; HTP-001-R4) before any
+ * change to the checkout: the project's root commits and the remote tell
+ * forks apart (S9). Invokes `handoff_receive_preview` with `{ managedRef }`.
+ *
+ * # Errors
+ * `handoff-invalid` (its check's token), `project-mismatch`,
+ * `handoff-not-on-remote`, `consent-needed`, and the store's and Git's codes.
+ */
+export async function handoffReceivePreview(managedRef: string): Promise<HandoffReceivePreview> {
+  return call('handoff_receive_preview', { managedRef }, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-receive-preview/1')
+    return compact({
+      schema: 'omnifrons.handoff-receive-preview/1' as const,
+      handoffId: r.text(body.handoffId, 'handoffId', isHandoffId),
+      agent: r.text(body.agent, 'agent', isAgent),
+      managedRef: r.text(body.managedRef, 'managedRef', isManagedRef),
+      predecessor: r.optionalText(body.predecessor, 'predecessor', isHandoffId),
+      project: r.text(body.project, 'project', isProject),
+      remote: r.text(body.remote, 'remote'),
+      remoteUrl: r.text(body.remoteUrl, 'remoteUrl'),
+      base: r.text(body.base, 'base', isObjectId),
+      commit: r.text(body.commit, 'commit', isObjectId),
+      manifestDigest: r.text(body.manifestDigest, 'manifestDigest', (hex) => DIGEST.test(hex)),
+      ...readChanges(r, body, ''),
+      state: r.token(body.state, 'state', HANDOFF_STATES),
+    })
+  })
+}
+
+/**
+ * Claim the previewed handoff into a new worktree detached at its commit
+ * (S7), then delete the remote ref (S8). `worktree` is an absolute path;
+ * without one the shell uses `<repo>-handoffs/<handoff-id>` next to the
+ * repository, and `worktree` is sent as `null`. Invokes `handoff_claim`
+ * with `{ managedRef, worktree }`.
+ *
+ * # Errors
+ * `handoff-not-previewed`, `worktree-path-refused`, `worktree-path-taken`,
+ * `invalid-request`, `handoff-uncertain`, and the store's and Git's codes.
+ */
+export async function handoffClaim(managedRef: string, worktree?: string): Promise<HandoffClaim> {
+  return call('handoff_claim', { managedRef, worktree: worktree ?? null }, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-claim/1')
+    return {
+      schema: 'omnifrons.handoff-claim/1' as const,
+      handoffId: r.text(body.handoffId, 'handoffId', isHandoffId),
+      worktreeDisplayPath: r.text(body.worktreeDisplayPath, 'worktreeDisplayPath'),
+      state: r.token(body.state, 'state', HANDOFF_STATES),
+    }
+  })
+}
+
+/**
+ * Delete a stale handoff ref (older than 7 days, S8) from the remote under
+ * a lease on `commit`, the one the listing showed. Invokes
+ * `handoff_cleanup_stale` with `{ managedRef, commit }`.
+ */
+export async function handoffCleanupStale(managedRef: string, commit: string): Promise<HandoffCleanup> {
+  return call('handoff_cleanup_stale', { managedRef, commit }, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-cleanup/1')
+    return {
+      schema: 'omnifrons.handoff-cleanup/1' as const,
+      managedRef: r.text(body.managedRef, 'managedRef', isManagedRef),
+      result: r.token(body.result, 'result', HANDOFF_CLEANUP_RESULTS),
+    }
+  })
+}
+
+// -- Reading a rejection --
+
+/** `code`'s detail, checked against the catalogue, or `undefined` when it is absent or does not check out. */
+function readDetail(code: HandoffErrorCode, value: unknown): HandoffShellError['detail'] {
+  if (value === undefined) return undefined
+  const r = reader(code)
+  try {
+    const body = r.object(value, 'detail')
+    if (Object.hasOwn(HANDOFF_REASON_TOKENS, code)) {
+      return { reason: r.token(body.reason, 'reason', HANDOFF_REASON_TOKENS[code as HandoffReasonCode]) }
+    }
+    switch (code) {
+      case 'handoff-concluded':
+      case 'handoff-wrong-state':
+        return { state: r.token(body.state, 'state', HANDOFF_STATES) }
+      case 'consent-needed':
+      case 'consent-changed':
+        return { consent: readConsent(r, body.consent, 'consent') }
+      case 'handoff-not-approvable':
+        return {
+          reason: r.token(body.reason, 'reason', ['blocked', 'no-candidate'] as const),
+          pathBlocks: r.count(body.pathBlocks, 'pathBlocks'),
+          repositoryBlocks: r.count(body.repositoryBlocks, 'repositoryBlocks'),
+        }
+      case 'handoff-drift':
+        return { changed: r.list(body.changed, 'changed', (part, field) => r.token(part, field, HANDOFF_BINDING_PARTS)) }
+      case 'push-rejected':
+        return compact({
+          reason: r.token(body.reason, 'reason', HANDOFF_PUSH_REJECTIONS),
+          remoteMessage: r.optional(body.remoteMessage, () => r.anyText(body.remoteMessage, 'remoteMessage')),
+        })
+      case 'git-failed':
+      case 'filter-driver-unsupported':
+        return {
+          kind: r.token(body.kind, 'kind', HANDOFF_GIT_FAILURES),
+          gitMessage: r.anyText(body.gitMessage, 'gitMessage'),
+        }
+      default:
+        // A code the catalogue gives no detail: whatever came is not shown.
+        return undefined
+    }
+  } catch (error: unknown) {
+    if (error instanceof HandoffPayloadError) return undefined
+    throw error
+  }
+}
+
+/**
+ * A rejected handoff call, read for display: a handoff code with its
+ * detail checked (a detail that does not check out is dropped), another
+ * shell code with the shell's own message, a malformed answer naming the
+ * command and field, or `unexpected` for anything else.
+ */
+export function handoffFailure(error: unknown): HandoffFailure {
+  if (error instanceof HandoffPayloadError) return { kind: 'malformed', command: error.command, field: error.field }
+  if (!isShellError(error)) return { kind: 'unexpected' }
+  const { code, message } = error
+  if (!(HANDOFF_ERROR_CODES as readonly string[]).includes(code)) return { kind: 'shell', code, message }
+  const detail = readDetail(code as HandoffErrorCode, (error as { detail?: unknown }).detail)
+  return { kind: 'handoff', error: compact({ code, message, detail }) as HandoffShellError }
+}

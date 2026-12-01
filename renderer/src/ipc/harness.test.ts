@@ -3934,7 +3934,7 @@ const SHELL_ERROR_CODES = [
   'project-mismatch',
   'inventory-unavailable',
   'checkpoint-concluded',
-  // The portable-work handoff's own codes (`src-tauri/src/ipc/handoff.rs`).
+  // The portable-work handoff's own codes (`./handoff.ts` HANDOFF_SHELL_CODES).
   'git-unavailable',
   'harness-not-stopped',
   'not-repository-root',

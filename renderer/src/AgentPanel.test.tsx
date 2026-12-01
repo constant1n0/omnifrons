@@ -16284,3 +16284,49 @@ describe('a refused or accepted launch and the outgoing run\'s late answers', ()
 function countOf(cmds: string[], cmd: string): number {
   return cmds.filter((entry) => entry === cmd).length
 }
+
+describe('AgentPanel hosts the portable-work handoff (task T6)', () => {
+  const PREPARED = {
+    schema: 'omnifrons.handoff-prepare/1',
+    remote: 'origin',
+    recorded: true,
+    preview: {
+      handoffId: '20261201T120000Z-0123456789abcdef',
+      base: 'a1'.repeat(20),
+      tree: 'b2'.repeat(20),
+      manifestDigest: 'd4'.repeat(32),
+      trackedChanges: [],
+      deletions: [],
+      selectedUntracked: [],
+      exclusions: [],
+      pathBlocks: [],
+      repositoryBlocks: [],
+      blocked: false,
+    },
+  }
+
+  it("prepares with the adapter picked on the panel, and holds the sender's actions while a run is live", async () => {
+    const prepares: Record<string, unknown>[] = []
+    const channel = await startAndCaptureChannel((cmd, args) => {
+      if (cmd === 'handoff_prepare') {
+        prepares.push(args)
+        return PREPARED
+      }
+      throw new Error(`unexpected command: ${cmd}`)
+    }, 'pty-cli')
+
+    const handoff = screen.getByRole('region', { name: 'Handoff' })
+    const prepare = within(handoff).getByRole('button', { name: 'Prepare handoff' }) as HTMLButtonElement
+    expect(prepare.disabled).toBe(true)
+    expect(within(handoff).getByText('Prepare needs: the run to end.')).toBeTruthy()
+
+    act(() => {
+      channel.onmessage({ stream: 'state', body: { id: 7, seq: 1, droppedBefore: 0, state: 'exited', code: 0 } })
+    })
+    await waitFor(() => expect(prepare.disabled).toBe(false))
+    fireEvent.click(prepare)
+
+    await within(handoff).findByRole('region', { name: 'Handoff preview' })
+    expect(prepares).toEqual([{ adapterId: 'pty-cli', selected: [] }])
+  })
+})

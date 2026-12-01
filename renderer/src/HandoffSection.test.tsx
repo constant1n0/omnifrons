@@ -1,0 +1,744 @@
+// The portable-work handoff section (task T6 of
+// `odd/tasks/portable-work-handoff.md`, S2-S9): the sender's preview,
+// opt-in, approval, consent, public-remote confirmation, publish and
+// cancel; the receiver's listing, preview, claim and cleanup; and the
+// error line. Rendered alone with a mocked `invoke`; `AgentPanel.test.tsx`
+// covers how the panel hosts it.
+
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, describe, expect, it } from 'vitest'
+
+import { HandoffSection } from './HandoffSection'
+import type {
+  HandoffApprove,
+  HandoffConsent,
+  HandoffPrepare,
+  HandoffPreview,
+  HandoffReceivePreview,
+  HandoffRemoteList,
+  HandoffSentList,
+} from './ipc/handoff'
+
+const HID = '20261201T120000Z-0123456789abcdef'
+const NEXT_HID = '20261201T120500Z-00112233445566ff'
+const OLD_HID = '20261120T090000Z-fedcba9876543210'
+const REF = `refs/omnifrons/handoffs/claude-code/${HID}`
+const OLD_REF = `refs/omnifrons/handoffs/claude-code/${OLD_HID}`
+const BASE = 'a1'.repeat(20)
+const TREE = 'b2'.repeat(20)
+const COMMIT = 'c3'.repeat(20)
+const DIGEST = 'd4'.repeat(32)
+const BLOB = 'e5'.repeat(20)
+const ROOT = 'f6'.repeat(20)
+
+/** A clean preview: nothing blocks, one untracked and one binary file left out until opted in. */
+const CLEAN_PREVIEW: HandoffPreview = {
+  handoffId: HID,
+  base: BASE,
+  tree: TREE,
+  manifestDigest: DIGEST,
+  trackedChanges: [
+    { path: 'src/lib.rs', origin: 'tracked', change: 'modified', mode: '100644', object: BLOB, size: 120, binary: false },
+    { path: 'run.sh', origin: 'tracked', change: 'added', mode: '100755', object: BLOB, size: 30, binary: false },
+  ],
+  deletions: [{ path: 'old.txt', origin: 'tracked', change: 'deleted' }],
+  selectedUntracked: [],
+  exclusions: [
+    { path: 'target/out.o', class: 'ignored' },
+    { path: '.omnifrons/outbox/a.pdf', class: 'outbox' },
+    { path: '.omnifrons/state', class: 'product-directory' },
+    { path: 'scratch.txt', class: 'untracked-not-selected' },
+    { path: 'logo.png', class: 'binary-not-selected' },
+    { path: 'fifo', class: 'special-file' },
+  ],
+  pathBlocks: [],
+  repositoryBlocks: [],
+  blocked: false,
+}
+
+const CLEAN: HandoffPrepare = { schema: 'omnifrons.handoff-prepare/1', remote: 'origin', recorded: true, preview: CLEAN_PREVIEW }
+
+/** A preview with every path block reason and every repository block. */
+const BLOCKED: HandoffPrepare = {
+  ...CLEAN,
+  preview: {
+    ...CLEAN_PREVIEW,
+    pathBlocks: [
+      { path: '.env', reasons: [{ reason: 'suspected-secret', rule: 'dot-env' }] },
+      { path: 'keys/id_ed25519', reasons: [{ reason: 'suspected-secret', rule: 'ssh-private-key' }] },
+      { path: 'config.yml', reasons: [{ reason: 'suspected-secret', rule: 'secret-shaped-content' }, { reason: 'content-not-scanned' }] },
+      { path: 'big.bin', reasons: [{ reason: 'oversized', size: 6_000_000, limit: 5_242_880 }] },
+      { path: 'vendor/lib', reasons: [{ reason: 'nested-repository' }] },
+      { path: 'deps/a', reasons: [{ reason: 'dirty-submodule' }] },
+      { path: 'deps/b', reasons: [{ reason: 'unreachable-submodule-pointer' }] },
+      { path: 'link', reasons: [{ reason: 'symlink-escapes-root' }] },
+      { path: 'art.psd', reasons: [{ reason: 'lfs' }, { reason: 'filter' }] },
+    ],
+    repositoryBlocks: [
+      { block: 'divergent-state', state: 'rebase' },
+      { block: 'unrepresentable-paths', count: 2 },
+      { block: 'no-upstream' },
+      { block: 'no-head' },
+    ],
+    blocked: true,
+  },
+}
+
+const APPROVED: HandoffApprove = {
+  schema: 'omnifrons.handoff-approve/1',
+  handoffId: HID,
+  base: BASE,
+  tree: TREE,
+  manifestDigest: DIGEST,
+}
+
+const CONSENT: HandoffConsent = {
+  remote: 'origin',
+  url: 'https://example.invalid/repo.git',
+  findings: [
+    { scope: 'global', key: 'credential.helper', value: 'store', class: 'execution-capable' },
+    { scope: 'local', key: 'http.sslVerify', class: 'security-relevant' },
+  ],
+  digest: DIGEST,
+}
+
+const CONSENT_NEEDED = { schema: 'omnifrons.handoff-consent-check/1', remote: 'origin', granted: false, consent: CONSENT }
+const CONSENT_GRANTED = { schema: 'omnifrons.handoff-consent-check/1', remote: 'origin', granted: true }
+
+const PUBLISHED = {
+  schema: 'omnifrons.handoff-publish/1',
+  handoffId: HID,
+  managedRef: REF,
+  commit: COMMIT,
+  state: 'published-unverified',
+}
+
+const SENT: HandoffSentList = {
+  schema: 'omnifrons.handoff-sent/1',
+  handoffs: [
+    { handoffId: OLD_HID, agent: 'claude-code', managedRef: OLD_REF, state: 'claimed', commit: COMMIT, createdUnixSeconds: 1_795_165_200 },
+    {
+      handoffId: HID,
+      agent: 'claude-code',
+      managedRef: REF,
+      state: 'uncertain',
+      reason: 'remote-ref-elsewhere',
+      commit: COMMIT,
+      createdUnixSeconds: 1_796_126_400,
+    },
+  ],
+}
+
+const REMOTE_LIST: HandoffRemoteList = {
+  schema: 'omnifrons.handoff-remote/1',
+  remote: 'origin',
+  handoffs: [
+    { managedRef: OLD_REF, agent: 'claude-code', handoffId: OLD_HID, commit: COMMIT, createdUnixSeconds: 1_795_165_200, stale: true },
+    { managedRef: REF, agent: 'claude-code', handoffId: HID, commit: COMMIT, createdUnixSeconds: 1_796_126_400, stale: false },
+  ],
+  unrecognized: 1,
+}
+
+const RECEIVED: HandoffReceivePreview = {
+  schema: 'omnifrons.handoff-receive-preview/1',
+  handoffId: HID,
+  agent: 'claude-code',
+  managedRef: REF,
+  project: `${BASE},${ROOT}`,
+  remote: 'origin',
+  remoteUrl: 'https://example.invalid/repo.git',
+  base: BASE,
+  commit: COMMIT,
+  manifestDigest: DIGEST,
+  trackedChanges: [{ path: 'src/lib.rs', origin: 'tracked', change: 'modified', mode: '100644', object: BLOB, size: 120, binary: false }],
+  deletions: [{ path: 'old.txt', origin: 'tracked', change: 'deleted' }],
+  selectedUntracked: [{ path: 'notes.md', origin: 'untracked', change: 'added', mode: '100644', object: BLOB, size: 8, binary: false }],
+  state: 'published-unverified',
+}
+
+interface Call {
+  cmd: string
+  args: Record<string, unknown>
+}
+
+type Handler = (cmd: string, args: Record<string, unknown>) => unknown
+
+/** Renders the section with every command answered by `onCommand`; returns the calls it made. */
+function mount(onCommand: Handler, props: { adapterId?: string | null; runActive?: boolean } = {}): Call[] {
+  const calls: Call[] = []
+  mockIPC((cmd, rawArgs) => {
+    const args = (rawArgs ?? {}) as Record<string, unknown>
+    calls.push({ cmd, args })
+    return onCommand(cmd, args)
+  })
+  const adapterId = props.adapterId === undefined ? 'claude-code' : props.adapterId
+  render(<HandoffSection adapterId={adapterId} runActive={props.runActive ?? false} />)
+  return calls
+}
+
+/** Answers each command from `answers`; any other command fails the test. */
+function answers(table: Record<string, unknown | ((args: Record<string, unknown>) => unknown)>): Handler {
+  return (cmd, args) => {
+    if (!(cmd in table)) throw new Error(`unexpected command: ${cmd}`)
+    const answer = table[cmd]
+    return typeof answer === 'function' ? (answer as (args: Record<string, unknown>) => unknown)(args) : answer
+  }
+}
+
+function argsOf(calls: Call[], cmd: string): Record<string, unknown>[] {
+  return calls.filter((call) => call.cmd === cmd).map((call) => call.args)
+}
+
+function button(name: string): HTMLButtonElement {
+  return screen.getByRole('button', { name }) as HTMLButtonElement
+}
+
+function items(label: string, scope: HTMLElement = document.body): string[] {
+  return within(within(scope).getByRole('list', { name: label }))
+    .getAllByRole('listitem')
+    .map((item) => item.textContent ?? '')
+}
+
+/** Clicks "Prepare handoff" and waits for the preview. */
+async function prepare(): Promise<HTMLElement> {
+  fireEvent.click(button('Prepare handoff'))
+  return screen.findByRole('region', { name: 'Handoff preview' })
+}
+
+/** The single error line's text. */
+async function alertText(): Promise<string> {
+  return (await screen.findByRole('alert')).textContent ?? ''
+}
+
+afterEach(() => {
+  clearMocks()
+})
+
+describe('HandoffSection prepare and preview (S2, S4)', () => {
+  it('prepares with the picked adapter and no selection, and previews every change and exclusion class', async () => {
+    const calls = mount(answers({ handoff_prepare: CLEAN }))
+
+    const preview = await prepare()
+
+    expect(argsOf(calls, 'handoff_prepare')).toEqual([{ adapterId: 'claude-code', selected: [] }])
+    expect(within(preview).getByLabelText('Publish remote').textContent).toBe('Remote: origin (the branch upstream)')
+    expect(within(preview).getByLabelText('Candidate binding').textContent).toBe(
+      `Handoff ${HID}, base ${BASE}, tree ${TREE}, manifest ${DIGEST}`,
+    )
+    expect(items('Tracked changes', preview)).toEqual(['src/lib.rs — modified, 120 bytes', 'run.sh — added, 30 bytes, executable'])
+    expect(items('Deletions', preview)).toEqual(['old.txt — deleted'])
+    expect(items('Selected untracked files', preview)).toEqual(['none'])
+    expect(items('Excluded paths', preview)).toEqual([
+      'target/out.o — ignored by Git; it cannot be opted in',
+      '.omnifrons/outbox/a.pdf — the outbox; never handed off',
+      '.omnifrons/state — an Omnifrons product directory; never handed off',
+      'fifo — not a regular file, link or submodule; it cannot be handed off',
+    ])
+    expect(items('Blocked paths', preview)).toEqual(['none'])
+    expect(items('Repository blocks', preview)).toEqual(['none'])
+  })
+
+  it('names every path block with each reason, and every repository block', async () => {
+    mount(answers({ handoff_prepare: BLOCKED }))
+
+    const preview = await prepare()
+
+    expect(items('Blocked paths', preview)).toEqual([
+      '.env: may hold a secret (a .env file)',
+      'keys/id_ed25519: may hold a secret (an SSH private key name)',
+      'config.yml: may hold a secret (secret-shaped content); its content could not be scanned for secrets',
+      'big.bin: larger than the limit (6000000 bytes; the limit is 5242880 bytes)',
+      'vendor/lib: a nested Git repository',
+      'deps/a: a submodule with uncommitted changes',
+      'deps/b: a submodule pointer the remote may not have',
+      'link: a symbolic link that points outside the repository',
+      'art.psd: a Git LFS pointer; a file under a Git filter',
+    ])
+    expect(items('Repository blocks', preview)).toEqual([
+      'a rebase is in progress',
+      '2 paths cannot be represented in a handoff',
+      'the current branch has no upstream remote',
+      'the repository has no commit to hand off from',
+    ])
+  })
+
+  it('says when no candidate was built and no remote is known', async () => {
+    const bare: Partial<HandoffPreview> = { ...CLEAN_PREVIEW }
+    delete bare.base
+    delete bare.tree
+    delete bare.manifestDigest
+    mount(answers({ handoff_prepare: { schema: CLEAN.schema, recorded: false, preview: bare } }))
+
+    const preview = await prepare()
+
+    expect(within(preview).getByLabelText('Publish remote').textContent).toBe('Remote: none (the branch has no upstream)')
+    expect(within(preview).getByLabelText('Candidate binding').textContent).toBe(`Handoff ${HID}: no candidate was built`)
+    expect(button('Approve handoff').disabled).toBe(true)
+    expect(screen.getByText('Approve needs: a built candidate.')).toBeTruthy()
+  })
+})
+
+/** `CLEAN` prepared again with `scratch.txt` opted in, under a new handoff id. */
+const WITH_SCRATCH: HandoffPrepare = {
+  ...CLEAN,
+  preview: {
+    ...CLEAN_PREVIEW,
+    handoffId: NEXT_HID,
+    selectedUntracked: [{ path: 'scratch.txt', origin: 'untracked', change: 'added', mode: '100644', object: BLOB, size: 5, binary: false }],
+    exclusions: CLEAN_PREVIEW.exclusions.filter((exclusion) => exclusion.path !== 'scratch.txt'),
+  },
+}
+
+function checkbox(name: RegExp): HTMLInputElement {
+  return screen.getByRole('checkbox', { name }) as HTMLInputElement
+}
+
+describe('HandoffSection opt-in (S3)', () => {
+  it('offers each untracked and binary file left out as a checkbox, none checked, and nothing else', async () => {
+    mount(answers({ handoff_prepare: CLEAN }))
+
+    const preview = await prepare()
+
+    const group = within(preview).getByRole('group', { name: 'Files to opt in' })
+    const boxes = within(group).getAllByRole('checkbox') as HTMLInputElement[]
+    expect(boxes.map((box) => box.checked)).toEqual([false, false])
+    expect(checkbox(/^scratch\.txt/).labels?.[0]?.textContent).toBe('scratch.txt — untracked; not selected')
+    expect(checkbox(/^logo\.png/).labels?.[0]?.textContent).toBe('logo.png — binary; not selected')
+    expect(within(group).queryByRole('checkbox', { name: /target\/out\.o/ })).toBeNull()
+  })
+
+  it('prepares again with the selection when a file is checked, and again without it when unchecked', async () => {
+    const calls = mount(
+      answers({ handoff_prepare: (args: Record<string, unknown>) => ((args.selected as string[]).length === 0 ? CLEAN : WITH_SCRATCH) }),
+    )
+    await prepare()
+
+    fireEvent.click(checkbox(/^scratch\.txt/))
+
+    await waitFor(() => expect(checkbox(/^scratch\.txt/).checked).toBe(true))
+    expect(screen.getByLabelText('Candidate binding').textContent).toContain(NEXT_HID)
+    expect(checkbox(/^scratch\.txt/).labels?.[0]?.textContent).toBe('scratch.txt — selected')
+    expect(items('Selected untracked files')).toEqual(['scratch.txt — added, 5 bytes'])
+
+    fireEvent.click(checkbox(/^scratch\.txt/))
+
+    await waitFor(() => expect(checkbox(/^scratch\.txt/).checked).toBe(false))
+    expect(argsOf(calls, 'handoff_prepare').map((args) => args.selected)).toEqual([[], ['scratch.txt'], []])
+  })
+
+  it('keeps the shown selection when preparing again is refused', async () => {
+    let first = true
+    mount(
+      answers({
+        handoff_prepare: () => {
+          if (first) {
+            first = false
+            return CLEAN
+          }
+          return Promise.reject({ code: 'worktree-changed', message: 'the worktree changed' })
+        },
+      }),
+    )
+    await prepare()
+
+    fireEvent.click(checkbox(/^scratch\.txt/))
+
+    expect(await alertText()).toBe('worktree-changed: The worktree changed while the candidate was built. Prepare again.')
+    expect(checkbox(/^scratch\.txt/).checked).toBe(false)
+    expect(screen.getByLabelText('Candidate binding').textContent).toContain(HID)
+  })
+})
+
+describe('HandoffSection approval (S2, S4)', () => {
+  it('holds Approve while anything blocks', async () => {
+    const calls = mount(answers({ handoff_prepare: BLOCKED }))
+    await prepare()
+
+    expect(button('Approve handoff').disabled).toBe(true)
+    expect(screen.getByText('Approve needs: every block resolved.')).toBeTruthy()
+    fireEvent.click(button('Approve handoff'))
+    expect(argsOf(calls, 'handoff_approve')).toEqual([])
+  })
+
+  it('approves the previewed handoff id, shows the binding, then checks the remote consent', async () => {
+    const calls = mount(answers({ handoff_prepare: CLEAN, handoff_approve: APPROVED, handoff_consent_check: CONSENT_GRANTED }))
+    await prepare()
+
+    fireEvent.click(button('Approve handoff'))
+
+    const approval = await screen.findByLabelText('Approval')
+    expect(approval.textContent).toBe(`Approved: handoff ${HID}, base ${BASE}, tree ${TREE}, manifest ${DIGEST}`)
+    await screen.findByText('Git may reach origin: consent granted.')
+    expect(argsOf(calls, 'handoff_approve')).toEqual([{ handoffId: HID }])
+    expect(argsOf(calls, 'handoff_consent_check')).toEqual([{}])
+  })
+
+  it('shows the drift fields when the candidate changed, and asks for a new preparation', async () => {
+    mount(
+      answers({
+        handoff_prepare: CLEAN,
+        handoff_approve: () =>
+          Promise.reject({ code: 'handoff-drift', message: 'drifted', detail: { changed: ['tree', 'manifest'] } }),
+      }),
+    )
+    await prepare()
+
+    fireEvent.click(button('Approve handoff'))
+
+    expect(await alertText()).toBe(
+      'handoff-drift: The candidate changed after the preview. Prepare and approve it again. Changed: tree, manifest.',
+    )
+    expect(button('Approve handoff').disabled).toBe(true)
+    expect(screen.getByText('Approve needs: a new preparation.')).toBeTruthy()
+  })
+})
+
+/** Prepares and approves `CLEAN`; the consent check answers `check`. */
+async function approve(table: Record<string, unknown | ((args: Record<string, unknown>) => unknown)>, check: unknown): Promise<Call[]> {
+  const calls = mount(answers({ handoff_prepare: CLEAN, handoff_approve: APPROVED, handoff_consent_check: check, ...table }))
+  await prepare()
+  fireEvent.click(button('Approve handoff'))
+  await screen.findByLabelText('Approval')
+  return calls
+}
+
+describe('HandoffSection consent (S6)', () => {
+  it('shows the remote, its URL and every finding, and grants with the digest it showed', async () => {
+    const calls = await approve({ handoff_consent_grant: { schema: 'omnifrons.handoff-consent-grant/1', remote: 'origin' } }, CONSENT_NEEDED)
+
+    const consent = await screen.findByRole('region', { name: 'Remote consent' })
+    expect(within(consent).getByLabelText('Consent remote').textContent).toBe('Remote: origin (https://example.invalid/repo.git)')
+    expect(items('Git configuration findings', consent)).toEqual([
+      'global credential.helper = store (execution-capable)',
+      'local http.sslVerify (security-relevant)',
+    ])
+    fireEvent.click(button('Allow Git to reach origin'))
+
+    await screen.findByText('Git may reach origin: consent granted.')
+    expect(argsOf(calls, 'handoff_consent_grant')).toEqual([{ remote: 'origin', digest: DIGEST }])
+    expect(screen.queryByRole('region', { name: 'Remote consent' })).toBeNull()
+  })
+
+  it('shows the changed configuration when the grant is refused, and grants with the new digest', async () => {
+    const changed = { ...CONSENT, digest: 'ab'.repeat(32), findings: [{ scope: 'local', key: 'core.sshCommand', value: 'ssh -i k', class: 'execution-capable' }] }
+    let refused = false
+    const calls = await approve(
+      {
+        handoff_consent_grant: () => {
+          if (refused) return { schema: 'omnifrons.handoff-consent-grant/1', remote: 'origin' }
+          refused = true
+          return Promise.reject({ code: 'consent-changed', message: 'changed', detail: { consent: changed } })
+        },
+      },
+      CONSENT_NEEDED,
+    )
+    await screen.findByRole('region', { name: 'Remote consent' })
+    fireEvent.click(button('Allow Git to reach origin'))
+
+    expect(await alertText()).toBe(
+      "consent-changed: The remote's Git configuration changed since it was shown. Review it again below. (remote: origin)",
+    )
+    expect(items('Git configuration findings')).toEqual(['local core.sshCommand = ssh -i k (execution-capable)'])
+    fireEvent.click(button('Allow Git to reach origin'))
+
+    await screen.findByText('Git may reach origin: consent granted.')
+    expect(argsOf(calls, 'handoff_consent_grant').map((args) => args.digest)).toEqual([DIGEST, 'ab'.repeat(32)])
+  })
+})
+
+describe('HandoffSection publish (S5)', () => {
+  it('holds Publish until this handoff is confirmed for a possibly public remote, then publishes it', async () => {
+    const calls = await approve(
+      {
+        handoff_confirm_public_remote: { schema: 'omnifrons.handoff-confirm-public-remote/1', handoffId: HID },
+        handoff_publish: PUBLISHED,
+      },
+      CONSENT_GRANTED,
+    )
+    await screen.findByText('Git may reach origin: consent granted.')
+
+    const confirm = screen.getByRole('region', { name: 'Public remote confirmation' })
+    expect(confirm.textContent).toContain('origin may be public: anyone who can read it can read these changes.')
+    expect(button('Publish handoff').disabled).toBe(true)
+    expect(screen.getByText('Publish needs: the public-remote confirmation.')).toBeTruthy()
+
+    fireEvent.click(button('Confirm publishing to origin'))
+    await waitFor(() => expect(button('Publish handoff').disabled).toBe(false))
+    fireEvent.click(button('Publish handoff'))
+
+    const published = await screen.findByLabelText('Published')
+    expect(published.textContent).toBe(`Published: ${REF} at commit ${COMMIT}; state published-unverified.`)
+    expect(argsOf(calls, 'handoff_confirm_public_remote')).toEqual([{ handoffId: HID }])
+    expect(argsOf(calls, 'handoff_publish')).toEqual([{ handoffId: HID }])
+  })
+
+  it('holds Publish until consent is granted for the remote', async () => {
+    await approve({}, CONSENT_NEEDED)
+    await screen.findByRole('region', { name: 'Remote consent' })
+
+    expect(button('Publish handoff').disabled).toBe(true)
+    expect(screen.getByText('Publish needs: consent for origin, the public-remote confirmation.')).toBeTruthy()
+  })
+
+  it('opens the consent a refused publish carries', async () => {
+    await approve(
+      {
+        handoff_confirm_public_remote: { schema: 'omnifrons.handoff-confirm-public-remote/1', handoffId: HID },
+        handoff_publish: () => Promise.reject({ code: 'consent-needed', message: 'consent', detail: { consent: CONSENT } }),
+      },
+      CONSENT_GRANTED,
+    )
+    await screen.findByText('Git may reach origin: consent granted.')
+    fireEvent.click(button('Confirm publishing to origin'))
+    await waitFor(() => expect(button('Publish handoff').disabled).toBe(false))
+    fireEvent.click(button('Publish handoff'))
+
+    expect(await alertText()).toBe(
+      'consent-needed: Git needs your consent before it reaches this remote. Review it below. (remote: origin)',
+    )
+    expect(screen.getByRole('region', { name: 'Remote consent' })).toBeTruthy()
+    expect(button('Publish handoff').disabled).toBe(true)
+  })
+})
+
+describe('HandoffSection cancel (S8)', () => {
+  it('cancels the open handoff and says what became of each ref', async () => {
+    const cancelled = { schema: 'omnifrons.handoff-cancel/1', handoffId: HID, localRef: 'deleted', remoteRef: 'absent', state: 'aborted' }
+    const calls = mount(answers({ handoff_prepare: CLEAN, handoff_cancel: cancelled }))
+    await prepare()
+
+    fireEvent.click(button('Cancel handoff'))
+
+    const result = await screen.findByLabelText('Cancelled')
+    expect(result.textContent).toBe(`Cancelled ${HID}: local ref deleted, remote ref absent; state aborted.`)
+    expect(argsOf(calls, 'handoff_cancel')).toEqual([{ handoffId: HID }])
+    expect(screen.queryByRole('region', { name: 'Handoff preview' })).toBeNull()
+  })
+})
+
+describe('HandoffSection sent handoffs', () => {
+  it('lists each sent handoff with its HTP state and reason, and cancels one that has not ended', async () => {
+    const cancelled = { schema: 'omnifrons.handoff-cancel/1', handoffId: HID, localRef: 'deleted', remoteRef: 'deleted', state: 'aborted' }
+    const calls = mount(answers({ handoff_list_sent: SENT, handoff_cancel: cancelled }))
+
+    fireEvent.click(button('Show sent handoffs'))
+
+    const sent = await screen.findByRole('region', { name: 'Sent handoffs' })
+    expect(items('Sent handoff list', sent)).toEqual([
+      `${OLD_HID} (claude-code, 2026-11-20T09:00:00Z, commit ${COMMIT.slice(0, 12)}): claimed — claimed by a receiver`,
+      `${HID} (claude-code, 2026-12-01T12:00:00Z, commit ${COMMIT.slice(0, 12)}): uncertain — needs review; the remote ref holds another commit (remote-ref-elsewhere)Cancel`,
+    ])
+    expect(within(sent).queryByRole('button', { name: `Cancel ${OLD_HID}` })).toBeNull()
+
+    fireEvent.click(button(`Cancel ${HID}`))
+
+    await waitFor(() => expect(items('Sent handoff list', sent)[1]).toContain(': aborted — cancelled'))
+    expect(argsOf(calls, 'handoff_cancel')).toEqual([{ handoffId: HID }])
+    expect(within(sent).getByLabelText('Cancelled').textContent).toBe(
+      `Cancelled ${HID}: local ref deleted, remote ref deleted; state aborted.`,
+    )
+  })
+})
+
+/** Lists the remote and waits for its region. */
+async function listRemote(): Promise<HTMLElement> {
+  fireEvent.click(button('List remote handoffs'))
+  return screen.findByRole('region', { name: 'Remote handoffs' })
+}
+
+describe('HandoffSection receiving (S7, S8, S9)', () => {
+  it('lists the remote handoffs, offers stale ones for cleanup, and counts what is not a handoff', async () => {
+    mount(answers({ handoff_list_remote: REMOTE_LIST }))
+
+    const remote = await listRemote()
+
+    expect(within(remote).getByText('Remote: origin')).toBeTruthy()
+    expect(items('Remote handoff list', remote)).toEqual([
+      `${OLD_HID} (claude-code, 2026-11-20T09:00:00Z, commit ${COMMIT.slice(0, 12)}): older than 7 days, unclaimedPreviewClean up`,
+      `${HID} (claude-code, 2026-12-01T12:00:00Z, commit ${COMMIT.slice(0, 12)})Preview`,
+    ])
+    expect(within(remote).getByText('1 ref under the handoff namespace is not a handoff and is not shown.')).toBeTruthy()
+    expect(within(remote).queryByRole('button', { name: `Clean up ${HID}` })).toBeNull()
+  })
+
+  it('cleans up a stale handoff in one click, under the commit the listing showed', async () => {
+    const calls = mount(
+      answers({
+        handoff_list_remote: REMOTE_LIST,
+        handoff_cleanup_stale: { schema: 'omnifrons.handoff-cleanup/1', managedRef: OLD_REF, result: 'deleted' },
+      }),
+    )
+    await listRemote()
+
+    fireEvent.click(button(`Clean up ${OLD_HID}`))
+
+    await waitFor(() => expect(items('Remote handoff list')[0]).toContain('deleted from the remote'))
+    expect(argsOf(calls, 'handoff_cleanup_stale')).toEqual([{ managedRef: OLD_REF, commit: COMMIT }])
+    expect(screen.queryByRole('button', { name: `Clean up ${OLD_HID}` })).toBeNull()
+  })
+
+  it('previews a handoff with the project roots and the remote, and every change', async () => {
+    const calls = mount(answers({ handoff_list_remote: REMOTE_LIST, handoff_receive_preview: RECEIVED }))
+    await listRemote()
+
+    fireEvent.click(button(`Preview ${HID}`))
+
+    const preview = await screen.findByRole('region', { name: 'Received handoff' })
+    expect(argsOf(calls, 'handoff_receive_preview')).toEqual([{ managedRef: REF }])
+    expect(within(preview).getByLabelText('Project').textContent).toBe(`Project root commits: ${BASE}, ${ROOT}`)
+    expect(within(preview).getByLabelText('Received remote').textContent).toBe(
+      'Remote: origin (https://example.invalid/repo.git). Forks of a project share its root commits: check the remote.',
+    )
+    expect(within(preview).getByLabelText('Received state').textContent).toBe(
+      'State: published-unverified — published; not verified, so the claim is yours to make.',
+    )
+    expect(items('Tracked changes', preview)).toEqual(['src/lib.rs — modified, 120 bytes'])
+    expect(items('Deletions', preview)).toEqual(['old.txt — deleted'])
+    expect(items('Selected untracked files', preview)).toEqual(['notes.md — added, 8 bytes'])
+  })
+
+  it('claims next to the repository when no path is typed, and shows where the worktree is', async () => {
+    const claimed = { schema: 'omnifrons.handoff-claim/1', handoffId: HID, worktreeDisplayPath: `/home/u/repo-handoffs/${HID}`, state: 'claimed' }
+    const calls = mount(answers({ handoff_list_remote: REMOTE_LIST, handoff_receive_preview: RECEIVED, handoff_claim: claimed }))
+    await listRemote()
+    fireEvent.click(button(`Preview ${HID}`))
+    await screen.findByRole('region', { name: 'Received handoff' })
+
+    expect(screen.getByText('Leave it empty to create the worktree next to the repository.')).toBeTruthy()
+    fireEvent.click(button('Claim handoff'))
+
+    const result = await screen.findByLabelText('Claimed')
+    expect(result.textContent).toBe(`Claimed: work continues in the new worktree at /home/u/repo-handoffs/${HID}; state claimed.`)
+    expect(argsOf(calls, 'handoff_claim')).toEqual([{ managedRef: REF, worktree: null }])
+  })
+
+  it('claims into the worktree path the user typed', async () => {
+    const claimed = { schema: 'omnifrons.handoff-claim/1', handoffId: HID, worktreeDisplayPath: '/work/next', state: 'claimed' }
+    const calls = mount(answers({ handoff_list_remote: REMOTE_LIST, handoff_receive_preview: RECEIVED, handoff_claim: claimed }))
+    await listRemote()
+    fireEvent.click(button(`Preview ${HID}`))
+    await screen.findByRole('region', { name: 'Received handoff' })
+
+    fireEvent.change(screen.getByLabelText('Worktree path (optional)'), { target: { value: '  /work/next ' } })
+    fireEvent.click(button('Claim handoff'))
+
+    await screen.findByLabelText('Claimed')
+    expect(argsOf(calls, 'handoff_claim')).toEqual([{ managedRef: REF, worktree: '/work/next' }])
+  })
+})
+
+describe('HandoffSection while a run is active', () => {
+  it("holds the sender's actions and says why, while receiving stays available", () => {
+    mount(answers({}), { runActive: true })
+
+    expect(button('Prepare handoff').disabled).toBe(true)
+    expect(screen.getByText('Prepare needs: the run to end.')).toBeTruthy()
+    expect(button('Show sent handoffs').disabled).toBe(false)
+    expect(button('List remote handoffs').disabled).toBe(false)
+  })
+
+  it('holds Prepare without an adapter', () => {
+    mount(answers({}), { adapterId: null })
+
+    expect(button('Prepare handoff').disabled).toBe(true)
+    expect(screen.getByText('Prepare needs: an adapter.')).toBeTruthy()
+  })
+})
+
+/** The fixed sentence each handoff code shows; the shell's own message is never shown for these. */
+const SENTENCES: [string, string][] = [
+  ['run-active', 'A run, a launch, a switch or another handoff step is in progress. Stop the run or wait, then try again.'],
+  ['workspace-unavailable', 'No workspace is picked. Pick the repository to hand off.'],
+  ['unknown-adapter', 'The adapter picked above is not a built-in adapter.'],
+  ['invalid-request', 'The shell refused the request as malformed.'],
+  ['project-mismatch', 'This handoff belongs to another project.'],
+  ['outbox-invalid', 'The outbox policy could not be loaded, so the outbox cannot be left out. Fix the outbox declaration, then try again.'],
+  ['git-unavailable', 'Git could not be used: it is not installed, is too old, or did not answer.'],
+  ['harness-not-stopped', 'The agent run is not proven stopped. Stop it and let it end before handing off.'],
+  ['not-repository-root', 'The workspace is not the root of a Git worktree.'],
+  ['shallow-repository', "A shallow clone cannot hand off: its root commits are not the project's."],
+  ['no-upstream', 'The current branch has no upstream remote to hand off through.'],
+  ['remote-refused', 'The remote is refused: only https and ssh URLs without a credential are allowed.'],
+  ['consent-needed', 'Git needs your consent before it reaches this remote. Review it below.'],
+  ['consent-changed', "The remote's Git configuration changed since it was shown. Review it again below."],
+  ['handoff-unknown', 'No handoff is recorded under that id.'],
+  ['handoff-concluded', 'This handoff has already ended.'],
+  ['handoff-wrong-state', "The handoff's state does not allow this step."],
+  ['handoff-not-approvable', 'The handoff cannot be approved while a block remains or without a candidate.'],
+  ['handoff-drift', 'The candidate changed after the preview. Prepare and approve it again.'],
+  ['handoff-not-approved', 'Approve the handoff before publishing it.'],
+  ['public-remote-unconfirmed', 'Confirm publishing this handoff to a possibly public remote first.'],
+  ['push-rejected', 'The remote refused the push. The handoff is kept for a retry.'],
+  ['handoff-uncertain', 'The handoff is uncertain and needs review.'],
+  ['worktree-changed', 'The worktree changed while the candidate was built. Prepare again.'],
+  ['handoff-not-on-remote', 'The handoff is no longer on the remote.'],
+  ['handoff-invalid', 'The handoff failed validation. Nothing was previewed or claimed.'],
+  ['worktree-path-refused', 'The worktree path must be absolute and outside the repository.'],
+  ['worktree-path-taken', 'Another checkout is already at that worktree path.'],
+  ['handoff-not-previewed', 'Preview the handoff before claiming it.'],
+  ['handoff-not-stale', 'The handoff is not old enough to clean up.'],
+  ['handoff-record-corrupt', 'The handoff record cannot be read by this version.'],
+  ['handoff-store-unavailable', 'The handoff store could not be read or written. Try again: completed steps are resumed.'],
+  ['git-failed', 'A Git call failed.'],
+  ['filter-driver-unsupported', 'The handoff is blocked by a Git filter driver that cannot be turned off.'],
+]
+
+/** Mounts with `handoff_prepare` refusing `refusal`, clicks Prepare and returns the error line. */
+async function prepareRefused(refusal: unknown): Promise<string> {
+  mount(answers({ handoff_prepare: () => Promise.reject(refusal) }))
+  fireEvent.click(button('Prepare handoff'))
+  return alertText()
+}
+
+describe('HandoffSection error line', () => {
+  it('has a sentence for every handoff code the wrappers know', async () => {
+    const { HANDOFF_ERROR_CODES } = await import('./ipc/handoff')
+    expect(SENTENCES.map(([code]) => code).sort()).toEqual([...HANDOFF_ERROR_CODES].sort())
+  })
+
+  it.each(SENTENCES)('shows %s with its fixed sentence, not the shell message', async (code, sentence) => {
+    expect(await prepareRefused({ code, message: 'SHELL TEXT' })).toBe(`${code}: ${sentence}`)
+  })
+
+  it.each([
+    ['harness-not-stopped', { reason: 'run-not-terminal' }, ' (reason: run-not-terminal)'],
+    ['git-unavailable', { reason: 'not-found' }, ' (reason: not-found)'],
+    ['remote-refused', { reason: 'credential-in-url' }, ' (reason: credential-in-url)'],
+    ['handoff-uncertain', { reason: 'claim-raced' }, ' (reason: claim-raced)'],
+    ['handoff-invalid', { reason: 'tree-mismatch' }, ' (reason: tree-mismatch)'],
+    ['handoff-concluded', { state: 'claimed' }, ' (state: claimed)'],
+    ['handoff-wrong-state', { state: 'prepared' }, ' (state: prepared)'],
+    ['handoff-not-approvable', { reason: 'blocked', pathBlocks: 2, repositoryBlocks: 1 }, ' (2 path blocks, 1 repository block)'],
+    ['handoff-not-approvable', { reason: 'no-candidate', pathBlocks: 0, repositoryBlocks: 0 }, ' (no candidate was built)'],
+    ['handoff-drift', { changed: ['base'] }, ' Changed: base.'],
+    ['push-rejected', { reason: 'non-fast-forward' }, ' (reason: non-fast-forward)'],
+    ['push-rejected', { reason: 'refused', remoteMessage: 'hook\u001b[31m declined' }, ' (reason: refused) Remote: hook[31m declined'],
+    ['git-failed', { kind: 'timed-out', gitMessage: 'fatal: unable to access' }, ' (kind: timed-out) Git: fatal: unable to access'],
+    ['filter-driver-unsupported', { kind: 'unsupported-filter-driver', gitMessage: '' }, ' (kind: unsupported-filter-driver)'],
+  ])('shows %s with its detail', async (code, detail, suffix) => {
+    const sentence = SENTENCES.find(([known]) => known === code)?.[1]
+
+    expect(await prepareRefused({ code, message: 'SHELL TEXT', detail })).toBe(`${code}: ${sentence}${suffix}`)
+  })
+
+  it('shows another shell code with the shell message, as plain text', async () => {
+    expect(await prepareRefused({ code: 'checkpoint-unknown', message: 'no such\u0007 checkpoint' })).toBe(
+      'checkpoint-unknown: no such checkpoint',
+    )
+  })
+
+  it('shows a malformed answer as such, naming where it failed, and nothing of it', async () => {
+    mount(answers({ handoff_prepare: { ...CLEAN, schema: 'omnifrons.handoff-prepare/9' } }))
+    fireEvent.click(button('Prepare handoff'))
+
+    expect(await alertText()).toBe(
+      "malformed-answer: The shell's handoff_prepare answer could not be read (at schema), so nothing of it is shown.",
+    )
+    expect(screen.queryByRole('region', { name: 'Handoff preview' })).toBeNull()
+  })
+
+  it('shows any other rejection as an unexpected error', async () => {
+    expect(await prepareRefused('transport down')).toBe('unexpected error')
+  })
+})
