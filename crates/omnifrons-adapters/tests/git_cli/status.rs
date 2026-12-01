@@ -1,0 +1,177 @@
+//! S2-S4: one porcelain-v2 status classifies tracked changes against
+//! `HEAD`, untracked, ignored, nested repositories, submodules, and
+//! conflicts, without rewriting the user's index.
+
+use omnifrons_adapters::git_cli::{ChangeKind, FileMode, GitPath, TrackedChange, WorktreeStatus};
+
+use crate::support::{Sandbox, backdate, index_bytes, write};
+
+fn tracked<'a>(status: &'a WorktreeStatus, path: &str) -> &'a TrackedChange {
+    status
+        .tracked
+        .iter()
+        .find(|change| change.path == GitPath::from(path))
+        .unwrap_or_else(|| panic!("{path} not tracked in {status:#?}"))
+}
+
+fn paths(list: &[GitPath]) -> Vec<String> {
+    list.iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn status_classifies_every_class_and_leaves_the_index_alone() {
+    let sandbox = Sandbox::new("status");
+    let repo = sandbox.init_repo(
+        "repo",
+        &[
+            ("keep.txt", b"keep\n"),
+            ("modify.txt", b"before\n"),
+            ("delete.txt", b"gone soon\n"),
+            ("unstage.txt", b"tracked, then untracked\n"),
+            (".gitignore", b"*.log\nbuild/\n"),
+        ],
+    );
+    write(&repo, "modify.txt", b"after\n");
+    std::fs::remove_file(repo.join("delete.txt")).unwrap();
+    sandbox.git(&repo, &["rm", "-q", "--cached", "unstage.txt"]);
+    write(&repo, "added.txt", b"new and staged\n");
+    sandbox.git(&repo, &["add", "added.txt"]);
+    write(&repo, "ghost.txt", b"staged, then deleted\n");
+    sandbox.git(&repo, &["add", "ghost.txt"]);
+    std::fs::remove_file(repo.join("ghost.txt")).unwrap();
+    write(&repo, "two.txt", b"untracked\n");
+    write(&repo, "untracked/one.txt", b"untracked too\n");
+    write(&repo, "debug.log", b"ignored\n");
+    write(&repo, "build/out.bin", b"ignored dir\n");
+    let nested = repo.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    sandbox.git(&nested, &["init", "-q"]);
+    write(&nested, "inner.txt", b"inner\n");
+    // Same bytes, new stat data: a status that refreshed the index would
+    // rewrite it here.
+    backdate(&repo.join("keep.txt"));
+    let index_before = index_bytes(&repo);
+
+    let status = sandbox.cli.status(&repo).expect("status");
+
+    assert_eq!(index_bytes(&repo), index_before, "status rewrote the index");
+    let modified = tracked(&status, "modify.txt");
+    assert_eq!(
+        (modified.kind, modified.staged, modified.unstaged),
+        (ChangeKind::Modified, '.', 'M')
+    );
+    assert_eq!(
+        (modified.head_mode, modified.worktree_mode),
+        (FileMode::REGULAR, FileMode::REGULAR)
+    );
+    let deleted = tracked(&status, "delete.txt");
+    assert_eq!(
+        (deleted.kind, deleted.worktree_mode),
+        (ChangeKind::Deleted, FileMode::ABSENT)
+    );
+    let unstaged = tracked(&status, "unstage.txt");
+    assert_eq!((unstaged.kind, unstaged.staged), (ChangeKind::Deleted, 'D'));
+    let added = tracked(&status, "added.txt");
+    assert_eq!(
+        (added.kind, added.head_mode),
+        (ChangeKind::Added, FileMode::ABSENT)
+    );
+    assert!(added.head_oid.is_zero());
+    assert_eq!(tracked(&status, "ghost.txt").kind, ChangeKind::Unchanged);
+    assert!(
+        status
+            .tracked
+            .iter()
+            .all(|change| change.path != GitPath::from("keep.txt"))
+    );
+    assert_eq!(
+        paths(&status.untracked),
+        ["two.txt", "unstage.txt", "untracked/one.txt"]
+    );
+    assert_eq!(paths(&status.nested_repositories), ["nested"]);
+    assert_eq!(paths(&status.ignored), ["build/", "debug.log"]);
+    assert!(status.conflicted.is_empty());
+    assert!(status.submodules.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_replaced_by_a_symlink_is_a_type_change() {
+    let sandbox = Sandbox::new("status-type");
+    let repo = sandbox.init_repo("repo", &[("link.txt", b"a file\n"), ("target.txt", b"t\n")]);
+    std::fs::remove_file(repo.join("link.txt")).unwrap();
+    std::os::unix::fs::symlink("target.txt", repo.join("link.txt")).unwrap();
+    let status = sandbox.cli.status(&repo).expect("status");
+    let change = tracked(&status, "link.txt");
+    assert_eq!(change.kind, ChangeKind::TypeChanged);
+    assert_eq!(
+        (change.head_mode, change.worktree_mode),
+        (FileMode::REGULAR, FileMode::SYMLINK)
+    );
+}
+
+#[test]
+fn status_reports_conflicted_entries() {
+    let sandbox = Sandbox::new("status-conflict");
+    let repo = sandbox.init_repo("repo", &[("a.txt", b"base\n")]);
+    sandbox.git(&repo, &["checkout", "-q", "-b", "other"]);
+    write(&repo, "a.txt", b"other\n");
+    sandbox.commit_all(&repo, "other");
+    sandbox.git(&repo, &["checkout", "-q", "main"]);
+    write(&repo, "a.txt", b"main\n");
+    sandbox.commit_all(&repo, "main");
+    assert!(
+        !sandbox
+            .try_git(&repo, &["merge", "-q", "other"])
+            .status
+            .success()
+    );
+    let status = sandbox.cli.status(&repo).expect("status");
+    assert_eq!(status.conflicted.len(), 1, "{status:#?}");
+    assert_eq!(status.conflicted[0].path, GitPath::from("a.txt"));
+    assert_eq!(status.conflicted[0].code, "UU");
+}
+
+#[test]
+fn status_reports_a_dirty_submodule_with_its_flags() {
+    let sandbox = Sandbox::new("status-sub");
+    let source = sandbox.init_repo("subsource", &[("lib.txt", b"lib\n")]);
+    let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n")]);
+    sandbox.git(
+        &repo,
+        &["submodule", "add", "-q", source.to_str().unwrap(), "sub"],
+    );
+    sandbox.commit_all(&repo, "add submodule");
+    assert!(
+        sandbox
+            .cli
+            .status(&repo)
+            .expect("clean status")
+            .submodules
+            .is_empty()
+    );
+
+    write(&repo, "sub/lib.txt", b"changed\n");
+    write(&repo, "sub/extra.txt", b"untracked\n");
+    let status = sandbox.cli.status(&repo).expect("dirty status");
+    assert_eq!(status.submodules.len(), 1, "{status:#?}");
+    let sub = &status.submodules[0];
+    assert_eq!(sub.path, GitPath::from("sub"));
+    assert!(
+        !sub.commit_changed && sub.tracked_changes && sub.untracked_changes,
+        "{sub:?}"
+    );
+    assert!(
+        status.tracked.is_empty(),
+        "a submodule is not a tracked file: {status:#?}"
+    );
+
+    let sub_repo = repo.join("sub");
+    sandbox.commit_all(&sub_repo, "inside the submodule");
+    let status = sandbox.cli.status(&repo).expect("moved status");
+    let sub = &status.submodules[0];
+    assert!(
+        sub.commit_changed && !sub.tracked_changes && !sub.untracked_changes,
+        "{sub:?}"
+    );
+}

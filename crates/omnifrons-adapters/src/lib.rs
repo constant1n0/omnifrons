@@ -79,6 +79,13 @@
 //! (`omnifrons_app::switch::CheckpointStore`; one owner-only file per
 //! sealed switch checkpoint, and its outcome, under the app data
 //! directory's `switch-checkpoints/`). Dependency tables unchanged.
+//!
+//! For the portable-work handoff it implements [`GitCli`] (the
+//! `GitCoordinator` side of the handoff: the installed `git` executable
+//! with an explicit argv, a bounded environment, hooks disabled, and a
+//! deadline per call; `git_cli`'s module docs). It uses `nix`'s existing
+//! `signal` feature to kill a timed-out call's process group. Dependency
+//! tables unchanged.
 
 mod apply_record_dto;
 mod catalog_record_dto;
@@ -97,6 +104,7 @@ pub mod fs_run_outbox_preparer;
 pub mod fs_snapshot_store;
 pub mod fs_workspace_inventory;
 pub mod fs_wrong_root_scanner;
+pub mod git_cli;
 pub mod json_outbox_policy_store;
 pub mod jsonl_approval_store;
 pub mod jsonl_catalog_store;
@@ -127,6 +135,7 @@ pub use fs_run_outbox_preparer::FsRunOutboxPreparer;
 pub use fs_snapshot_store::FsSnapshotStore;
 pub use fs_workspace_inventory::FsWorkspaceInventory;
 pub use fs_wrong_root_scanner::FsWrongRootScanner;
+pub use git_cli::GitCli;
 pub use json_outbox_policy_store::JsonOutboxPolicyStore;
 pub use jsonl_approval_store::JsonlApprovalStore;
 pub use jsonl_catalog_store::JsonlCatalogStore;

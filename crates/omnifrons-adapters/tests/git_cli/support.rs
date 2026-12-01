@@ -1,0 +1,201 @@
+//! Fixtures for the `GitCli` tests: a sandbox per test (its own `HOME`,
+//! XDG config directory, and adapter scratch root under the system
+//! temporary directory, removed on drop) and a test-side `git` that builds
+//! repositories without ever reading the user's global or system config.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use omnifrons_adapters::git_cli::{GitCli, GitCliOptions, GitEnv, ObjectId};
+
+/// Variables the test-side `git` must not inherit from the test runner.
+const SCRUBBED: [&str; 14] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+];
+
+pub struct Sandbox {
+    root: PathBuf,
+    pub home: PathBuf,
+    xdg: PathBuf,
+    pub cli: GitCli,
+}
+
+impl Sandbox {
+    pub fn new(label: &str) -> Self {
+        Self::with_timeouts(label, Duration::from_secs(30), Duration::from_secs(60))
+    }
+
+    pub fn with_timeouts(label: &str, local: Duration, network: Duration) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "omnifrons-git-cli-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let xdg = root.join("xdg");
+        let scratch = root.join("scratch");
+        for dir in [&home, &xdg, &scratch] {
+            std::fs::create_dir_all(dir).expect("sandbox dir");
+        }
+        let mut env = GitEnv::from_process();
+        assert!(env.set("HOME", &home));
+        assert!(env.set("XDG_CONFIG_HOME", &xdg));
+        assert!(env.set("USERPROFILE", &home));
+        env.remove("HOMEDRIVE");
+        env.remove("HOMEPATH");
+        let cli = GitCli::locate(GitCliOptions {
+            env,
+            scratch_root: scratch,
+            local_timeout: local,
+            network_timeout: network,
+        })
+        .expect("git on PATH");
+        Self {
+            root,
+            home,
+            xdg,
+            cli,
+        }
+    }
+
+    /// A path inside the sandbox (not created).
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    /// The test-side `git` in `cwd`, with the sandbox's `HOME`, no system
+    /// config, a test identity, and `main` as the initial branch.
+    pub fn command(&self, cwd: &Path) -> Command {
+        let mut command = Command::new("git");
+        for key in SCRUBBED {
+            command.env_remove(key);
+        }
+        command
+            .current_dir(cwd)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", &self.xdg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("LC_ALL", "C")
+            .args([
+                "-c",
+                "user.name=Test User",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args([
+                "-c",
+                "init.defaultBranch=main",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args([
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "protocol.file.allow=always",
+            ]);
+        command
+    }
+
+    /// Run the test-side `git`; panic unless it succeeds.
+    pub fn git<S: AsRef<OsStr>>(&self, cwd: &Path, args: &[S]) -> String {
+        let output = self.try_git(cwd, args);
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_owned()
+    }
+
+    pub fn try_git<S: AsRef<OsStr>>(&self, cwd: &Path, args: &[S]) -> Output {
+        self.command(cwd).args(args).output().expect("spawn git")
+    }
+
+    pub fn oid(&self, cwd: &Path, revision: &str) -> ObjectId {
+        ObjectId::parse(&self.git(cwd, &["rev-parse", "--verify", revision])).expect("oid")
+    }
+
+    /// A new repository `name` whose first commit holds `files`.
+    pub fn init_repo(&self, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+        let repo = self.path(name);
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        self.git(&repo, &["init", "-q"]);
+        for (path, bytes) in files {
+            write(&repo, path, bytes);
+        }
+        self.git(&repo, &["add", "-A"]);
+        self.git(&repo, &["commit", "-q", "--allow-empty", "-m", "initial"]);
+        repo
+    }
+
+    /// A new bare repository `name`.
+    pub fn init_bare(&self, name: &str) -> PathBuf {
+        let repo = self.path(name);
+        std::fs::create_dir_all(&repo).expect("bare dir");
+        self.git(&repo, &["init", "-q", "--bare"]);
+        repo
+    }
+
+    /// Commit everything in `repo` with `message`.
+    pub fn commit_all(&self, repo: &Path, message: &str) -> ObjectId {
+        self.git(repo, &["add", "-A"]);
+        self.git(repo, &["commit", "-q", "-m", message]);
+        self.oid(repo, "HEAD")
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Write `bytes` to `path` under `repo`, creating parent directories.
+pub fn write(repo: &Path, path: &str, bytes: &[u8]) {
+    let full = repo.join(path);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent).expect("parent dir");
+    }
+    std::fs::write(full, bytes).expect("write file");
+}
+
+/// The bytes of `repo`'s index file.
+pub fn index_bytes(repo: &Path) -> Vec<u8> {
+    std::fs::read(repo.join(".git").join("index")).expect("index file")
+}
+
+/// Give `path` an mtime an hour in the past, bytes unchanged: Git's stat
+/// data no longer matches, so the next status must compare its content
+/// (and may refresh the index). Git compares whole seconds on some builds,
+/// so a short sleep would not do.
+pub fn backdate(path: &Path) {
+    let past = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(past))
+        .expect("set mtime");
+}
