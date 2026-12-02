@@ -524,13 +524,18 @@ pub(crate) fn prepare_for(
 }
 
 /// Approve the prepared `handoff` within the launch slot `_slot` holds:
-/// the candidate is rebuilt and checked against the previewed binding.
+/// the harness run the tracker holds must still be proven stopped, as for
+/// prepare (a run may have started and ended since), then the candidate is
+/// rebuilt and checked against the previewed binding.
 ///
 /// # Errors
 ///
-/// `run-active` while a process runs; the mapped coordinator error.
+/// `run-active` while a process runs; `harness-not-stopped` when the
+/// latest run is not proven stopped, before anything is rebuilt; the
+/// mapped coordinator error.
 pub(crate) fn approve_for(
     activity: &(impl RunActivity + ?Sized),
+    tracker: &RunTracker,
     _slot: &SwitchTicket,
     ports: &HandoffPorts<'_>,
     workspace: &WorkspaceRoot,
@@ -539,6 +544,9 @@ pub(crate) fn approve_for(
     if activity.any_running() {
         return Err(process_running());
     }
+    harness_run(tracker, workspace)
+        .quiescence()
+        .map_err(|unproven| handoff_error(HandoffError::HarnessActive(unproven)))?;
     let binding = approve(ports, workspace.path(), handoff).map_err(handoff_error)?;
     Ok(HandoffApproveDto::from_binding(&binding))
 }
@@ -754,15 +762,16 @@ pub async fn handoff_prepare(
     .await
 }
 
-/// Approve the prepared handoff `handoff_id` (the plan id): the candidate
-/// is rebuilt, and refused while a block remains or on any drift from the
-/// preview.
+/// Approve the prepared handoff `handoff_id` (the plan id): the harness
+/// run must still be proven stopped, then the candidate is rebuilt, and
+/// refused while a block remains or on any drift from the preview.
 ///
 /// # Errors
 ///
 /// `invalid-request`, `run-active`, `workspace-unavailable`,
-/// `git-unavailable`, [`handoff_error`]'s codes (`handoff-not-approvable`,
-/// `handoff-drift` among them), `handoff-store-unavailable`.
+/// `git-unavailable`, [`handoff_error`]'s codes (`harness-not-stopped`,
+/// `handoff-not-approvable`, `handoff-drift` among them),
+/// `handoff-store-unavailable`.
 #[tauri::command]
 pub async fn handoff_approve(
     app: AppHandle,
@@ -774,7 +783,7 @@ pub async fn handoff_approve(
     let workspace = workspace(&app)?;
     let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
     with_ports(app, "the handoff could not be approved", move |ports| {
-        approve_for(&supervisor, &slot, ports, &workspace, &handoff)
+        approve_for(&supervisor, &tracker, &slot, ports, &workspace, &handoff)
     })
     .await
 }
@@ -1588,6 +1597,7 @@ mod tests {
         assert_eq!(refused.code, ShellErrorCode::RunActive);
         let refused = approve_for(
             &Busy,
+            &tracker,
             &slot,
             &real.ports(),
             &scratch.workspace(),
@@ -1620,6 +1630,42 @@ mod tests {
             })
         );
         assert!(!is_dir(&scratch.store_dir()), "nothing was recorded");
+    }
+
+    /// A run that starts after prepare and ends without its descendants
+    /// proven stopped refuses approve `harness-not-stopped`, as prepare
+    /// would: the rebuilt candidate is never bound while a descendant may
+    /// still write the workspace.
+    #[test]
+    fn a_run_that_ended_unproven_after_prepare_refuses_approve() {
+        let scratch = Scratch::new("approve-unproven");
+        scratch.init(&[("a.txt", "a\n")]);
+        scratch.write("a.txt", "a changed\n");
+        let real = scratch.ports();
+        let tracker = RunTracker::default();
+        let slot = begin_step(&tracker).expect("slot");
+        let prepared = prepare_for(&Idle, &tracker, &slot, &real.ports(), input(&scratch, &[]))
+            .expect("prepared");
+        let preview = json_of(&prepared)["preview"].clone();
+        assert_eq!(preview["blocked"], json!(false));
+        let id = parse_handoff_id(preview["handoffId"].as_str().expect("id")).expect("id");
+        let run = tracked(&scratch.workspace(), "run-1790000000-0-3");
+        tracker.record_live(run.clone());
+        tracker.record_finished(&run.run_id, Some(ProcessTerminalState::OrphanRiskUncertain));
+        let refused = approve_for(
+            &Idle,
+            &tracker,
+            &slot,
+            &real.ports(),
+            &scratch.workspace(),
+            &id,
+        )
+        .expect_err("the run's descendants are not proven stopped");
+        assert_eq!(refused.code, ShellErrorCode::HarnessNotStopped);
+        assert_eq!(
+            json_of(&refused)["detail"],
+            json!({ "reason": "descendants-unproven" })
+        );
     }
 
     /// L12 end to end: the adapter's refusal of a filter driver it cannot
@@ -1710,7 +1756,8 @@ mod tests {
         assert_eq!(preview["repositoryBlocks"], json!([]));
         assert_eq!(preview["blocked"], json!(true));
         let id = parse_handoff_id(preview["handoffId"].as_str().expect("id")).expect("id");
-        let refused = approve_for(&Idle, &slot, &real.ports(), &scratch.workspace(), &id)
+        let ws = scratch.workspace();
+        let refused = approve_for(&Idle, &tracker, &slot, &real.ports(), &ws, &id)
             .expect_err("a block remains");
         assert_eq!(
             json_of(&refused)["detail"],
@@ -1729,7 +1776,7 @@ mod tests {
         assert_eq!(preview["blocked"], json!(false));
         let id = parse_handoff_id(preview["handoffId"].as_str().expect("id")).expect("id");
         let approved =
-            approve_for(&Idle, &slot, &real.ports(), &scratch.workspace(), &id).expect("approved");
+            approve_for(&Idle, &tracker, &slot, &real.ports(), &ws, &id).expect("approved");
         let approved = json_of(&approved);
         assert_eq!(approved["schema"], json!("omnifrons.handoff-approve/1"));
         for field in ["handoffId", "base", "tree", "manifestDigest"] {
