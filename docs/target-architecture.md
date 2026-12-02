@@ -208,7 +208,7 @@ The user chose these for the pre-alpha slice, which implements this contract for
 - **Cleanup:** the receiver deletes the remote ref when it claims, the sender deletes it when it cancels, and a ref unclaimed after 7 days is offered for deletion with one click. No recovery window runs yet.
 - **Project identity:** the repository's root commits, the same in every clone and with every remote; nothing is written into the repository. Forks share their roots, so the receiver's preview also shows the remote.
 
-The slice is stricter than the exclusion list above in one place: every submodule pointer change blocks, clean or dirty, because the slice cannot yet stage a pointer change or verify that the receiver reaches it. LFS pointers and paths with a `filter` attribute always block, since nothing verifies them yet.
+The slice is stricter than the exclusion list above in one place: every submodule pointer change blocks, clean or dirty, because the slice cannot yet stage a pointer change or verify that the receiver reaches it. LFS pointers and paths with a `filter` attribute always block, since nothing verifies them yet. A symbolic link travels only with its target: a link whose target, through any chain of links, does not travel, or that is part of a cycle, blocks as `symlink-target-not-included`. A candidate whose second build captured a path with another blob or mode than the first is refused as changed, and the user prepares again. An outbox declared as the project root holds every path, so nothing travels.
 
 ## Handoff transaction
 
