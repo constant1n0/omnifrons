@@ -5,8 +5,9 @@
 //! The application gathers each path's facts through its Git and file
 //! ports ([`PathFacts`]) and [`classify`] decides, in this order:
 //!
-//! 1. under the declared outbox: excluded ([`ExclusionClass::Outbox`]);
-//!    under the top-level [`PRODUCT_DIRECTORY`]: excluded; ignored:
+//! 1. under the declared outbox (every path, when the declaration is the
+//!    project root `.`): excluded ([`ExclusionClass::Outbox`]); under the
+//!    top-level [`PRODUCT_DIRECTORY`]: excluded; ignored:
 //!    excluded, and no selection opts it in;
 //! 2. a tracked deletion: included, whatever the file was;
 //! 3. a special file (device, socket, FIFO): excluded;
@@ -327,14 +328,14 @@ fn excluded_location(path: &RepoPath, policy: &CandidatePolicy) -> Option<Exclus
 }
 
 /// Whether `path` is `dir` or below it, component by component (a `./`
-/// in the declaration counts for nothing).
+/// in the declaration counts for nothing). A `dir` with no named
+/// component (`.`, `./`) is the project root, as the application's
+/// `validate_outbox_declaration` resolves it, and holds every path.
 fn is_under(path: &RepoPath, dir: &Path) -> bool {
     let mut parts = path.as_str().split('/');
-    let mut any = false;
     for component in dir.components() {
         match component {
             Component::Normal(name) => {
-                any = true;
                 if parts.next().is_none_or(|part| name != part) {
                     return false;
                 }
@@ -343,7 +344,7 @@ fn is_under(path: &RepoPath, dir: &Path) -> bool {
             _ => return false,
         }
     }
-    any
+    true
 }
 
 fn block_reasons(facts: &PathFacts, policy: &CandidatePolicy) -> Vec<PathBlockReason> {

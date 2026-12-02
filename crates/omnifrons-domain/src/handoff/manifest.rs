@@ -23,7 +23,11 @@
 //! The path is last, so it may hold spaces. A decoder rejects an unknown
 //! major and keeps the fields it does not know, in order, after the
 //! entries (versioning-and-compatibility.md: "Reject unknown major;
-//! preserve unknown optional minor fields").
+//! preserve unknown optional minor fields"), at most
+//! [`Manifest::MAX_EXTRA_FIELDS`] of them. It reads at most
+//! [`Manifest::MAX_RECORDS`] records and refuses a text holding more
+//! before the excess is materialized, since the bytes may come from a
+//! remote.
 
 use std::fmt;
 
@@ -331,6 +335,9 @@ pub enum ManifestError {
     /// More than [`Manifest::MAX_ENTRIES`] entries.
     #[error("the manifest has more than 100000 entries")]
     TooManyEntries,
+    /// More than [`Manifest::MAX_EXTRA_FIELDS`] records of a newer minor.
+    #[error("the manifest has more than 64 fields of a newer minor")]
+    TooManyExtraFields,
     /// The bytes are not UTF-8.
     #[error("the manifest is not UTF-8")]
     NotUtf8,
@@ -433,6 +440,13 @@ impl Manifest {
     pub const MINOR: u32 = 0;
     /// The most entries a manifest holds.
     pub const MAX_ENTRIES: usize = 100_000;
+    /// The most records of a newer minor a decoder keeps
+    /// ([`Self::extra_fields`]).
+    pub const MAX_EXTRA_FIELDS: usize = 64;
+    /// The most records a decoder reads: `schema`, `base`, `tree`, the
+    /// entries and a newer minor's records, each at its bound. A text
+    /// holding more is refused before the excess is materialized.
+    pub const MAX_RECORDS: usize = 3 + Self::MAX_ENTRIES + Self::MAX_EXTRA_FIELDS;
     /// The most files a receiver reads to validate one handoff
     /// ([`ValidationBudget`]).
     pub const MAX_VALIDATED_FILES: usize = 10_000;
@@ -546,14 +560,18 @@ impl Manifest {
     ///
     /// # Errors
     ///
-    /// A [`ManifestError`] naming the first rule the bytes break: framing,
-    /// `schema` not first, an unknown major, a missing or repeated `base`
-    /// or `tree`, a malformed value, entries out of order, records out of
-    /// canonical order, or what
+    /// A [`ManifestError`] naming the first rule the bytes break: framing
+    /// (more than [`Self::MAX_RECORDS`] records is
+    /// [`FramingError::TooManyRecords`]), `schema` not first, an unknown
+    /// major, a missing or repeated `base` or `tree`, a malformed value,
+    /// entries out of order, more than [`Self::MAX_EXTRA_FIELDS`] records
+    /// of a newer minor, records out of canonical order, or what
     /// [`Self::new`] refuses.
     pub fn decode(bytes: &[u8]) -> Result<Self, ManifestError> {
         let text = std::str::from_utf8(bytes).map_err(|_| ManifestError::NotUtf8)?;
-        let all = records::parse(text).map_err(ManifestError::Framing)?;
+        // Bounded while parsing: a remote's message may hold millions of
+        // tiny records, and none past the bound is materialized.
+        let all = records::parse(text, Self::MAX_RECORDS).map_err(ManifestError::Framing)?;
         let (schema, rest) = all
             .split_first()
             .filter(|(first, _)| first.key == "schema")
@@ -580,6 +598,9 @@ impl Manifest {
                     continue;
                 }
                 key => {
+                    if extra.len() == Self::MAX_EXTRA_FIELDS {
+                        return Err(ManifestError::TooManyExtraFields);
+                    }
                     extra.push((key.to_string(), record.value.to_string()));
                     continue;
                 }

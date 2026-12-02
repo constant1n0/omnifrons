@@ -21,6 +21,10 @@ pub enum FramingError {
     /// A value is not followed by a line break.
     #[error("a record value is not followed by a line break")]
     MissingNewline,
+    /// The text holds more records than its reader takes, refused before
+    /// the excess is materialized.
+    #[error("the text holds more records than the bound")]
+    TooManyRecords,
 }
 
 /// One decoded record.
@@ -39,11 +43,19 @@ pub(super) fn push(out: &mut String, key: &str, value: &str) {
     out.push('\n');
 }
 
-/// Every record of `text`, in order.
-pub(super) fn parse(text: &str) -> Result<Vec<Record<'_>>, FramingError> {
+/// The fewest bytes one record takes: `k=0:\n`.
+pub(super) const RECORD_MIN_BYTES: usize = 5;
+
+/// Every record of `text`, in order, at most `max_records` of them: a
+/// text holding more is refused when the next record would pass the
+/// bound, so a remote's text cannot make this allocate past it.
+pub(super) fn parse(text: &str, max_records: usize) -> Result<Vec<Record<'_>>, FramingError> {
     let mut out = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
+        if out.len() == max_records {
+            return Err(FramingError::TooManyRecords);
+        }
         let equals = rest.find('=').ok_or(FramingError::Truncated)?;
         let key = &rest[..equals];
         let key_ok = !key.is_empty()

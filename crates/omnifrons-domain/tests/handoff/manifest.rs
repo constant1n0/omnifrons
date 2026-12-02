@@ -333,6 +333,66 @@ fn a_newer_minor_decodes_and_keeps_its_unknown_fields() {
     assert_eq!(decoded.canonical_bytes(), text.as_bytes());
 }
 
+/// `count` records of a newer minor, each with its own key.
+fn future_fields(count: usize) -> String {
+    (0..count)
+        .map(|n| rec(&format!("future.f{n}"), "v"))
+        .collect()
+}
+
+/// A newer minor's records are kept up to `MAX_EXTRA_FIELDS`; one more is
+/// refused rather than copied into the manifest.
+#[test]
+fn a_newer_minor_keeps_at_most_the_bounded_number_of_unknown_fields() {
+    let header = rec("schema", "omnifrons.handoff-manifest/1.7")
+        + &rec("base", BASE)
+        + &rec("tree", TREE)
+        + &rec("entry", "deleted tracked old.txt");
+    let at_bound = header.clone() + &future_fields(Manifest::MAX_EXTRA_FIELDS);
+    let decoded = Manifest::decode(at_bound.as_bytes()).expect("the bound decodes");
+    assert_eq!(decoded.extra_fields().len(), Manifest::MAX_EXTRA_FIELDS);
+    assert_eq!(decoded.canonical_bytes(), at_bound.as_bytes());
+    let over = header + &future_fields(Manifest::MAX_EXTRA_FIELDS + 1);
+    assert_eq!(
+        Manifest::decode(over.as_bytes()),
+        Err(ManifestError::TooManyExtraFields)
+    );
+}
+
+/// A remote's manifest of tiny unknown records (`x=0:\n`) is refused once
+/// it passes `MAX_RECORDS`, before the excess is materialized; a manifest
+/// at its entry and field bounds still decodes, and one entry more is
+/// still `TooManyEntries`.
+#[test]
+fn a_manifest_over_the_record_bound_is_refused_before_it_is_materialized() {
+    assert_eq!(
+        Manifest::MAX_RECORDS,
+        3 + Manifest::MAX_ENTRIES + Manifest::MAX_EXTRA_FIELDS
+    );
+    let header =
+        rec("schema", "omnifrons.handoff-manifest/1.7") + &rec("base", BASE) + &rec("tree", TREE);
+    let tiny = header.clone() + &"x=0:\n".repeat(Manifest::MAX_RECORDS - 3 + 1);
+    assert_eq!(
+        Manifest::decode(tiny.as_bytes()),
+        Err(ManifestError::Framing(FramingError::TooManyRecords))
+    );
+
+    let entries: String = (0..Manifest::MAX_ENTRIES)
+        .map(|n| rec("entry", &format!("deleted tracked f{n:06}")))
+        .collect();
+    let at_bound = header.clone() + &entries + &future_fields(Manifest::MAX_EXTRA_FIELDS);
+    let decoded = Manifest::decode(at_bound.as_bytes()).expect("every bound at once decodes");
+    assert_eq!(decoded.entries().len(), Manifest::MAX_ENTRIES);
+    assert_eq!(decoded.extra_fields().len(), Manifest::MAX_EXTRA_FIELDS);
+    assert_eq!(decoded.canonical_bytes(), at_bound.as_bytes());
+
+    let over_entries = header + &entries + &rec("entry", "deleted tracked g");
+    assert_eq!(
+        Manifest::decode(over_entries.as_bytes()),
+        Err(ManifestError::TooManyEntries)
+    );
+}
+
 #[test]
 fn records_out_of_canonical_order_are_refused_since_re_encoding_would_change_the_digest() {
     let schema = rec("schema", "omnifrons.handoff-manifest/1.7");

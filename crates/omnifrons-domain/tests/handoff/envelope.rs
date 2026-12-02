@@ -124,6 +124,20 @@ fn an_unknown_major_is_refused_and_a_newer_minor_keeps_its_unknown_fields() {
     assert_eq!(envelope.encode(), newer);
 }
 
+/// The parser's record bound is the most records a text under the byte
+/// cap can hold, so it refuses nothing the cap lets through.
+#[test]
+fn an_envelope_filled_to_its_byte_cap_with_tiny_records_still_parses() {
+    let text = canonical();
+    let room = Envelope::MAX_BYTES - text.len();
+    let (count, spare) = (room / 5, room % 5);
+    let full = text + &rec("y", &"a".repeat(spare)) + &"x=0:\n".repeat(count - 1);
+    assert_eq!(full.len(), Envelope::MAX_BYTES);
+    let envelope = Envelope::parse(&full).expect("a text at the cap parses");
+    assert_eq!(envelope.extra_fields().len(), count);
+    assert_eq!(envelope.encode(), full);
+}
+
 #[test]
 fn a_malformed_envelope_is_refused_with_the_rule_it_breaks() {
     let cases = [

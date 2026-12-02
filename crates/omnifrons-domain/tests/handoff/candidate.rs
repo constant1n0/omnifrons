@@ -98,6 +98,42 @@ fn the_outbox_and_the_product_directory_are_excluded_whatever_the_path_is() {
 }
 
 #[test]
+fn a_root_outbox_holds_every_path() {
+    // `validate_outbox_declaration` resolves a declaration with no named
+    // component to the project root itself, so every path is under it.
+    for declared in [".", "./", "./."] {
+        let root = CandidatePolicy::new(OutboxPath::new(declared).expect("valid"));
+        for facts in [
+            file("README.md"),
+            file("src/lib.rs"),
+            file(".omnifrons/catalog.json"),
+            untracked("notes.txt", true),
+            PathFacts {
+                status: PathStatus::Tracked(ChangeKind::Deleted),
+                ..file("old.txt")
+            },
+        ] {
+            assert_eq!(
+                classify(&facts, &root),
+                excluded(ExclusionClass::Outbox),
+                "{declared:?} {}",
+                facts.path
+            );
+        }
+    }
+    // A leading `./` before a named component still counts for nothing.
+    let nested = CandidatePolicy::new(OutboxPath::new("./build/out").expect("valid"));
+    assert_eq!(
+        classify(&file("build/out/a.bin"), &nested),
+        excluded(ExclusionClass::Outbox)
+    );
+    assert_eq!(
+        classify(&file("build/outer.txt"), &nested),
+        Disposition::Include
+    );
+}
+
+#[test]
 fn ignored_files_are_excluded_and_cannot_be_opted_in() {
     let facts = PathFacts {
         status: PathStatus::Ignored,

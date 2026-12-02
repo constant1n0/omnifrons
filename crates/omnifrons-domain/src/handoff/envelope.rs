@@ -218,7 +218,11 @@ impl Envelope {
         if text.len() > Self::MAX_BYTES {
             return Err(EnvelopeError::TooLarge);
         }
-        let all = records::parse(text).map_err(EnvelopeError::Framing)?;
+        // The byte cap above already bounds the records: this is the most
+        // a text under it can hold, so it never refuses what the cap lets
+        // through.
+        let max_records = Self::MAX_BYTES / records::RECORD_MIN_BYTES;
+        let all = records::parse(text, max_records).map_err(EnvelopeError::Framing)?;
         let (schema, rest) = all
             .split_first()
             .filter(|(first, _)| first.key == "schema")
