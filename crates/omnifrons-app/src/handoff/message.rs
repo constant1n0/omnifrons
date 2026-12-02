@@ -95,7 +95,9 @@ pub fn decode(message: &str, commit: &GitObjectId) -> Result<Decoded, MessageErr
         return Err(MessageError::Malformed);
     }
     let (subject_line, body) = message.split_once("\n\n").ok_or(MessageError::Malformed)?;
-    let fields = parse_framed(body).map_err(|_| MessageError::Malformed)?;
+    // Exactly two records travel; a third is refused before the rest of a
+    // (possibly 64 MiB) body is materialized.
+    let fields = parse_framed(body, 2).map_err(|_| MessageError::Malformed)?;
     let [("envelope", envelope), ("manifest", manifest)] = fields[..] else {
         return Err(MessageError::Malformed);
     };

@@ -268,11 +268,19 @@ pub(super) fn push(out: &mut String, key: &str, value: &str) {
     out.push('\n');
 }
 
-/// Every `(key, value)` of a framed text, in order.
-pub(super) fn parse_framed(text: &str) -> Result<Vec<(&str, &str)>, RecordError> {
+/// Every `(key, value)` of a framed text, in order, refused once it
+/// holds more than `max_records` records (before the excess is stored),
+/// so a framed text from a remote cannot grow the vector without bound.
+pub(super) fn parse_framed(
+    text: &str,
+    max_records: usize,
+) -> Result<Vec<(&str, &str)>, RecordError> {
     let mut out = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
+        if out.len() == max_records {
+            return Err(RecordError);
+        }
         let (key, after) = rest.split_once('=').ok_or(RecordError)?;
         let (len, after) = after.split_once(':').ok_or(RecordError)?;
         let canonical = !len.is_empty()
@@ -301,7 +309,8 @@ struct Fields<'a>(Vec<(&'a str, &'a str)>);
 
 impl<'a> Fields<'a> {
     fn parse(text: &'a str, schema: &str) -> Result<Self, RecordError> {
-        let fields = parse_framed(text)?;
+        // A record file is this device's own, written owner-only.
+        let fields = parse_framed(text, usize::MAX)?;
         if fields.first() != Some(&("schema", schema)) {
             return Err(RecordError);
         }
@@ -352,4 +361,24 @@ fn state(text: &str) -> Result<HandoffState, RecordError> {
 
 fn reason(text: &str) -> Result<UncertainReason, RecordError> {
     UncertainReason::parse(text).ok_or(RecordError)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_framed;
+
+    #[test]
+    fn a_framed_text_over_its_record_bound_is_refused() {
+        let text = "a=0:\nb=1:x\nc=0:\n";
+        assert_eq!(
+            parse_framed(text, 3).expect("at the bound").len(),
+            3,
+            "three records at a bound of three parse"
+        );
+        assert!(
+            parse_framed(text, 2).is_err(),
+            "a third record past a bound of two is refused"
+        );
+        assert!(parse_framed("", 0).expect("empty").is_empty());
+    }
 }
