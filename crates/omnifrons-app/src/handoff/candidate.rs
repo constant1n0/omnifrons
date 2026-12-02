@@ -7,14 +7,16 @@
 //! (never the user's). Content is scanned from the blobs the build wrote,
 //! so what is scanned is exactly what would travel. A first build holds
 //! every path that could travel; when classification leaves some out, a
-//! second build holds only the included ones, and a path whose blob
-//! changed between the two means the worktree moved:
-//! [`HandoffError::WorktreeChanged`].
+//! second build holds only the included ones, and a path whose blob or
+//! mode changed between the two means the worktree moved:
+//! [`HandoffError::WorktreeChanged`] (a file that became a link holding
+//! the same bytes keeps its blob, so the mode is compared too).
 //!
 //! A submodule pointer always blocks in this slice: the adapter cannot
 //! stage a pointer change, so its reachability is never verified.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::path::Path;
 
 use omnifrons_domain::handoff::candidate::{
@@ -99,7 +101,7 @@ pub(super) fn build(
             let second = context.build_tree(&classified.include, &classified.delete)?;
             let moved = second.written.iter().any(|w| {
                 let before = first.written.iter().find(|f| f.path == w.path);
-                before.is_none_or(|before| before.object != w.object)
+                before.is_none_or(|before| before.object != w.object || before.mode != w.mode)
             });
             if moved {
                 return Err(HandoffError::WorktreeChanged);
@@ -200,7 +202,8 @@ impl Context<'_> {
     /// scan is read from that blob (so what is scanned is what would
     /// travel) and a link's target from it. Then every internal link whose
     /// target does not travel with it blocks (a second pass: whether a
-    /// target travels depends on every other path's disposition).
+    /// target travels depends on every other path's disposition), to a
+    /// fixed point ([`untravelled_links`]).
     fn classify_all(
         &self,
         first: &BuiltCandidate,
@@ -250,16 +253,18 @@ impl Context<'_> {
             .iter()
             .map(|(path, facts)| (*path, classify(facts, self.policy)))
             .collect();
-        if targets.values().any(|t| matches!(t, LinkTarget::Path(_))) {
-            let travelling = self.travelling(&dispositions)?;
-            for (path, target) in &targets {
-                let LinkTarget::Path(target) = target else {
-                    continue;
-                };
-                if travels(&travelling, target) {
-                    continue;
-                }
-                let facts = facts.get_mut(path).unwrap_or_else(|| unreachable!());
+        let links: BTreeMap<&RepoPath, &RepoPath> = targets
+            .iter()
+            .filter_map(|(link, target)| match target {
+                LinkTarget::Path(target) => Some((*link, target)),
+                LinkTarget::Escapes | LinkTarget::Root => None,
+            })
+            .collect();
+        if !links.is_empty() {
+            let base = self.ports.git.tree_files(self.repo, self.base)?;
+            let travelling = self.travelling(&base, &dispositions);
+            for link in untravelled_links(&links, travelling) {
+                let facts = facts.get_mut(link).unwrap_or_else(|| unreachable!());
                 if let PathKind::Symlink {
                     ref mut target_included,
                     ..
@@ -267,7 +272,7 @@ impl Context<'_> {
                 {
                     *target_included = false;
                 }
-                dispositions.insert(path, classify(facts, self.policy));
+                dispositions.insert(link, classify(facts, self.policy));
             }
         }
         let mut out = Classified {
@@ -299,27 +304,26 @@ impl Context<'_> {
     }
 
     /// Every path that travels as the worktree has it, given the
-    /// dispositions: the base's files not deleted, changed or left out,
-    /// and every included path.
-    fn travelling(
-        &self,
-        dispositions: &BTreeMap<&RepoPath, Disposition>,
-    ) -> Result<BTreeSet<RepoPath>, HandoffError> {
-        let mut out: BTreeSet<RepoPath> = self
-            .ports
-            .git
-            .tree_files(self.repo, self.base)?
-            .into_iter()
-            .map(|file| file.path)
+    /// dispositions: the `base` tree's files not deleted, changed or left
+    /// out, and every included path.
+    fn travelling<'p>(
+        &'p self,
+        base: &'p [TreeFile],
+        dispositions: &BTreeMap<&'p RepoPath, Disposition>,
+    ) -> BTreeSet<&'p str> {
+        let mut out: BTreeSet<&str> = base
+            .iter()
+            .map(|file| &file.path)
             .filter(|path| !dispositions.contains_key(path))
+            .map(RepoPath::as_str)
             .collect();
         for (path, disposition) in dispositions {
             let deleted = self.gathered[*path].status == PathStatus::Tracked(ChangeKind::Deleted);
             if *disposition == Disposition::Include && !deleted {
-                out.insert((*path).clone());
+                out.insert(path.as_str());
             }
         }
-        Ok(out)
+        out
     }
 
     /// The sender's manifest: the base..candidate diff, binary flags from
@@ -349,15 +353,83 @@ impl Context<'_> {
     }
 }
 
-/// Whether `target` travels: as a path, or as a directory holding one.
-fn travels(travelling: &BTreeSet<RepoPath>, target: &RepoPath) -> bool {
+/// The links of `links` (each with the path it names) that block because
+/// what they name does not travel, to a fixed point. A blocked link stops
+/// travelling, so every link naming it, or naming a directory above it, is
+/// checked again: in `a -> b -> missing` both block, not only `b`. A link
+/// on a cycle of links naming each other ([`cycles`]) never reaches a file
+/// or a directory, and blocks too. Each link blocks at most once, so the
+/// walk ends; blocking only ever shrinks what travels, so the outcome does
+/// not depend on the order links are checked in.
+fn untravelled_links<'a>(
+    links: &BTreeMap<&'a RepoPath, &'a RepoPath>,
+    mut travelling: BTreeSet<&str>,
+) -> BTreeSet<&'a RepoPath> {
+    let mut naming: BTreeMap<&str, Vec<&'a RepoPath>> = BTreeMap::new();
+    for (link, target) in links {
+        naming.entry(target.as_str()).or_default().push(link);
+    }
+    let cyclic = cycles(links);
+    let mut blocked = BTreeSet::new();
+    let mut pending: Vec<&RepoPath> = links.keys().copied().collect();
+    while let Some(link) = pending.pop() {
+        if blocked.contains(link) || (!cyclic.contains(link) && travels(&travelling, links[link])) {
+            continue;
+        }
+        blocked.insert(link);
+        travelling.remove(link.as_str());
+        for named in ancestors(link.as_str()) {
+            pending.extend(naming.get(named).into_iter().flatten());
+        }
+    }
+    blocked
+}
+
+/// The links of `links` on a cycle of links naming each other (`c -> d`,
+/// `d -> c`, or `self -> self`): following one never reaches a file or a
+/// directory. Each link names one path, so one walk from every link not
+/// yet seen finds every cycle.
+fn cycles<'a>(links: &BTreeMap<&'a RepoPath, &'a RepoPath>) -> BTreeSet<&'a RepoPath> {
+    let mut seen: BTreeSet<&RepoPath> = BTreeSet::new();
+    let mut out = BTreeSet::new();
+    for &start in links.keys() {
+        let mut walk: Vec<&RepoPath> = Vec::new();
+        let mut at: BTreeMap<&RepoPath, usize> = BTreeMap::new();
+        let mut link = start;
+        while !seen.contains(link) {
+            if let Some(&first) = at.get(link) {
+                out.extend(&walk[first..]);
+                break;
+            }
+            at.insert(link, walk.len());
+            walk.push(link);
+            match links.get_key_value(links[link]) {
+                Some((&next, _)) => link = next,
+                None => break,
+            }
+        }
+        seen.extend(walk);
+    }
+    out
+}
+
+/// `path` and every directory above it: `a/b/c`, `a/b`, `a`.
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(path), |path| path.rfind('/').map(|at| &path[..at]))
+}
+
+/// Whether `target` travels: as a path, or as a directory holding one
+/// (the paths below it sort together, from `target/` on).
+fn travels(travelling: &BTreeSet<&str>, target: &RepoPath) -> bool {
+    let target = target.as_str();
     if travelling.contains(target) {
         return true;
     }
-    let prefix = format!("{}/", target.as_str());
+    let prefix = format!("{target}/");
     travelling
-        .iter()
-        .any(|path| path.as_str().starts_with(&prefix))
+        .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+        .next()
+        .is_some_and(|path| path.starts_with(&prefix))
 }
 
 /// `entry` with `content` for a file, kept binary when it already is.

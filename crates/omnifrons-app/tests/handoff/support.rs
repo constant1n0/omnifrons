@@ -202,6 +202,10 @@ pub struct FakeGit {
     /// reads the worktree: a path that changes type between the status
     /// and the build.
     pub swap_on_build: RefCell<Vec<(String, Node)>>,
+    /// Worktree changes made by the build after the next one, just before
+    /// it reads the worktree: a path that changes between the first and
+    /// the second build of one prepare.
+    pub swap_on_second_build: RefCell<Vec<(String, Node)>>,
     pub refs: RefCell<BTreeMap<String, GitObjectId>>,
     pub worktrees: RefCell<BTreeMap<PathBuf, GitObjectId>>,
     /// The repository's other registered worktrees, besides `top_level`
@@ -236,6 +240,7 @@ impl FakeGit {
             submodules: RefCell::new(Vec::new()),
             filters: RefCell::new(BTreeMap::new()),
             swap_on_build: RefCell::new(Vec::new()),
+            swap_on_second_build: RefCell::new(Vec::new()),
             refs: RefCell::new(BTreeMap::new()),
             worktrees: RefCell::new(BTreeMap::new()),
             registered: RefCell::new(Vec::new()),
@@ -468,6 +473,8 @@ impl HandoffGit for FakeGit {
         for (name, node) in self.swap_on_build.borrow_mut().drain(..) {
             self.put(&name, node);
         }
+        let later: Vec<(String, Node)> = self.swap_on_second_build.borrow_mut().drain(..).collect();
+        self.swap_on_build.borrow_mut().extend(later);
         let mut files: BTreeMap<RepoPath, TreeFile> = self
             .world
             .files(build.base)

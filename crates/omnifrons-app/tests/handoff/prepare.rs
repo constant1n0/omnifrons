@@ -7,7 +7,7 @@ use omnifrons_app::handoff::git_port::GitDirectory;
 use omnifrons_app::handoff::{HandoffError, HarnessRun, approve, prepare};
 use omnifrons_domain::handoff::candidate::{
     BindingPart, DivergentState, ExclusionClass, FilterFinding, NotApprovable, PathBlockReason,
-    RepositoryBlock, SecretRule,
+    Preview, RepositoryBlock, SecretRule,
 };
 use omnifrons_domain::handoff::credential_scan::CredentialPathRule;
 use omnifrons_domain::handoff::manifest::{ChangeKind, Origin};
@@ -345,6 +345,52 @@ fn a_path_that_changes_type_before_the_build_is_classified_as_built() {
     );
 }
 
+/// A device whose prepare builds twice: `config.txt`, selected, blocks on
+/// its content, so a second build leaves it out. `b.txt` is a tracked
+/// file holding `../outside`; between the two builds it becomes
+/// `second`.
+fn rebuilt_with(second: Node) -> Device {
+    let device = device(&[("a.txt", b"a\n"), ("b.txt", b"b\n")]);
+    device.git.write("b.txt", b"../outside");
+    device
+        .git
+        .write("config.txt", b"token = ghp_abcdefghijkl\n");
+    device
+        .git
+        .swap_on_second_build
+        .borrow_mut()
+        .push(("b.txt".to_owned(), second));
+    device
+}
+
+/// A path whose bytes change between the two builds of one prepare means
+/// the worktree moved: the second build is refused.
+#[test]
+fn a_content_change_between_the_two_builds_is_refused() {
+    let device = rebuilt_with(Node::File(b"../elsewhere".to_vec()));
+
+    let error = prepare(&device.ports(), request(&device, &["config.txt"])).expect_err("moved");
+
+    assert_eq!(error, HandoffError::WorktreeChanged);
+    assert_eq!(device.git.count("build_candidate"), 2);
+    assert!(device.store.records.borrow().is_empty());
+}
+
+/// So does a path whose mode changes while its blob stays the same: a file
+/// holding `../outside` that becomes a link to `../outside` is never
+/// accepted on the first build's classification (a file), which would let
+/// a link escaping the root travel.
+#[test]
+fn a_mode_change_between_the_two_builds_is_refused() {
+    let device = rebuilt_with(Node::Link("../outside".into()));
+
+    let error = prepare(&device.ports(), request(&device, &["config.txt"])).expect_err("moved");
+
+    assert_eq!(error, HandoffError::WorktreeChanged);
+    assert_eq!(device.git.count("build_candidate"), 2);
+    assert!(device.store.records.borrow().is_empty());
+}
+
 /// A link travels only with what it names: a target that is not selected,
 /// ignored or deleted blocks the link with its own reason; a tracked file,
 /// a directory holding tracked files, or a selected file lets it travel.
@@ -411,6 +457,87 @@ fn a_link_travels_only_with_its_target() {
             "to-tracked"
         ]
     );
+}
+
+/// The links of `pairs`, each selected, put in `device`'s worktree.
+fn links(device: &Device, pairs: &[(&str, &str)]) -> Vec<String> {
+    for (link, target) in pairs {
+        device.git.put(link, Node::Link((*target).into()));
+    }
+    pairs.iter().map(|(link, _)| (*link).to_owned()).collect()
+}
+
+/// The blocked paths of `preview`, each with its reasons.
+fn blocked(preview: &Preview) -> Vec<(String, Vec<PathBlockReason>)> {
+    preview
+        .path_blocks()
+        .iter()
+        .map(|b| (b.path.to_string(), b.reasons.clone()))
+        .collect()
+}
+
+/// A link travels only when its chain does: in `p -> q -> r -> missing`
+/// every link blocks, not just the last; a link naming a directory whose
+/// only path is a blocked link blocks too; a chain ending at a tracked
+/// file travels whole.
+#[test]
+fn a_link_chain_travels_only_when_its_end_does() {
+    let device = device(&[("a.txt", b"a\n")]);
+    let selected = links(
+        &device,
+        &[
+            ("p", "q"),
+            ("q", "r"),
+            ("r", "missing"),
+            ("to-dir", "d"),
+            ("d/l", "../missing"),
+            ("x", "y"),
+            ("y", "a.txt"),
+        ],
+    );
+    let selected: Vec<&str> = selected.iter().map(String::as_str).collect();
+
+    let preview = prepared(&device, &selected).preview;
+
+    let not_included = || vec![PathBlockReason::SymlinkTargetNotIncluded];
+    assert_eq!(
+        blocked(&preview),
+        [
+            ("d/l".into(), not_included()),
+            ("p".into(), not_included()),
+            ("q".into(), not_included()),
+            ("r".into(), not_included()),
+            ("to-dir".into(), not_included()),
+        ]
+    );
+    assert_eq!(paths(preview.selected_untracked()), ["x", "y"]);
+}
+
+/// Links naming each other in a cycle never resolve to a file or a
+/// directory: every link on the cycle blocks, and so does a link naming
+/// one of them, whatever order the links are classified in.
+#[test]
+fn links_naming_each_other_in_a_cycle_block() {
+    let device = device(&[("a.txt", b"a\n")]);
+    let selected = links(
+        &device,
+        &[("c", "d"), ("d", "c"), ("self", "self"), ("into", "d")],
+    );
+    let selected: Vec<&str> = selected.iter().map(String::as_str).collect();
+
+    let preview = prepared(&device, &selected).preview;
+
+    let not_included = || vec![PathBlockReason::SymlinkTargetNotIncluded];
+    assert_eq!(
+        blocked(&preview),
+        [
+            ("c".into(), not_included()),
+            ("d".into(), not_included()),
+            ("into".into(), not_included()),
+            ("self".into(), not_included()),
+        ]
+    );
+    assert_eq!(preview.selected_untracked().count(), 0);
 }
 
 #[test]
