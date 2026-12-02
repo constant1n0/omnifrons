@@ -233,3 +233,132 @@ fn the_ssh_variant_is_listed_with_the_ssh_command() {
         .expect("classify changed");
     assert_ne!(config.digest_input(), changed.digest_input());
 }
+
+/// `repo`'s local configuration as `git init` wrote it, before a test
+/// replaces the rest.
+fn initial_local_config(repo: &Path) -> String {
+    std::fs::read_to_string(repo.join(".git").join("config")).expect("local config")
+}
+
+/// Replace `repo`'s local configuration with `initial` followed by `body`,
+/// so a test places entries in exactly the order it means.
+fn write_local_config(repo: &Path, initial: &str, body: &str) {
+    std::fs::write(repo.join(".git").join("config"), format!("{initial}{body}"))
+        .expect("write local config");
+}
+
+const ORIGIN: &str = "[remote \"origin\"]\n\turl = https://example.com/p.git\n";
+
+/// A `url.<base>.<name>` section with one entry rewriting `prefix`.
+fn rewrite(base: &str, name: &str, prefix: &str) -> String {
+    format!("[url \"{base}\"]\n\t{name} = {prefix}\n")
+}
+
+/// Git breaks a tie between equal-length matching `insteadOf` (or
+/// `pushInsteadOf`) prefixes by the order of the rewrites, the first one
+/// listed winning: swapping two rewrites of the same prefix sends the
+/// operation to the other destination, so it changes the digest input
+/// (finding D).
+#[test]
+fn swapping_two_rewrites_of_the_same_prefix_changes_the_digest_input() {
+    let sandbox = Sandbox::new("config-rewrite-swap");
+    let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n")]);
+    let initial = initial_local_config(&repo);
+    let prefix = "https://example.com/";
+    for (name, get_url) in [
+        ("insteadOf", ["ls-remote", "--get-url", "origin"].as_slice()),
+        (
+            "pushInsteadOf",
+            ["remote", "get-url", "--push", "origin"].as_slice(),
+        ),
+    ] {
+        let a = rewrite("ssh://a.invalid/", name, prefix);
+        let b = rewrite("ssh://b.invalid/", name, prefix);
+        let digest_and_url = |body: String| {
+            write_local_config(&repo, &initial, &body);
+            let config = sandbox
+                .cli
+                .classify_config(&repo, "origin")
+                .expect("classify");
+            (config.digest_input(), sandbox.git(&repo, get_url))
+        };
+        let (a_first, a_url) = digest_and_url(format!("{ORIGIN}{a}{b}"));
+        let (b_first, b_url) = digest_and_url(format!("{ORIGIN}{b}{a}"));
+        assert_eq!(a_url, "ssh://a.invalid/p.git", "{name}");
+        assert_eq!(b_url, "ssh://b.invalid/p.git", "{name}");
+        assert_ne!(
+            a_first, b_first,
+            "{name}: the destination changed but the digest input did not"
+        );
+    }
+}
+
+/// Git ranks a rewrite by the first entry of its base, whatever prefix
+/// that entry rewrites: an entry this remote's URLs do not match (and so
+/// not listed) still decides a tie between two that do. The listed entries
+/// stay the same, in the same order, yet the destination changes, so the
+/// digest input must change too (finding D).
+#[test]
+fn a_rewrite_ranks_by_the_first_entry_of_its_base_even_an_unlisted_one() {
+    let sandbox = Sandbox::new("config-rewrite-rank");
+    let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n")]);
+    let initial = initial_local_config(&repo);
+    let a_elsewhere = rewrite(
+        "ssh://a.invalid/",
+        "insteadOf",
+        "https://elsewhere.invalid/",
+    );
+    let a = rewrite("ssh://a.invalid/", "insteadOf", "https://example.com/");
+    let b = rewrite("ssh://b.invalid/", "insteadOf", "https://example.com/");
+    let classify = |body: String| {
+        write_local_config(&repo, &initial, &body);
+        let config = sandbox
+            .cli
+            .classify_config(&repo, "origin")
+            .expect("classify");
+        let url = sandbox.git(&repo, &["ls-remote", "--get-url", "origin"]);
+        (config, url)
+    };
+    let (ranked_a, a_url) = classify(format!("{ORIGIN}{a_elsewhere}{b}{a}"));
+    let (ranked_b, b_url) = classify(format!("{ORIGIN}{b}{a}{a_elsewhere}"));
+    assert_eq!(a_url, "ssh://a.invalid/p.git");
+    assert_eq!(b_url, "ssh://b.invalid/p.git");
+    assert_eq!(ranked_a.findings, ranked_b.findings);
+    assert_ne!(
+        ranked_a.digest_input(),
+        ranked_b.digest_input(),
+        "the destination changed but the digest input did not"
+    );
+}
+
+/// Reordering what Git does not order by keeps the digest input: other
+/// keys, whole sections, and a rewrite of a prefix this remote's URLs do
+/// not match, placed between two rewrites that do.
+#[test]
+fn reorders_that_change_no_destination_keep_the_digest_input() {
+    let sandbox = Sandbox::new("config-rewrite-stable");
+    let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n")]);
+    let initial = initial_local_config(&repo);
+    let a = rewrite("ssh://a.invalid/", "insteadOf", "https://example.com/");
+    let b = rewrite("ssh://b.invalid/", "insteadOf", "https://example.com/");
+    let unrelated = rewrite(
+        "ssh://z.invalid/",
+        "insteadOf",
+        "https://elsewhere.invalid/",
+    );
+    let helper = "[credential]\n\thelper = store\n";
+    let ssh = "[core]\n\tsshCommand = ssh -i handoff\n";
+    let classify = |body: String| {
+        write_local_config(&repo, &initial, &body);
+        let config = sandbox
+            .cli
+            .classify_config(&repo, "origin")
+            .expect("classify");
+        let url = sandbox.git(&repo, &["ls-remote", "--get-url", "origin"]);
+        (config.digest_input(), url)
+    };
+    let one = classify(format!("{ORIGIN}{helper}{ssh}{a}{unrelated}{b}"));
+    let other = classify(format!("{unrelated}{ssh}{a}{ORIGIN}{b}{helper}"));
+    assert_eq!(one.1, "ssh://a.invalid/p.git");
+    assert_eq!(one, other);
+}

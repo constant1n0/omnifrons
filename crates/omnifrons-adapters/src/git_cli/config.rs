@@ -78,9 +78,31 @@ pub struct ConfigFinding {
 pub struct RemoteConfig {
     pub remote: String,
     pub findings: Vec<ConfigFinding>,
-    /// Raw `(scope, key, value)` triples behind `findings`, for
+    /// The raw entries behind `findings`, for
     /// [`RemoteConfig::digest_input`] only.
-    raw: Vec<(ConfigScope, String, Option<String>)>,
+    raw: Vec<RawFinding>,
+}
+
+/// One of Git's two URL rewrite tables (`url.<base>.insteadOf` and
+/// `url.<base>.pushInsteadOf`), each searched on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RewriteTable {
+    InsteadOf,
+    PushInsteadOf,
+}
+
+/// A finding's raw scope, key, and value.
+#[derive(Clone, PartialEq, Eq)]
+struct RawFinding {
+    scope: ConfigScope,
+    key: String,
+    value: Option<String>,
+    /// For a URL rewrite, its table and its base's rank there: Git keeps
+    /// one rewrite per base, in the order each base first appears in the
+    /// configuration (through any entry of that table, whatever prefix it
+    /// rewrites), and between equal-length matching prefixes the first
+    /// rewrite in that order wins.
+    rewrite: Option<(RewriteTable, usize)>,
 }
 
 impl fmt::Debug for RemoteConfig {
@@ -95,20 +117,31 @@ impl fmt::Debug for RemoteConfig {
 impl RemoteConfig {
     /// The stable byte string consent for this remote is bound to: a
     /// version tag and the remote, then every finding's raw scope, key,
-    /// and value, sorted by key (stably, so a multi-valued key such as
-    /// `credential.helper` keeps Git's order, which decides which helper
-    /// runs first). Any change to a listed entry changes it.
+    /// and value. Entries other than URL rewrites come first, sorted by key
+    /// (stably, so a multi-valued key such as `credential.helper` keeps
+    /// Git's order, which decides which helper runs first); then the
+    /// rewrites, `insteadOf` before `pushInsteadOf`, in the order Git
+    /// searches them (by the first appearance of each base, through any
+    /// entry of that table), which decides the destination when two
+    /// prefixes of the same length match. Any change to a listed entry,
+    /// or to the order Git searches the listed rewrites in, changes it;
+    /// moving any other entry does not.
     ///
     /// It carries raw values, and a URL or header can hold a credential:
     /// hash it, never store or log it.
     #[must_use]
     pub fn digest_input(&self) -> Vec<u8> {
-        let mut sorted: Vec<&(ConfigScope, String, Option<String>)> = self.raw.iter().collect();
-        sorted.sort_by(|a, b| a.1.cmp(&b.1));
-        let mut out = b"omnifrons-git-config-v1\0".to_vec();
+        let mut sorted: Vec<&RawFinding> = self.raw.iter().collect();
+        sorted.sort_by(|a, b| a.rewrite.cmp(&b.rewrite).then_with(|| a.key.cmp(&b.key)));
+        // v2: rewrites in Git's order (v1 sorted them by key, so it could
+        // not tell two orders of equal-length rewrites apart).
+        let mut out = b"omnifrons-git-config-v2\0".to_vec();
         out.extend_from_slice(self.remote.as_bytes());
         out.push(0);
-        for (scope, key, value) in sorted {
+        for RawFinding {
+            scope, key, value, ..
+        } in sorted
+        {
             out.extend_from_slice(scope.as_str().as_bytes());
             out.push(0);
             out.extend_from_slice(key.as_bytes());
@@ -155,9 +188,24 @@ impl GitCli {
         if urls.is_empty() {
             urls.push(remote.to_owned());
         }
+        // Every rewrite base in the order Git first meets it, per table.
+        let mut bases: Vec<(RewriteTable, &str)> = Vec::new();
+        for rewrite in entries.iter().filter_map(|entry| rewrite_of(&entry.key)) {
+            if !bases.contains(&rewrite) {
+                bases.push(rewrite);
+            }
+        }
+        let ranks: Vec<Option<(RewriteTable, usize)>> = entries
+            .iter()
+            .map(|entry| {
+                let (table, base) = rewrite_of(&entry.key)?;
+                let rank = bases.iter().position(|seen| *seen == (table, base))?;
+                Some((table, rank))
+            })
+            .collect();
         let mut findings = Vec::new();
         let mut raw = Vec::new();
-        for entry in entries {
+        for (entry, rewrite) in entries.into_iter().zip(ranks) {
             let Some(class) = classify(&entry, &remote_lower, &urls) else {
                 continue;
             };
@@ -167,7 +215,12 @@ impl GitCli {
                 value: entry.value.as_deref().map(redact_for_display),
                 class,
             });
-            raw.push((entry.scope, entry.key, entry.value));
+            raw.push(RawFinding {
+                scope: entry.scope,
+                key: entry.key,
+                value: entry.value,
+                rewrite,
+            });
         }
         Ok(RemoteConfig {
             remote: remote.to_owned(),
@@ -266,6 +319,16 @@ fn split_key(key: &str) -> Option<(&str, Option<&str>, &str)> {
     match rest.rsplit_once('.') {
         Some((subsection, name)) => Some((section, Some(subsection), name)),
         None => Some((section, None, rest)),
+    }
+}
+
+/// The rewrite table and base of a `url.<base>.insteadOf` or
+/// `url.<base>.pushInsteadOf` key (Git compares bases byte for byte).
+fn rewrite_of(key: &str) -> Option<(RewriteTable, &str)> {
+    match split_key(key)? {
+        ("url", Some(base), "insteadof") => Some((RewriteTable::InsteadOf, base)),
+        ("url", Some(base), "pushinsteadof") => Some((RewriteTable::PushInsteadOf, base)),
+        _ => None,
     }
 }
 

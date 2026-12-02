@@ -3,6 +3,7 @@
 //! refs, add a detached worktree, and check a submodule pointer's
 //! reachability (S4).
 
+use std::cmp::Reverse;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -81,16 +82,79 @@ fn rejection(summary: &str) -> Rejection {
     }
 }
 
-/// The `(flag, summary)` of the `push --porcelain` line updating `dst`.
-fn porcelain_line(stdout: &[u8], dst: &str) -> Option<(char, String)> {
+/// The `(flag, summary)` of every `push --porcelain` line updating `dst`,
+/// in Git's order. Git pushes to each push URL in turn and reports each in
+/// its own block (`To <url>`, a line per ref, `Done`), so a push of one
+/// refspec has one such line per push URL that reported.
+fn porcelain_lines(stdout: &[u8], dst: &str) -> Vec<(char, String)> {
     let text = String::from_utf8_lossy(stdout);
-    text.lines().find_map(|line| {
-        let mut parts = line.splitn(3, '\t');
-        let flag = parts.next()?.chars().next()?;
-        let (_, to) = parts.next()?.rsplit_once(':')?;
-        let summary = parts.next().unwrap_or_default();
-        (to == dst).then(|| (flag, summary.to_owned()))
-    })
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let flag = parts.next()?.chars().next()?;
+            let (_, to) = parts.next()?.rsplit_once(':')?;
+            let summary = parts.next().unwrap_or_default();
+            (to == dst).then(|| (flag, summary.to_owned()))
+        })
+        .collect()
+}
+
+/// The `(flag, summary)` of `dst` from each of the `push_urls` push URLs a
+/// `push --porcelain` went to, in Git's order. None at all is the push's
+/// failure, as is fewer than `push_urls` from a failed push: Git stops at
+/// a URL it cannot reach, which gives no status (nor do the URLs after
+/// it), and a URL whose state is unknown must not read as updated.
+fn every_push_status(
+    operation: &'static str,
+    finished: Finished,
+    dst: &str,
+    push_urls: usize,
+) -> Result<Vec<(char, String)>, GitError> {
+    let statuses = porcelain_lines(&finished.stdout, dst);
+    if !statuses.is_empty() && statuses.len() == push_urls {
+        return Ok(statuses);
+    }
+    if statuses.is_empty() || (statuses.len() < push_urls && !finished.success()) {
+        return Err(remote_failure(finished));
+    }
+    Err(GitError::malformed(
+        operation,
+        format!("a status from {} of {push_urls} push URLs", statuses.len()),
+    ))
+}
+
+/// How far a rejection leaves a push URL from the update: the ref is
+/// elsewhere (`0`: a stale lease, a non-fast-forward), or the remote
+/// refused (`1`). A refusal ranks higher because callers settle a step on
+/// the ref being elsewhere (they leave it alone, or record `uncertain`)
+/// but retry a refusal with nothing recorded, and a URL that refused still
+/// holds what it held: a settled step would leave it there for good.
+fn rejection_rank(rejection: &Rejection) -> u8 {
+    match rejection {
+        Rejection::NonFastForward | Rejection::StaleLease => 0,
+        Rejection::RemoteRejected(_) | Rejection::Other(_) => 1,
+    }
+}
+
+/// A push outcome's rank among a push's URLs; the highest stands for the
+/// push. A fast-forward ranks above a creation because a create-only push
+/// never expects one (the caller reads it as the ref elsewhere).
+fn push_rank(outcome: &PushOutcome) -> u8 {
+    match outcome {
+        PushOutcome::UpToDate => 0,
+        PushOutcome::Created => 1,
+        PushOutcome::FastForwarded => 2,
+        PushOutcome::Rejected(rejection) => 3 + rejection_rank(rejection),
+    }
+}
+
+/// A delete outcome's rank among a push's URLs; the highest stands for the
+/// delete.
+fn delete_rank(outcome: &DeleteOutcome) -> u8 {
+    match outcome {
+        DeleteOutcome::Deleted => 0,
+        DeleteOutcome::Rejected(rejection) => 1 + rejection_rank(rejection),
+    }
 }
 
 /// Why a remote refused a ref update.
@@ -171,10 +235,17 @@ impl GitCli {
     /// `commit` is [`PushOutcome::UpToDate`] (a retried push). No tags
     /// (`--no-follow-tags`), no submodules, no signing, no `pre-push` hook.
     ///
+    /// `git push <remote>` goes to every push URL of `remote` (its
+    /// `pushurl`s, or else its `url`s), so the outcome is a success only
+    /// when every URL took the update: otherwise the worst URL's outcome
+    /// stands, a refusal above the ref elsewhere (see `rejection_rank`),
+    /// the first URL's on a tie.
+    ///
     /// # Errors
     /// A refused argument, [`GitError::TimedOut`],
     /// [`GitError::AuthenticationFailed`], [`GitError::RemoteUnavailable`],
-    /// or another failure.
+    /// or another failure, also when a push URL gave no status (Git stops
+    /// at a URL it cannot reach).
     pub fn push_commit(
         &self,
         repo: &Path,
@@ -184,6 +255,7 @@ impl GitCli {
     ) -> Result<PushOutcome, GitError> {
         not_an_option("push", "remote", remote)?;
         checked_ref("push", dst_ref)?;
+        let push_urls = self.remote_urls(repo, remote)?.push.len();
         let finished = self.exec.run(self.network("push", repo).args([
             "push",
             "--porcelain",
@@ -195,16 +267,20 @@ impl GitCli {
             remote,
             &format!("{commit}:{dst_ref}"),
         ]))?;
-        match porcelain_line(&finished.stdout, dst_ref) {
-            Some(('*', _)) => Ok(PushOutcome::Created),
-            Some((' ', _)) => Ok(PushOutcome::FastForwarded),
-            Some(('=', _)) => Ok(PushOutcome::UpToDate),
-            Some(('!', summary)) => Ok(PushOutcome::Rejected(rejection(&summary))),
-            Some((flag, summary)) => {
-                Err(GitError::malformed("push", format!("{flag:?} {summary}")))
-            }
-            None => Err(remote_failure(finished)),
-        }
+        let outcomes = every_push_status("push", finished, dst_ref, push_urls)?
+            .into_iter()
+            .map(|(flag, summary)| match flag {
+                '*' => Ok(PushOutcome::Created),
+                ' ' => Ok(PushOutcome::FastForwarded),
+                '=' => Ok(PushOutcome::UpToDate),
+                '!' => Ok(PushOutcome::Rejected(rejection(&summary))),
+                flag => Err(GitError::malformed("push", format!("{flag:?} {summary}"))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        outcomes
+            .into_iter()
+            .min_by_key(|outcome| Reverse(push_rank(outcome)))
+            .ok_or_else(|| GitError::malformed("push", "no status"))
     }
 
     /// Fetch exactly `src_ref` from `remote` into the local `dst_ref`,
@@ -307,6 +383,10 @@ impl GitCli {
     /// (`push --force-with-lease=<ref>:<expected> <remote> :<ref>`; the
     /// lease is the only force, and it guards a deletion, never an update).
     /// No signing and no `pre-push` hook, as for [`GitCli::push_commit`].
+    /// [`DeleteOutcome::Deleted`] only when every push URL deleted the
+    /// ref; otherwise the worst URL's rejection stands, as for
+    /// [`GitCli::push_commit`]. A URL that no longer has the ref (a
+    /// retried delete) reports a stale lease.
     ///
     /// # Errors
     /// As for [`GitCli::push_commit`].
@@ -319,6 +399,7 @@ impl GitCli {
     ) -> Result<DeleteOutcome, GitError> {
         not_an_option("push delete", "remote", remote)?;
         checked_ref("push delete", refname)?;
+        let push_urls = self.remote_urls(repo, remote)?.push.len();
         let finished = self.exec.run(self.network("push delete", repo).args([
             "push",
             "--porcelain",
@@ -328,15 +409,21 @@ impl GitCli {
             remote,
             &format!(":{refname}"),
         ]))?;
-        match porcelain_line(&finished.stdout, refname) {
-            Some(('-', _)) => Ok(DeleteOutcome::Deleted),
-            Some(('!', summary)) => Ok(DeleteOutcome::Rejected(rejection(&summary))),
-            Some((flag, summary)) => Err(GitError::malformed(
-                "push delete",
-                format!("{flag:?} {summary}"),
-            )),
-            None => Err(remote_failure(finished)),
-        }
+        let outcomes = every_push_status("push delete", finished, refname, push_urls)?
+            .into_iter()
+            .map(|(flag, summary)| match flag {
+                '-' => Ok(DeleteOutcome::Deleted),
+                '!' => Ok(DeleteOutcome::Rejected(rejection(&summary))),
+                flag => Err(GitError::malformed(
+                    "push delete",
+                    format!("{flag:?} {summary}"),
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        outcomes
+            .into_iter()
+            .min_by_key(|outcome| Reverse(delete_rank(outcome)))
+            .ok_or_else(|| GitError::malformed("push delete", "no status"))
     }
 
     /// Add a worktree at the absolute `path`, detached at `commit`, hooks

@@ -411,6 +411,94 @@ fn probe_cancel_with_a_non_lease_refusal_stays_retryable() {
     assert_eq!(checkout_state(&sandbox, &fx.sender), before);
 }
 
+/// S5, S8 with two push URLs (`git push <remote>` goes to each): a
+/// publish the second URL refuses is not published, though the first took
+/// it, and stays retryable; a cancel the second URL refuses is not
+/// aborted, though the first deleted the ref. Retried once the refusal is
+/// lifted, the publish goes through (the first URL is up to date) and the
+/// cancel ends `aborted`, its remote ref reported not at the expected
+/// commit, since the first URL no longer has it (finding I).
+#[test]
+fn probe_publish_and_cancel_wait_for_every_push_url() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let sandbox = Sandbox::new("vp-push-urls");
+    let fx = fixture(&sandbox);
+    let second = sandbox.init_bare("second.git");
+    let hook = second.join("hooks").join("pre-receive");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\n[ -e {m}/deny-second ] || exit 0\necho 'second remote refuses' >&2\nexit 1\n",
+            m = fx.marks.display()
+        ),
+    )
+    .expect("hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let second_url = format!("ssh://example.invalid{}", second.display());
+    for url in [&fx.ssh_url, &second_url] {
+        sandbox.git(
+            &fx.sender,
+            &["config", "--add", "remote.origin.pushurl", url],
+        );
+    }
+    let deny = fx.marks.join("deny-second");
+    let dev = device(&sandbox, &fx.sender, "s", SystemTime::now());
+    write(&dev.repo, "a.txt", b"changed\n");
+    let id = dev.prepare(&[]).preview.handoff().clone();
+    approve(&dev.ports(), &dev.repo, &id).expect("approve");
+    dev.consent();
+    confirm_public_remote(&dev.ports(), &id).expect("confirm");
+    let managed = ManagedRef::new(LogicalAgentId::new("agent-1").expect("agent"), id.clone());
+
+    std::fs::write(&deny, "").expect("deny");
+    let refused = publish(&dev.ports(), &dev.repo, &id);
+    assert!(
+        matches!(
+            refused,
+            Err(HandoffError::PushRejected(RemoteRejection::Refused(_)))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(sent_state(&dev), [(HandoffState::PublicationPending, None)]);
+    assert!(remote_refs(&sandbox, &fx.bare).starts_with(&managed.to_string()));
+    assert_eq!(remote_refs(&sandbox, &second), "");
+
+    std::fs::remove_file(&deny).expect("allow");
+    let published = publish(&dev.ports(), &dev.repo, &id).expect("retried publish");
+    let both = format!("{managed} {}", published.commit);
+    assert_eq!(remote_refs(&sandbox, &fx.bare), both);
+    assert_eq!(remote_refs(&sandbox, &second), both);
+    assert_eq!(
+        sent_state(&dev),
+        [(HandoffState::PublishedUnverified, None)]
+    );
+
+    std::fs::write(&deny, "").expect("deny");
+    let refused = cancel(&dev.ports(), &dev.repo, &id);
+    assert!(
+        matches!(
+            refused,
+            Err(HandoffError::PushRejected(RemoteRejection::Refused(_)))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        sent_state(&dev),
+        [(HandoffState::PublishedUnverified, None)]
+    );
+    assert_eq!(remote_refs(&sandbox, &fx.bare), "");
+    assert_eq!(remote_refs(&sandbox, &second), both);
+
+    std::fs::remove_file(&deny).expect("allow");
+    let cancelled = cancel(&dev.ports(), &dev.repo, &id).expect("retried cancel");
+    assert_eq!(
+        (cancelled.local_ref, cancelled.remote_ref),
+        (RefCleanup::Deleted, RefCleanup::NotAtExpected)
+    );
+    assert_eq!(sent_state(&dev), [(HandoffState::Aborted, None)]);
+    assert_eq!(remote_refs(&sandbox, &second), "");
+}
+
 /// S8: stale refs offered for cleanup; a refusal must not read as done.
 #[test]
 fn probe_cleanup_of_a_stale_ref() {

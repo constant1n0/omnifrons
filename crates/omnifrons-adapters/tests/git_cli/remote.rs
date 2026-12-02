@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use omnifrons_adapters::git_cli::{
-    DeleteOutcome, FetchOutcome, GitPath, ObjectId, PushOutcome, Rejection, RemoteRef,
+    DeleteOutcome, FetchOutcome, GitError, GitPath, ObjectId, PushOutcome, Rejection, RemoteRef,
     SubmoduleReachability,
 };
 
@@ -279,6 +279,82 @@ fn a_configured_push_signature_never_blocks_the_publish_or_the_delete() {
     assert!(remote_refs(&sandbox, &repo).is_empty());
 }
 
+/// Make `urls` the push URLs of `repo`'s `origin`, in that order, in
+/// place of any it had: `git push origin` goes to each of them.
+fn push_urls(sandbox: &Sandbox, repo: &Path, urls: &[&Path]) {
+    let _ = sandbox.try_git(repo, &["config", "--unset-all", "remote.origin.pushurl"]);
+    for url in urls {
+        sandbox.git(
+            repo,
+            &[
+                "config",
+                "--add",
+                "remote.origin.pushurl",
+                url.to_str().unwrap(),
+            ],
+        );
+    }
+}
+
+/// The commit the bare repository `bare` holds at `name`, if any.
+fn ref_in(sandbox: &Sandbox, bare: &Path, name: &str) -> Option<ObjectId> {
+    let oid = sandbox.git(bare, &["for-each-ref", "--format=%(objectname)", name]);
+    (!oid.is_empty()).then(|| ObjectId::parse(&oid).expect("oid"))
+}
+
+/// `git push <remote>` goes to every push URL and reports each one apart:
+/// a create the second URL refuses is a rejection though the first took
+/// it, a second URL Git cannot reach is an error, and only a push every
+/// URL takes is a success (finding I).
+#[test]
+fn a_push_succeeds_only_when_every_push_url_takes_it() {
+    let sandbox = Sandbox::new("push-urls");
+    let (repo, bare, first, second) = publisher(&sandbox);
+    let other = sandbox.init_bare("other.git");
+    push_urls(&sandbox, &repo, &[&bare, &other]);
+    // The second URL already holds the ref, at another commit.
+    sandbox.git(
+        &repo,
+        &[
+            "push",
+            "-q",
+            other.to_str().unwrap(),
+            &format!("{second}:{REF}"),
+        ],
+    );
+    let push = |name: &str| sandbox.cli.push_commit(&repo, "origin", &first, name);
+    assert_eq!(
+        push(REF).expect("push"),
+        PushOutcome::Rejected(Rejection::StaleLease)
+    );
+    assert_eq!(ref_in(&sandbox, &bare, REF), Some(first.clone()));
+    assert_eq!(ref_in(&sandbox, &other, REF), Some(second.clone()));
+    // Retried: the first URL is up to date, the second still refuses.
+    assert_eq!(
+        push(REF).expect("retry"),
+        PushOutcome::Rejected(Rejection::StaleLease)
+    );
+    assert_eq!(ref_in(&sandbox, &other, REF), Some(second));
+
+    // Git stops at a URL it cannot reach, and reports no status for it.
+    let unreachable = "refs/omnifrons/handoffs/agent-1/h2";
+    push_urls(&sandbox, &repo, &[&bare, &sandbox.path("missing.git")]);
+    let result = push(unreachable);
+    assert!(
+        matches!(result, Err(GitError::RemoteUnavailable { .. })),
+        "{result:?}"
+    );
+    assert_eq!(ref_in(&sandbox, &bare, unreachable), Some(first.clone()));
+
+    // Every URL takes it: created, then up to date.
+    let taken = "refs/omnifrons/handoffs/agent-1/h3";
+    push_urls(&sandbox, &repo, &[&bare, &other]);
+    assert_eq!(push(taken).expect("push"), PushOutcome::Created);
+    assert_eq!(push(taken).expect("retry"), PushOutcome::UpToDate);
+    assert_eq!(ref_in(&sandbox, &bare, taken), Some(first.clone()));
+    assert_eq!(ref_in(&sandbox, &other, taken), Some(first));
+}
+
 #[test]
 fn a_detached_worktree_leaves_the_source_checkout_untouched() {
     let sandbox = Sandbox::new("worktree");
@@ -364,10 +440,10 @@ mod unix {
     use std::path::Path;
 
     use omnifrons_adapters::git_cli::{
-        CandidateRequest, FetchOutcome, GitError, GitPath, PushOutcome,
+        CandidateRequest, DeleteOutcome, FetchOutcome, GitError, GitPath, PushOutcome, Rejection,
     };
 
-    use super::{REF, publisher};
+    use super::{REF, publisher, push_urls, ref_in};
     use crate::exec::unix::script;
     use crate::support::{Sandbox, backdate, write};
     use crate::tree::{build, include};
@@ -574,5 +650,64 @@ mod unix {
         assert!(!target.exists(), "a worktree was created");
         let ran = std::fs::read_to_string(&marker).unwrap_or_default();
         assert!(ran.is_empty(), "filters ran: {ran}");
+    }
+
+    /// A delete the second push URL refuses (a server hook) is that
+    /// refusal, though the first URL deleted the ref. Retried with the ref
+    /// gone from the first URL, the refusal still stands over the first
+    /// URL's stale lease: callers settle a step on a stale lease (the ref
+    /// is gone or elsewhere), never while a URL still holds the ref
+    /// (finding I).
+    #[test]
+    fn a_remote_ref_is_deleted_only_when_every_push_url_deletes_it() {
+        let sandbox = Sandbox::new("delete-urls");
+        let (repo, bare, first, _second) = publisher(&sandbox);
+        let other = sandbox.init_bare("other.git");
+        push_urls(&sandbox, &repo, &[&bare, &other]);
+        assert_eq!(
+            sandbox
+                .cli
+                .push_commit(&repo, "origin", &first, REF)
+                .expect("push"),
+            PushOutcome::Created
+        );
+        let deny = sandbox.path("deny");
+        script(
+            &other.join("hooks").join("pre-receive"),
+            &format!(
+                "cat >/dev/null\n[ -e '{}' ] || exit 0\necho 'deletion denied' >&2\nexit 1",
+                deny.display()
+            ),
+        );
+        std::fs::write(&deny, "").expect("deny");
+        let delete = || {
+            sandbox
+                .cli
+                .delete_remote_ref(&repo, "origin", REF, &first)
+                .expect("delete")
+        };
+        let refused = delete();
+        assert!(
+            matches!(
+                refused,
+                DeleteOutcome::Rejected(Rejection::RemoteRejected(_))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(ref_in(&sandbox, &bare, REF), None);
+        assert_eq!(ref_in(&sandbox, &other, REF), Some(first.clone()));
+        let retried = delete();
+        assert!(
+            matches!(
+                retried,
+                DeleteOutcome::Rejected(Rejection::RemoteRejected(_))
+            ),
+            "{retried:?}"
+        );
+        // The refusal lifted, the second URL deletes; the first, already
+        // without the ref, reports its stale lease.
+        std::fs::remove_file(&deny).expect("allow");
+        assert_eq!(delete(), DeleteOutcome::Rejected(Rejection::StaleLease));
+        assert_eq!(ref_in(&sandbox, &other, REF), None);
     }
 }
