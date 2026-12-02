@@ -27,7 +27,7 @@ use omnifrons_app::wrong_root::{
     MAX_SCAN_DEPTH, MAX_SCANNED_ENTRIES, OpenMisplacedError, ScanRequest, WrongRootScanner as _,
 };
 use omnifrons_domain::executable::Sha256Digest;
-use omnifrons_domain::outbox::{ArtifactClass, DetectedType};
+use omnifrons_domain::outbox::{ArtifactClass, DetectedType, OutboxPath};
 use omnifrons_domain::publication::{DisplayName, ProjectIdentity};
 use omnifrons_domain::wrong_root::{MisplacedFinding, WrongRootReason};
 
@@ -297,6 +297,92 @@ fn the_scan_reports_heavy_files_outside_the_outbox_and_nothing_else() {
          whole subtree"
     );
     assert_eq!(report.unreadable, 0);
+}
+
+/// A `./` in the declared outbox counts for nothing: a heavy file under
+/// `./build/out` is in the outbox, never misplaced, exactly as under
+/// `build/out`.
+#[test]
+fn a_dot_slash_outbox_declaration_keeps_its_subtree_out_of_the_verdict() {
+    let project = TempDir::new("scan-dot-slash");
+    let root = project.path();
+    write(root, "build/out/run-1/in-outbox.pdf", &pdf_bytes());
+    write(root, "docs/report.pdf", &pdf_bytes());
+
+    let policy = OutboxPolicy::new(
+        OutboxPath::new("./build/out").expect("a ./ prefix is a relative path"),
+        Vec::new(),
+    )
+    .expect("the default rows alone are a valid policy");
+    let workspace = project.workspace();
+    let report = FsWrongRootScanner::new()
+        .scan(&ScanRequest {
+            project: &workspace,
+            outbox: policy.outbox(),
+            classifier: &policy,
+        })
+        .expect("a real worktree scans");
+
+    let names: Vec<&str> = report.findings.iter().map(MisplacedFinding::name).collect();
+    assert_eq!(
+        names,
+        vec!["docs/report.pdf"],
+        "only the heavy file outside `./build/out` is misplaced"
+    );
+    assert_eq!(
+        report.scanned, 1,
+        "the file outside the outbox, and only it"
+    );
+    assert_eq!(
+        report.excluded, 1,
+        "the declared outbox, skipped once as a whole subtree"
+    );
+}
+
+/// An outbox declared as the project root (`.`, `./`) holds every path, so
+/// the scan has nothing to judge: each name of the root's own listing is
+/// skipped as a whole subtree, nothing below it is walked, and a heavy file
+/// anywhere in the project is in the outbox, never misplaced.
+#[test]
+fn a_project_root_outbox_declaration_leaves_nothing_to_scan() {
+    for spelling in [".", "./"] {
+        let project = TempDir::new("scan-project-root-outbox");
+        let root = project.path();
+        write(root, "report.pdf", &pdf_bytes());
+        write(root, "docs/report.pdf", &pdf_bytes());
+        write(root, ".omnifrons/outbox/run-1/in-outbox.pdf", &pdf_bytes());
+        write(root, "src/main.rs", b"fn main() {}\n");
+
+        let policy = OutboxPolicy::new(
+            OutboxPath::new(spelling).expect("the project root is a relative path"),
+            Vec::new(),
+        )
+        .expect("the default rows alone are a valid policy");
+        let workspace = project.workspace();
+        let report = FsWrongRootScanner::new()
+            .scan(&ScanRequest {
+                project: &workspace,
+                outbox: policy.outbox(),
+                classifier: &policy,
+            })
+            .expect("a real worktree scans");
+
+        assert!(
+            report.findings.is_empty(),
+            "nothing is misplaced under an outbox declared as {spelling:?}"
+        );
+        assert_eq!(
+            report.scanned, 0,
+            "no file lies outside an outbox declared as {spelling:?}"
+        );
+        assert_eq!(
+            report.excluded, 4,
+            "each name of the root's listing (`.omnifrons`, `docs`, `report.pdf`, `src`), \
+             skipped once, under an outbox declared as {spelling:?}"
+        );
+        assert_eq!(report.unreadable, 0);
+        assert!(!report.truncated, "a small worktree is not truncated");
+    }
 }
 
 /// The scan never dereferences a link (the same discipline the outbox

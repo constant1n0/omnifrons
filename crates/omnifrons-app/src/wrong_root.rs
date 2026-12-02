@@ -33,7 +33,7 @@
 
 use std::io::Seek as _;
 use std::io::SeekFrom;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use omnifrons_domain::outbox::{ContentDigest, DetectedType, OutboxPath};
 use omnifrons_domain::publication::DisplayName;
@@ -132,9 +132,24 @@ pub const MAX_DIRECTORY_NAMES: usize = MAX_SCANNED_ENTRIES as usize;
 /// Git's metadata is the second exclusion, but it is **not** decided here:
 /// it needs the facts a name alone cannot carry, and it is
 /// [`is_git_metadata_dir`]'s question.
+///
+/// The test is component by component, and a `./` in the declaration
+/// counts for nothing: `./out` names the outbox `out` names. A declaration
+/// with no named component (`.`, `./`) is the project root, as
+/// [`crate::run_outbox::validate_outbox_declaration`] resolves it, and
+/// holds every path. The handoff candidate reads a declaration the same
+/// way (`omnifrons_domain::handoff`).
 #[must_use]
 pub fn is_excluded(relative: &Path, outbox: &OutboxPath) -> bool {
-    relative.starts_with(outbox.as_path())
+    let mut parts = relative.components();
+    outbox
+        .as_path()
+        .components()
+        .all(|component| match component {
+            Component::CurDir => true,
+            Component::Normal(name) => parts.next() == Some(Component::Normal(name)),
+            _ => false,
+        })
 }
 
 /// The facts one scanned file yielded, before the verdict is applied.
@@ -221,7 +236,10 @@ pub struct ScanRequest<'a> {
 /// its own; the declared outbox increments [`Self::excluded`] without ever
 /// being examined, so it costs nothing against [`MAX_SCANNED_ENTRIES`] --
 /// safely, because [`is_excluded`] is a prefix test against a path the walk
-/// then never descends into, so it can fire at most once in a scan, unlike
+/// then never descends into, so it fires at most once in a scan for an
+/// outbox below the root, and for an outbox declared as the root (`.`)
+/// once per name of the root's own listing, which [`MAX_DIRECTORY_NAMES`]
+/// bounds -- unlike
 /// the metadata-directory exclusion, which is decided *after* the entry is
 /// examined and counted; and an entry the walk had no file descriptor
 /// left to open is accounted for by [`Self::truncated`], because running

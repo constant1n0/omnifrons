@@ -33,7 +33,10 @@
 //!   `.omnifrons/` (HAP-001-R8): the run's output, ingested by publication
 //!   and referenced from the checkpoint as artifacts, not as workspace
 //!   files. The subtree rule is `crate::wrong_root::is_excluded`'s, reused
-//!   so the two walks agree on what the outbox is.
+//!   so the two walks agree on what the outbox is: a `./` in the
+//!   declaration counts for nothing, and an outbox declared as the project
+//!   root (`.`) holds the whole workspace, which then has no workspace
+//!   state at all.
 //!
 //! The product work area never needs a rule: HAP-001-R7 already keeps it
 //! outside every registered workspace root (`crate::work_area`).

@@ -93,6 +93,49 @@ fn the_exclusion_follows_the_declared_outbox_path() {
     ));
 }
 
+/// A `./` in the declaration counts for nothing: `./build/out` names the
+/// same outbox as `build/out`, component by component, as the handoff
+/// candidate reads it.
+#[test]
+fn a_leading_dot_slash_in_the_declaration_counts_for_nothing() {
+    let declared = OutboxPath::new("./build/out").expect("a ./ prefix is a relative path");
+    for relative in ["build/out", "build/out/run-1/report.pdf"] {
+        assert!(
+            is_excluded(Path::new(relative), &declared),
+            "{relative} is under `./build/out`"
+        );
+    }
+    for relative in [
+        "build/report.pdf",
+        "build/outside/report.pdf",
+        "out/report.pdf",
+    ] {
+        assert!(
+            !is_excluded(Path::new(relative), &declared),
+            "{relative} is not under `./build/out`"
+        );
+    }
+}
+
+/// A declaration with no named component (`.`, `./`) is the project root,
+/// which `validate_outbox_declaration` accepts: every path lies under it.
+#[test]
+fn a_project_root_declaration_holds_every_path() {
+    for spelling in [".", "./"] {
+        let declared = OutboxPath::new(spelling).expect("the project root is a relative path");
+        for relative in [
+            "report.pdf",
+            "docs/report.pdf",
+            ".omnifrons/outbox/run-1/report.pdf",
+        ] {
+            assert!(
+                is_excluded(Path::new(relative), &declared),
+                "{relative} is under the outbox declared as {spelling:?}"
+            );
+        }
+    }
+}
+
 /// HAP-001-R1 and R3: a file the project's policy classifies `git-tracked`
 /// is never `misplaced` in its tracked location, and HAP-001-R2 keeps a
 /// Markdown note out of this contract entirely. Only `generated-heavy`

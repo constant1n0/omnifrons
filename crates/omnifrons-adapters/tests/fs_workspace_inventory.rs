@@ -196,6 +196,45 @@ fn the_product_directory_git_metadata_and_the_declared_outbox_are_excluded() {
     );
 }
 
+/// A `./` in the declared outbox counts for nothing: the walk leaves out
+/// the same subtree as for `out/box`.
+#[test]
+fn a_dot_slash_outbox_declaration_excludes_the_same_subtree() {
+    let dir = TempDir::new("excluded-dot-slash");
+    dir.write("keep.txt", b"abc");
+    dir.write("out/box/run-2/out.txt", b"output");
+    dir.write("out/kept.txt", b"abc");
+    let declared = OutboxPath::new("./out/box").expect("a ./ prefix is a relative path");
+
+    let inventory = take(&FsWorkspaceInventory::new(declared), &dir);
+
+    assert!(inventory.is_complete(), "an exclusion is a rule, not a gap");
+    assert_eq!(
+        paths(&inventory),
+        ["keep.txt", "out/kept.txt"],
+        "`./out/box` is the outbox `out/box` names"
+    );
+}
+
+/// An outbox declared as the project root (`.`) holds the whole
+/// workspace, so nothing in it is workspace state.
+#[test]
+fn a_project_root_outbox_declaration_leaves_no_workspace_state() {
+    let dir = TempDir::new("excluded-root-outbox");
+    dir.write("keep.txt", b"abc");
+    dir.write("run-1/out.txt", b"output");
+    let declared = OutboxPath::new(".").expect("the project root is a relative path");
+
+    let inventory = take(&FsWorkspaceInventory::new(declared), &dir);
+
+    assert!(inventory.is_complete(), "an exclusion is a rule, not a gap");
+    assert!(
+        paths(&inventory).is_empty(),
+        "every path lies under the outbox `.`: {:?}",
+        paths(&inventory)
+    );
+}
+
 #[test]
 fn a_symlink_is_recorded_by_its_target_and_never_followed() {
     let dir = TempDir::new("links");
