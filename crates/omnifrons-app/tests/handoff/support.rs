@@ -212,6 +212,11 @@ pub struct FakeGit {
     /// and those `add_worktree` made: the main checkout when this one is
     /// a linked worktree.
     pub registered: RefCell<Vec<PathBuf>>,
+    /// Checkouts `worktree_head` reads at a path `worktree_roots` does
+    /// not list: another clone or an independent repository there, or a
+    /// worktree of this one reached through a link (Git lists it by its
+    /// canonical path, in `registered`).
+    pub checkouts: RefCell<BTreeMap<PathBuf, GitObjectId>>,
     pub calls: RefCell<Vec<&'static str>>,
     pub failures: RefCell<Vec<(&'static str, When)>>,
     pub rejections: RefCell<BTreeMap<&'static str, RemoteRejection>>,
@@ -244,6 +249,7 @@ impl FakeGit {
             refs: RefCell::new(BTreeMap::new()),
             worktrees: RefCell::new(BTreeMap::new()),
             registered: RefCell::new(Vec::new()),
+            checkouts: RefCell::new(BTreeMap::new()),
             calls: RefCell::new(Vec::new()),
             failures: RefCell::new(Vec::new()),
             rejections: RefCell::new(BTreeMap::new()),
@@ -734,7 +740,8 @@ impl HandoffGit for FakeGit {
 
     fn worktree_head(&self, path: &Path) -> Result<Option<GitObjectId>, GitPortError> {
         self.enter("worktree_head")?;
-        Ok(self.worktrees.borrow().get(path).cloned())
+        let added = self.worktrees.borrow().get(path).cloned();
+        Ok(added.or_else(|| self.checkouts.borrow().get(path).cloned()))
     }
 
     fn worktree_roots(&self, _repo: &Path) -> Result<Vec<PathBuf>, GitPortError> {

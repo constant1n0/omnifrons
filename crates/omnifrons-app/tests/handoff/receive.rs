@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use omnifrons_app::handoff::record::UncertainReason;
+use omnifrons_app::handoff::record::{ReceivedRecord, UncertainReason};
 use omnifrons_app::handoff::store::Terminal;
 use omnifrons_app::handoff::{
     ClaimRequest, HandoffError, InvalidHandoff, RemoteRejection, StaleCleanup, claim,
@@ -98,6 +98,15 @@ impl Pair {
 
 fn received_ref(pair: &Pair) -> String {
     format!("refs/omnifrons/received/agent-1/{}", pair.id)
+}
+
+/// The receiver's stored record of the pair's handoff.
+fn received(pair: &Pair) -> ReceivedRecord {
+    let records = pair.receiver.store.records.borrow();
+    let text = records
+        .get(&("received", pair.id.clone()))
+        .expect("received record");
+    ReceivedRecord::decode(text).expect("decode")
 }
 
 #[test]
@@ -697,6 +706,164 @@ fn a_claim_whose_delete_is_refused_for_another_reason_stays_retryable() {
     assert_eq!(claimed.state, HandoffState::Claimed);
     assert_eq!(pair.on_remote(), None);
     assert_eq!(pair.receiver.git.worktrees.borrow().len(), 1);
+    assert_eq!(
+        pair.receiver.store.terminals.borrow().get(&key),
+        Some(&Terminal::Claimed)
+    );
+}
+
+/// A resumed claim checks its journaled worktree again before it deletes
+/// the remote ref: one checked out at another commit since the first
+/// attempt is refused, the ref and the record kept; one removed since is
+/// created again, so the claim never returns a path without the work.
+#[test]
+fn a_resumed_claim_rechecks_its_journaled_worktree_before_deleting_the_remote_ref() {
+    let pair = Pair::new();
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+    pair.receiver.git.reject_once(
+        "delete_remote_ref",
+        RemoteRejection::Refused("hook declined".into()),
+    );
+    assert!(matches!(
+        claim(&pair.receiver.ports(), pair.claim_request()),
+        Err(HandoffError::PushRejected(_))
+    ));
+    let journaled = absolute(&format!("/work/receiver-handoffs/{}", pair.id));
+    assert_eq!(received(&pair).worktree, Some(journaled.clone()));
+    let key = ("received", pair.id.clone());
+
+    pair.receiver
+        .git
+        .worktrees
+        .borrow_mut()
+        .insert(journaled.clone(), oid("commit", b"other"));
+    assert_eq!(
+        claim(&pair.receiver.ports(), pair.claim_request()),
+        Err(HandoffError::WorktreePathTaken),
+        "the journaled worktree moved to another commit"
+    );
+    assert_eq!(
+        pair.on_remote(),
+        Some(pair.commit.clone()),
+        "the remote ref is kept"
+    );
+    let record = received(&pair);
+    assert_eq!(record.state, HandoffState::PublishedUnverified);
+    assert_eq!(record.worktree, Some(journaled.clone()));
+    assert!(!record.remote_deleted);
+    assert_eq!(pair.receiver.store.terminals.borrow().get(&key), None);
+
+    pair.receiver.git.worktrees.borrow_mut().remove(&journaled);
+    let claimed = claim(&pair.receiver.ports(), pair.claim_request()).expect("claim again");
+    assert_eq!(claimed.worktree, journaled);
+    assert_eq!(
+        pair.receiver.git.worktrees.borrow().get(&journaled),
+        Some(&pair.commit),
+        "the removed worktree is created again"
+    );
+    assert_eq!(pair.receiver.git.count("add_worktree"), 2);
+    assert_eq!(pair.on_remote(), None);
+    assert_eq!(
+        pair.receiver.store.terminals.borrow().get(&key),
+        Some(&Terminal::Claimed)
+    );
+}
+
+/// A checkout already at the claim path whose `HEAD` is the handoff
+/// commit is taken for an interrupted claim only when it is a worktree of
+/// the receiving repository: another clone or repository there, at the
+/// default path or a chosen one, is refused before anything changes.
+#[test]
+fn an_unrelated_checkout_at_the_handoff_commit_is_not_taken_for_an_interrupted_claim() {
+    let pair = Pair::new();
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+    let default = absolute(&format!("/work/receiver-handoffs/{}", pair.id));
+    let chosen = absolute("/elsewhere/clone");
+    for (path, requested) in [(default, None), (chosen.clone(), Some(chosen))] {
+        pair.receiver
+            .git
+            .checkouts
+            .borrow_mut()
+            .insert(path.clone(), pair.commit.clone());
+        let mut request = pair.claim_request();
+        request.worktree = requested;
+        assert_eq!(
+            claim(&pair.receiver.ports(), request),
+            Err(HandoffError::WorktreePathTaken),
+            "{}",
+            path.display()
+        );
+        assert_eq!(
+            pair.on_remote(),
+            Some(pair.commit.clone()),
+            "the remote ref is kept"
+        );
+        assert_eq!(pair.receiver.git.count("add_worktree"), 0);
+        let record = received(&pair);
+        assert_eq!(record.state, HandoffState::PublishedUnverified);
+        assert_eq!(record.worktree, None);
+        assert!(!record.remote_deleted);
+        let key = ("received", pair.id.clone());
+        assert_eq!(pair.receiver.store.terminals.borrow().get(&key), None);
+    }
+}
+
+/// An interrupted claim's own worktree is recognized when the path the
+/// claim names reaches it through a link while Git lists the worktree by
+/// its canonical path: registration is compared as containment is, once
+/// existing ancestors are resolved.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_claim_resumes_into_its_own_worktree_reached_through_a_link() {
+    let scratch =
+        Scratch(std::env::temp_dir().join(format!("omnifrons-claim-link-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&scratch.0);
+    let top = scratch.0.join("receiver");
+    std::fs::create_dir_all(&top).expect("receiver root");
+    std::fs::create_dir_all(scratch.0.join("real").join("claimed")).expect("worktree");
+    let root = scratch.0.canonicalize().expect("canonical scratch");
+    std::os::unix::fs::symlink(root.join("real"), root.join("link")).expect("link");
+    let pair = Pair::with_receiver_at(NOW, &root.join("receiver"));
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+    let named = root.join("link").join("claimed");
+    pair.receiver
+        .git
+        .checkouts
+        .borrow_mut()
+        .insert(named.clone(), pair.commit.clone());
+    pair.receiver
+        .git
+        .registered
+        .borrow_mut()
+        .push(root.join("real").join("claimed"));
+    let mut request = pair.claim_request();
+    request.worktree = Some(named.clone());
+
+    let claimed = claim(&pair.receiver.ports(), request).expect("resumed claim");
+
+    assert_eq!(claimed.worktree, named);
+    assert_eq!(claimed.state, HandoffState::Claimed);
+    assert_eq!(pair.receiver.git.count("add_worktree"), 0);
+    assert_eq!(pair.on_remote(), None);
+    let record = received(&pair);
+    assert_eq!(record.worktree, Some(named));
+    assert!(record.remote_deleted);
+    let key = ("received", pair.id.clone());
     assert_eq!(
         pair.receiver.store.terminals.borrow().get(&key),
         Some(&Terminal::Claimed)

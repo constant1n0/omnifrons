@@ -225,11 +225,17 @@ pub fn receive_preview(
 /// remote still holds it, create a new worktree detached at the handoff
 /// commit, delete the remote ref under a lease on that commit (S8), and
 /// record `claimed`. Each step is saved before the next, so a retry
-/// resumes; a claim of a claimed handoff is acknowledged.
+/// resumes; a claim of a claimed handoff is acknowledged. Until the
+/// remote ref is deleted, every attempt checks the worktree path again:
+/// only a worktree registered to this repository at the handoff commit
+/// is taken as an earlier attempt's, and a journaled one since removed is
+/// created again.
 ///
 /// # Errors
 /// [`HandoffError::NotPreviewed`], [`HandoffError::WorktreePathRefused`],
-/// [`HandoffError::WorktreePathTaken`], [`HandoffError::NotOnRemote`]
+/// [`HandoffError::WorktreePathTaken`] (another checkout at the path, an
+/// unrelated one at the handoff commit or the journaled worktree since
+/// moved; the remote ref kept), [`HandoffError::NotOnRemote`]
 /// (nothing created), [`HandoffError::Uncertain`] when the lease fails
 /// after the worktree exists (another claim or a cancel may have raced),
 /// [`HandoffError::PushRejected`] when the remote refuses the delete for
@@ -274,22 +280,30 @@ pub fn claim(ports: &HandoffPorts<'_>, request: ClaimRequest) -> Result<Claim, H
     let urls = checked_remote(ports, repo, &remote)?;
     require_consent(ports, repo, &facts.root_commits, &remote, &urls)?;
     let name = request.managed_ref.to_string();
-    if record.worktree.is_none() {
-        let advertised = ports.git.list_remote_refs(repo, &remote, &name)?;
-        match advertised.iter().find(|(ref_name, _)| *ref_name == name) {
-            Some((_, commit)) if *commit == record.commit => {}
-            Some(_) => return Err(HandoffError::Invalid(InvalidHandoff::RefMoved)),
-            None => return Err(HandoffError::NotOnRemote),
-        }
-        match ports.git.worktree_head(&path)? {
-            Some(head) if head == record.commit => {}
-            Some(_) => return Err(HandoffError::WorktreePathTaken),
-            None => ports.git.add_worktree(repo, &path, &record.commit)?,
-        }
-        record.worktree = Some(path.clone());
-        save(ports, &record)?;
-    }
     if !record.remote_deleted {
+        // Every attempt checks the worktree before the remote ref is
+        // consumed, a resumed one included: only the repository's own
+        // registered worktree at the commit is an earlier attempt's. Any
+        // other checkout there is refused (an unrelated one at the
+        // commit, or the journaled one since moved); an empty path (the
+        // journaled one since removed) gets the worktree again.
+        let head = ports.git.worktree_head(&path)?;
+        if head.as_ref() != Some(&record.commit) || !registered(&path, &roots) {
+            let advertised = ports.git.list_remote_refs(repo, &remote, &name)?;
+            match advertised.iter().find(|(ref_name, _)| *ref_name == name) {
+                Some((_, commit)) if *commit == record.commit => {}
+                Some(_) => return Err(HandoffError::Invalid(InvalidHandoff::RefMoved)),
+                None => return Err(HandoffError::NotOnRemote),
+            }
+            if head.is_some() {
+                return Err(HandoffError::WorktreePathTaken);
+            }
+            ports.git.add_worktree(repo, &path, &record.commit)?;
+        }
+        if record.worktree.as_ref() != Some(&path) {
+            record.worktree = Some(path.clone());
+            save(ports, &record)?;
+        }
         match ports
             .git
             .delete_remote_ref(repo, &remote, &name, &record.commit)?
@@ -436,9 +450,9 @@ fn validate(
 /// written and once its existing ancestors are resolved, links followed:
 /// a parent inside, or linked into, another checkout would otherwise nest
 /// the new one inside it. A root itself is not refused: a resumed
-/// claim's own worktree is one, which `worktree_head` tells from a taken
-/// one. Compared without regard to ASCII case where file systems usually
-/// ignore it (Windows, macOS).
+/// claim's own worktree is one, which its `HEAD` and [`registered`] tell
+/// from a taken one. Compared without regard to ASCII case where file
+/// systems usually ignore it (Windows, macOS).
 fn worktree_path_outside(path: &Path, top_level: &Path, roots: &[PathBuf]) -> bool {
     use std::path::Component;
     if !path.is_absolute()
@@ -457,6 +471,18 @@ fn worktree_path_outside(path: &Path, top_level: &Path, roots: &[PathBuf]) -> bo
 /// Whether `path` lies strictly below `root`.
 fn below(path: &Path, root: &Path) -> bool {
     path.components().count() > root.components().count() && within(path, root)
+}
+
+/// Whether `path` is one of the repository's registered worktree `roots`,
+/// as written or once its existing ancestors are resolved (Git lists a
+/// root canonically), compared as [`within`] does.
+fn registered(path: &Path, roots: &[PathBuf]) -> bool {
+    let resolved = resolved(path);
+    [path, resolved.as_path()].iter().any(|candidate| {
+        roots.iter().any(|root| {
+            candidate.components().count() == root.components().count() && within(candidate, root)
+        })
+    })
 }
 
 /// `path` with its longest existing ancestor canonicalized (links
