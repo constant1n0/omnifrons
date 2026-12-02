@@ -110,6 +110,8 @@ function blockReasonSentence({ reason, rule, size, limit }: HandoffBlockReason):
       return 'a submodule pointer the remote may not have'
     case 'symlink-escapes-root':
       return 'a symbolic link that points outside the repository'
+    case 'symlink-target-not-included':
+      return 'a symbolic link whose target is not handed off with it'
     case 'lfs':
       return 'a Git LFS pointer'
     case 'filter':

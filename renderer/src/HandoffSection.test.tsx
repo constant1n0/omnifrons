@@ -73,6 +73,7 @@ const BLOCKED: HandoffPrepare = {
       { path: 'deps/a', reasons: [{ reason: 'dirty-submodule' }] },
       { path: 'deps/b', reasons: [{ reason: 'unreachable-submodule-pointer' }] },
       { path: 'link', reasons: [{ reason: 'symlink-escapes-root' }] },
+      { path: 'latest', reasons: [{ reason: 'symlink-target-not-included' }] },
       { path: 'art.psd', reasons: [{ reason: 'lfs' }, { reason: 'filter' }] },
     ],
     repositoryBlocks: [
@@ -253,6 +254,7 @@ describe('HandoffSection prepare and preview (S2, S4)', () => {
       'deps/a: a submodule with uncommitted changes',
       'deps/b: a submodule pointer the remote may not have',
       'link: a symbolic link that points outside the repository',
+      'latest: a symbolic link whose target is not handed off with it',
       'art.psd: a Git LFS pointer; a file under a Git filter',
     ])
     expect(items('Repository blocks', preview)).toEqual([

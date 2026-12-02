@@ -65,6 +65,7 @@ export const HANDOFF_PATH_BLOCK_REASONS = [
   'dirty-submodule',
   'unreachable-submodule-pointer',
   'symlink-escapes-root',
+  'symlink-target-not-included',
   'lfs',
   'filter',
   'oversized',

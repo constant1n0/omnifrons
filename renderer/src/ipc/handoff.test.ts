@@ -246,6 +246,20 @@ describe('handoffPrepare', () => {
     expect(calls[0]?.args).toEqual({ adapterId: 'claude-code', selected: [] })
   })
 
+  it('reads a link blocked because its target is not included (F2)', async () => {
+    const linked = broken(PREPARED, (copy) => {
+      const preview = copy.preview as Record<string, unknown>
+      preview.pathBlocks = [{ path: 'docs/latest', reasons: [{ reason: 'symlink-target-not-included' }] }]
+    })
+    answer('handoff_prepare', linked)
+
+    const prepared = await handoffPrepare('claude-code', [])
+
+    expect(prepared.preview.pathBlocks).toEqual([
+      { path: 'docs/latest', reasons: [{ reason: 'symlink-target-not-included' }] },
+    ])
+  })
+
   it('reads a preview without a candidate: no base, tree or digest, and no remote', async () => {
     const bare = broken(PREPARED, (copy) => {
       delete copy.remote
