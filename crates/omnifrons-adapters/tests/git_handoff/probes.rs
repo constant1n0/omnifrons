@@ -295,6 +295,47 @@ fn probe_second_remote_url_is_held_to_the_url_policy() {
     assert_refused_by_the_url_policy(&sandbox, &dev, &other);
 }
 
+/// S5 "the exact refspec is pushed, never forced", create-only: a managed
+/// ref already on the remote at the base (an ancestor of the handoff
+/// commit, which a plain push would fast-forward) is never moved; the
+/// handoff ends `uncertain(remote-ref-elsewhere)`.
+#[test]
+fn probe_publish_never_moves_a_managed_ref_already_on_the_remote() {
+    let sandbox = Sandbox::new("vp-create-only");
+    let fx = fixture(&sandbox);
+    let dev = device(&sandbox, &fx.sender, "s", SystemTime::now());
+    write(&dev.repo, "a.txt", b"changed\n");
+    let id = dev.prepare(&[]).preview.handoff().clone();
+    approve(&dev.ports(), &dev.repo, &id).expect("approve");
+    dev.consent();
+    confirm_public_remote(&dev.ports(), &id).expect("confirm");
+    let managed = ManagedRef::new(LogicalAgentId::new("agent-1").expect("agent"), id.clone());
+    let base = sandbox.git(&fx.sender, &["rev-parse", "HEAD"]);
+    sandbox.git(
+        &fx.bare,
+        &["update-ref", &managed.to_string(), base.as_str()],
+    );
+
+    let result = publish(&dev.ports(), &dev.repo, &id);
+
+    assert_eq!(
+        result,
+        Err(HandoffError::Uncertain(UncertainReason::RemoteRefElsewhere))
+    );
+    assert_eq!(
+        remote_refs(&sandbox, &fx.bare),
+        format!("{managed} {base}"),
+        "the pre-existing ref moved"
+    );
+    assert_eq!(
+        sent_state(&dev),
+        [(
+            HandoffState::Uncertain,
+            Some(UncertainReason::RemoteRefElsewhere)
+        )]
+    );
+}
+
 /// S8 plus the L15 cancel rule: a non-lease refusal of the remote delete
 /// must not be recorded as a race; the claim stays retryable.
 #[test]
