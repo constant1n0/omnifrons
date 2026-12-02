@@ -340,9 +340,9 @@ fn a_dot_slash_outbox_declaration_keeps_its_subtree_out_of_the_verdict() {
 }
 
 /// An outbox declared as the project root (`.`, `./`) holds every path, so
-/// the scan has nothing to judge: each name of the root's own listing is
-/// skipped as a whole subtree, nothing below it is walked, and a heavy file
-/// anywhere in the project is in the outbox, never misplaced.
+/// the scan has nothing to judge: the root itself is the outbox, skipped
+/// once as a whole subtree before any of its names is listed, and a heavy
+/// file anywhere in the project is in the outbox, never misplaced.
 #[test]
 fn a_project_root_outbox_declaration_leaves_nothing_to_scan() {
     for spelling in [".", "./"] {
@@ -376,9 +376,8 @@ fn a_project_root_outbox_declaration_leaves_nothing_to_scan() {
             "no file lies outside an outbox declared as {spelling:?}"
         );
         assert_eq!(
-            report.excluded, 4,
-            "each name of the root's listing (`.omnifrons`, `docs`, `report.pdf`, `src`), \
-             skipped once, under an outbox declared as {spelling:?}"
+            report.excluded, 1,
+            "the root, skipped once as the outbox declared as {spelling:?}"
         );
         assert_eq!(report.unreadable, 0);
         assert!(!report.truncated, "a small worktree is not truncated");

@@ -36,7 +36,9 @@
 //!   so the two walks agree on what the outbox is: a `./` in the
 //!   declaration counts for nothing, and an outbox declared as the project
 //!   root (`.`) holds the whole workspace, which then has no workspace
-//!   state at all.
+//!   state at all. Such an inventory is taken without a walk
+//!   (`crate::wrong_root::holds_every_path`): it is complete and empty,
+//!   whatever names the root holds.
 //!
 //! The product work area never needs a rule: HAP-001-R7 already keeps it
 //! outside every registered workspace root (`crate::work_area`).

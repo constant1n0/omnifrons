@@ -152,6 +152,21 @@ pub fn is_excluded(relative: &Path, outbox: &OutboxPath) -> bool {
         })
 }
 
+/// Whether `outbox` is the project root (`.`, `./`): a declaration with no
+/// named component, which [`is_excluded`] reads as holding every path.
+///
+/// A walk asks this before it reads a single name and, when it holds,
+/// walks nothing: the whole project is the outbox, so nothing a walk could
+/// meet below the root -- a name that is not UTF-8, a listing longer than
+/// its bounds -- may make its result partial.
+#[must_use]
+pub fn holds_every_path(outbox: &OutboxPath) -> bool {
+    outbox
+        .as_path()
+        .components()
+        .all(|component| component == Component::CurDir)
+}
+
 /// The facts one scanned file yielded, before the verdict is applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScannedFile {
@@ -236,10 +251,9 @@ pub struct ScanRequest<'a> {
 /// its own; the declared outbox increments [`Self::excluded`] without ever
 /// being examined, so it costs nothing against [`MAX_SCANNED_ENTRIES`] --
 /// safely, because [`is_excluded`] is a prefix test against a path the walk
-/// then never descends into, so it fires at most once in a scan for an
-/// outbox below the root, and for an outbox declared as the root (`.`)
-/// once per name of the root's own listing, which [`MAX_DIRECTORY_NAMES`]
-/// bounds -- unlike
+/// then never descends into, so it fires at most once in a scan (an outbox
+/// declared as the root, [`holds_every_path`], is that one exclusion, and
+/// the scan reads none of the root's names) -- unlike
 /// the metadata-directory exclusion, which is decided *after* the entry is
 /// examined and counted; and an entry the walk had no file descriptor
 /// left to open is accounted for by [`Self::truncated`], because running

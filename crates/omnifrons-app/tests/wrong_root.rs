@@ -4,7 +4,7 @@
 
 use omnifrons_app::outbox_policy::OutboxPolicy;
 use omnifrons_app::wrong_root::{
-    ScannedFile, Verdict, finding_for, is_excluded, is_git_metadata_dir,
+    ScannedFile, Verdict, finding_for, holds_every_path, is_excluded, is_git_metadata_dir,
 };
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::outbox::{ArtifactClass, DetectedType, OutboxPath};
@@ -133,6 +133,27 @@ fn a_project_root_declaration_holds_every_path() {
                 "{relative} is under the outbox declared as {spelling:?}"
             );
         }
+    }
+}
+
+/// A walk can tell a root outbox from its declaration alone, before it
+/// reads a single name, and skip the walk: only a declaration with no
+/// named component holds every path.
+#[test]
+fn only_a_declaration_with_no_named_component_holds_every_path() {
+    for spelling in [".", "./", ".//"] {
+        let declared = OutboxPath::new(spelling).expect("the project root is a relative path");
+        assert!(
+            holds_every_path(&declared),
+            "{spelling:?} is the project root"
+        );
+    }
+    for spelling in ["out", "./out", "build/out", ".omnifrons/outbox"] {
+        let declared = OutboxPath::new(spelling).expect("a project-relative path");
+        assert!(
+            !holds_every_path(&declared),
+            "{spelling:?} names a subtree, not the project root"
+        );
     }
 }
 

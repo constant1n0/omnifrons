@@ -235,6 +235,53 @@ fn a_project_root_outbox_declaration_leaves_no_workspace_state() {
     );
 }
 
+/// A root outbox is known to hold everything before a single name is
+/// read, so nothing the walk would meet below it can make the inventory
+/// incomplete: not a name that is not UTF-8, and not a listing longer than
+/// the examined bound. An incomplete inventory would leave the switch
+/// `uncertain` over a workspace that has no state to check.
+#[test]
+fn a_project_root_outbox_is_complete_whatever_the_root_holds() {
+    use std::os::unix::ffi::OsStrExt as _;
+    for spelling in [".", "./"] {
+        let declared = || OutboxPath::new(spelling).expect("the project root is a relative path");
+
+        let dir = TempDir::new("root-outbox-not-utf8");
+        dir.write("good.txt", b"abc");
+        let bad = dir.path().join(std::ffi::OsStr::from_bytes(b"bad-\xff"));
+        // APFS refuses a name that is not UTF-8; the bound case below
+        // still runs there.
+        if std::fs::write(&bad, b"abc").is_ok() {
+            let inventory = take(&FsWorkspaceInventory::new(declared()), &dir);
+            assert!(
+                inventory.is_complete(),
+                "a name below a root outbox {spelling:?} is not a gap: {:?}",
+                inventory.gap()
+            );
+            assert!(paths(&inventory).is_empty());
+        }
+
+        let dir = TempDir::new("root-outbox-bound");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            dir.write(name, b"abc");
+        }
+        let inventory = FsWorkspaceInventory::with_bounds(
+            declared(),
+            InventoryBounds {
+                max_examined: 1,
+                ..InventoryBounds::DEFAULT
+            },
+        );
+        let inventory = take(&inventory, &dir);
+        assert!(
+            inventory.is_complete(),
+            "a root outbox {spelling:?} is never walked into a bound: {:?}",
+            inventory.gap()
+        );
+        assert!(paths(&inventory).is_empty());
+    }
+}
+
 #[test]
 fn a_symlink_is_recorded_by_its_target_and_never_followed() {
     let dir = TempDir::new("links");

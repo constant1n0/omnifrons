@@ -77,6 +77,7 @@ use omnifrons_app::content_hasher::ContentHasher as _;
 use omnifrons_app::workspace_inventory::{
     InventoryBounds, WorkspaceInventory, WorkspaceInventoryError, is_excluded, link_entry_digest,
 };
+use omnifrons_app::wrong_root::holds_every_path;
 use omnifrons_domain::outbox::OutboxPath;
 use omnifrons_domain::switch_checkpoint::{
     Inventory, InventoryEntry, InventoryGap, InventoryGapKind, RootRelativePath,
@@ -120,6 +121,11 @@ impl WorkspaceInventory for FsWorkspaceInventory {
     fn take(&self, root: &WorkspaceRoot) -> Result<Inventory, WorkspaceInventoryError> {
         let listing =
             std::fs::read_dir(root.path()).map_err(|_| WorkspaceInventoryError::RootUnreadable)?;
+        // The root is the outbox: there is no workspace state, and nothing
+        // below it is read that could leave the inventory incomplete.
+        if holds_every_path(&self.outbox) {
+            return Inventory::new(Vec::new(), true).map_err(WorkspaceInventoryError::Invalid);
+        }
         let mut walk = Walk::new(self);
         let mut current = Some((listing, None));
         while let Some((listing, directory)) = current.take() {

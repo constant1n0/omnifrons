@@ -84,7 +84,7 @@ use omnifrons_app::run_outbox::DirectoryHandle;
 use omnifrons_app::wrong_root::{
     GIT_DIR, GIT_HEAD, GIT_OBJECTS, MAX_DIRECTORY_NAMES, MAX_SCAN_DEPTH, MAX_SCANNED_ENTRIES,
     OpenMisplacedError, ScanError, ScanReport, ScanRequest, ScannedFile, Verdict, WrongRootScanner,
-    finding_for, is_excluded, is_git_metadata_dir,
+    finding_for, holds_every_path, is_excluded, is_git_metadata_dir,
 };
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::outbox::DetectedType;
@@ -353,6 +353,14 @@ impl WrongRootScanner for FsWrongRootScanner {
         let root = DirectoryHandle::new(
             open_directory_no_follow(&root_path).map_err(|_| ScanError::Unreadable)?,
         );
+        // The root is the outbox: one exclusion, and no name of it is read,
+        // so a listing past its bound cannot mark the report truncated.
+        if holds_every_path(request.outbox) {
+            return Ok(ScanReport {
+                excluded: 1,
+                ..ScanReport::default()
+            });
+        }
         let root_listing = sorted_names(&root, &root_path).map_err(|_| ScanError::Unreadable)?;
         let mut report = ScanReport {
             truncated: !root_listing.complete,
