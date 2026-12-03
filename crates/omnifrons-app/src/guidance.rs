@@ -23,9 +23,9 @@
 
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::guidance::{
-    ApplyAction, DEFAULT_GUIDANCE_FILE, IGNORE_FILE, LineEnding, ManagedBlock, ManagedFileError,
-    ManagedFileKind, ManagedFileName, ManagedStatus, ManagedTarget, plan_apply, plan_remove,
-    status as block_status,
+    ApplyAction, BlockRefused, DEFAULT_GUIDANCE_FILE, IGNORE_FILE, LineEnding, ManagedBlock,
+    ManagedFileError, ManagedFileKind, ManagedFileName, ManagedStatus, ManagedTarget, plan_apply,
+    plan_remove, status as block_status,
 };
 use omnifrons_domain::outbox::OutboxPath;
 use omnifrons_domain::publication::ProjectIdentity;
@@ -97,6 +97,17 @@ pub enum GuidanceError {
         "the skills kind has no outbox-derived body; it is not supported through this operation"
     )]
     SkillsUnsupported,
+    /// [`status`], [`preview`], or [`apply`] was asked for the ignore file
+    /// of an outbox declared as the project root (`.`, `./`): it holds
+    /// every path, and the only rule covering all of it would ignore every
+    /// file the project ever adds, so [`ManagedBlock::ignore`] builds no
+    /// block and nothing is written. [`remove`] still removes a block an
+    /// earlier version wrote.
+    #[error(
+        "the outbox is declared as the project root; no ignore rule keeps it out of Git without \
+         ignoring the whole project"
+    )]
+    OutboxIsProjectRoot,
 }
 
 impl GuidanceError {
@@ -113,6 +124,7 @@ impl GuidanceError {
             Self::Snapshot(error) => error.reason(),
             Self::VerifyFailed => "verify-failed",
             Self::SkillsUnsupported => "skills-unsupported",
+            Self::OutboxIsProjectRoot => "outbox-is-project-root",
         }
     }
 }
@@ -238,6 +250,19 @@ fn bind(current: &Current, expected: Option<Sha256Digest>) -> Result<(), Guidanc
     }
 }
 
+/// The block `kind` manages for `outbox`, with the domain's refusal to
+/// build one named as this module names it.
+fn block_for(
+    kind: ManagedFileKind,
+    outbox: &OutboxPath,
+    digest: &dyn Fn(&[u8]) -> Sha256Digest,
+) -> Result<ManagedBlock, GuidanceError> {
+    ManagedBlock::for_kind(kind, outbox, digest).map_err(|refused| match refused {
+        BlockRefused::EmptySkillsBody(_) => GuidanceError::SkillsUnsupported,
+        BlockRefused::OutboxIsProjectRoot(_) => GuidanceError::OutboxIsProjectRoot,
+    })
+}
+
 /// The domain's block refusals, as this module names them.
 fn block_error(error: ManagedFileError) -> GuidanceError {
     match error {
@@ -344,7 +369,8 @@ fn remove_and_verify(
 /// # Errors
 ///
 /// Returns [`GuidanceError::WorkAreaInvalid`], [`GuidanceError::FileInvalid`],
-/// or [`GuidanceError::Snapshot`].
+/// [`GuidanceError::Snapshot`], [`GuidanceError::SkillsUnsupported`], or
+/// [`GuidanceError::OutboxIsProjectRoot`].
 pub fn status(
     ports: &mut GuidancePorts<'_>,
     workspace: &WorkspaceRoot,
@@ -356,8 +382,7 @@ pub fn status(
     let current = read_current(ports, workspace, target)?;
     let hasher = ports.hasher;
     let digest = digest_fn(hasher);
-    let block = ManagedBlock::for_kind(target.kind(), outbox, &digest)
-        .map_err(|_| GuidanceError::SkillsUnsupported)?;
+    let block = block_for(target.kind(), outbox, &digest)?;
     let managed = block_status(current.text()?, &block, &digest);
     let listed = ports
         .snapshots
@@ -386,7 +411,9 @@ pub fn status(
 /// # Errors
 ///
 /// Returns [`GuidanceError::WorkAreaInvalid`], [`GuidanceError::FileInvalid`],
-/// [`GuidanceError::BlockModified`], or [`GuidanceError::BlockMalformed`].
+/// [`GuidanceError::BlockModified`], [`GuidanceError::BlockMalformed`],
+/// [`GuidanceError::SkillsUnsupported`], or
+/// [`GuidanceError::OutboxIsProjectRoot`].
 pub fn preview(
     ports: &mut GuidancePorts<'_>,
     workspace: &WorkspaceRoot,
@@ -397,8 +424,7 @@ pub fn preview(
     let current = read_current(ports, workspace, target)?;
     let hasher = ports.hasher;
     let digest = digest_fn(hasher);
-    let block = ManagedBlock::for_kind(target.kind(), outbox, &digest)
-        .map_err(|_| GuidanceError::SkillsUnsupported)?;
+    let block = block_for(target.kind(), outbox, &digest)?;
     let text = current.text()?;
     let plan = plan_apply(text, &block, &digest).map_err(block_error)?;
     let ending = text.map_or(LineEnding::Lf, LineEnding::dominant);
@@ -432,8 +458,7 @@ pub fn apply(
     bind(&current, expected_file_sha256)?;
     let hasher = ports.hasher;
     let digest = digest_fn(hasher);
-    let block = ManagedBlock::for_kind(target.kind(), outbox, &digest)
-        .map_err(|_| GuidanceError::SkillsUnsupported)?;
+    let block = block_for(target.kind(), outbox, &digest)?;
     let plan = plan_apply(current.text()?, &block, &digest).map_err(block_error)?;
     if plan.action == ApplyAction::NoOp {
         return Ok(GuidanceApplied {

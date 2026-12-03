@@ -1780,6 +1780,7 @@ describe('slice 5b closed sets', () => {
         case 'guidance-block-modified':
         case 'guidance-block-malformed':
         case 'guidance-unmanaged':
+        case 'guidance-outbox-is-project-root':
         case 'snapshot-unavailable':
         case 'misplaced-unknown':
         case 'quarantine-unavailable':
@@ -1878,6 +1879,7 @@ describe('slice 5b closed sets', () => {
       'guidance-block-modified',
       'guidance-block-malformed',
       'guidance-unmanaged',
+      'guidance-outbox-is-project-root',
       'snapshot-unavailable',
       'misplaced-unknown',
       'quarantine-unavailable',
@@ -1931,7 +1933,7 @@ describe('slice 5b closed sets', () => {
       'git-failed',
       'filter-driver-unsupported',
     ]
-    expect(new Set(codes).size).toBe(89)
+    expect(new Set(codes).size).toBe(90)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -3910,6 +3912,7 @@ const SHELL_ERROR_CODES = [
   'guidance-block-modified',
   'guidance-block-malformed',
   'guidance-unmanaged',
+  'guidance-outbox-is-project-root',
   'snapshot-unavailable',
   'misplaced-unknown',
   'quarantine-unavailable',

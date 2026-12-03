@@ -134,7 +134,7 @@ impl Fixture {
 
     fn block(&self, kind: ManagedFileKind) -> ManagedBlock {
         ManagedBlock::for_kind(kind, &outbox(), &|bytes| self.hasher.sha256(bytes))
-            .expect("guidance and ignore never refuse")
+            .expect("guidance never refuses, nor ignore for an outbox naming a subtree")
     }
 }
 
@@ -289,6 +289,66 @@ fn apply_of_a_skills_target_is_unsupported_and_writes_nothing() {
             .is_empty(),
         "nothing snapshotted"
     );
+}
+
+/// An outbox declared as the project root has no ignore rule
+/// (`ManagedBlock::ignore`): `status`, `preview`, and `apply` on the
+/// ignore file refuse it with `GuidanceError::OutboxIsProjectRoot`, and
+/// `apply` writes and snapshots nothing. The guidance note for the same
+/// outbox is still proposed.
+#[test]
+fn the_ignore_file_is_refused_for_an_outbox_declared_as_the_project_root() {
+    let mut fixture = Fixture::new("ignore-root-outbox");
+    let workspace = fixture.workspace();
+    let ignore = ManagedTarget::ignore();
+    for spelling in [".", "./"] {
+        let root = OutboxPath::new(spelling).expect("the project root is a relative path");
+
+        let refused = status(
+            &mut fixture.ports(&[&workspace]),
+            &workspace,
+            &ignore,
+            &root,
+        )
+        .expect_err("no ignore status for a root outbox");
+        assert!(matches!(refused, GuidanceError::OutboxIsProjectRoot));
+        assert_eq!(refused.reason(), "outbox-is-project-root");
+
+        let refused = preview(
+            &mut fixture.ports(&[&workspace]),
+            &workspace,
+            &ignore,
+            &root,
+        )
+        .expect_err("no ignore rule to propose for a root outbox");
+        assert!(matches!(refused, GuidanceError::OutboxIsProjectRoot));
+
+        let refused = apply(
+            &mut fixture.ports(&[&workspace]),
+            &workspace,
+            &ignore,
+            &root,
+            None,
+        )
+        .expect_err("no ignore rule to write for a root outbox");
+        assert!(matches!(refused, GuidanceError::OutboxIsProjectRoot));
+        assert_eq!(fixture.text(ignore.file_name()), None, "nothing written");
+        assert!(
+            fixture
+                .snapshots
+                .manifests(&project_of(&fixture))
+                .is_empty(),
+            "nothing snapshotted"
+        );
+
+        preview(
+            &mut fixture.ports(&[&workspace]),
+            &workspace,
+            &agents(),
+            &root,
+        )
+        .expect("the guidance note does not depend on an ignore rule");
+    }
 }
 
 // -- apply --

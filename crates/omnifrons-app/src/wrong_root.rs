@@ -159,12 +159,13 @@ pub fn is_excluded(relative: &Path, outbox: &OutboxPath) -> bool {
 /// walks nothing: the whole project is the outbox, so nothing a walk could
 /// meet below the root -- a name that is not UTF-8, a listing longer than
 /// its bounds -- may make its result partial.
+///
+/// The rule is [`OutboxPath::is_project_root`]'s, the one the ignore rule
+/// also asks, so a walk and the guidance installer never disagree on what
+/// a root outbox is.
 #[must_use]
 pub fn holds_every_path(outbox: &OutboxPath) -> bool {
-    outbox
-        .as_path()
-        .components()
-        .all(|component| component == Component::CurDir)
+    outbox.is_project_root()
 }
 
 /// The facts one scanned file yielded, before the verdict is applied.

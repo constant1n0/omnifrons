@@ -24,7 +24,8 @@ use omnifrons_app::outbox_policy::OutboxPolicy;
 use omnifrons_app::quarantine::{QuarantineError, QuarantinePorts, QuarantineRoot, quarantine};
 use omnifrons_app::work_area::WorkAreaRoot;
 use omnifrons_app::wrong_root::{
-    MAX_SCAN_DEPTH, MAX_SCANNED_ENTRIES, OpenMisplacedError, ScanRequest, WrongRootScanner as _,
+    MAX_DIRECTORY_NAMES, MAX_SCAN_DEPTH, MAX_SCANNED_ENTRIES, OpenMisplacedError, ScanRequest,
+    WrongRootScanner as _,
 };
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::outbox::{ArtifactClass, DetectedType, OutboxPath};
@@ -381,6 +382,50 @@ fn a_project_root_outbox_declaration_leaves_nothing_to_scan() {
         );
         assert_eq!(report.unreadable, 0);
         assert!(!report.truncated, "a small worktree is not truncated");
+    }
+}
+
+/// An outbox declared as the project root is complete however many names
+/// the root holds: the scan reads none of them, so a root listing past
+/// [`MAX_DIRECTORY_NAMES`] cannot mark the report truncated. The same root
+/// under the default outbox is listed, and the listing is cut short --
+/// which is what makes this root one past the bound.
+#[test]
+fn a_project_root_outbox_is_not_truncated_by_a_root_past_the_listing_bound() {
+    let project = TempDir::new("scan-project-root-outbox-wide");
+    for n in 0..=MAX_DIRECTORY_NAMES {
+        std::fs::File::create(project.path().join(format!("f{n:06}"))).expect("fixture file");
+    }
+    let workspace = project.workspace();
+    let scan = |outbox: &OutboxPath| {
+        let policy = OutboxPolicy::new(outbox.clone(), Vec::new())
+            .expect("the default rows alone are valid");
+        FsWrongRootScanner::new()
+            .scan(&ScanRequest {
+                project: &workspace,
+                outbox: policy.outbox(),
+                classifier: &policy,
+            })
+            .expect("a real worktree scans")
+    };
+
+    let listed = scan(&OutboxPath::default_path());
+    assert!(
+        listed.truncated,
+        "{} root names are one past the listing bound",
+        MAX_DIRECTORY_NAMES + 1
+    );
+
+    for spelling in [".", "./"] {
+        let report = scan(&OutboxPath::new(spelling).expect("the project root is a relative path"));
+        assert!(
+            !report.truncated,
+            "no root name is listed under an outbox declared as {spelling:?}"
+        );
+        assert_eq!(report.scanned, 0);
+        assert_eq!(report.excluded, 1);
+        assert_eq!(report.unreadable, 0);
+        assert!(report.findings.is_empty());
     }
 }
 

@@ -1067,7 +1067,11 @@ One changed command and seven new ones, registered next to the existing ones:
 {"code": "invalid-request", "message": "the snapshot id is not 16 hex characters"}
 ```
 
-`ShellErrorCode` gains exactly six values: `guidance-file-invalid`, `guidance-file-changed`, `guidance-block-modified`, `guidance-block-malformed`, `guidance-unmanaged`, `snapshot-unavailable`. The files this slice writes look like this:
+`ShellErrorCode` gains exactly six values: `guidance-file-invalid`, `guidance-file-changed`, `guidance-block-modified`, `guidance-block-malformed`, `guidance-unmanaged`, `snapshot-unavailable`.
+
+**Later addition (2026-12-03).** The ignore rule is built from the declaration's named components alone, so a `.` component or a repeated `/` anywhere in it counts for nothing: `.//out` and `out/./box` used to yield `//out/` and `/out/./box/`, patterns Git matches against no path. An outbox declared as the project root (`.`, `./`) has no ignore rule at all: it holds every path, and the only rule covering it, `/*`, would ignore every file the project ever adds. `guidance_status`, `guidance_preview`, and `guidance_apply` on the ignore file therefore reject with a seventh code, `{"code": "guidance-outbox-is-project-root", "message": "the outbox is declared as the project root; no ignore rule keeps it out of Git without ignoring the whole project"}`, and write nothing; `guidance_remove` still removes a block an earlier version wrote. The guidance note for such an outbox is unchanged.
+
+The files this slice writes look like this:
 
 ```markdown
 <!-- omnifrons:begin guidance hap-001-guidance-v1 sha256:<64 hex of the body bytes> -->

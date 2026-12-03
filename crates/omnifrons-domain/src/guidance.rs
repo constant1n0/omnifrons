@@ -30,6 +30,7 @@
 
 use std::fmt;
 use std::ops::Range;
+use std::path::Component;
 
 use crate::executable::Sha256Digest;
 use crate::outbox::{OutboxPath, has_extension};
@@ -385,16 +386,21 @@ impl LineEnding {
 }
 
 /// The ignore rule for `outbox`: root-anchored, one directory, spelled
-/// `/<outbox path>/` with a leading `./` and a trailing `/` of the
-/// declaration folded away.
+/// `/<outbox path>/` from the declaration's named components alone, so a
+/// `.` component or a repeated `/` anywhere in it counts for nothing --
+/// the same component-wise reading the wrong-root scan and the handoff
+/// candidate give the declaration. A declaration is validated text with
+/// no `..` or root component, so a named component is all that remains.
 fn ignore_rule(outbox: &OutboxPath) -> String {
-    let declared = outbox.to_string();
-    let mut trimmed = declared.as_str();
-    while let Some(rest) = trimmed.strip_prefix("./") {
-        trimmed = rest;
-    }
-    let trimmed = trimmed.trim_end_matches('/');
-    format!("/{trimmed}/")
+    let named: Vec<&str> = outbox
+        .as_path()
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect();
+    format!("/{}/", named.join("/"))
 }
 
 /// The lines Omnifrons owns in a managed file: the body a kind manages,
@@ -440,9 +446,22 @@ impl ManagedBlock {
     }
 
     /// The ignore block: the one rule for `outbox`.
-    #[must_use]
-    pub fn ignore(outbox: &OutboxPath, digest: DigestFn) -> Self {
-        Self::new(ManagedFileKind::Ignore, ignore_rule(outbox), digest)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OutboxIsProjectRoot`] for an outbox declared as the
+    /// project root ([`OutboxPath::is_project_root`]): it holds every
+    /// path, and the only rule covering all of it would ignore every file
+    /// the project ever adds, so there is no rule to write.
+    pub fn ignore(outbox: &OutboxPath, digest: DigestFn) -> Result<Self, OutboxIsProjectRoot> {
+        if outbox.is_project_root() {
+            return Err(OutboxIsProjectRoot);
+        }
+        Ok(Self::new(
+            ManagedFileKind::Ignore,
+            ignore_rule(outbox),
+            digest,
+        ))
     }
 
     /// The skills block: `body` is the caller-supplied canonical
@@ -469,23 +488,25 @@ impl ManagedBlock {
     /// The block `kind` manages for `outbox`. [`ManagedFileKind::Skills`]
     /// has no outbox-derived body -- its content comes from a
     /// project's discovered skills, not its outbox path -- so this
-    /// always refuses it with [`EmptySkillsBody`]: build a populated
-    /// skills block directly through [`Self::skills`].
+    /// always refuses it with [`BlockRefused::EmptySkillsBody`]: build a
+    /// populated skills block directly through [`Self::skills`].
     ///
     /// # Errors
     ///
-    /// Returns [`EmptySkillsBody`] for [`ManagedFileKind::Skills`],
-    /// always; never for [`ManagedFileKind::Guidance`] or
-    /// [`ManagedFileKind::Ignore`].
+    /// Returns [`BlockRefused::EmptySkillsBody`] for
+    /// [`ManagedFileKind::Skills`], always, and
+    /// [`BlockRefused::OutboxIsProjectRoot`] for
+    /// [`ManagedFileKind::Ignore`] when `outbox` is the project root
+    /// ([`Self::ignore`]); never for [`ManagedFileKind::Guidance`].
     pub fn for_kind(
         kind: ManagedFileKind,
         outbox: &OutboxPath,
         digest: DigestFn,
-    ) -> Result<Self, EmptySkillsBody> {
+    ) -> Result<Self, BlockRefused> {
         match kind {
             ManagedFileKind::Guidance => Ok(Self::guidance(outbox, digest)),
-            ManagedFileKind::Ignore => Ok(Self::ignore(outbox, digest)),
-            ManagedFileKind::Skills => Self::skills(String::new(), digest),
+            ManagedFileKind::Ignore => Ok(Self::ignore(outbox, digest)?),
+            ManagedFileKind::Skills => Ok(Self::skills(String::new(), digest)?),
         }
     }
 
@@ -664,6 +685,30 @@ pub struct Located {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the skills block's body is empty; render_body said there is nothing to write")]
 pub struct EmptySkillsBody;
+
+/// [`ManagedBlock::ignore`] or [`ManagedBlock::for_kind`] was asked for
+/// the ignore rule of an outbox declared as the project root (`.`, `./`):
+/// it holds every path, and the only rule that keeps all of it out of
+/// Git, `/*`, would also ignore every file the project ever adds. The
+/// rule is refused rather than written as a pattern that matches nothing
+/// or one that matches everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the outbox is declared as the project root; no ignore rule keeps it out of Git without \
+     ignoring the whole project"
+)]
+pub struct OutboxIsProjectRoot;
+
+/// Why [`ManagedBlock::for_kind`] builds no block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum BlockRefused {
+    /// The skills kind has no outbox-derived body.
+    #[error(transparent)]
+    EmptySkillsBody(#[from] EmptySkillsBody),
+    /// The ignore kind for an outbox declared as the project root.
+    #[error(transparent)]
+    OutboxIsProjectRoot(#[from] OutboxIsProjectRoot),
+}
 
 /// Why a managed file cannot be planned over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

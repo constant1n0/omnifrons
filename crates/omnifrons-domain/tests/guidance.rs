@@ -10,10 +10,10 @@
 
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::guidance::{
-    ApplyAction, DEFAULT_GUIDANCE_FILE, GUIDANCE_TEMPLATE_VERSION, GuidanceNote, IGNORE_FILE,
-    LineEnding, Located, ManagedBlock, ManagedFileError, ManagedFileKind, ManagedFileName,
-    ManagedFileNameError, ManagedStatus, ManagedTarget, SKILLS_TEMPLATE_VERSION, plan_apply,
-    plan_remove, status,
+    ApplyAction, BlockRefused, DEFAULT_GUIDANCE_FILE, EmptySkillsBody, GUIDANCE_TEMPLATE_VERSION,
+    GuidanceNote, IGNORE_FILE, LineEnding, Located, ManagedBlock, ManagedFileError,
+    ManagedFileKind, ManagedFileName, ManagedFileNameError, ManagedStatus, ManagedTarget,
+    OutboxIsProjectRoot, SKILLS_TEMPLATE_VERSION, plan_apply, plan_remove, status,
 };
 use omnifrons_domain::outbox::OutboxPath;
 
@@ -38,7 +38,7 @@ fn guidance_block() -> ManagedBlock {
 }
 
 fn ignore_block() -> ManagedBlock {
-    ManagedBlock::ignore(&outbox(), &fake_digest)
+    ManagedBlock::ignore(&outbox(), &fake_digest).expect("the default outbox names a subtree")
 }
 
 /// The rendered block in a file, between `before` and `after`.
@@ -194,11 +194,12 @@ fn blocks_carry_the_sentinels_of_their_kind_with_the_body_digest_pinned() {
         )
     );
     // A declared `./out/` spelling becomes one clean root-anchored rule.
-    let dotted = ManagedBlock::ignore(&OutboxPath::new("./out/").expect("valid"), &fake_digest);
+    let dotted = ManagedBlock::ignore(&OutboxPath::new("./out/").expect("valid"), &fake_digest)
+        .expect("`./out/` names a subtree");
     assert_eq!(dotted.body(), "/out/");
     assert_eq!(
         ManagedBlock::for_kind(ManagedFileKind::Ignore, &outbox(), &fake_digest)
-            .expect("ignore never refuses")
+            .expect("an outbox naming a subtree has an ignore rule")
             .body(),
         ignore.body()
     );
@@ -207,6 +208,58 @@ fn blocks_carry_the_sentinels_of_their_kind_with_the_body_digest_pinned() {
     let crlf = guidance.render(LineEnding::CrLf);
     assert!(!crlf.contains("\n\n") && crlf.contains("\r\n## Generated files\r\n"));
     assert_eq!(crlf.replace("\r\n", "\n"), rendered);
+}
+
+/// Every spelling of one outbox writes the same rule: a `.` component and
+/// a repeated `/` count for nothing anywhere in the declaration, read
+/// component by component as the wrong-root scan and the handoff
+/// candidate read it. A rule that kept either would be a pattern Git
+/// matches against no path at all.
+#[test]
+fn every_spelling_of_one_outbox_writes_the_same_ignore_rule() {
+    for (spelling, rule) in [
+        ("out", "/out/"),
+        ("./out/", "/out/"),
+        (".//out", "/out/"),
+        ("././out", "/out/"),
+        ("out//", "/out/"),
+        ("out/./box", "/out/box/"),
+        ("./build//out/./", "/build/out/"),
+    ] {
+        let declared = OutboxPath::new(spelling).expect("a project-relative path");
+        assert_eq!(
+            ManagedBlock::ignore(&declared, &fake_digest)
+                .expect("a declaration naming a subtree has an ignore rule")
+                .body(),
+            rule,
+            "the ignore rule for {spelling:?}"
+        );
+    }
+}
+
+/// An outbox declared as the project root holds every path, and the only
+/// rule that would keep all of it out of Git, `/*`, would also ignore
+/// every file the project ever adds. No ignore block is built for it, and
+/// `for_kind` refuses the ignore kind; the guidance note is still
+/// rendered.
+#[test]
+fn a_project_root_outbox_has_no_ignore_rule() {
+    for spelling in [".", "./", ".//"] {
+        let root = OutboxPath::new(spelling).expect("the project root is a relative path");
+        assert_eq!(
+            ManagedBlock::ignore(&root, &fake_digest),
+            Err(OutboxIsProjectRoot),
+            "no ignore rule for an outbox declared as {spelling:?}"
+        );
+        assert_eq!(
+            ManagedBlock::for_kind(ManagedFileKind::Ignore, &root, &fake_digest),
+            Err(BlockRefused::OutboxIsProjectRoot(OutboxIsProjectRoot))
+        );
+        assert!(
+            ManagedBlock::for_kind(ManagedFileKind::Guidance, &root, &fake_digest).is_ok(),
+            "the guidance note does not depend on an ignore rule"
+        );
+    }
 }
 
 /// R1-001 (slice 5c risk review): the outbox path is untrusted content
@@ -636,12 +689,9 @@ fn skills_block(body: &str) -> ManagedBlock {
 fn an_empty_skills_body_is_refused_not_rendered() {
     assert_eq!(
         ManagedBlock::for_kind(ManagedFileKind::Skills, &outbox(), &fake_digest),
-        Err(omnifrons_domain::guidance::EmptySkillsBody)
+        Err(BlockRefused::EmptySkillsBody(EmptySkillsBody))
     );
-    assert_eq!(
-        ManagedBlock::skills("", &fake_digest),
-        Err(omnifrons_domain::guidance::EmptySkillsBody)
-    );
+    assert_eq!(ManagedBlock::skills("", &fake_digest), Err(EmptySkillsBody));
     assert!(ManagedBlock::skills(SKILLS_BODY, &fake_digest).is_ok());
 }
 

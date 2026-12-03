@@ -115,6 +115,11 @@ impl From<GuidanceError> for ShellError {
                 "the skills kind has no outbox-derived body; it is not supported through this \
                  operation",
             ),
+            GuidanceError::OutboxIsProjectRoot => Self::new(
+                ShellErrorCode::GuidanceOutboxIsProjectRoot,
+                "the outbox is declared as the project root; no ignore rule keeps it out of Git \
+                 without ignoring the whole project",
+            ),
         }
     }
 }
@@ -231,7 +236,8 @@ impl Installer {
 /// `guidance-file-invalid` for a name outside the file-name rule or a
 /// file that is not a regular UTF-8 file within the bound;
 /// `outbox-invalid` when the policy cannot be loaded; `work-area-invalid`;
-/// `snapshot-unavailable`.
+/// `snapshot-unavailable`; `guidance-outbox-is-project-root` for the
+/// ignore file when the outbox is declared as the project root.
 pub fn guidance_status_for(
     outbox: &OutboxState,
     workspace: &WorkspaceRoot,
@@ -1279,6 +1285,47 @@ mod tests {
         );
     }
 
+    /// A project whose policy declares the outbox as the project root
+    /// (`.`) has no ignore rule: status, preview, and apply of the ignore
+    /// file each reject with `guidance-outbox-is-project-root`, and the
+    /// apply writes no `.gitignore`. The guidance note is still proposed.
+    #[test]
+    fn the_ignore_file_is_rejected_for_an_outbox_declared_as_the_project_root() {
+        let fixture = Fixture::new("ignore-root-outbox");
+        let omnifrons = fixture.project.path().join(".omnifrons");
+        std::fs::create_dir_all(&omnifrons).expect("product directory");
+        std::fs::write(
+            omnifrons.join("asset-policy.json"),
+            r#"{"schema": 1, "outbox": "."}"#,
+        )
+        .expect("policy");
+        let ignore = Fixture::request(ManagedFileKind::Ignore, None);
+
+        let status = fixture.status(&ignore).expect_err("no ignore status");
+        assert_eq!(status.code, ShellErrorCode::GuidanceOutboxIsProjectRoot);
+        let preview = guidance_preview_for(
+            &fixture.outbox,
+            &fixture.workspace(),
+            &fixture.publication,
+            &ignore,
+        )
+        .expect_err("no ignore rule to propose");
+        assert_eq!(preview.code, ShellErrorCode::GuidanceOutboxIsProjectRoot);
+        let apply = fixture
+            .apply(&ignore, None)
+            .expect_err("no ignore rule to write");
+        assert_eq!(apply.code, ShellErrorCode::GuidanceOutboxIsProjectRoot);
+        assert_eq!(fixture.text(".gitignore"), None, "nothing written");
+
+        guidance_preview_for(
+            &fixture.outbox,
+            &fixture.workspace(),
+            &fixture.publication,
+            &Fixture::agents(),
+        )
+        .expect("the guidance note does not depend on an ignore rule");
+    }
+
     /// Review follow-up (correction pass): with both a guidance and an
     /// ignore snapshot recorded, each kind's listing shows only its own
     /// -- the defensive filter `guidance_snapshots_for` now applies
@@ -1725,6 +1772,10 @@ mod tests {
             (
                 GuidanceError::SkillsUnsupported,
                 ShellErrorCode::InvalidRequest,
+            ),
+            (
+                GuidanceError::OutboxIsProjectRoot,
+                ShellErrorCode::GuidanceOutboxIsProjectRoot,
             ),
         ];
         for (error, code) in cases {

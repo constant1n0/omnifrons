@@ -1818,6 +1818,12 @@ pub enum ShellErrorCode {
     /// `guidance_pin` named a snapshot this project does not hold (spike
     /// slice 5c).
     GuidanceUnmanaged,
+    /// `guidance_status`, `guidance_preview`, or `guidance_apply` named
+    /// the ignore file while the project's outbox is declared as the
+    /// project root (`.`): it holds every path, and the only rule that
+    /// keeps all of it out of Git would ignore every file the project ever
+    /// adds, so there is no rule to show or write.
+    GuidanceOutboxIsProjectRoot,
     /// The snapshot store under the work area could not be read, is
     /// corrupt, or could not be written (spike slice 5c).
     SnapshotUnavailable,
@@ -6043,6 +6049,10 @@ mod tests {
             ),
             (ShellErrorCode::GuidanceUnmanaged, "guidance-unmanaged"),
             (ShellErrorCode::SnapshotUnavailable, "snapshot-unavailable"),
+            (
+                ShellErrorCode::GuidanceOutboxIsProjectRoot,
+                "guidance-outbox-is-project-root",
+            ),
         ];
         for (code, token) in cases {
             let error = ShellError::new(code, "message");

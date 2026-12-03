@@ -124,6 +124,16 @@ impl OutboxPath {
     pub fn as_path(&self) -> &Path {
         &self.0
     }
+
+    /// Whether this declaration is the project root (`.`, `./`, `.//`):
+    /// no named component, so read component by component it holds every
+    /// path in the project.
+    #[must_use]
+    pub fn is_project_root(&self) -> bool {
+        self.0
+            .components()
+            .all(|component| component == Component::CurDir)
+    }
 }
 
 impl fmt::Display for OutboxPath {
