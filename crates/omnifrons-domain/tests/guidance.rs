@@ -14,6 +14,7 @@ use omnifrons_domain::guidance::{
     GuidanceNote, IGNORE_FILE, LineEnding, Located, ManagedBlock, ManagedFileError,
     ManagedFileKind, ManagedFileName, ManagedFileNameError, ManagedStatus, ManagedTarget,
     OutboxIsProjectRoot, SKILLS_TEMPLATE_VERSION, plan_apply, plan_remove, status,
+    status_without_block,
 };
 use omnifrons_domain::outbox::OutboxPath;
 
@@ -492,6 +493,43 @@ fn status_distinguishes_absent_current_outdated_modified_and_malformed() {
         }
         .as_str(),
         "outdated"
+    );
+}
+
+/// A kind with no block to write -- the ignore file under an outbox
+/// declared as the project root -- still has a status: no block is
+/// current, so an intact block reads as outdated, and remove can still be
+/// offered for the one an earlier version wrote.
+#[test]
+fn status_without_block_reads_an_intact_block_as_outdated() {
+    let kind = ManagedFileKind::Ignore;
+    let intact = file_with("/target\n\n", &ignore_block(), "\n");
+    assert_eq!(
+        status_without_block(kind, None, &fake_digest),
+        ManagedStatus::Absent
+    );
+    assert_eq!(
+        status_without_block(kind, Some("/target\n"), &fake_digest),
+        ManagedStatus::Absent
+    );
+    assert_eq!(
+        status_without_block(kind, Some(&intact), &fake_digest),
+        ManagedStatus::Outdated {
+            version: GUIDANCE_TEMPLATE_VERSION.to_string()
+        }
+    );
+    let edited = intact.replace(
+        "\n# omnifrons:end ignore",
+        "\n/extra/\n# omnifrons:end ignore",
+    );
+    assert_eq!(
+        status_without_block(kind, Some(&edited), &fake_digest),
+        ManagedStatus::Modified
+    );
+    let broken = intact.replace("# omnifrons:end ignore", "");
+    assert_eq!(
+        status_without_block(kind, Some(&broken), &fake_digest),
+        ManagedStatus::Malformed
     );
 }
 

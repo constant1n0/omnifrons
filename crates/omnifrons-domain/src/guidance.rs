@@ -762,12 +762,39 @@ impl ManagedStatus {
 /// does not exist) with respect to `block`.
 #[must_use]
 pub fn status(current: Option<&str>, block: &ManagedBlock, digest: DigestFn) -> ManagedStatus {
+    located_status(block.kind, current, Some(block), digest)
+}
+
+/// The status of a `kind` file whose content is `current` when no block
+/// of the kind can be written: the ignore file under an outbox declared
+/// as the project root ([`OutboxIsProjectRoot`]). No block is current
+/// then, so an intact one -- the block an earlier version wrote -- reads
+/// as [`ManagedStatus::Outdated`], which keeps it removable.
+#[must_use]
+pub fn status_without_block(
+    kind: ManagedFileKind,
+    current: Option<&str>,
+    digest: DigestFn,
+) -> ManagedStatus {
+    located_status(kind, current, None, digest)
+}
+
+/// The status of a `kind` file with respect to `block`, the block that
+/// would be written now, if any.
+fn located_status(
+    kind: ManagedFileKind,
+    current: Option<&str>,
+    block: Option<&ManagedBlock>,
+    digest: DigestFn,
+) -> ManagedStatus {
     let Some(text) = current else {
         return ManagedStatus::Absent;
     };
-    match ManagedBlock::locate(block.kind, text, digest) {
+    match ManagedBlock::locate(kind, text, digest) {
         Ok(None) => ManagedStatus::Absent,
-        Ok(Some(located)) if block.is_current(&located) => ManagedStatus::Current,
+        Ok(Some(located)) if block.is_some_and(|block| block.is_current(&located)) => {
+            ManagedStatus::Current
+        }
         Ok(Some(located)) => ManagedStatus::Outdated {
             version: located.version,
         },

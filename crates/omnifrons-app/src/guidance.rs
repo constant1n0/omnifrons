@@ -25,7 +25,7 @@ use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::guidance::{
     ApplyAction, BlockRefused, DEFAULT_GUIDANCE_FILE, IGNORE_FILE, LineEnding, ManagedBlock,
     ManagedFileError, ManagedFileKind, ManagedFileName, ManagedStatus, ManagedTarget, plan_apply,
-    plan_remove, status as block_status,
+    plan_remove, status as block_status, status_without_block,
 };
 use omnifrons_domain::outbox::OutboxPath;
 use omnifrons_domain::publication::ProjectIdentity;
@@ -97,12 +97,13 @@ pub enum GuidanceError {
         "the skills kind has no outbox-derived body; it is not supported through this operation"
     )]
     SkillsUnsupported,
-    /// [`status`], [`preview`], or [`apply`] was asked for the ignore file
-    /// of an outbox declared as the project root (`.`, `./`): it holds
-    /// every path, and the only rule covering all of it would ignore every
-    /// file the project ever adds, so [`ManagedBlock::ignore`] builds no
-    /// block and nothing is written. [`remove`] still removes a block an
-    /// earlier version wrote.
+    /// [`preview`] or [`apply`] was asked for the ignore file of an outbox
+    /// declared as the project root (`.`, `./`): it holds every path, and
+    /// the only rule covering all of it would ignore every file the project
+    /// ever adds, so [`ManagedBlock::ignore`] builds no block and nothing
+    /// is written. [`status`] still answers, reading an intact block as
+    /// outdated, and [`remove`] still removes a block an earlier version
+    /// wrote.
     #[error(
         "the outbox is declared as the project root; no ignore rule keeps it out of Git without \
          ignoring the whole project"
@@ -364,13 +365,15 @@ fn remove_and_verify(
 }
 
 /// The managed file `target`'s state with respect to the block its kind
-/// manages for `outbox`.
+/// manages for `outbox`. The ignore file of an outbox declared as the
+/// project root has no block to compare with; its state is still
+/// reported, an intact block reading as outdated, so a block an earlier
+/// version wrote stays removable and its snapshots restorable.
 ///
 /// # Errors
 ///
 /// Returns [`GuidanceError::WorkAreaInvalid`], [`GuidanceError::FileInvalid`],
-/// [`GuidanceError::Snapshot`], [`GuidanceError::SkillsUnsupported`], or
-/// [`GuidanceError::OutboxIsProjectRoot`].
+/// [`GuidanceError::Snapshot`], or [`GuidanceError::SkillsUnsupported`].
 pub fn status(
     ports: &mut GuidancePorts<'_>,
     workspace: &WorkspaceRoot,
@@ -382,8 +385,13 @@ pub fn status(
     let current = read_current(ports, workspace, target)?;
     let hasher = ports.hasher;
     let digest = digest_fn(hasher);
-    let block = block_for(target.kind(), outbox, &digest)?;
-    let managed = block_status(current.text()?, &block, &digest);
+    let managed = match block_for(target.kind(), outbox, &digest) {
+        Ok(block) => block_status(current.text()?, &block, &digest),
+        Err(GuidanceError::OutboxIsProjectRoot) => {
+            status_without_block(target.kind(), current.text()?, &digest)
+        }
+        Err(refused) => return Err(refused),
+    };
     let listed = ports
         .snapshots
         .list(&project, target.kind())

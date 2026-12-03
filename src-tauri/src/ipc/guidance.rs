@@ -236,8 +236,8 @@ impl Installer {
 /// `guidance-file-invalid` for a name outside the file-name rule or a
 /// file that is not a regular UTF-8 file within the bound;
 /// `outbox-invalid` when the policy cannot be loaded; `work-area-invalid`;
-/// `snapshot-unavailable`; `guidance-outbox-is-project-root` for the
-/// ignore file when the outbox is declared as the project root.
+/// `snapshot-unavailable`. The ignore file under an outbox declared as the
+/// project root still answers, an intact block reading as outdated.
 pub fn guidance_status_for(
     outbox: &OutboxState,
     workspace: &WorkspaceRoot,
@@ -1286,11 +1286,12 @@ mod tests {
     }
 
     /// A project whose policy declares the outbox as the project root
-    /// (`.`) has no ignore rule: status, preview, and apply of the ignore
-    /// file each reject with `guidance-outbox-is-project-root`, and the
-    /// apply writes no `.gitignore`. The guidance note is still proposed.
+    /// (`.`) has no ignore rule: preview and apply of the ignore file each
+    /// reject with `guidance-outbox-is-project-root`, and the apply writes
+    /// no `.gitignore`. The status still answers, so the surface keeps its
+    /// Remove and Restore. The guidance note is still proposed.
     #[test]
-    fn the_ignore_file_is_rejected_for_an_outbox_declared_as_the_project_root() {
+    fn preview_and_apply_reject_the_ignore_file_for_an_outbox_declared_as_the_project_root() {
         let fixture = Fixture::new("ignore-root-outbox");
         let omnifrons = fixture.project.path().join(".omnifrons");
         std::fs::create_dir_all(&omnifrons).expect("product directory");
@@ -1301,8 +1302,11 @@ mod tests {
         .expect("policy");
         let ignore = Fixture::request(ManagedFileKind::Ignore, None);
 
-        let status = fixture.status(&ignore).expect_err("no ignore status");
-        assert_eq!(status.code, ShellErrorCode::GuidanceOutboxIsProjectRoot);
+        let status = fixture
+            .status(&ignore)
+            .expect("the ignore file has a status");
+        assert_eq!(status.managed, ManagedStatusTag::Absent);
+        assert_eq!(status.file_sha256, None);
         let preview = guidance_preview_for(
             &fixture.outbox,
             &fixture.workspace(),

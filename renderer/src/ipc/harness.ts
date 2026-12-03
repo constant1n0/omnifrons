@@ -388,11 +388,11 @@ export type ShellErrorCode =
    */
   | 'guidance-unmanaged'
   /**
-   * `guidance_status`, `guidance_preview`, or `guidance_apply` named the
-   * ignore file while the project's outbox is declared as the project root
-   * (`.`): it holds every path, and the only rule that keeps all of it out
-   * of Git would ignore every file the project ever adds, so there is no
-   * rule to show or write.
+   * `guidance_preview` or `guidance_apply` named the ignore file while the
+   * project's outbox is declared as the project root (`.`): it holds every
+   * path, and the only rule that keeps all of it out of Git would ignore
+   * every file the project ever adds, so there is no rule to show or
+   * write. `guidance_status` still answers for that file.
    */
   | 'guidance-outbox-is-project-root'
   /**
@@ -1399,10 +1399,10 @@ function guidanceTarget(kind: GuidanceKind, file: string | undefined): Record<st
  * Rejects with `guidance-file-invalid` (a name outside the file-name rule,
  * or a file that is not a regular UTF-8 file within the size bound),
  * `outbox-invalid` (the policy declaring the outbox path could not be
- * loaded), `guidance-outbox-is-project-root` (the `ignore` kind under an
- * outbox declared as the project root), `work-area-invalid`,
- * `snapshot-unavailable`, or `workspace-unavailable` if no workspace is
- * active.
+ * loaded), `work-area-invalid`, `snapshot-unavailable`, or
+ * `workspace-unavailable` if no workspace is active. The `ignore` kind
+ * under an outbox declared as the project root still answers: no block is
+ * current there, so an intact one reads as `outdated` and stays removable.
  */
 export async function guidanceStatus(kind: GuidanceKind, file?: string): Promise<GuidanceStatus> {
   return invoke('guidance_status', guidanceTarget(kind, file))
