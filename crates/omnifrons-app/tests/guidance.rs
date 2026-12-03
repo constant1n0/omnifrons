@@ -31,8 +31,8 @@ use omnifrons_app::work_area::WorkAreaRoot;
 use omnifrons_app::{Clock, WorkspaceRoot};
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::guidance::{
-    ApplyAction, LineEnding, ManagedBlock, ManagedFileKind, ManagedFileName, ManagedStatus,
-    ManagedTarget,
+    ApplyAction, GUIDANCE_TEMPLATE_VERSION, LineEnding, ManagedBlock, ManagedFileKind,
+    ManagedFileName, ManagedStatus, ManagedTarget,
 };
 use omnifrons_domain::outbox::OutboxPath;
 
@@ -754,6 +754,58 @@ fn remove_deletes_only_the_lines_omnifrons_owns_and_the_file_it_created() {
         fixture.file_digest("CLAUDE.md"),
         "the digest of what is left"
     );
+}
+
+/// A project whose outbox is declared as the project root may still hold
+/// the ignore block an earlier version wrote for it -- `/./` for `.`,
+/// `//` for `./`, rules that match nothing. No ignore block is built for
+/// such an outbox any more, but `remove` never builds one: it locates the
+/// intact block it finds and takes it out, leaving the user's own rules.
+#[test]
+fn remove_takes_out_the_ignore_block_an_earlier_version_wrote_for_a_root_outbox() {
+    for (spelling, legacy_rule) in [(".", "/./"), ("./", "//")] {
+        let mut fixture = Fixture::new("remove-root-outbox-ignore");
+        let workspace = fixture.workspace();
+        let ignore = ManagedTarget::ignore();
+        let legacy = format!(
+            "# omnifrons:begin ignore {GUIDANCE_TEMPLATE_VERSION} sha256:{}\n{legacy_rule}\n# omnifrons:end ignore",
+            fixture.hasher.sha256(legacy_rule.as_bytes()).to_hex()
+        );
+        fixture
+            .files
+            .plant(".gitignore", format!("/target\n\n{legacy}\n").as_bytes());
+        let root = OutboxPath::new(spelling).expect("the project root is a relative path");
+        let refused = status(
+            &mut fixture.ports(&[&workspace]),
+            &workspace,
+            &ignore,
+            &root,
+        )
+        .expect_err("no ignore status for a root outbox");
+        assert!(matches!(refused, GuidanceError::OutboxIsProjectRoot));
+
+        let shown = fixture.file_digest(".gitignore");
+        let removed = remove(
+            &mut fixture.ports(&[&workspace]),
+            &workspace,
+            &ignore,
+            shown,
+        )
+        .expect("the legacy block is removed");
+        assert_eq!(
+            fixture.text(".gitignore").as_deref(),
+            Some("/target\n"),
+            "only the block {legacy_rule:?} and its blank line go"
+        );
+        assert_eq!(removed.result_sha256, fixture.file_digest(".gitignore"));
+        let manifests = fixture.snapshots.manifests(&project_of(&fixture));
+        assert_eq!(
+            manifests.len(),
+            1,
+            "the file is snapshotted before the removal"
+        );
+        assert_eq!(manifests[0].id, removed.snapshot_id);
+    }
 }
 
 #[test]
