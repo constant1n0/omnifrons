@@ -22,8 +22,8 @@ use omnifrons_app::contract::guidance::{
 };
 use omnifrons_app::contract::publication::FakeHasher;
 use omnifrons_app::guidance::{
-    GuidanceError, GuidancePorts, apply, pin, preview, remove, restore, restore_target_kind,
-    snapshot_kind, snapshots, status,
+    GuidanceError, GuidancePorts, WriteRefusal, apply, pin, preview, remove, restore,
+    restore_target_kind, snapshot_kind, snapshots, status,
 };
 use omnifrons_app::managed_file::ProjectTextFileError;
 use omnifrons_app::snapshot_store::SnapshotStoreError;
@@ -165,6 +165,7 @@ fn status_of_an_absent_file_is_absent_with_no_digest_and_no_snapshots() {
     assert_eq!(status.file_sha256, None);
     assert_eq!(status.snapshots, 0);
     assert_eq!(status.pinned, 0);
+    assert_eq!(status.write_refusal, None, "a named outbox can be written");
 }
 
 #[test]
@@ -316,6 +317,11 @@ fn preview_and_apply_refuse_both_blocks_for_an_outbox_declared_as_the_project_ro
             assert_eq!(shown.managed, ManagedStatus::Absent, "{case}");
             assert!(!shown.exists, "{case}");
             assert_eq!(shown.file_sha256, None, "{case}");
+            assert_eq!(
+                shown.write_refusal,
+                Some(WriteRefusal::OutboxIsProjectRoot),
+                "{case}: the status says nothing can be written"
+            );
 
             let Err(refused) = preview(
                 &mut fixture.ports(&[&workspace]),
@@ -824,6 +830,11 @@ fn remove_takes_out_the_blocks_an_earlier_version_wrote_for_a_root_outbox() {
                 "{case}: the legacy block is offered for removal"
             );
             assert_eq!(shown.file_sha256, fixture.file_digest(file), "{case}");
+            assert_eq!(
+                shown.write_refusal,
+                Some(WriteRefusal::OutboxIsProjectRoot),
+                "{case}: the outdated block is not one an apply would update"
+            );
 
             let removed = remove(
                 &mut fixture.ports(&[&workspace]),

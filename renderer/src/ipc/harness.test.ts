@@ -68,6 +68,7 @@ import {
   type Evidence,
   type ExecutablePresence,
   type GuidanceAction,
+  type GuidanceWriteRefusal,
   type GuidanceApplied,
   type GuidanceKind,
   type GuidancePreview,
@@ -2016,6 +2017,7 @@ const GUIDANCE_STATUS_ABSENT: GuidanceStatus = {
   fileSha256Short: null,
   snapshots: 0,
   pinned: 0,
+  writeRefusal: null,
 }
 
 /** The same status once the note is installed: the full digest an apply or a removal binds to, beside its short form. */
@@ -2029,6 +2031,7 @@ const GUIDANCE_STATUS_CURRENT: GuidanceStatus = {
   fileSha256Short: '3c1e9a07',
   snapshots: 1,
   pinned: 0,
+  writeRefusal: null,
 }
 
 /** The ignore rule's block as the shell proposes it: the sentinels around the one rule (`docs/spike-log.md` § Slice 5c, IPC shapes). */
@@ -2153,7 +2156,7 @@ describe('artifactApprove with runId null (slice 5c)', () => {
 })
 
 describe('guidanceStatus (slice 5c)', () => {
-  it('invokes guidance_status with exactly { kind, file } for the guidance kind and returns the status verbatim: nine keys, the full digest beside its short form, no path-shaped key', async () => {
+  it('invokes guidance_status with exactly { kind, file } for the guidance kind and returns the status verbatim: ten keys, the full digest beside its short form, no path-shaped key', async () => {
     const mock = mockCommand('guidance_status', () => GUIDANCE_STATUS_CURRENT)
 
     const status = await guidanceStatus('guidance', 'AGENTS.md')
@@ -2172,6 +2175,7 @@ describe('guidanceStatus (slice 5c)', () => {
       'pinned',
       'snapshots',
       'templateVersion',
+      'writeRefusal',
     ])
     expect(status.fileSha256).toHaveLength(64)
     expect(status.fileSha256Short).toBe(status.fileSha256?.slice(0, 8))
@@ -2189,6 +2193,22 @@ describe('guidanceStatus (slice 5c)', () => {
     expect(status.fileSha256).toBeNull()
     expect(status.fileSha256Short).toBeNull()
     expect(status.exists).toBe(false)
+  })
+
+  it('returns the write refusal of a status under an outbox declared as the project root verbatim, beside the outdated block an earlier version wrote', async () => {
+    const legacy: GuidanceStatus = {
+      ...GUIDANCE_STATUS_CURRENT,
+      kind: 'ignore',
+      file: '.gitignore',
+      managed: 'outdated',
+      writeRefusal: 'outbox-is-project-root',
+    }
+    mockCommand('guidance_status', () => legacy)
+
+    const status = await guidanceStatus('ignore')
+
+    expect(status).toEqual(legacy)
+    expect(status.writeRefusal).toBe('outbox-is-project-root')
   })
 })
 
@@ -4020,6 +4040,8 @@ const GUIDANCE_KINDS = ['guidance', 'ignore'] as const
 const MANAGED_STATUSES = ['absent', 'current', 'outdated', 'modified', 'malformed'] as const
 /** Every token {@link GuidanceAction} declares. */
 const GUIDANCE_ACTIONS = ['insert', 'replace', 'no-op', 'remove', 'restore'] as const
+/** Every token {@link GuidanceWriteRefusal} declares. */
+const GUIDANCE_WRITE_REFUSALS = ['outbox-is-project-root'] as const
 /** Every token {@link OutputDiscipline} declares. */
 const OUTPUT_DISCIPLINES = ['enforced', 'advisory'] as const
 /** Every token {@link Remedy} declares. */
@@ -4115,6 +4137,7 @@ const _assertions: [
   CoversExactly<GuidanceKind, typeof GUIDANCE_KINDS>,
   CoversExactly<ManagedStatus, typeof MANAGED_STATUSES>,
   CoversExactly<GuidanceAction, typeof GUIDANCE_ACTIONS>,
+  CoversExactly<GuidanceWriteRefusal, typeof GUIDANCE_WRITE_REFUSALS>,
   CoversExactly<OutputDiscipline, typeof OUTPUT_DISCIPLINES>,
   CoversExactly<Remedy, typeof REMEDIES>,
   CoversExactly<RemedyOutcome, typeof REMEDY_OUTCOMES>,
@@ -4213,6 +4236,7 @@ const MIRRORED_UNIONS: readonly (readonly [string, readonly string[]])[] = [
   ['ManagedFileKindDto', GUIDANCE_KINDS],
   ['ManagedStatusTag', MANAGED_STATUSES],
   ['GuidanceActionTag', GUIDANCE_ACTIONS],
+  ['GuidanceWriteRefusalTag', GUIDANCE_WRITE_REFUSALS],
   ['OutputDisciplineTag', OUTPUT_DISCIPLINES],
   ['RemedyTag', REMEDIES],
   ['RemedyOutcomeTag', REMEDY_OUTCOMES],
@@ -4267,7 +4291,7 @@ describe('closed sets, read out of the shell (slice 5e; re-review R3-102, R3-103
   it('every union this file mirrors from a dto.rs enum is in the table, and the table names no enum twice', () => {
     const enums = MIRRORED_UNIONS.map(([enumName]) => enumName)
     expect(new Set(enums).size).toBe(enums.length)
-    expect(enums).toHaveLength(44)
+    expect(enums).toHaveLength(45)
   })
 })
 

@@ -52,6 +52,7 @@ import {
   type GuidanceApplied,
   type GuidanceKind,
   type GuidanceStatus,
+  type GuidanceWriteRefusal,
   type HarnessFrame,
   type MisplacedRemedy,
   type MisplacedRow,
@@ -1191,7 +1192,9 @@ function guidanceBlockLabel(kind: GuidanceKind): string {
  * also names the template version an apply would write, which is the only
  * wire value in this line besides the file name and the digest.
  * `modified` and `malformed` say what the user must do, since Omnifrons
- * refuses to overwrite either.
+ * refuses to overwrite either. Under a write refusal an `outdated` block
+ * is one an earlier version wrote, not one an apply would update, so it
+ * says so and names Remove instead of a template.
  */
 function formatManagedBlockState(status: GuidanceStatus): string {
   const managed = status.managed
@@ -1201,7 +1204,9 @@ function formatManagedBlockState(status: GuidanceStatus): string {
     case 'current':
       return 'block current'
     case 'outdated':
-      return `block outdated (template ${status.templateVersion})`
+      return status.writeRefusal === null
+        ? `block outdated (template ${status.templateVersion})`
+        : 'block left by an earlier version — remove it'
     case 'modified':
       return 'block modified — resolve by hand or restore'
     case 'malformed':
@@ -1212,17 +1217,33 @@ function formatManagedBlockState(status: GuidanceStatus): string {
 }
 
 /**
+ * Why nothing can be written to a managed file, fixed copy per closed
+ * `writeRefusal` token through an exhaustive switch.
+ */
+function formatGuidanceWriteRefusal(refusal: GuidanceWriteRefusal): string {
+  switch (refusal) {
+    case 'outbox-is-project-root':
+      return 'no block to write: the outbox is declared as the project root'
+    default:
+      return `no block to write: ${unrecognizedWireToken(refusal)}`
+  }
+}
+
+/**
  * One managed file's status line: the file the shell named, the block's
- * state, the file's short digest -- the fact the typed gate stands in for
- * -- or its absence, and the snapshot counts. The whole line renders
- * through {@link PlainTextLine}: the file name is project-originated text.
+ * state, why nothing can be written there when nothing can, the file's
+ * short digest -- the fact the typed gate stands in for -- or its absence,
+ * and the snapshot counts. The whole line renders through
+ * {@link PlainTextLine}: the file name is project-originated text.
  */
 function formatGuidanceStatusLine(status: GuidanceStatus): string {
+  const refusal =
+    status.writeRefusal === null ? '' : `; ${formatGuidanceWriteRefusal(status.writeRefusal)}`
   const digest =
     status.fileSha256Short === null
       ? 'file absent'
       : `file sha256 short ${status.fileSha256Short}`
-  return `${status.file}: ${formatManagedBlockState(status)}; ${digest}; snapshots ${status.snapshots}, pinned ${status.pinned}`
+  return `${status.file}: ${formatManagedBlockState(status)}${refusal}; ${digest}; snapshots ${status.snapshots}, pinned ${status.pinned}`
 }
 
 /**
@@ -4863,7 +4884,8 @@ export function AgentPanel() {
    * ignore rule -- the status line, Preview and Remove, and the Snapshots
    * table once the kind has any. Every fact renders through
    * {@link PlainTextLine}; nothing here writes anything until the write
-   * block's typed gate confirms it.
+   * block's typed gate confirms it. Preview is disabled under a write
+   * refusal: the shell would reject it whatever the file holds.
    */
   function renderGuidanceBlock(kind: GuidanceKind, header: ReactNode): ReactNode {
     const { status, snapshots } = managed[kind]
@@ -4880,7 +4902,7 @@ export function AgentPanel() {
         <button
           type="button"
           onClick={() => handleGuidancePreview(kind)}
-          disabled={status === null || frozen}
+          disabled={status === null || status.writeRefusal !== null || frozen}
         >
           Preview
         </button>

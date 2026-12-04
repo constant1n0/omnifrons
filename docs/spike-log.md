@@ -1073,6 +1073,8 @@ One changed command and seven new ones, registered next to the existing ones:
 
 **Later addition (2026-12-04).** The guidance note is refused for such an outbox too: rendered for `.`, it told an agent to treat the whole project as write-only and to list it in the project's ignore rules. `guidance_preview` and `guidance_apply` on the guidance file reject with the same code, whose message now covers both blocks: `{"code": "guidance-outbox-is-project-root", "message": "the outbox is declared as the project root; no guidance block fits it: an ignore rule would ignore the whole project and the note would mark the whole project write-only"}`. The template is unchanged. `guidance_status` still answers for both files, and Remove takes out a note an earlier version wrote. The message now has one source, the domain refusal, which the app error and the shell mapping carry.
 
+`guidance_status` also gains a tenth field, `writeRefusal`: `"outbox-is-project-root"` for either file under such an outbox, `null` otherwise. It tells the block an earlier version wrote, which still reads as `outdated`, apart from one an apply would update. The Guidance section disables Preview under it, since the shell would reject the preview whatever the file holds, and keeps Remove. The status line reads `<file>: block left by an earlier version — remove it; no block to write: the outbox is declared as the project root; file sha256 short <short>; snapshots <n>, pinned <n>` for that block, and adds the same `no block to write` clause after any other state.
+
 The files this slice writes look like this:
 
 ```markdown

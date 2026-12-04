@@ -1303,6 +1303,15 @@ export type ManagedStatus = 'absent' | 'current' | 'outdated' | 'modified' | 'ma
  */
 export type GuidanceAction = 'insert' | 'replace' | 'no-op' | 'remove' | 'restore'
 
+/**
+ * Why `guidance_preview` and `guidance_apply` would refuse a managed file
+ * whatever it holds, mirroring `dto.rs`'s `GuidanceWriteRefusalTag`:
+ * `outbox-is-project-root` (the outbox is declared as the project root, so
+ * no block is built for it; the shell rejects either command with
+ * `guidance-outbox-is-project-root`).
+ */
+export type GuidanceWriteRefusal = 'outbox-is-project-root'
+
 /** A snapshot id, as it crosses IPC: 16 lowercase hex characters. Opaque: never parsed by the renderer. */
 export type SnapshotId = string
 
@@ -1311,8 +1320,11 @@ export type SnapshotId = string
  * file's name at the workspace root, whether it exists, the block's state,
  * the template version an apply would write, the file's full 64-hex digest
  * -- what an apply or a removal binds to; `null` while the file does not
- * exist -- beside its short form, and the snapshot counts. Mirrors
- * `GuidanceStatusDto` field-for-field. Never a device path.
+ * exist -- beside its short form, the snapshot counts, and `writeRefusal`:
+ * why preview and apply would refuse the file whatever it holds, or `null`
+ * when they may write it. Under a refusal an intact block still reads as
+ * `outdated`: it is one an earlier version wrote, not one an apply would
+ * update. Mirrors `GuidanceStatusDto` field-for-field. Never a device path.
  */
 export interface GuidanceStatus {
   kind: GuidanceKind
@@ -1324,6 +1336,7 @@ export interface GuidanceStatus {
   fileSha256Short: string | null
   snapshots: number
   pinned: number
+  writeRefusal: GuidanceWriteRefusal | null
 }
 
 /**

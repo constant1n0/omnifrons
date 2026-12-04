@@ -6432,6 +6432,7 @@ function answerGuidanceFresh(cmd: string, args: Record<string, unknown>): unknow
       fileSha256Short: null,
       snapshots: 0,
       pinned: 0,
+      writeRefusal: null,
     }
     return status
   }
@@ -6932,6 +6933,7 @@ function noteStatus(overrides: Partial<GuidanceStatus> = {}): GuidanceStatus {
     fileSha256Short: FILE_SHORT,
     snapshots: 1,
     pinned: 0,
+    writeRefusal: null,
     ...overrides,
   }
 }
@@ -6956,6 +6958,7 @@ const IGNORE_STATUS_CURRENT: GuidanceStatus = {
   fileSha256Short: IGNORE_SHORT,
   snapshots: 0,
   pinned: 0,
+  writeRefusal: null,
 }
 
 /**
@@ -7308,6 +7311,21 @@ describe('AgentPanel guidance section (slice 5c, HAP-001 D18, R42)', () => {
       status: noteStatus({ managed: 'malformed' }),
       line: 'AGENTS.md: block malformed — resolve by hand; file sha256 short 3c1e9a07; snapshots 1, pinned 0',
     },
+    {
+      label: 'absent, under an outbox declared as the project root',
+      status: { ...NOTE_ABSENT, writeRefusal: 'outbox-is-project-root' },
+      line: 'AGENTS.md: block absent; no block to write: the outbox is declared as the project root; file absent; snapshots 0, pinned 0',
+    },
+    {
+      label: 'outdated, under an outbox declared as the project root',
+      status: noteStatus({
+        managed: 'outdated',
+        snapshots: 2,
+        pinned: 1,
+        writeRefusal: 'outbox-is-project-root',
+      }),
+      line: 'AGENTS.md: block left by an earlier version — remove it; no block to write: the outbox is declared as the project root; file sha256 short 3c1e9a07; snapshots 2, pinned 1',
+    },
   ])(
     'renders the note status line with fixed copy per managed token ($label): the file name, the block state, the short digest when the file exists, the snapshot and pinned counts',
     async ({ status, line }) => {
@@ -7322,6 +7340,29 @@ describe('AgentPanel guidance section (slice 5c, HAP-001 D18, R42)', () => {
       expect(screen.queryByRole('alert')).toBeNull()
     },
   )
+
+  it('under an outbox declared as the project root, Preview is disabled in both blocks, since the shell refuses to write either, while Remove stays enabled for the block an earlier version wrote', async () => {
+    const legacy = (status: GuidanceStatus): GuidanceStatus => ({
+      ...status,
+      managed: 'outdated',
+      writeRefusal: 'outbox-is-project-root',
+    })
+    mountGuidance({ note: legacy(noteStatus()), ignore: legacy(IGNORE_STATUS_CURRENT) })
+
+    await waitFor(() => {
+      expect(ignoreStatusLine()).toBe(
+        '.gitignore: block left by an earlier version — remove it; no block to write: the outbox is declared as the project root; file sha256 short a71bc0d2; snapshots 0, pinned 0',
+      )
+    })
+    for (const block of [noteBlock(), ignoreBlock()]) {
+      expect(
+        (within(block).getByRole('button', { name: 'Preview' }) as HTMLButtonElement).disabled,
+      ).toBe(true)
+      expect(
+        (within(block).getByRole('button', { name: 'Remove' }) as HTMLButtonElement).disabled,
+      ).toBe(false)
+    }
+  })
 
   it('committing a new guidance file name (leaving the field, or Enter) refetches guidance_status with exactly { kind: "guidance", file: <name> } and shows that file\'s status; a response of an earlier fetch landing later is dropped, and the ignore kind is untouched', async () => {
     let resolveFirst: (status: GuidanceStatus) => void = () => {}

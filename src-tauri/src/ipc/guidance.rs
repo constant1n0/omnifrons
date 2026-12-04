@@ -735,7 +735,8 @@ mod tests {
         snapshots,
     };
     use crate::ipc::dto::{
-        GuidanceActionTag, ManagedFileKindDto, ManagedStatusTag, ShellError, ShellErrorCode,
+        GuidanceActionTag, GuidanceWriteRefusalTag, ManagedFileKindDto, ManagedStatusTag,
+        ShellError, ShellErrorCode,
     };
     use crate::ipc::publication::RunActivity;
     use crate::outbox_state::OutboxState;
@@ -1070,6 +1071,7 @@ mod tests {
         assert_eq!(dto.file_sha256_short, None);
         assert_eq!(dto.snapshots, 0);
         assert_eq!(dto.pinned, 0);
+        assert_eq!(dto.write_refusal, None, "the default outbox can be written");
         assert!(
             !fixture.project.path().join("AGENTS.md").exists(),
             "a status creates nothing"
@@ -1315,6 +1317,11 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{file}: the file has a status: {error:?}"));
             assert_eq!(status.managed, ManagedStatusTag::Absent, "{file}");
             assert_eq!(status.file_sha256, None, "{file}");
+            assert_eq!(
+                status.write_refusal,
+                Some(GuidanceWriteRefusalTag::OutboxIsProjectRoot),
+                "{file}: the status says nothing can be written"
+            );
             let Err(preview) = guidance_preview_for(
                 &fixture.outbox,
                 &fixture.workspace(),

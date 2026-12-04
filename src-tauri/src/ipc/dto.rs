@@ -1187,6 +1187,25 @@ impl From<&omnifrons_domain::guidance::ManagedStatus> for ManagedStatusTag {
     }
 }
 
+/// [`omnifrons_app::guidance::WriteRefusal`], as it crosses IPC: why
+/// `guidance_preview` and `guidance_apply` would refuse the file whatever
+/// it holds. The token is the refusal's own shell error code without its
+/// `guidance-` prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GuidanceWriteRefusalTag {
+    OutboxIsProjectRoot,
+}
+
+impl From<omnifrons_app::guidance::WriteRefusal> for GuidanceWriteRefusalTag {
+    fn from(refusal: omnifrons_app::guidance::WriteRefusal) -> Self {
+        use omnifrons_app::guidance::WriteRefusal;
+        match refusal {
+            WriteRefusal::OutboxIsProjectRoot => Self::OutboxIsProjectRoot,
+        }
+    }
+}
+
 /// What a guidance command did or would do (spike slice 5c): the apply
 /// plan's `insert`, `replace`, and `no-op`, plus the `remove` and
 /// `restore` outcomes of the commands of those names.
@@ -1214,8 +1233,9 @@ impl From<omnifrons_domain::guidance::ApplyAction> for GuidanceActionTag {
 /// `guidance_status`'s payload (spike slice 5c): the managed file's name
 /// at the workspace root, whether it exists, the block's state, the
 /// template version the product would write, the file's full digest
-/// (what an apply or a removal binds to) beside its short form, and the
-/// snapshot counts. Never a device path.
+/// (what an apply or a removal binds to) beside its short form, the
+/// snapshot counts, and why nothing can be written there, when nothing
+/// can. Never a device path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GuidanceStatusDto {
@@ -1228,6 +1248,11 @@ pub struct GuidanceStatusDto {
     pub file_sha256_short: Option<String>,
     pub snapshots: u32,
     pub pinned: u32,
+    /// Why preview and apply would refuse this file whatever it holds, or
+    /// `null` when they may write it. Under a refusal an intact block
+    /// still reads as `outdated`: it is one an earlier version wrote, not
+    /// one an apply would update.
+    pub write_refusal: Option<GuidanceWriteRefusalTag>,
 }
 
 impl GuidanceStatusDto {
@@ -1249,6 +1274,7 @@ impl GuidanceStatusDto {
             file_sha256_short: status.file_sha256.map(|digest| digest.short_hex()),
             snapshots: u32::try_from(status.snapshots).unwrap_or(u32::MAX),
             pinned: u32::try_from(status.pinned).unwrap_or(u32::MAX),
+            write_refusal: status.write_refusal.map(GuidanceWriteRefusalTag::from),
         })
     }
 }
@@ -6102,6 +6128,7 @@ mod tests {
             file_sha256_short: Some("abababab".to_string()),
             snapshots: 2,
             pinned: 1,
+            write_refusal: None,
         };
         assert_eq!(
             json(&status),
@@ -6115,7 +6142,14 @@ mod tests {
                 "fileSha256Short": "abababab",
                 "snapshots": 2,
                 "pinned": 1,
+                "writeRefusal": null,
             })
+        );
+        assert_eq!(
+            json(&super::GuidanceWriteRefusalTag::from(
+                omnifrons_app::guidance::WriteRefusal::OutboxIsProjectRoot
+            )),
+            serde_json::json!("outbox-is-project-root")
         );
         for (status, token) in [
             (omnifrons_domain::guidance::ManagedStatus::Absent, "absent"),

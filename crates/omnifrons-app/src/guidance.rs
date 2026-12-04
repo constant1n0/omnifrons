@@ -144,6 +144,19 @@ pub struct GuidanceStatus {
     pub snapshots: usize,
     /// How many of them are pinned.
     pub pinned: usize,
+    /// Why [`preview`] and [`apply`] would refuse this file whatever it
+    /// holds, or `None` when they may write it. A block an earlier version
+    /// wrote still reads as [`ManagedStatus::Outdated`] under a refusal;
+    /// this tells that block apart from one an apply would update.
+    pub write_refusal: Option<WriteRefusal>,
+}
+
+/// Why [`preview`] and [`apply`] refuse a managed file before reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteRefusal {
+    /// The outbox is declared as the project root: no block is built for
+    /// it ([`GuidanceError::OutboxIsProjectRoot`]).
+    OutboxIsProjectRoot,
 }
 
 /// What an apply would write, before it is approved.
@@ -368,7 +381,8 @@ fn remove_and_verify(
 /// outbox declared as the project root have no block to compare with;
 /// their state is still reported, an intact block reading as outdated, so
 /// a block an earlier version wrote stays removable and its snapshots
-/// restorable.
+/// restorable; [`GuidanceStatus::write_refusal`] says that nothing can be
+/// written there.
 ///
 /// # Errors
 ///
@@ -385,11 +399,12 @@ pub fn status(
     let current = read_current(ports, workspace, target)?;
     let hasher = ports.hasher;
     let digest = digest_fn(hasher);
-    let managed = match block_for(target.kind(), outbox, &digest) {
-        Ok(block) => block_status(current.text()?, &block, &digest),
-        Err(GuidanceError::OutboxIsProjectRoot) => {
-            status_without_block(target.kind(), current.text()?, &digest)
-        }
+    let (managed, write_refusal) = match block_for(target.kind(), outbox, &digest) {
+        Ok(block) => (block_status(current.text()?, &block, &digest), None),
+        Err(GuidanceError::OutboxIsProjectRoot) => (
+            status_without_block(target.kind(), current.text()?, &digest),
+            Some(WriteRefusal::OutboxIsProjectRoot),
+        ),
         Err(refused) => return Err(refused),
     };
     let listed = ports
@@ -409,6 +424,7 @@ pub fn status(
         file_sha256: current.digest,
         snapshots,
         pinned,
+        write_refusal,
     })
 }
 
