@@ -35,7 +35,7 @@ fn outbox() -> OutboxPath {
 }
 
 fn guidance_block() -> ManagedBlock {
-    ManagedBlock::guidance(&outbox(), &fake_digest)
+    ManagedBlock::guidance(&outbox(), &fake_digest).expect("a named outbox has a note")
 }
 
 fn ignore_block() -> ManagedBlock {
@@ -238,13 +238,13 @@ fn every_spelling_of_one_outbox_writes_the_same_ignore_rule() {
     }
 }
 
-/// An outbox declared as the project root holds every path, and the only
+/// An outbox declared as the project root holds every path. The only
 /// rule that would keep all of it out of Git, `/*`, would also ignore
-/// every file the project ever adds. No ignore block is built for it, and
-/// `for_kind` refuses the ignore kind; the guidance note is still
-/// rendered.
+/// every file the project ever adds, and the guidance note would tell an
+/// agent to treat the whole project as write-only. Neither block is built
+/// for it: `ignore` and `guidance` refuse it, and so does `for_kind`.
 #[test]
-fn a_project_root_outbox_has_no_ignore_rule() {
+fn a_project_root_outbox_has_no_guidance_block() {
     for spelling in [".", "./", ".//"] {
         let root = OutboxPath::new(spelling).expect("the project root is a relative path");
         assert_eq!(
@@ -253,13 +253,17 @@ fn a_project_root_outbox_has_no_ignore_rule() {
             "no ignore rule for an outbox declared as {spelling:?}"
         );
         assert_eq!(
-            ManagedBlock::for_kind(ManagedFileKind::Ignore, &root, &fake_digest),
-            Err(BlockRefused::OutboxIsProjectRoot(OutboxIsProjectRoot))
+            ManagedBlock::guidance(&root, &fake_digest),
+            Err(OutboxIsProjectRoot),
+            "no guidance note for an outbox declared as {spelling:?}"
         );
-        assert!(
-            ManagedBlock::for_kind(ManagedFileKind::Guidance, &root, &fake_digest).is_ok(),
-            "the guidance note does not depend on an ignore rule"
-        );
+        for kind in [ManagedFileKind::Ignore, ManagedFileKind::Guidance] {
+            assert_eq!(
+                ManagedBlock::for_kind(kind, &root, &fake_digest),
+                Err(BlockRefused::OutboxIsProjectRoot(OutboxIsProjectRoot)),
+                "for_kind refuses the {kind:?} block for {spelling:?}"
+            );
+        }
     }
 }
 
@@ -461,7 +465,8 @@ fn status_distinguishes_absent_current_outdated_modified_and_malformed() {
     let elsewhere = ManagedBlock::guidance(
         &OutboxPath::new("artifacts/outbox").expect("valid"),
         &fake_digest,
-    );
+    )
+    .expect("a named outbox has a note");
     let moved = file_with("", &elsewhere, "\n");
     assert_eq!(
         status(Some(&moved), &block, &fake_digest),
@@ -573,7 +578,8 @@ fn plan_apply_inserts_after_one_blank_line_creating_the_file_when_absent() {
 fn plan_apply_replaces_exactly_the_located_span_and_noops_when_current() {
     let block = guidance_block();
     let older =
-        ManagedBlock::guidance(&OutboxPath::new("old/outbox").expect("valid"), &fake_digest);
+        ManagedBlock::guidance(&OutboxPath::new("old/outbox").expect("valid"), &fake_digest)
+            .expect("a named outbox has a note");
     let text = file_with("# Title\n\n", &older, "\n\nKeep this.\n");
     let plan = plan_apply(Some(&text), &block, &fake_digest).expect("plans");
     assert_eq!(plan.action, ApplyAction::Replace);
@@ -604,7 +610,8 @@ fn plan_apply_replaces_exactly_the_located_span_and_noops_when_current() {
 fn locate_and_replace_handle_a_block_at_the_start_and_at_the_end_of_the_file() {
     let block = guidance_block();
     let older =
-        ManagedBlock::guidance(&OutboxPath::new("old/outbox").expect("valid"), &fake_digest);
+        ManagedBlock::guidance(&OutboxPath::new("old/outbox").expect("valid"), &fake_digest)
+            .expect("a named outbox has a note");
     for ending in [LineEnding::Lf, LineEnding::CrLf] {
         let nl = ending.as_str();
         let old = older.render(ending);

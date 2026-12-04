@@ -1818,11 +1818,13 @@ pub enum ShellErrorCode {
     /// `guidance_pin` named a snapshot this project does not hold (spike
     /// slice 5c).
     GuidanceUnmanaged,
-    /// `guidance_preview` or `guidance_apply` named the ignore file while
-    /// the project's outbox is declared as the project root (`.`): it
-    /// holds every path, and the only rule that keeps all of it out of Git
-    /// would ignore every file the project ever adds, so there is no rule
-    /// to show or write. `guidance_status` still answers for that file.
+    /// `guidance_preview` or `guidance_apply` named the guidance file or
+    /// the ignore file while the project's outbox is declared as the
+    /// project root (`.`): it holds every path, so the only rule that keeps
+    /// all of it out of Git would ignore every file the project ever adds,
+    /// and the note would tell an agent to treat the whole project as
+    /// write-only. There is no block to show or write. `guidance_status`
+    /// still answers for both files.
     GuidanceOutboxIsProjectRoot,
     /// The snapshot store under the work area could not be read, is
     /// corrupt, or could not be written (spike slice 5c).

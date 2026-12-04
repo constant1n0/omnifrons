@@ -334,6 +334,8 @@ Omnifrons provides a short, product-neutral note for the project's agent guidanc
 - Unless this project has explicitly allowed automatic approval for outputs a run itself declared, a person reviews everything written to `<outbox path>` before it is used anywhere else.
 ```
 
+An outbox declared as the project root (`.`) gets no note. Rendered for it, the note would tell an agent to treat the whole project as write-only and to list it in the project's ignore rules, so Omnifrons neither offers nor writes it; a note an earlier version wrote for such an outbox can still be removed.
+
 The note is advisory in exactly the sense scope mode `advisory` is: it sets expectations and enforces nothing, an agent can ignore it, and nothing about it is containment (TM-001 HAR-1). What it changes is where a cooperative agent's output lands, not what a hostile one can do; wrong-root detection keeps covering everything written anywhere else (HAP-001-R43).
 
 ### Unattributed entries

@@ -388,11 +388,13 @@ export type ShellErrorCode =
    */
   | 'guidance-unmanaged'
   /**
-   * `guidance_preview` or `guidance_apply` named the ignore file while the
-   * project's outbox is declared as the project root (`.`): it holds every
-   * path, and the only rule that keeps all of it out of Git would ignore
-   * every file the project ever adds, so there is no rule to show or
-   * write. `guidance_status` still answers for that file.
+   * `guidance_preview` or `guidance_apply` named the guidance file or the
+   * ignore file while the project's outbox is declared as the project root
+   * (`.`): it holds every path, so the only rule that keeps all of it out
+   * of Git would ignore every file the project ever adds, and the note
+   * would tell an agent to treat the whole project as write-only. There is
+   * no block to show or write. `guidance_status` still answers for both
+   * files.
    */
   | 'guidance-outbox-is-project-root'
   /**
@@ -1400,9 +1402,9 @@ function guidanceTarget(kind: GuidanceKind, file: string | undefined): Record<st
  * or a file that is not a regular UTF-8 file within the size bound),
  * `outbox-invalid` (the policy declaring the outbox path could not be
  * loaded), `work-area-invalid`, `snapshot-unavailable`, or
- * `workspace-unavailable` if no workspace is active. The `ignore` kind
- * under an outbox declared as the project root still answers: no block is
- * current there, so an intact one reads as `outdated` and stays removable.
+ * `workspace-unavailable` if no workspace is active. Both kinds under an
+ * outbox declared as the project root still answer: no block is current
+ * there, so an intact one reads as `outdated` and stays removable.
  */
 export async function guidanceStatus(kind: GuidanceKind, file?: string): Promise<GuidanceStatus> {
   return invoke('guidance_status', guidanceTarget(kind, file))
@@ -1416,8 +1418,8 @@ export async function guidanceStatus(kind: GuidanceKind, file?: string): Promise
  *
  * # Errors
  * Rejects with `guidance-file-invalid`, `guidance-block-modified`,
- * `guidance-block-malformed`, `guidance-outbox-is-project-root` (the
- * `ignore` kind under an outbox declared as the project root),
+ * `guidance-block-malformed`, `guidance-outbox-is-project-root` (either
+ * kind under an outbox declared as the project root),
  * `outbox-invalid`, `work-area-invalid`, or `workspace-unavailable` if no
  * workspace is active.
  */
@@ -1437,8 +1439,8 @@ export async function guidancePreview(kind: GuidanceKind, file?: string): Promis
  * Rejects with `guidance-file-changed` (the file's digest, or its absence,
  * differs from `fileSha256`: nothing written), `guidance-file-invalid`,
  * `guidance-block-modified`, `guidance-block-malformed`,
- * `guidance-outbox-is-project-root` (the `ignore` kind under an outbox
- * declared as the project root: nothing written), `snapshot-unavailable`,
+ * `guidance-outbox-is-project-root` (either kind under an outbox declared
+ * as the project root: nothing written), `snapshot-unavailable`,
  * `outbox-invalid`, `work-area-invalid`,
  * `invalid-request` (a `fileSha256` that is not 64 hex characters),
  * `run-active` (a supervised process is still running), or

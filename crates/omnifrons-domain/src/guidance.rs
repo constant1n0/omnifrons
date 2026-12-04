@@ -435,14 +435,24 @@ impl ManagedBlock {
     }
 
     /// The guidance block: the note for `outbox`.
-    #[must_use]
-    pub fn guidance(outbox: &OutboxPath, digest: DigestFn) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OutboxIsProjectRoot`] for an outbox declared as the
+    /// project root ([`OutboxPath::is_project_root`]): the note would tell
+    /// an agent to treat the whole project as write-only and to list it in
+    /// the project's ignore rules, so there is no note to write. The
+    /// template itself is unchanged ([`GuidanceNote::render`]).
+    pub fn guidance(outbox: &OutboxPath, digest: DigestFn) -> Result<Self, OutboxIsProjectRoot> {
+        if outbox.is_project_root() {
+            return Err(OutboxIsProjectRoot);
+        }
         let note = GuidanceNote::render(outbox);
-        Self::new(
+        Ok(Self::new(
             ManagedFileKind::Guidance,
             note.trim_end_matches('\n'),
             digest,
-        )
+        ))
     }
 
     /// The ignore block: the one rule for `outbox`.
@@ -496,15 +506,15 @@ impl ManagedBlock {
     /// Returns [`BlockRefused::EmptySkillsBody`] for
     /// [`ManagedFileKind::Skills`], always, and
     /// [`BlockRefused::OutboxIsProjectRoot`] for
-    /// [`ManagedFileKind::Ignore`] when `outbox` is the project root
-    /// ([`Self::ignore`]); never for [`ManagedFileKind::Guidance`].
+    /// [`ManagedFileKind::Guidance`] and [`ManagedFileKind::Ignore`] when
+    /// `outbox` is the project root ([`Self::guidance`], [`Self::ignore`]).
     pub fn for_kind(
         kind: ManagedFileKind,
         outbox: &OutboxPath,
         digest: DigestFn,
     ) -> Result<Self, BlockRefused> {
         match kind {
-            ManagedFileKind::Guidance => Ok(Self::guidance(outbox, digest)),
+            ManagedFileKind::Guidance => Ok(Self::guidance(outbox, digest)?),
             ManagedFileKind::Ignore => Ok(Self::ignore(outbox, digest)?),
             ManagedFileKind::Skills => Ok(Self::skills(String::new(), digest)?),
         }
@@ -686,16 +696,17 @@ pub struct Located {
 #[error("the skills block's body is empty; render_body said there is nothing to write")]
 pub struct EmptySkillsBody;
 
-/// [`ManagedBlock::ignore`] or [`ManagedBlock::for_kind`] was asked for
-/// the ignore rule of an outbox declared as the project root (`.`, `./`):
-/// it holds every path, and the only rule that keeps all of it out of
-/// Git, `/*`, would also ignore every file the project ever adds. The
-/// rule is refused rather than written as a pattern that matches nothing
-/// or one that matches everything.
+/// [`ManagedBlock::guidance`], [`ManagedBlock::ignore`] or
+/// [`ManagedBlock::for_kind`] was asked for a block of an outbox declared
+/// as the project root (`.`, `./`). It holds every path: the only rule
+/// that keeps all of it out of Git, `/*`, would also ignore every file the
+/// project ever adds, and the note would tell an agent to treat the whole
+/// project as write-only. Both blocks are refused rather than written
+/// with advice that is wrong for that outbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "the outbox is declared as the project root; no ignore rule keeps it out of Git without \
-     ignoring the whole project"
+    "the outbox is declared as the project root; no guidance block fits it: an ignore rule would \
+     ignore the whole project and the note would mark the whole project write-only"
 )]
 pub struct OutboxIsProjectRoot;
 
@@ -705,7 +716,8 @@ pub enum BlockRefused {
     /// The skills kind has no outbox-derived body.
     #[error(transparent)]
     EmptySkillsBody(#[from] EmptySkillsBody),
-    /// The ignore kind for an outbox declared as the project root.
+    /// The guidance or ignore kind for an outbox declared as the project
+    /// root.
     #[error(transparent)]
     OutboxIsProjectRoot(#[from] OutboxIsProjectRoot),
 }

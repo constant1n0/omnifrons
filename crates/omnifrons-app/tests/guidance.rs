@@ -31,8 +31,8 @@ use omnifrons_app::work_area::WorkAreaRoot;
 use omnifrons_app::{Clock, WorkspaceRoot};
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::guidance::{
-    ApplyAction, GUIDANCE_TEMPLATE_VERSION, LineEnding, ManagedBlock, ManagedFileKind,
-    ManagedFileName, ManagedStatus, ManagedTarget,
+    ApplyAction, GUIDANCE_TEMPLATE_VERSION, GuidanceNote, LineEnding, ManagedBlock,
+    ManagedFileKind, ManagedFileName, ManagedStatus, ManagedTarget,
 };
 use omnifrons_domain::outbox::OutboxPath;
 
@@ -291,66 +291,72 @@ fn apply_of_a_skills_target_is_unsupported_and_writes_nothing() {
     );
 }
 
-/// An outbox declared as the project root has no ignore rule
-/// (`ManagedBlock::ignore`): `preview` and `apply` on the ignore file
-/// refuse it with `GuidanceError::OutboxIsProjectRoot`, and `apply` writes
-/// and snapshots nothing. `status` still answers, so the surface keeps
-/// its Remove and Restore. The guidance note for the same outbox is still
-/// proposed.
+/// An outbox declared as the project root has no guidance block
+/// (`ManagedBlock::guidance`, `ManagedBlock::ignore`): `preview` and
+/// `apply` on the guidance file and on the ignore file refuse it with
+/// `GuidanceError::OutboxIsProjectRoot`, and `apply` writes and snapshots
+/// nothing. `status` still answers, so the surface keeps its Remove and
+/// Restore.
 #[test]
-fn preview_and_apply_refuse_the_ignore_file_for_an_outbox_declared_as_the_project_root() {
-    let mut fixture = Fixture::new("ignore-root-outbox");
+fn preview_and_apply_refuse_both_blocks_for_an_outbox_declared_as_the_project_root() {
+    let mut fixture = Fixture::new("root-outbox-refusals");
     let workspace = fixture.workspace();
-    let ignore = ManagedTarget::ignore();
-    for spelling in [".", "./"] {
-        let root = OutboxPath::new(spelling).expect("the project root is a relative path");
+    for target in [agents(), ManagedTarget::ignore()] {
+        for spelling in [".", "./"] {
+            let root = OutboxPath::new(spelling).expect("the project root is a relative path");
+            let case = format!("{} under {spelling:?}", target.file_name());
 
-        let shown = status(
-            &mut fixture.ports(&[&workspace]),
-            &workspace,
-            &ignore,
-            &root,
-        )
-        .unwrap_or_else(|error| panic!("{spelling:?}: the ignore file has a status: {error}"));
-        assert_eq!(shown.managed, ManagedStatus::Absent, "{spelling:?}");
-        assert!(!shown.exists, "{spelling:?}");
-        assert_eq!(shown.file_sha256, None, "{spelling:?}");
+            let shown = status(
+                &mut fixture.ports(&[&workspace]),
+                &workspace,
+                &target,
+                &root,
+            )
+            .unwrap_or_else(|error| panic!("{case}: the file has a status: {error}"));
+            assert_eq!(shown.managed, ManagedStatus::Absent, "{case}");
+            assert!(!shown.exists, "{case}");
+            assert_eq!(shown.file_sha256, None, "{case}");
 
-        let refused = preview(
-            &mut fixture.ports(&[&workspace]),
-            &workspace,
-            &ignore,
-            &root,
-        )
-        .expect_err("no ignore rule to propose for a root outbox");
-        assert!(matches!(refused, GuidanceError::OutboxIsProjectRoot));
-        assert_eq!(refused.reason(), "outbox-is-project-root");
+            let Err(refused) = preview(
+                &mut fixture.ports(&[&workspace]),
+                &workspace,
+                &target,
+                &root,
+            ) else {
+                panic!("{case}: no block to propose for a root outbox");
+            };
+            assert!(
+                matches!(refused, GuidanceError::OutboxIsProjectRoot),
+                "{case}: {refused:?}"
+            );
+            assert_eq!(refused.reason(), "outbox-is-project-root", "{case}");
 
-        let refused = apply(
-            &mut fixture.ports(&[&workspace]),
-            &workspace,
-            &ignore,
-            &root,
-            None,
-        )
-        .expect_err("no ignore rule to write for a root outbox");
-        assert!(matches!(refused, GuidanceError::OutboxIsProjectRoot));
-        assert_eq!(fixture.text(ignore.file_name()), None, "nothing written");
-        assert!(
-            fixture
-                .snapshots
-                .manifests(&project_of(&fixture))
-                .is_empty(),
-            "nothing snapshotted"
-        );
-
-        preview(
-            &mut fixture.ports(&[&workspace]),
-            &workspace,
-            &agents(),
-            &root,
-        )
-        .expect("the guidance note does not depend on an ignore rule");
+            let Err(refused) = apply(
+                &mut fixture.ports(&[&workspace]),
+                &workspace,
+                &target,
+                &root,
+                None,
+            ) else {
+                panic!("{case}: no block to write for a root outbox");
+            };
+            assert!(
+                matches!(refused, GuidanceError::OutboxIsProjectRoot),
+                "{case}: {refused:?}"
+            );
+            assert_eq!(
+                fixture.text(target.file_name()),
+                None,
+                "{case}: nothing written"
+            );
+            assert!(
+                fixture
+                    .snapshots
+                    .manifests(&project_of(&fixture))
+                    .is_empty(),
+                "{case}: nothing snapshotted"
+            );
+        }
     }
 }
 
@@ -493,7 +499,8 @@ fn apply_replaces_an_outdated_block_keeping_the_rest_of_the_file() {
     let workspace = fixture.workspace();
     let older = ManagedBlock::guidance(&OutboxPath::new("old/outbox").expect("valid"), &|bytes| {
         fixture.hasher.sha256(bytes)
-    });
+    })
+    .expect("a named outbox has a note");
     let planted = format!(
         "# Title\n\n{}\n\nKeep this.\n",
         older.render(LineEnding::Lf)
@@ -760,66 +767,89 @@ fn remove_deletes_only_the_lines_omnifrons_owns_and_the_file_it_created() {
 }
 
 /// A project whose outbox is declared as the project root may still hold
-/// the ignore block an earlier version wrote for it -- `/./` for `.`,
-/// `//` for `./`, rules that match nothing. No ignore block is built for
-/// such an outbox any more, but `status` reads the intact block as
-/// outdated and shows the file's digest, which is what the surface binds
-/// its Remove to; `remove` never builds a block: it locates the intact one
-/// it finds and takes it out, leaving the user's own rules.
+/// the blocks an earlier version wrote for it: the note rendered for `.`
+/// or `./`, and the ignore rules `/./` and `//`, which match nothing. No
+/// block is built for such an outbox any more, but `status` reads an
+/// intact block as outdated and shows the file's digest, which is what the
+/// surface binds its Remove to; `remove` never builds a block: it locates
+/// the intact one it finds and takes it out, leaving the rest of the file.
 #[test]
-fn remove_takes_out_the_ignore_block_an_earlier_version_wrote_for_a_root_outbox() {
+fn remove_takes_out_the_blocks_an_earlier_version_wrote_for_a_root_outbox() {
     for (spelling, legacy_rule) in [(".", "/./"), ("./", "//")] {
-        let mut fixture = Fixture::new("remove-root-outbox-ignore");
-        let workspace = fixture.workspace();
-        let ignore = ManagedTarget::ignore();
-        let legacy = format!(
-            "# omnifrons:begin ignore {GUIDANCE_TEMPLATE_VERSION} sha256:{}\n{legacy_rule}\n# omnifrons:end ignore",
-            fixture.hasher.sha256(legacy_rule.as_bytes()).to_hex()
-        );
-        fixture
-            .files
-            .plant(".gitignore", format!("/target\n\n{legacy}\n").as_bytes());
         let root = OutboxPath::new(spelling).expect("the project root is a relative path");
-        let shown = status(
-            &mut fixture.ports(&[&workspace]),
-            &workspace,
-            &ignore,
-            &root,
-        )
-        .unwrap_or_else(|error| panic!("{spelling:?}: the ignore file has a status: {error}"));
-        assert_eq!(
-            shown.managed,
-            ManagedStatus::Outdated {
-                version: GUIDANCE_TEMPLATE_VERSION.to_string()
-            },
-            "{spelling:?}: the legacy block is offered for removal"
-        );
-        assert_eq!(
-            shown.file_sha256,
-            fixture.file_digest(".gitignore"),
-            "{spelling:?}"
-        );
+        let legacy_note = GuidanceNote::render(&root);
+        let cases = [
+            (
+                agents(),
+                "<!-- omnifrons:begin guidance",
+                " -->",
+                legacy_note.trim_end_matches('\n'),
+                "<!-- omnifrons:end guidance -->",
+                "# Mine\n",
+            ),
+            (
+                ManagedTarget::ignore(),
+                "# omnifrons:begin ignore",
+                "",
+                legacy_rule,
+                "# omnifrons:end ignore",
+                "/target\n",
+            ),
+        ];
+        for (target, begin, begin_close, body, end, kept) in cases {
+            let file = target.file_name();
+            let case = format!("{file} under {spelling:?}");
+            let mut fixture = Fixture::new("remove-root-outbox-blocks");
+            let workspace = fixture.workspace();
+            let legacy = format!(
+                "{begin} {GUIDANCE_TEMPLATE_VERSION} sha256:{}{begin_close}\n{body}\n{end}",
+                fixture.hasher.sha256(body.as_bytes()).to_hex()
+            );
+            fixture
+                .files
+                .plant(file, format!("{kept}\n{legacy}\n").as_bytes());
 
-        let removed = remove(
-            &mut fixture.ports(&[&workspace]),
-            &workspace,
-            &ignore,
-            shown.file_sha256,
-        )
-        .expect("the legacy block is removed");
-        assert_eq!(
-            fixture.text(".gitignore").as_deref(),
-            Some("/target\n"),
-            "only the block {legacy_rule:?} and its blank line go"
-        );
-        assert_eq!(removed.result_sha256, fixture.file_digest(".gitignore"));
-        let manifests = fixture.snapshots.manifests(&project_of(&fixture));
-        assert_eq!(
-            manifests.len(),
-            1,
-            "the file is snapshotted before the removal"
-        );
-        assert_eq!(manifests[0].id, removed.snapshot_id);
+            let shown = status(
+                &mut fixture.ports(&[&workspace]),
+                &workspace,
+                &target,
+                &root,
+            )
+            .unwrap_or_else(|error| panic!("{case}: the file has a status: {error}"));
+            assert_eq!(
+                shown.managed,
+                ManagedStatus::Outdated {
+                    version: GUIDANCE_TEMPLATE_VERSION.to_string()
+                },
+                "{case}: the legacy block is offered for removal"
+            );
+            assert_eq!(shown.file_sha256, fixture.file_digest(file), "{case}");
+
+            let removed = remove(
+                &mut fixture.ports(&[&workspace]),
+                &workspace,
+                &target,
+                shown.file_sha256,
+            )
+            .unwrap_or_else(|error| panic!("{case}: the legacy block is removed: {error}"));
+            assert_eq!(
+                fixture.text(file).as_deref(),
+                Some(kept),
+                "{case}: only the block and its blank line go"
+            );
+            assert_eq!(
+                removed.result_sha256,
+                fixture.file_digest(file),
+                "{case}: the digest of what is left"
+            );
+            let manifests = fixture.snapshots.manifests(&project_of(&fixture));
+            assert_eq!(
+                manifests.len(),
+                1,
+                "{case}: the file is snapshotted before the removal"
+            );
+            assert_eq!(manifests[0].id, removed.snapshot_id, "{case}");
+        }
     }
 }
 

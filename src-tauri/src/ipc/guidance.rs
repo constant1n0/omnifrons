@@ -236,8 +236,9 @@ impl Installer {
 /// `guidance-file-invalid` for a name outside the file-name rule or a
 /// file that is not a regular UTF-8 file within the bound;
 /// `outbox-invalid` when the policy cannot be loaded; `work-area-invalid`;
-/// `snapshot-unavailable`. The ignore file under an outbox declared as the
-/// project root still answers, an intact block reading as outdated.
+/// `snapshot-unavailable`. The guidance file and the ignore file under an
+/// outbox declared as the project root still answer, an intact block
+/// reading as outdated.
 pub fn guidance_status_for(
     outbox: &OutboxState,
     workspace: &WorkspaceRoot,
@@ -1286,13 +1287,14 @@ mod tests {
     }
 
     /// A project whose policy declares the outbox as the project root
-    /// (`.`) has no ignore rule: preview and apply of the ignore file each
-    /// reject with `guidance-outbox-is-project-root`, and the apply writes
-    /// no `.gitignore`. The status still answers, so the surface keeps its
-    /// Remove and Restore. The guidance note is still proposed.
+    /// (`.`) has no guidance block: preview and apply of the guidance file
+    /// and of the ignore file each reject with
+    /// `guidance-outbox-is-project-root`, and the apply writes nothing.
+    /// The status still answers, so the surface keeps its Remove and
+    /// Restore.
     #[test]
-    fn preview_and_apply_reject_the_ignore_file_for_an_outbox_declared_as_the_project_root() {
-        let fixture = Fixture::new("ignore-root-outbox");
+    fn preview_and_apply_reject_both_blocks_for_an_outbox_declared_as_the_project_root() {
+        let fixture = Fixture::new("root-outbox-refusals");
         let omnifrons = fixture.project.path().join(".omnifrons");
         std::fs::create_dir_all(&omnifrons).expect("product directory");
         std::fs::write(
@@ -1300,34 +1302,42 @@ mod tests {
             r#"{"schema": 1, "outbox": "."}"#,
         )
         .expect("policy");
-        let ignore = Fixture::request(ManagedFileKind::Ignore, None);
-
-        let status = fixture
-            .status(&ignore)
-            .expect("the ignore file has a status");
-        assert_eq!(status.managed, ManagedStatusTag::Absent);
-        assert_eq!(status.file_sha256, None);
-        let preview = guidance_preview_for(
-            &fixture.outbox,
-            &fixture.workspace(),
-            &fixture.publication,
-            &ignore,
-        )
-        .expect_err("no ignore rule to propose");
-        assert_eq!(preview.code, ShellErrorCode::GuidanceOutboxIsProjectRoot);
-        let apply = fixture
-            .apply(&ignore, None)
-            .expect_err("no ignore rule to write");
-        assert_eq!(apply.code, ShellErrorCode::GuidanceOutboxIsProjectRoot);
-        assert_eq!(fixture.text(".gitignore"), None, "nothing written");
-
-        guidance_preview_for(
-            &fixture.outbox,
-            &fixture.workspace(),
-            &fixture.publication,
-            &Fixture::agents(),
-        )
-        .expect("the guidance note does not depend on an ignore rule");
+        let cases = [
+            (Fixture::agents(), "AGENTS.md"),
+            (
+                Fixture::request(ManagedFileKind::Ignore, None),
+                ".gitignore",
+            ),
+        ];
+        for (request, file) in cases {
+            let status = fixture
+                .status(&request)
+                .unwrap_or_else(|error| panic!("{file}: the file has a status: {error:?}"));
+            assert_eq!(status.managed, ManagedStatusTag::Absent, "{file}");
+            assert_eq!(status.file_sha256, None, "{file}");
+            let Err(preview) = guidance_preview_for(
+                &fixture.outbox,
+                &fixture.workspace(),
+                &fixture.publication,
+                &request,
+            ) else {
+                panic!("{file}: no block to propose for a root outbox");
+            };
+            assert_eq!(
+                preview.code,
+                ShellErrorCode::GuidanceOutboxIsProjectRoot,
+                "{file}"
+            );
+            let Err(apply) = fixture.apply(&request, None) else {
+                panic!("{file}: no block to write for a root outbox");
+            };
+            assert_eq!(
+                apply.code,
+                ShellErrorCode::GuidanceOutboxIsProjectRoot,
+                "{file}"
+            );
+            assert_eq!(fixture.text(file), None, "{file}: nothing written");
+        }
     }
 
     /// Review follow-up (correction pass): with both a guidance and an

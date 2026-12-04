@@ -97,13 +97,15 @@ pub enum GuidanceError {
         "the skills kind has no outbox-derived body; it is not supported through this operation"
     )]
     SkillsUnsupported,
-    /// [`preview`] or [`apply`] was asked for the ignore file of an outbox
-    /// declared as the project root (`.`, `./`): it holds every path, and
-    /// the only rule covering all of it would ignore every file the project
-    /// ever adds, so [`ManagedBlock::ignore`] builds no block and nothing
-    /// is written. [`status`] still answers, reading an intact block as
-    /// outdated, and [`remove`] still removes a block an earlier version
-    /// wrote. The message is the domain refusal's own.
+    /// [`preview`] or [`apply`] was asked for the guidance file or the
+    /// ignore file of an outbox declared as the project root (`.`, `./`):
+    /// it holds every path, so the only rule covering all of it would
+    /// ignore every file the project ever adds and the note would tell an
+    /// agent to treat the whole project as write-only.
+    /// [`ManagedBlock::guidance`] and [`ManagedBlock::ignore`] build no
+    /// block and nothing is written. [`status`] still answers, reading an
+    /// intact block as outdated, and [`remove`] still removes a block an
+    /// earlier version wrote. The message is the domain refusal's own.
     #[error("{}", omnifrons_domain::guidance::OutboxIsProjectRoot)]
     OutboxIsProjectRoot,
 }
@@ -362,10 +364,11 @@ fn remove_and_verify(
 }
 
 /// The managed file `target`'s state with respect to the block its kind
-/// manages for `outbox`. The ignore file of an outbox declared as the
-/// project root has no block to compare with; its state is still
-/// reported, an intact block reading as outdated, so a block an earlier
-/// version wrote stays removable and its snapshots restorable.
+/// manages for `outbox`. The guidance file and the ignore file of an
+/// outbox declared as the project root have no block to compare with;
+/// their state is still reported, an intact block reading as outdated, so
+/// a block an earlier version wrote stays removable and its snapshots
+/// restorable.
 ///
 /// # Errors
 ///
