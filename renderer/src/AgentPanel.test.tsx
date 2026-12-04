@@ -7313,7 +7313,10 @@ describe('AgentPanel guidance section (slice 5c, HAP-001 D18, R42)', () => {
     },
     {
       label: 'absent, under an outbox declared as the project root',
-      status: { ...NOTE_ABSENT, writeRefusal: 'outbox-is-project-root' },
+      status: {
+        ...NOTE_ABSENT,
+        writeRefusal: 'outbox-is-project-root',
+      } satisfies GuidanceStatus,
       line: 'AGENTS.md: block absent; no block to write: the outbox is declared as the project root; file absent; snapshots 0, pinned 0',
     },
     {
