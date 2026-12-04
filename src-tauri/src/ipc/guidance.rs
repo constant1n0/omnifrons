@@ -115,10 +115,10 @@ impl From<GuidanceError> for ShellError {
                 "the skills kind has no outbox-derived body; it is not supported through this \
                  operation",
             ),
+            // The domain refusal's own message, carried through the app.
             GuidanceError::OutboxIsProjectRoot => Self::new(
                 ShellErrorCode::GuidanceOutboxIsProjectRoot,
-                "the outbox is declared as the project root; no ignore rule keeps it out of Git \
-                 without ignoring the whole project",
+                &error.to_string(),
             ),
         }
     }
@@ -1788,5 +1788,15 @@ mod tests {
             assert!(!mapped.message.contains('/'), "{}", mapped.message);
             assert!(mapped.detail.is_none());
         }
+    }
+
+    #[test]
+    fn the_root_outbox_refusal_carries_the_domain_message() {
+        let mapped = ShellError::from(omnifrons_app::guidance::GuidanceError::OutboxIsProjectRoot);
+        assert_eq!(
+            mapped.message,
+            omnifrons_domain::guidance::OutboxIsProjectRoot.to_string(),
+            "the domain refusal is the one source of the message"
+        );
     }
 }

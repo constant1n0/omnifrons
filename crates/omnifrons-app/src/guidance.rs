@@ -103,11 +103,8 @@ pub enum GuidanceError {
     /// ever adds, so [`ManagedBlock::ignore`] builds no block and nothing
     /// is written. [`status`] still answers, reading an intact block as
     /// outdated, and [`remove`] still removes a block an earlier version
-    /// wrote.
-    #[error(
-        "the outbox is declared as the project root; no ignore rule keeps it out of Git without \
-         ignoring the whole project"
-    )]
+    /// wrote. The message is the domain refusal's own.
+    #[error("{}", omnifrons_domain::guidance::OutboxIsProjectRoot)]
     OutboxIsProjectRoot,
 }
 
