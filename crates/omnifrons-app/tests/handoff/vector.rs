@@ -1,0 +1,487 @@
+//! S4, S5: the handoff carries the state vector. Prepare keeps the runtime
+//! plane, approve takes the edited task and refuses the R18 reasons,
+//! publish writes an envelope 1.1 with the vector (a record from before
+//! publishes as 1.0), and the receiver exposes the vector, checks a
+//! received task again and never makes anything `claimable`.
+
+use omnifrons_app::handoff::message;
+use omnifrons_app::handoff::record::SentRecord;
+use omnifrons_app::handoff::store::Role;
+use omnifrons_app::handoff::{
+    HandoffError, HandoffStore, HarnessRun, InvalidHandoff, approve, approve_with_task, claim,
+    confirm_public_remote, prepare, publish, receive_preview,
+};
+use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, ManagedRef};
+use omnifrons_domain::handoff::state::HandoffState;
+use omnifrons_domain::handoff::vector::{
+    AdapterToken, HandoffTask, MemoryPlane, RunOutcome, RuntimePlane, StateVector, TaskError,
+};
+use omnifrons_domain::outbox::RunId;
+use omnifrons_domain::scope::ProcessTerminalState;
+
+use crate::support::{Device, FakeGit, World, absolute, agent, consent, request, sent};
+
+fn device() -> Device {
+    let device = Device::new(FakeGit::new(
+        &World::new(),
+        &absolute("/work/repo"),
+        &[("a.txt", b"a\n")],
+    ));
+    device.git.write("a.txt", b"changed\n");
+    device
+}
+
+fn exited(code: Option<i32>) -> HarnessRun {
+    HarnessRun {
+        run: Some(RunId::new("run-1").expect("run id")),
+        terminal: Some(ProcessTerminalState::Exited { code }),
+    }
+}
+
+/// Prepare with `harness`, approve with `task`, consent and confirm.
+fn ready_with(device: &Device, harness: &HarnessRun, task: Option<&str>) -> HandoffId {
+    let mut prepared = request(device, &[]);
+    prepared.harness = harness.clone();
+    let id = prepare(&device.ports(), prepared)
+        .expect("prepare")
+        .preview
+        .handoff()
+        .clone();
+    approve_with_task(&device.ports(), device.repo(), &id, task, harness).expect("approve");
+    consent(device);
+    confirm_public_remote(&device.ports(), &id).expect("confirm");
+    id
+}
+
+fn message_of(device: &Device, commit: &GitObjectId) -> String {
+    device.git.world.commits.borrow()[commit].message.clone()
+}
+
+fn plane(run: RunOutcome) -> RuntimePlane {
+    RuntimePlane {
+        adapter: AdapterToken::new("agent-1").expect("adapter"),
+        run,
+    }
+}
+
+#[test]
+fn prepare_keeps_the_runtime_plane_of_the_stopped_run() {
+    let killed = HarnessRun {
+        run: Some(RunId::new("run-2").expect("run id")),
+        terminal: Some(ProcessTerminalState::Killed),
+    };
+    for (harness, outcome) in [
+        (
+            HarnessRun {
+                run: None,
+                terminal: None,
+            },
+            RunOutcome::NoRun,
+        ),
+        (exited(Some(3)), RunOutcome::Exited { code: Some(3) }),
+        (exited(None), RunOutcome::Exited { code: None }),
+        (killed, RunOutcome::Killed),
+    ] {
+        let device = device();
+        let mut prepared = request(&device, &[]);
+        prepared.harness = harness;
+        let id = prepare(&device.ports(), prepared)
+            .expect("prepare")
+            .preview
+            .handoff()
+            .clone();
+        let record = sent(&device, &id);
+        assert_eq!(record.runtime, Some(plane(outcome)));
+        assert_eq!(record.task, None);
+        assert!(!record.approved);
+    }
+}
+
+#[test]
+fn approve_stores_the_edited_task_trimmed() {
+    let device = device();
+    let id = ready_with(
+        &device,
+        &exited(Some(0)),
+        Some("  fix the parser in src/lib.rs \n"),
+    );
+    let record = sent(&device, &id);
+    assert!(record.approved);
+    assert_eq!(
+        record.task.as_ref().map(HandoffTask::as_str),
+        Some("fix the parser in src/lib.rs")
+    );
+    assert_eq!(record.state, HandoffState::Prepared);
+}
+
+#[test]
+fn an_empty_or_missing_task_means_no_task_and_approval_proceeds() {
+    for task in [None, Some(""), Some("  \n\t ")] {
+        let device = device();
+        let id = ready_with(&device, &exited(Some(0)), task);
+        let record = sent(&device, &id);
+        assert!(record.approved, "{task:?}");
+        assert_eq!(record.task, None, "{task:?}");
+    }
+}
+
+#[test]
+fn approve_refuses_each_task_reason_and_records_nothing() {
+    let secret = format!("use token {}", "ghp_".to_string() + &"a1B2c3D4".repeat(5));
+    let long = "word ".repeat(500);
+    for (text, reason) in [
+        (long.as_str(), TaskError::TooLong),
+        ("bell \u{7} here", TaskError::ControlCharacter),
+        (secret.as_str(), TaskError::SecretShaped),
+        ("edit /etc/hosts", TaskError::AbsolutePath),
+    ] {
+        let device = device();
+        let mut prepared = request(&device, &[]);
+        prepared.harness = exited(Some(0));
+        let id = prepare(&device.ports(), prepared)
+            .expect("prepare")
+            .preview
+            .handoff()
+            .clone();
+        let before = sent(&device, &id);
+        assert_eq!(
+            approve_with_task(
+                &device.ports(),
+                device.repo(),
+                &id,
+                Some(text),
+                &exited(Some(0))
+            ),
+            Err(HandoffError::TaskRefused(reason)),
+            "{reason:?}"
+        );
+        assert_eq!(
+            sent(&device, &id),
+            before,
+            "{reason:?}: the record is unchanged"
+        );
+        assert!(!sent(&device, &id).approved);
+        assert_eq!(
+            publish(&device.ports(), device.repo(), &id),
+            Err(HandoffError::NotApproved)
+        );
+        // The same handoff approves once the task is portable.
+        approve_with_task(
+            &device.ports(),
+            device.repo(),
+            &id,
+            Some("fix src/lib.rs"),
+            &exited(Some(0)),
+        )
+        .expect("approve");
+        assert!(sent(&device, &id).approved);
+    }
+}
+
+#[test]
+fn approve_without_a_task_keeps_its_previous_behavior() {
+    let device = device();
+    let id = prepare(&device.ports(), request(&device, &[]))
+        .expect("prepare")
+        .preview
+        .handoff()
+        .clone();
+    approve(&device.ports(), device.repo(), &id).expect("approve");
+    let record = sent(&device, &id);
+    assert!(record.approved);
+    assert_eq!(record.task, None);
+}
+
+#[test]
+fn publish_writes_an_envelope_1_1_carrying_the_vector() {
+    let device = device();
+    let id = ready_with(
+        &device,
+        &exited(Some(0)),
+        Some("fix the parser in src/lib.rs"),
+    );
+    let published = publish(&device.ports(), device.repo(), &id).expect("publish");
+    let text = message_of(&device, &published.commit);
+    assert!(text.contains("omnifrons.handoff-envelope/1.1"), "{text}");
+    let decoded = message::decode(&text, &published.commit).expect("decode");
+    assert_eq!(
+        decoded.envelope.fields().vector,
+        Some(StateVector {
+            task: Some(HandoffTask::new("fix the parser in src/lib.rs").expect("task")),
+            runtime: plane(RunOutcome::Exited { code: Some(0) }),
+            memory: MemoryPlane::NotObserved,
+        })
+    );
+    let raw = device.repo().display().to_string();
+    assert!(!text.contains(&raw), "no absolute path travels");
+    assert_eq!(sent(&device, &id).state, HandoffState::PublishedUnverified);
+}
+
+#[test]
+fn a_handoff_without_a_task_still_publishes_the_runtime_and_memory_planes() {
+    let device = device();
+    let id = ready_with(
+        &device,
+        &HarnessRun {
+            run: None,
+            terminal: None,
+        },
+        None,
+    );
+    let published = publish(&device.ports(), device.repo(), &id).expect("publish");
+    let text = message_of(&device, &published.commit);
+    let decoded = message::decode(&text, &published.commit).expect("decode");
+    assert_eq!(
+        decoded.envelope.fields().vector,
+        Some(StateVector {
+            task: None,
+            runtime: plane(RunOutcome::NoRun),
+            memory: MemoryPlane::NotObserved,
+        })
+    );
+}
+
+/// The record `id` had before this change: no runtime plane, no task.
+fn make_old(device: &Device, id: &HandoffId) {
+    let mut record = sent(device, id);
+    record.runtime = None;
+    record.task = None;
+    let text = record.encode();
+    assert!(
+        !text.contains("runtime") && !text.contains("task"),
+        "{text}"
+    );
+    device
+        .store
+        .save(Role::Sender, id, &text)
+        .expect("save the old record");
+    assert_eq!(SentRecord::decode(&text), Ok(record));
+}
+
+#[test]
+fn a_record_from_before_publishes_as_envelope_1_0() {
+    let device = device();
+    let id = ready_with(&device, &exited(Some(0)), Some("fix src/lib.rs"));
+    make_old(&device, &id);
+    let published = publish(&device.ports(), device.repo(), &id).expect("publish");
+    let text = message_of(&device, &published.commit);
+    assert!(text.contains("omnifrons.handoff-envelope/1.0"), "{text}");
+    let decoded = message::decode(&text, &published.commit).expect("decode");
+    assert_eq!(decoded.envelope.fields().vector, None);
+}
+
+/// A sender with a published handoff and a receiving clone with consent.
+struct Pair {
+    sender: Device,
+    receiver: Device,
+    id: HandoffId,
+    commit: GitObjectId,
+}
+
+impl Pair {
+    fn new(task: Option<&str>, old: bool) -> Self {
+        let world = World::new();
+        let git = FakeGit::new(&world, &absolute("/work/sender"), &[("a.txt", b"a\n")]);
+        let receiver = Device::new(FakeGit::clone_of(&git, &absolute("/work/receiver")));
+        let sender = Device::new(git);
+        sender.git.write("a.txt", b"changed\n");
+        let id = ready_with(&sender, &exited(Some(0)), task);
+        if old {
+            make_old(&sender, &id);
+        }
+        let commit = publish(&sender.ports(), sender.repo(), &id)
+            .expect("publish")
+            .commit;
+        consent(&receiver);
+        Self {
+            sender,
+            receiver,
+            id,
+            commit,
+        }
+    }
+
+    fn managed(&self) -> ManagedRef {
+        ManagedRef::new(agent(), self.id.clone())
+    }
+
+    fn preview(&self) -> Result<omnifrons_app::handoff::ReceivePreview, HandoffError> {
+        receive_preview(
+            &self.receiver.ports(),
+            self.receiver.repo(),
+            &self.managed(),
+        )
+    }
+}
+
+#[test]
+fn the_receive_preview_exposes_the_vector_and_nothing_becomes_claimable() {
+    let pair = Pair::new(Some("fix the parser in src/lib.rs"), false);
+    let preview = pair.preview().expect("preview");
+    assert_eq!(
+        preview.vector,
+        Some(StateVector {
+            task: Some(HandoffTask::new("fix the parser in src/lib.rs").expect("task")),
+            runtime: plane(RunOutcome::Exited { code: Some(0) }),
+            memory: MemoryPlane::NotObserved,
+        })
+    );
+    assert_eq!(preview.state, HandoffState::PublishedUnverified);
+    // The claim behaves as before: manual, straight to `claimed`.
+    let claimed = claim(
+        &pair.receiver.ports(),
+        omnifrons_app::handoff::ClaimRequest {
+            repo: pair.receiver.repo().to_owned(),
+            managed_ref: pair.managed(),
+            worktree: None,
+        },
+    )
+    .expect("claim");
+    assert_eq!(claimed.state, HandoffState::Claimed);
+}
+
+#[test]
+fn a_1_0_handoff_previews_with_no_vector() {
+    let pair = Pair::new(Some("fix src/lib.rs"), true);
+    let preview = pair.preview().expect("preview");
+    assert_eq!(preview.vector, None);
+    assert_eq!(preview.state, HandoffState::PublishedUnverified);
+}
+
+/// Replace the envelope's `task` record in the published commit's message
+/// with `bad`, and publish that on the remote in place of the handoff.
+fn forge_task(pair: &Pair, bad: &str) {
+    let world = &pair.sender.git.world;
+    let facts = world.commits.borrow()[&pair.commit].clone();
+    let decoded = message::decode(&facts.message, &pair.commit).expect("decode");
+    let commit_record = format!(
+        "workspace.commit={}:{}\n",
+        pair.commit.as_str().len(),
+        pair.commit
+    );
+    let envelope = decoded.envelope.encode().replacen(&commit_record, "", 1);
+    let good = decoded
+        .envelope
+        .fields()
+        .vector
+        .as_ref()
+        .and_then(|vector| vector.task.as_ref())
+        .expect("a task")
+        .as_str()
+        .to_string();
+    let good_record = format!("task={}:{good}\n", good.len());
+    assert!(envelope.contains(&good_record), "{envelope}");
+    let forged = envelope.replacen(&good_record, &format!("task={}:{bad}\n", bad.len()), 1);
+    let manifest = String::from_utf8_lossy(&decoded.manifest_bytes).into_owned();
+    let text = format!(
+        "{}\n\nenvelope={}:{forged}\nmanifest={}:{manifest}\n",
+        message::subject(&pair.id),
+        forged.len(),
+        manifest.len()
+    );
+    let commit = world.commit(&facts.tree, &facts.parents, &text);
+    world
+        .remote
+        .borrow_mut()
+        .insert(pair.managed().to_string(), commit);
+}
+
+#[test]
+fn a_received_task_that_fails_the_check_is_refused_with_its_reason() {
+    let secret = "ghp_".to_string() + &"a1B2c3D4".repeat(5);
+    for (bad, reason) in [
+        ("edit /etc/hosts", TaskError::AbsolutePath),
+        (secret.as_str(), TaskError::SecretShaped),
+        ("bell \u{7} here", TaskError::ControlCharacter),
+        (&"word ".repeat(500), TaskError::TooLong),
+    ] {
+        let pair = Pair::new(Some("fix src/lib.rs"), false);
+        forge_task(&pair, bad);
+        assert_eq!(
+            pair.preview(),
+            Err(HandoffError::Invalid(InvalidHandoff::Task(reason))),
+            "{reason:?}"
+        );
+        // Nothing was recorded on the receiver: the handoff is not previewed.
+        assert!(
+            pair.receiver.store.load(Role::Receiver, &pair.id).is_err(),
+            "{reason:?}"
+        );
+    }
+}
+
+/// The independent verifier's B1 on 457b3bc: a task approved on a record
+/// prepared before the runtime plane existed was stored, reported as
+/// approved, and dropped at publish (envelope 1.0). Approve now records the
+/// run it sees, so the task travels.
+#[test]
+fn a_task_approved_on_a_record_from_before_travels_with_the_run_seen_at_approve() {
+    let device = device();
+    let mut prepared = request(&device, &[]);
+    prepared.harness = exited(Some(0));
+    let id = prepare(&device.ports(), prepared)
+        .expect("prepare")
+        .preview
+        .handoff()
+        .clone();
+    make_old(&device, &id);
+    approve_with_task(
+        &device.ports(),
+        device.repo(),
+        &id,
+        Some("fix src/lib.rs"),
+        &exited(Some(2)),
+    )
+    .expect("approve");
+    let record = sent(&device, &id);
+    assert_eq!(
+        record.runtime,
+        Some(plane(RunOutcome::Exited { code: Some(2) }))
+    );
+    assert_eq!(
+        record.task,
+        Some(HandoffTask::new("fix src/lib.rs").expect("task"))
+    );
+    consent(&device);
+    confirm_public_remote(&device.ports(), &id).expect("confirm");
+    let published = publish(&device.ports(), device.repo(), &id).expect("publish");
+    let text = message_of(&device, &published.commit);
+    assert!(text.contains("omnifrons.handoff-envelope/1.1"), "{text}");
+    let decoded = message::decode(&text, &published.commit).expect("decode");
+    assert_eq!(
+        decoded.envelope.fields().vector,
+        Some(StateVector {
+            task: Some(HandoffTask::new("fix src/lib.rs").expect("task")),
+            runtime: plane(RunOutcome::Exited { code: Some(2) }),
+            memory: MemoryPlane::NotObserved,
+        })
+    );
+}
+
+#[test]
+fn approve_records_the_run_it_sees_and_refuses_an_unproven_one() {
+    let device = device();
+    let mut prepared = request(&device, &[]);
+    prepared.harness = exited(Some(0));
+    let id = prepare(&device.ports(), prepared)
+        .expect("prepare")
+        .preview
+        .handoff()
+        .clone();
+    let before = sent(&device, &id);
+    let unproven = HarnessRun {
+        run: Some(RunId::new("run-3").expect("run id")),
+        terminal: Some(ProcessTerminalState::OrphanRiskUncertain),
+    };
+    assert!(matches!(
+        approve_with_task(&device.ports(), device.repo(), &id, None, &unproven),
+        Err(HandoffError::HarnessActive(_))
+    ));
+    assert_eq!(sent(&device, &id), before, "the record is unchanged");
+    let killed = HarnessRun {
+        run: Some(RunId::new("run-3").expect("run id")),
+        terminal: Some(ProcessTerminalState::Killed),
+    };
+    approve_with_task(&device.ports(), device.repo(), &id, None, &killed).expect("approve");
+    assert_eq!(sent(&device, &id).runtime, Some(plane(RunOutcome::Killed)));
+}

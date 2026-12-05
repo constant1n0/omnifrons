@@ -39,6 +39,7 @@ import {
   type HandoffShellError,
   type HandoffState,
   type HandoffUncertainReason,
+  type HandoffVector,
 } from './ipc/handoff'
 
 /** The fixed sentence for each handoff code: the shell's own message is never shown for these. */
@@ -62,6 +63,13 @@ const ERROR_SENTENCES: Record<HandoffErrorCode, string> = {
   'handoff-concluded': 'This handoff has already ended.',
   'handoff-wrong-state': "The handoff's state does not allow this step.",
   'handoff-not-approvable': 'The handoff cannot be approved while a block remains or without a candidate.',
+  'handoff-task-too-long': 'The task is over 2048 bytes. Shorten it, then approve again.',
+  'handoff-task-control-character': 'The task holds a control character. Remove it, then approve again.',
+  'handoff-task-secret-shaped': 'The task holds a secret-shaped value. Remove it, then approve again.',
+  'handoff-task-absolute-path':
+    'The task names an absolute path. Replace it with a path relative to the repository, then approve again.',
+  'handoff-received-task-refused':
+    "The handoff's task cannot travel: it fails the check the sender runs before approving. Nothing was previewed or claimed.",
   'handoff-drift': 'The candidate changed after the preview. Prepare and approve it again.',
   'handoff-not-approved': 'Approve the handoff before publishing it.',
   'public-remote-unconfirmed': 'Confirm publishing this handoff to a possibly public remote first.',
@@ -221,6 +229,7 @@ function ErrorDetail({ error }: { error: HandoffShellError }): ReactNode {
     case 'remote-refused':
     case 'handoff-uncertain':
     case 'handoff-invalid':
+    case 'handoff-received-task-refused':
       return ` (reason: ${error.detail.reason})`
     case 'handoff-concluded':
     case 'handoff-wrong-state':
@@ -425,6 +434,57 @@ function PreviewBlock({ prepared, selection, locked, onToggle }: PreviewBlockPro
   )
 }
 
+/** How the source adapter's last run ended, from the vector's run token (`none`, `exited`, `exited:<code>`, `killed`). */
+function runOutcomeSentence(run: string): string {
+  if (run === 'none') return 'no run was live.'
+  if (run === 'killed') return 'its last run was killed after the stop deadline.'
+  if (run === 'exited') return 'its last run exited.'
+  return `its last run exited with code ${run.slice('exited:'.length)}.`
+}
+
+/** The task as plain text, one line at a time: a task is untrusted text from the remote, checked again by the shell. */
+function TaskText({ text }: { text: string }) {
+  return (
+    <>
+      {text.split('\n').flatMap((line, index) => [
+        index === 0 ? null : <br key={`br-${index}`} />,
+        <PlainTextLine key={index} text={line} />,
+      ])}
+    </>
+  )
+}
+
+/** What the handoff carries beyond the files (S4, S5): the task, the source runtime, and that the memory does not travel. */
+function ReceivedVector({ vector }: { vector: HandoffVector | null }) {
+  if (vector === null) {
+    return (
+      <p aria-label="Received task">
+        This handoff carries no task and cannot be resumed: it was sent before the state vector.
+      </p>
+    )
+  }
+  return (
+    <>
+      <p aria-label="Received task">
+        {vector.task === null ? (
+          'This handoff carries no task.'
+        ) : (
+          <>
+            {'Task: '}
+            <TaskText text={vector.task} />
+          </>
+        )}
+      </p>
+      <p aria-label="Source adapter">
+        {'Source adapter: '}
+        <PlainTextLine text={vector.adapter} />
+        {`; ${runOutcomeSentence(vector.run)}`}
+      </p>
+      <p aria-label="Received memory">The memory does not travel: there is no sync profile, so it stays uncertain.</p>
+    </>
+  )
+}
+
 /** A remote handoff validated before any change to the checkout (S7): the project's root commits and the remote tell forks apart (S9). */
 function ReceivedBlock({ received }: { received: HandoffReceivePreview }) {
   return (
@@ -442,6 +502,7 @@ function ReceivedBlock({ received }: { received: HandoffReceivePreview }) {
         {received.predecessor !== undefined && `, after ${received.predecessor}`}
       </p>
       <p aria-label="Received state">{`State: ${received.state} — ${STATE_SENTENCES[received.state]}.`}</p>
+      <ReceivedVector vector={received.vector} />
       <ChangeLists changes={received} />
     </>
   )
@@ -452,6 +513,8 @@ interface OpenHandoff {
   prepared: HandoffPrepare
   /** The paths opted in when this preview was prepared. */
   selection: string[]
+  /** The task that will travel, as the user edited it (S4); prefilled from prepare. */
+  task: string
   /** The worktree no longer matches the preview: approve needs a new preparation. */
   stale: boolean
   approved: HandoffApprove | null
@@ -558,7 +621,17 @@ export function HandoffSection({ adapterId, runActive }: HandoffSectionProps) {
     void run(
       'preparing',
       () => handoffPrepare(agent, selection),
-      (prepared) => setOpen({ prepared, selection, stale: false, approved: null, confirmed: false, published: null }),
+      (prepared) =>
+        setOpen((previous) => ({
+          prepared,
+          selection,
+          // An opt-in prepares again under a new id: the user's edit stays; a fresh preparation prefills again.
+          task: fresh || previous === null ? (prepared.task ?? '') : previous.task,
+          stale: false,
+          approved: null,
+          confirmed: false,
+          published: null,
+        })),
     )
   }
 
@@ -578,7 +651,10 @@ export function HandoffSection({ adapterId, runActive }: HandoffSectionProps) {
     void run(
       'approving',
       async () => {
-        approved = await handoffApprove(current.prepared.preview.handoffId)
+        approved = await handoffApprove(
+          current.prepared.preview.handoffId,
+          current.task.trim() === '' ? null : current.task,
+        )
         if (mountedRef.current) {
           setOpen({ ...current, approved })
           setStep('checking consent')
@@ -754,6 +830,24 @@ export function HandoffSection({ adapterId, runActive }: HandoffSectionProps) {
             locked={busy || runActive || open.published !== null}
             onToggle={toggle}
           />
+          {open.prepared.recorded && (
+            <>
+              <label htmlFor="handoff-task">Task that will travel</label>
+              <textarea
+                id="handoff-task"
+                value={open.task}
+                disabled={busy || open.approved !== null || open.published !== null}
+                onChange={(event) => {
+                  const task = event.target.value
+                  updateOpen(open.prepared.preview.handoffId, (current) => ({ ...current, task }))
+                }}
+              />
+              <p>
+                It travels with the handoff and is checked for secrets and absolute paths before you can approve. Use
+                paths relative to the repository. The agent&apos;s memory does not travel.
+              </p>
+            </>
+          )}
           <button
             type="button"
             onClick={handleApprove}

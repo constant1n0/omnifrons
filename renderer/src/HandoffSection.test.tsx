@@ -18,6 +18,7 @@ import type {
   HandoffReceivePreview,
   HandoffRemoteList,
   HandoffSentList,
+  HandoffVector,
 } from './ipc/handoff'
 
 const HID = '20261201T120000Z-0123456789abcdef'
@@ -57,7 +58,13 @@ const CLEAN_PREVIEW: HandoffPreview = {
   blocked: false,
 }
 
-const CLEAN: HandoffPrepare = { schema: 'omnifrons.handoff-prepare/1', remote: 'origin', recorded: true, preview: CLEAN_PREVIEW }
+const CLEAN: HandoffPrepare = {
+  schema: 'omnifrons.handoff-prepare/1',
+  remote: 'origin',
+  recorded: true,
+  task: null,
+  preview: CLEAN_PREVIEW,
+}
 
 /** A preview with every path block reason and every repository block. */
 const BLOCKED: HandoffPrepare = {
@@ -155,6 +162,7 @@ const RECEIVED: HandoffReceivePreview = {
   trackedChanges: [{ path: 'src/lib.rs', origin: 'tracked', change: 'modified', mode: '100644', object: BLOB, size: 120, binary: false }],
   deletions: [{ path: 'old.txt', origin: 'tracked', change: 'deleted' }],
   selectedUntracked: [{ path: 'notes.md', origin: 'untracked', change: 'added', mode: '100644', object: BLOB, size: 8, binary: false }],
+  vector: null,
   state: 'published-unverified',
 }
 
@@ -270,7 +278,7 @@ describe('HandoffSection prepare and preview (S2, S4)', () => {
     delete bare.base
     delete bare.tree
     delete bare.manifestDigest
-    mount(answers({ handoff_prepare: { schema: CLEAN.schema, recorded: false, preview: bare } }))
+    mount(answers({ handoff_prepare: { schema: CLEAN.schema, recorded: false, task: null, preview: bare } }))
 
     const preview = await prepare()
 
@@ -372,7 +380,7 @@ describe('HandoffSection approval (S2, S4)', () => {
     const approval = await screen.findByLabelText('Approval')
     expect(approval.textContent).toBe(`Approved: handoff ${HID}, base ${BASE}, tree ${TREE}, manifest ${DIGEST}`)
     await screen.findByText('Git may reach origin: consent granted.')
-    expect(argsOf(calls, 'handoff_approve')).toEqual([{ handoffId: HID }])
+    expect(argsOf(calls, 'handoff_approve')).toEqual([{ handoffId: HID, task: null }])
     expect(argsOf(calls, 'handoff_consent_check')).toEqual([{}])
   })
 
@@ -648,6 +656,177 @@ describe('HandoffSection while a run is active', () => {
   })
 })
 
+/** `CLEAN` with the outgoing run's prompt as the task prefill. */
+const WITH_PROMPT: HandoffPrepare = { ...CLEAN, task: 'fix the parser in src/lib.rs' }
+
+function taskBox(): HTMLTextAreaElement {
+  return screen.getByRole('textbox', { name: 'Task that will travel' }) as HTMLTextAreaElement
+}
+
+describe('HandoffSection task (S4)', () => {
+  it('shows an editable task prefilled from prepare, with what the check refuses', async () => {
+    mount(answers({ handoff_prepare: WITH_PROMPT }))
+
+    const preview = await prepare()
+
+    expect(within(preview).getByRole('textbox', { name: 'Task that will travel' })).toBe(taskBox())
+    expect(taskBox().value).toBe('fix the parser in src/lib.rs')
+    expect(taskBox().disabled).toBe(false)
+    expect(
+      screen.getByText(/It travels with the handoff and is checked for secrets and absolute paths before you can approve/),
+    ).toBeTruthy()
+  })
+
+  it('shows an empty task when prepare had no prompt to prefill', async () => {
+    mount(answers({ handoff_prepare: CLEAN }))
+
+    await prepare()
+
+    expect(taskBox().value).toBe('')
+  })
+
+  it('approves with the edited task, and locks it once approved', async () => {
+    const calls = mount(answers({ handoff_prepare: WITH_PROMPT, handoff_approve: APPROVED, handoff_consent_check: CONSENT_GRANTED }))
+    await prepare()
+
+    fireEvent.change(taskBox(), { target: { value: 'finish the parser, see docs/parser.md' } })
+    fireEvent.click(button('Approve handoff'))
+
+    await screen.findByLabelText('Approval')
+    expect(argsOf(calls, 'handoff_approve')).toEqual([{ handoffId: HID, task: 'finish the parser, see docs/parser.md' }])
+    expect(taskBox().disabled).toBe(true)
+  })
+
+  it('sends no task when the box is emptied', async () => {
+    const calls = mount(answers({ handoff_prepare: WITH_PROMPT, handoff_approve: APPROVED, handoff_consent_check: CONSENT_GRANTED }))
+    await prepare()
+
+    fireEvent.change(taskBox(), { target: { value: '  \n ' } })
+    fireEvent.click(button('Approve handoff'))
+
+    await screen.findByLabelText('Approval')
+    expect(argsOf(calls, 'handoff_approve')).toEqual([{ handoffId: HID, task: null }])
+  })
+
+  it.each([
+    ['handoff-task-secret-shaped', 'a secret-shaped value'],
+    ['handoff-task-absolute-path', 'relative to the repository'],
+    ['handoff-task-control-character', 'control character'],
+    ['handoff-task-too-long', '2048 bytes'],
+  ])('refuses %s with copy saying what to remove, and keeps the edit for another try', async (code, wording) => {
+    let attempts = 0
+    const calls = mount(
+      answers({
+        handoff_prepare: WITH_PROMPT,
+        handoff_approve: () => {
+          attempts += 1
+          return attempts === 1 ? Promise.reject({ code, message: 'SHELL TEXT' }) : APPROVED
+        },
+        handoff_consent_check: CONSENT_GRANTED,
+      }),
+    )
+    await prepare()
+    fireEvent.change(taskBox(), { target: { value: 'edit /etc/hosts' } })
+
+    fireEvent.click(button('Approve handoff'))
+
+    const text = await alertText()
+    expect(text.startsWith(`${code}: `)).toBe(true)
+    expect(text).toContain(wording)
+    expect(text).not.toContain('SHELL TEXT')
+    expect(taskBox().value).toBe('edit /etc/hosts')
+    expect(button('Approve handoff').disabled).toBe(false)
+
+    fireEvent.change(taskBox(), { target: { value: 'edit docs/hosts.md' } })
+    fireEvent.click(button('Approve handoff'))
+
+    await screen.findByLabelText('Approval')
+    expect(argsOf(calls, 'handoff_approve').map((args) => args.task)).toEqual(['edit /etc/hosts', 'edit docs/hosts.md'])
+  })
+
+  it('keeps the edited task when a file is opted in and the handoff is prepared again', async () => {
+    mount(
+      answers({
+        handoff_prepare: (args: Record<string, unknown>) =>
+          (args.selected as string[]).length === 0 ? WITH_PROMPT : { ...WITH_SCRATCH, task: 'the new prompt' },
+      }),
+    )
+    await prepare()
+    fireEvent.change(taskBox(), { target: { value: 'my edit' } })
+
+    fireEvent.click(checkbox(/^scratch\.txt/))
+
+    await waitFor(() => expect(checkbox(/^scratch\.txt/).checked).toBe(true))
+    expect(taskBox().value).toBe('my edit')
+  })
+})
+
+describe('HandoffSection received state vector (S4, S5)', () => {
+  const VECTOR: HandoffVector = {
+    task: 'fix the parser in src/lib.rs',
+    adapter: 'claude-code',
+    run: 'exited:0',
+    memoryState: 'uncertain',
+    memoryReason: 'no-sync-profile',
+  }
+
+  async function previewReceived(received: HandoffReceivePreview): Promise<HTMLElement> {
+    mount(answers({ handoff_list_remote: REMOTE_LIST, handoff_receive_preview: received }))
+    fireEvent.click(button('List remote handoffs'))
+    fireEvent.click(await screen.findByRole('button', { name: `Preview ${HID}` }))
+    return screen.findByRole('region', { name: 'Received handoff' })
+  }
+
+  it('shows the task, the source adapter with its run outcome, and that the memory does not travel', async () => {
+    const preview = await previewReceived({ ...RECEIVED, vector: VECTOR })
+
+    expect(within(preview).getByLabelText('Received task').textContent).toBe('Task: fix the parser in src/lib.rs')
+    expect(within(preview).getByLabelText('Source adapter').textContent).toBe(
+      'Source adapter: claude-code; its last run exited with code 0.',
+    )
+    expect(within(preview).getByLabelText('Received memory').textContent).toBe(
+      'The memory does not travel: there is no sync profile, so it stays uncertain.',
+    )
+    expect(within(preview).queryByText(/cannot be resumed/)).toBeNull()
+  })
+
+  it.each([
+    ['none', 'no run was live.'],
+    ['exited', 'its last run exited.'],
+    ['exited:3', 'its last run exited with code 3.'],
+    ['killed', 'its last run was killed after the stop deadline.'],
+  ])('says how the source run ended for %s', async (run, sentence) => {
+    const preview = await previewReceived({ ...RECEIVED, vector: { ...VECTOR, run } })
+
+    expect(within(preview).getByLabelText('Source adapter').textContent).toBe(`Source adapter: claude-code; ${sentence}`)
+  })
+
+  it('says when a 1.1 handoff carries no task', async () => {
+    const preview = await previewReceived({ ...RECEIVED, vector: { ...VECTOR, task: null } })
+
+    expect(within(preview).getByLabelText('Received task').textContent).toBe('This handoff carries no task.')
+  })
+
+  it('shows every line of a multi-line task', async () => {
+    const preview = await previewReceived({ ...RECEIVED, vector: { ...VECTOR, task: 'first line\n\tsecond line' } })
+
+    const text = within(preview).getByLabelText('Received task').textContent ?? ''
+    expect(text).toContain('first line')
+    expect(text).toContain('second line')
+  })
+
+  it('says a 1.0 handoff carries no task and cannot be resumed, and still shows the rest', async () => {
+    const preview = await previewReceived(RECEIVED)
+
+    expect(within(preview).getByLabelText('Received task').textContent).toBe(
+      'This handoff carries no task and cannot be resumed: it was sent before the state vector.',
+    )
+    expect(within(preview).queryByLabelText('Source adapter')).toBeNull()
+    expect(within(preview).queryByLabelText('Received memory')).toBeNull()
+    expect(items('Tracked changes', preview)).toEqual(['src/lib.rs — modified, 120 bytes'])
+  })
+})
+
 /** The fixed sentence each handoff code shows; the shell's own message is never shown for these. */
 const SENTENCES: [string, string][] = [
   ['run-active', 'A run, a launch, a switch or another handoff step is in progress. Stop the run or wait, then try again.'],
@@ -668,6 +847,17 @@ const SENTENCES: [string, string][] = [
   ['handoff-concluded', 'This handoff has already ended.'],
   ['handoff-wrong-state', "The handoff's state does not allow this step."],
   ['handoff-not-approvable', 'The handoff cannot be approved while a block remains or without a candidate.'],
+  ['handoff-task-too-long', 'The task is over 2048 bytes. Shorten it, then approve again.'],
+  ['handoff-task-control-character', 'The task holds a control character. Remove it, then approve again.'],
+  ['handoff-task-secret-shaped', 'The task holds a secret-shaped value. Remove it, then approve again.'],
+  [
+    'handoff-task-absolute-path',
+    'The task names an absolute path. Replace it with a path relative to the repository, then approve again.',
+  ],
+  [
+    'handoff-received-task-refused',
+    "The handoff's task cannot travel: it fails the check the sender runs before approving. Nothing was previewed or claimed.",
+  ],
   ['handoff-drift', 'The candidate changed after the preview. Prepare and approve it again.'],
   ['handoff-not-approved', 'Approve the handoff before publishing it.'],
   ['public-remote-unconfirmed', 'Confirm publishing this handoff to a possibly public remote first.'],
@@ -709,6 +899,7 @@ describe('HandoffSection error line', () => {
     ['remote-refused', { reason: 'credential-in-url' }, ' (reason: credential-in-url)'],
     ['handoff-uncertain', { reason: 'claim-raced' }, ' (reason: claim-raced)'],
     ['handoff-invalid', { reason: 'tree-mismatch' }, ' (reason: tree-mismatch)'],
+    ['handoff-received-task-refused', { reason: 'secret-shaped' }, ' (reason: secret-shaped)'],
     ['handoff-concluded', { state: 'claimed' }, ' (state: claimed)'],
     ['handoff-wrong-state', { state: 'prepared' }, ' (state: prepared)'],
     ['handoff-not-approvable', { reason: 'blocked', pathBlocks: 2, repositoryBlocks: 1 }, ' (2 path blocks, 1 repository block)'],

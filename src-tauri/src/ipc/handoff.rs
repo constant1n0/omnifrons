@@ -64,7 +64,7 @@ use omnifrons_app::handoff::git_port::GitFailure;
 use omnifrons_app::handoff::message::MessageError;
 use omnifrons_app::handoff::{
     ClaimRequest, GitPortError, HandoffError, HandoffPorts, HarnessRun, InvalidHandoff,
-    PrepareRequest, RemoteRejection, StaleCleanup, approve, cancel, check_consent, claim,
+    PrepareRequest, RemoteRejection, StaleCleanup, approve_with_task, cancel, check_consent, claim,
     cleanup_stale, confirm_public_remote, grant_consent, list_remote, list_sent, prepare, publish,
     receive_preview,
 };
@@ -74,6 +74,7 @@ use omnifrons_domain::handoff::candidate::{BindingPart, NotApprovable};
 use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, LogicalAgentId, ManagedRef};
 use omnifrons_domain::handoff::manifest::{Manifest, RepoPath};
 use omnifrons_domain::handoff::remote::RemoteUrlError;
+use omnifrons_domain::handoff::vector::TaskError;
 use omnifrons_domain::outbox::OutboxPath;
 use omnifrons_supervisor::TokioProcessSupervisor;
 use tauri::{AppHandle, Manager as _};
@@ -270,7 +271,11 @@ const fn remote_rule(error: &RemoteUrlError) -> &'static str {
 const fn invalid_reason(invalid: &InvalidHandoff) -> &'static str {
     match invalid {
         InvalidHandoff::Message(MessageError::Malformed) => "malformed-message",
-        InvalidHandoff::Message(MessageError::Envelope(_)) => "invalid-envelope",
+        // A task refusal has its own code in `handoff_error`, before this
+        // table; it is listed here only to keep the match exhaustive.
+        InvalidHandoff::Message(MessageError::Envelope(_)) | InvalidHandoff::Task(_) => {
+            "invalid-envelope"
+        }
         InvalidHandoff::Message(MessageError::Manifest(_)) => "invalid-manifest",
         InvalidHandoff::RefMismatch => "ref-mismatch",
         InvalidHandoff::ParentMismatch => "parent-mismatch",
@@ -278,6 +283,31 @@ const fn invalid_reason(invalid: &InvalidHandoff) -> &'static str {
         InvalidHandoff::ProjectClaimMismatch => "project-claim-mismatch",
         InvalidHandoff::ManifestMismatch => "manifest-mismatch",
         InvalidHandoff::RefMoved => "ref-moved",
+    }
+}
+
+/// The refusal of a task the R18 check rejects at approval: one fixed code
+/// per reason, naming what to remove, never the task itself.
+fn task_refusal(refused: TaskError) -> ShellError {
+    use ShellErrorCode as Code;
+    match refused {
+        TaskError::Empty => invalid_request("the task is empty"),
+        TaskError::TooLong => ShellError::new(
+            Code::HandoffTaskTooLong,
+            "the task is over 2048 bytes; shorten it",
+        ),
+        TaskError::ControlCharacter => ShellError::new(
+            Code::HandoffTaskControlCharacter,
+            "the task holds a control character; remove it",
+        ),
+        TaskError::SecretShaped => ShellError::new(
+            Code::HandoffTaskSecretShaped,
+            "the task holds a secret-shaped value; remove it",
+        ),
+        TaskError::AbsolutePath => ShellError::new(
+            Code::HandoffTaskAbsolutePath,
+            "the task names an absolute path; use a repository-relative one",
+        ),
     }
 }
 
@@ -407,6 +437,7 @@ pub(crate) fn handoff_error(error: HandoffError) -> ShellError {
                 },
             )
         }
+        HandoffError::TaskRefused(refused) => task_refusal(refused),
         HandoffError::Drift(drift) => ShellError::with_detail(
             Code::HandoffDrift,
             "the candidate changed after the preview; prepare and approve it again",
@@ -445,6 +476,11 @@ pub(crate) fn handoff_error(error: HandoffError) -> ShellError {
         HandoffError::NotOnRemote => ShellError::new(
             Code::HandoffNotOnRemote,
             "the handoff is no longer on the remote",
+        ),
+        HandoffError::Invalid(InvalidHandoff::Task(refused)) => reason(
+            Code::HandoffReceivedTaskRefused,
+            "the handoff's task cannot travel; nothing was previewed or claimed",
+            refused.as_str(),
         ),
         HandoffError::Invalid(invalid) => reason(
             Code::HandoffInvalid,
@@ -520,19 +556,34 @@ pub(crate) fn prepare_for(
         selected: input.selected,
     };
     let prepared = prepare(ports, request).map_err(handoff_error)?;
-    Ok(HandoffPrepareDto::from_prepared(&prepared))
+    Ok(HandoffPrepareDto::from_prepared(&prepared)
+        .with_task(task_prefill(tracker, &input.workspace)))
+}
+
+/// The task the panel prefills: the prompt of the run the handoff leaves
+/// (the workspace's last finished one, the source the switch takes its
+/// goal from), unchecked, or `None` when there was no run or its prompt
+/// is blank. Prepare has already refused a live run.
+fn task_prefill(tracker: &RunTracker, workspace: &WorkspaceRoot) -> Option<String> {
+    let finished = tracker.last_finished_in(workspace)?;
+    let prompt = finished.run.prompt.as_str();
+    (!prompt.trim().is_empty()).then(|| prompt.to_string())
 }
 
 /// Approve the prepared `handoff` within the launch slot `_slot` holds:
 /// the harness run the tracker holds must still be proven stopped, as for
 /// prepare (a run may have started and ended since), then the candidate is
-/// rebuilt and checked against the previewed binding.
+/// rebuilt and checked against the previewed binding. `task` is the edited
+/// task the user approved: empty or `None` means no task; one the R18
+/// check refuses answers its own code and records nothing.
 ///
 /// # Errors
 ///
 /// `run-active` while a process runs; `harness-not-stopped` when the
 /// latest run is not proven stopped, before anything is rebuilt; the
-/// mapped coordinator error.
+/// mapped coordinator error (`handoff-task-too-long`,
+/// `handoff-task-control-character`, `handoff-task-secret-shaped` and
+/// `handoff-task-absolute-path` among them).
 pub(crate) fn approve_for(
     activity: &(impl RunActivity + ?Sized),
     tracker: &RunTracker,
@@ -540,14 +591,16 @@ pub(crate) fn approve_for(
     ports: &HandoffPorts<'_>,
     workspace: &WorkspaceRoot,
     handoff: &HandoffId,
+    task: Option<&str>,
 ) -> Result<HandoffApproveDto, ShellError> {
     if activity.any_running() {
         return Err(process_running());
     }
-    harness_run(tracker, workspace)
-        .quiescence()
+    let run = harness_run(tracker, workspace);
+    run.quiescence()
         .map_err(|unproven| handoff_error(HandoffError::HarnessActive(unproven)))?;
-    let binding = approve(ports, workspace.path(), handoff).map_err(handoff_error)?;
+    let binding =
+        approve_with_task(ports, workspace.path(), handoff, task, &run).map_err(handoff_error)?;
     Ok(HandoffApproveDto::from_binding(&binding))
 }
 
@@ -764,18 +817,21 @@ pub async fn handoff_prepare(
 
 /// Approve the prepared handoff `handoff_id` (the plan id): the harness
 /// run must still be proven stopped, then the candidate is rebuilt, and
-/// refused while a block remains or on any drift from the preview.
+/// refused while a block remains or on any drift from the preview. `task`
+/// is the edited task that travels, or `null` for none.
 ///
 /// # Errors
 ///
 /// `invalid-request`, `run-active`, `workspace-unavailable`,
 /// `git-unavailable`, [`handoff_error`]'s codes (`harness-not-stopped`,
-/// `handoff-not-approvable`, `handoff-drift` among them),
+/// `handoff-not-approvable`, `handoff-drift` and the four
+/// `handoff-task-*` refusals among them),
 /// `handoff-store-unavailable`.
 #[tauri::command]
 pub async fn handoff_approve(
     app: AppHandle,
     handoff_id: String,
+    task: Option<String>,
 ) -> Result<HandoffApproveDto, ShellError> {
     let handoff = parse_handoff_id(&handoff_id)?;
     let tracker = app.state::<AdapterState>().runs.clone();
@@ -783,7 +839,15 @@ pub async fn handoff_approve(
     let workspace = workspace(&app)?;
     let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
     with_ports(app, "the handoff could not be approved", move |ports| {
-        approve_for(&supervisor, &tracker, &slot, ports, &workspace, &handoff)
+        approve_for(
+            &supervisor,
+            &tracker,
+            &slot,
+            ports,
+            &workspace,
+            &handoff,
+            task.as_deref(),
+        )
     })
     .await
 }
@@ -1014,6 +1078,9 @@ mod tests {
     use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, ManifestDigest};
     use omnifrons_domain::handoff::remote::RemoteUrlError;
     use omnifrons_domain::handoff::state::HandoffState;
+    use omnifrons_domain::handoff::vector::{
+        AdapterToken, HandoffTask, MemoryPlane, RunOutcome, RuntimePlane, StateVector, TaskError,
+    };
     use omnifrons_domain::outbox::{OutboxPath, RunId};
     use omnifrons_domain::switch_checkpoint::Unproven;
     use serde_json::{Value, json};
@@ -1235,6 +1302,36 @@ mod tests {
                 HandoffError::WorktreePathTaken,
                 "worktree-path-taken",
                 Value::Null,
+            ),
+            (
+                HandoffError::TaskRefused(TaskError::TooLong),
+                "handoff-task-too-long",
+                Value::Null,
+            ),
+            (
+                HandoffError::TaskRefused(TaskError::ControlCharacter),
+                "handoff-task-control-character",
+                Value::Null,
+            ),
+            (
+                HandoffError::TaskRefused(TaskError::SecretShaped),
+                "handoff-task-secret-shaped",
+                Value::Null,
+            ),
+            (
+                HandoffError::TaskRefused(TaskError::AbsolutePath),
+                "handoff-task-absolute-path",
+                Value::Null,
+            ),
+            (
+                HandoffError::Invalid(InvalidHandoff::Task(TaskError::SecretShaped)),
+                "handoff-received-task-refused",
+                json!({ "reason": "secret-shaped" }),
+            ),
+            (
+                HandoffError::Invalid(InvalidHandoff::Task(TaskError::AbsolutePath)),
+                "handoff-received-task-refused",
+                json!({ "reason": "absolute-path" }),
             ),
             (
                 HandoffError::NotPreviewed,
@@ -1602,6 +1699,7 @@ mod tests {
             &real.ports(),
             &scratch.workspace(),
             &handoff_id(),
+            None,
         )
         .expect_err("a process runs");
         assert_eq!(refused.code, ShellErrorCode::RunActive);
@@ -1659,6 +1757,7 @@ mod tests {
             &real.ports(),
             &scratch.workspace(),
             &id,
+            None,
         )
         .expect_err("the run's descendants are not proven stopped");
         assert_eq!(refused.code, ShellErrorCode::HarnessNotStopped);
@@ -1720,6 +1819,7 @@ mod tests {
         assert_eq!(wire["schema"], json!("omnifrons.handoff-prepare/1"));
         assert_eq!(wire["remote"], json!("origin"));
         assert_eq!(wire["recorded"], json!(true));
+        assert_eq!(wire["task"], Value::Null, "no run, no prefill");
         let preview = &wire["preview"];
         let paths = |list: &str| -> Vec<Value> {
             preview[list]
@@ -1757,7 +1857,7 @@ mod tests {
         assert_eq!(preview["blocked"], json!(true));
         let id = parse_handoff_id(preview["handoffId"].as_str().expect("id")).expect("id");
         let ws = scratch.workspace();
-        let refused = approve_for(&Idle, &tracker, &slot, &real.ports(), &ws, &id)
+        let refused = approve_for(&Idle, &tracker, &slot, &real.ports(), &ws, &id, None)
             .expect_err("a block remains");
         assert_eq!(
             json_of(&refused)["detail"],
@@ -1776,12 +1876,126 @@ mod tests {
         assert_eq!(preview["blocked"], json!(false));
         let id = parse_handoff_id(preview["handoffId"].as_str().expect("id")).expect("id");
         let approved =
-            approve_for(&Idle, &tracker, &slot, &real.ports(), &ws, &id).expect("approved");
+            approve_for(&Idle, &tracker, &slot, &real.ports(), &ws, &id, None).expect("approved");
         let approved = json_of(&approved);
         assert_eq!(approved["schema"], json!("omnifrons.handoff-approve/1"));
         for field in ["handoffId", "base", "tree", "manifestDigest"] {
             assert_eq!(approved[field], preview[field], "{field}");
         }
+    }
+
+    /// `handoff_prepare` prefills the task with the outgoing run's prompt,
+    /// unchecked, and with null when there was no run or no prompt.
+    #[test]
+    fn prepare_prefills_the_task_with_the_outgoing_runs_prompt() {
+        let scratch = Scratch::new("prefill");
+        scratch.init(&[("a.txt", "a\n")]);
+        scratch.write("a.txt", "changed\n");
+        let real = scratch.ports();
+        let tracker = RunTracker::default();
+        let slot = begin_step(&tracker).expect("slot");
+        let prepare = |tracker: &RunTracker| {
+            json_of(
+                &prepare_for(&Idle, tracker, &slot, &real.ports(), input(&scratch, &[]))
+                    .expect("prepared"),
+            )
+        };
+        assert_eq!(prepare(&tracker)["task"], Value::Null, "no run");
+
+        let mut run = tracked(&scratch.workspace(), "run-1790000000-0-1");
+        run.prompt = AgentPrompt::new("fix the parser in /home/dcm/x").expect("prompt");
+        tracker.record_live(run.clone());
+        tracker.record_finished(
+            &run.run_id,
+            Some(ProcessTerminalState::Exited { code: Some(0) }),
+        );
+        let wire = prepare(&tracker);
+        assert_eq!(
+            wire["task"],
+            json!("fix the parser in /home/dcm/x"),
+            "the prompt as it was, unchecked"
+        );
+        assert_eq!(wire["schema"], json!("omnifrons.handoff-prepare/1"));
+        assert_eq!(wire["recorded"], json!(true));
+
+        let mut blank = tracked(&scratch.workspace(), "run-1790000000-0-2");
+        blank.prompt = AgentPrompt::new("  \n ").expect("prompt");
+        tracker.record_live(blank.clone());
+        tracker.record_finished(&blank.run_id, Some(ProcessTerminalState::Killed));
+        assert_eq!(prepare(&tracker)["task"], Value::Null, "a blank prompt");
+    }
+
+    /// `handoff_approve` takes the edited task: the R18 reasons refuse it
+    /// with their own code and record nothing; an empty one means none.
+    #[test]
+    fn approve_takes_the_edited_task_and_refuses_each_reason() {
+        use omnifrons_app::handoff::record::SentRecord;
+        use omnifrons_app::handoff::{HandoffStore as _, Role};
+
+        let scratch = Scratch::new("task");
+        scratch.init(&[("a.txt", "a\n")]);
+        scratch.write("a.txt", "changed\n");
+        let real = scratch.ports();
+        let tracker = RunTracker::default();
+        let slot = begin_step(&tracker).expect("slot");
+        let ws = scratch.workspace();
+        let prepared = |tracker: &RunTracker| {
+            let wire = json_of(
+                &prepare_for(&Idle, tracker, &slot, &real.ports(), input(&scratch, &[]))
+                    .expect("prepared"),
+            );
+            parse_handoff_id(wire["preview"]["handoffId"].as_str().expect("id")).expect("id")
+        };
+        let record = |id: &HandoffId| {
+            let text = real.store.load(Role::Sender, id).expect("record");
+            SentRecord::decode(&text).expect("decode")
+        };
+        let secret = format!("token {}", "ghp_".to_string() + &"a1B2c3D4".repeat(5));
+        let id = prepared(&tracker);
+        for (text, code) in [
+            ("word ".repeat(500), "handoff-task-too-long"),
+            ("bell \u{7}".to_string(), "handoff-task-control-character"),
+            (secret, "handoff-task-secret-shaped"),
+            ("edit /etc/hosts".to_string(), "handoff-task-absolute-path"),
+        ] {
+            let before = record(&id);
+            let refused = approve_for(&Idle, &tracker, &slot, &real.ports(), &ws, &id, Some(&text))
+                .expect_err(code);
+            assert_eq!(json_of(&refused)["code"], json!(code));
+            assert_eq!(record(&id), before, "{code}: nothing was recorded");
+            assert!(!before.approved);
+        }
+        let approved = approve_for(
+            &Idle,
+            &tracker,
+            &slot,
+            &real.ports(),
+            &ws,
+            &id,
+            Some("  fix src/lib.rs  "),
+        )
+        .expect("approved");
+        assert_eq!(
+            json_of(&approved)["schema"],
+            json!("omnifrons.handoff-approve/1")
+        );
+        let stored = record(&id);
+        assert!(stored.approved);
+        assert_eq!(
+            stored.task.as_ref().map(HandoffTask::as_str),
+            Some("fix src/lib.rs")
+        );
+        assert_eq!(
+            stored.runtime.map(|plane| plane.run),
+            Some(RunOutcome::NoRun)
+        );
+
+        let id = prepared(&tracker);
+        approve_for(&Idle, &tracker, &slot, &real.ports(), &ws, &id, Some(" \n"))
+            .expect("an empty task means none");
+        let stored = record(&id);
+        assert!(stored.approved);
+        assert_eq!(stored.task, None);
     }
 
     /// S6's consent round trip: the digest `handoff_consent_check` shows
@@ -2091,6 +2305,7 @@ mod tests {
             commit: oid('c'),
             manifest: manifest(),
             manifest_digest: ManifestDigest::from_sha256(digest(0xcd)),
+            vector: None,
             state: HandoffState::PublishedUnverified,
         };
         let mut expected = json!({
@@ -2104,6 +2319,7 @@ mod tests {
             "base": "a".repeat(40),
             "commit": "c".repeat(40),
             "manifestDigest": "cd".repeat(32),
+            "vector": null,
             "state": "published-unverified",
         });
         for (key, value) in entries_json().as_object().expect("entries") {
@@ -2113,6 +2329,45 @@ mod tests {
             json_of(&HandoffReceivePreviewDto::from_preview(&preview)),
             expected
         );
+        // A 1.1 handoff carries its vector: the task, the source adapter
+        // with its run outcome, and the memory plane.
+        let with_vector = ReceivePreview {
+            vector: Some(StateVector {
+                task: Some(HandoffTask::new("fix the parser in src/lib.rs").expect("task")),
+                runtime: RuntimePlane {
+                    adapter: AdapterToken::new("claude-code").expect("adapter"),
+                    run: RunOutcome::Exited { code: Some(0) },
+                },
+                memory: MemoryPlane::NotObserved,
+            }),
+            ..preview.clone()
+        };
+        expected["vector"] = json!({
+            "task": "fix the parser in src/lib.rs",
+            "adapter": "claude-code",
+            "run": "exited:0",
+            "memoryState": "uncertain",
+            "memoryReason": "no-sync-profile",
+        });
+        assert_eq!(
+            json_of(&HandoffReceivePreviewDto::from_preview(&with_vector)),
+            expected
+        );
+        let without_task = ReceivePreview {
+            vector: Some(StateVector {
+                task: None,
+                runtime: RuntimePlane {
+                    adapter: AdapterToken::new("agent-x").expect("adapter"),
+                    run: RunOutcome::NoRun,
+                },
+                memory: MemoryPlane::NotObserved,
+            }),
+            ..preview.clone()
+        };
+        let wire = json_of(&HandoffReceivePreviewDto::from_preview(&without_task));
+        assert_eq!(wire["vector"]["task"], Value::Null);
+        assert_eq!(wire["vector"]["adapter"], json!("agent-x"));
+        assert_eq!(wire["vector"]["run"], json!("none"));
 
         let listing = RemoteListing {
             remote: "origin".to_string(),

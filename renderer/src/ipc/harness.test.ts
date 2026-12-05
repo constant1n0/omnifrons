@@ -1818,6 +1818,11 @@ describe('slice 5b closed sets', () => {
         case 'handoff-concluded':
         case 'handoff-wrong-state':
         case 'handoff-not-approvable':
+        case 'handoff-task-too-long':
+        case 'handoff-task-control-character':
+        case 'handoff-task-secret-shaped':
+        case 'handoff-task-absolute-path':
+        case 'handoff-received-task-refused':
         case 'handoff-drift':
         case 'handoff-not-approved':
         case 'public-remote-unconfirmed':
@@ -1917,6 +1922,11 @@ describe('slice 5b closed sets', () => {
       'handoff-concluded',
       'handoff-wrong-state',
       'handoff-not-approvable',
+      'handoff-task-too-long',
+      'handoff-task-control-character',
+      'handoff-task-secret-shaped',
+      'handoff-task-absolute-path',
+      'handoff-received-task-refused',
       'handoff-drift',
       'handoff-not-approved',
       'public-remote-unconfirmed',
@@ -1934,7 +1944,7 @@ describe('slice 5b closed sets', () => {
       'git-failed',
       'filter-driver-unsupported',
     ]
-    expect(new Set(codes).size).toBe(90)
+    expect(new Set(codes).size).toBe(95)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -3970,6 +3980,11 @@ const SHELL_ERROR_CODES = [
   'handoff-concluded',
   'handoff-wrong-state',
   'handoff-not-approvable',
+  'handoff-task-too-long',
+  'handoff-task-control-character',
+  'handoff-task-secret-shaped',
+  'handoff-task-absolute-path',
+  'handoff-received-task-refused',
   'handoff-drift',
   'handoff-not-approved',
   'public-remote-unconfirmed',

@@ -31,6 +31,7 @@ import {
   type HandoffConsentCheck,
   type HandoffConsentGrant,
   type HandoffPrepare,
+  type HandoffVector,
   type HandoffPublish,
   type HandoffReceivePreview,
   type HandoffRemoteList,
@@ -52,6 +53,7 @@ const PREPARED: HandoffPrepare = {
   schema: 'omnifrons.handoff-prepare/1',
   remote: 'origin',
   recorded: true,
+  task: 'fix the parser in src/lib.rs',
   preview: {
     handoffId: HID,
     base: BASE,
@@ -181,7 +183,16 @@ const RECEIVED: HandoffReceivePreview = {
   trackedChanges: [{ path: 'src/lib.rs', origin: 'tracked', change: 'modified', mode: '100644', object: BLOB, size: 120, binary: false }],
   deletions: [],
   selectedUntracked: [],
+  vector: null,
   state: 'published-unverified',
+}
+
+const VECTOR: HandoffVector = {
+  task: 'fix the parser in src/lib.rs',
+  adapter: 'claude-code',
+  run: 'exited:0',
+  memoryState: 'uncertain',
+  memoryReason: 'no-sync-profile',
 }
 
 const CLAIMED: HandoffClaim = {
@@ -236,6 +247,25 @@ describe('handoffPrepare', () => {
     await expect(handoffPrepare('claude-code', ['notes.md'])).resolves.toEqual(PREPARED)
 
     expect(calls).toEqual([{ cmd: 'handoff_prepare', args: { adapterId: 'claude-code', selected: ['notes.md'] } }])
+  })
+
+  it('reads the task prefill: a string, or null for no run or no prompt (S4)', async () => {
+    answer('handoff_prepare', { ...PREPARED, task: null })
+    await expect(handoffPrepare('claude-code', [])).resolves.toEqual({ ...PREPARED, task: null })
+  })
+
+  it('refuses an answer without the task field: the shell always sends it', async () => {
+    const without: Record<string, unknown> = { ...PREPARED }
+    delete without.task
+    answer('handoff_prepare', without)
+
+    expect(await malformedField(handoffPrepare('claude-code', []))).toBe('task')
+  })
+
+  it('refuses a task that is not a string or null', async () => {
+    answer('handoff_prepare', { ...PREPARED, task: 7 })
+
+    expect(await malformedField(handoffPrepare('claude-code', []))).toBe('task')
   })
 
   it('sends an empty selection as an empty list: nothing is opted in by default (S3)', async () => {
@@ -330,12 +360,24 @@ describe('handoffPrepare', () => {
 })
 
 describe('handoffApprove', () => {
-  it('invokes handoff_approve with exactly { handoffId } and returns the binding', async () => {
+  it('invokes handoff_approve with exactly { handoffId, task } and returns the binding', async () => {
     const calls = answer('handoff_approve', APPROVED)
 
-    await expect(handoffApprove(HID)).resolves.toEqual(APPROVED)
+    await expect(handoffApprove(HID, 'fix src/lib.rs')).resolves.toEqual(APPROVED)
 
-    expect(calls).toEqual([{ cmd: 'handoff_approve', args: { handoffId: HID } }])
+    expect(calls).toEqual([{ cmd: 'handoff_approve', args: { handoffId: HID, task: 'fix src/lib.rs' } }])
+  })
+
+  it('sends no task as null, whether it is left out or null', async () => {
+    const calls = answer('handoff_approve', APPROVED)
+
+    await handoffApprove(HID)
+    await handoffApprove(HID, null)
+
+    expect(calls.map((call) => call.args)).toEqual([
+      { handoffId: HID, task: null },
+      { handoffId: HID, task: null },
+    ])
   })
 
   it('refuses a binding whose manifest digest is not 64 hex characters', async () => {
@@ -491,6 +533,46 @@ describe('handoffReceivePreview', () => {
     expect(calls).toEqual([{ cmd: 'handoff_receive_preview', args: { managedRef: REF } }])
   })
 
+  it('reads the state vector of a 1.1 handoff: the task, the source adapter with its run outcome, the memory plane', async () => {
+    for (const run of ['none', 'exited', 'exited:0', 'exited:-1', 'killed']) {
+      const vector = { ...VECTOR, run }
+      answer('handoff_receive_preview', { ...RECEIVED, vector })
+
+      await expect(handoffReceivePreview(REF)).resolves.toEqual({ ...RECEIVED, vector })
+    }
+    answer('handoff_receive_preview', { ...RECEIVED, vector: { ...VECTOR, task: null } })
+
+    await expect(handoffReceivePreview(REF)).resolves.toEqual({ ...RECEIVED, vector: { ...VECTOR, task: null } })
+  })
+
+  it('reads a 1.0 handoff as no vector: null', async () => {
+    answer('handoff_receive_preview', { ...RECEIVED, vector: null })
+
+    await expect(handoffReceivePreview(REF)).resolves.toEqual(RECEIVED)
+  })
+
+  it('refuses an answer without the vector field: the shell always sends it', async () => {
+    const without: Record<string, unknown> = { ...RECEIVED }
+    delete without.vector
+    answer('handoff_receive_preview', without)
+
+    expect(await malformedField(handoffReceivePreview(REF))).toBe('vector')
+  })
+
+  it.each([
+    ['vector.task', { ...VECTOR, task: 3 }],
+    ['vector.task', { ...VECTOR, task: undefined }],
+    ['vector.adapter', { ...VECTOR, adapter: 'Not An Adapter' }],
+    ['vector.run', { ...VECTOR, run: 'not-terminal' }],
+    ['vector.run', { ...VECTOR, run: 'exited:01' }],
+    ['vector.memoryState', { ...VECTOR, memoryState: 'in-sync' }],
+    ['vector.memoryReason', { ...VECTOR, memoryReason: 'watermark-behind' }],
+  ])('refuses a vector malformed at %s', async (field, vector) => {
+    answer('handoff_receive_preview', { ...RECEIVED, vector })
+
+    expect(await malformedField(handoffReceivePreview(REF))).toBe(field)
+  })
+
   it.each([
     ['project', { ...RECEIVED, project: 'not-a-root' }],
     ['remoteUrl', { ...RECEIVED, remoteUrl: 7 }],
@@ -559,6 +641,8 @@ describe('handoffFailure', () => {
     ['remote-refused', { reason: 'credential-in-url' }],
     ['handoff-uncertain', { reason: 'claim-raced' }],
     ['handoff-invalid', { reason: 'tree-mismatch' }],
+    ['handoff-received-task-refused', { reason: 'secret-shaped' }],
+    ['handoff-received-task-refused', { reason: 'absolute-path' }],
     ['handoff-concluded', { state: 'claimed' }],
     ['handoff-wrong-state', { state: 'prepared' }],
     ['consent-needed', { consent: CONSENT }],
@@ -577,6 +661,7 @@ describe('handoffFailure', () => {
 
   it.each([
     ['handoff-uncertain', { reason: 'cosmic-rays' }],
+    ['handoff-received-task-refused', { reason: 'tree-mismatch' }],
     ['handoff-concluded', { state: 'finished' }],
     ['consent-needed', { consent: { ...CONSENT, digest: 'short' } }],
     ['handoff-not-approvable', { reason: 'blocked', pathBlocks: -1, repositoryBlocks: 0 }],
@@ -589,6 +674,18 @@ describe('handoffFailure', () => {
       kind: 'handoff',
       error: { code, message: 'the shell says so' },
     })
+  })
+
+  it.each([
+    'handoff-task-too-long',
+    'handoff-task-control-character',
+    'handoff-task-secret-shaped',
+    'handoff-task-absolute-path',
+  ])('reads %s as a handoff code with no detail', (code) => {
+    const error = { code, message: 'the shell says so' }
+
+    expect(handoffFailure(error)).toEqual({ kind: 'handoff', error })
+    expect(handoffFailure({ ...error, detail: { reason: 'x' } })).toEqual({ kind: 'handoff', error })
   })
 
   it('reads a shell code that is not a handoff code with its own message', () => {
@@ -629,7 +726,7 @@ describe('HANDOFF_ERROR_CODES, read against the shell', () => {
     const { default: source } = await import('../../../src-tauri/src/ipc/dto.rs?raw')
     const codes = shellHandoffCodes(source)
 
-    expect(codes.length).toBe(28)
+    expect(codes.length).toBe(33)
     expect(codes.filter((code) => !(HANDOFF_ERROR_CODES as readonly string[]).includes(code))).toEqual([])
   })
 })

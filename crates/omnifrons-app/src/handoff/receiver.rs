@@ -5,11 +5,13 @@
 use std::path::{Path, PathBuf};
 
 use omnifrons_domain::handoff::candidate::DEFAULT_MAX_FILE_BYTES;
+use omnifrons_domain::handoff::envelope::EnvelopeError;
 use omnifrons_domain::handoff::ids::{
     GitObjectId, HandoffId, LogicalAgentId, ManagedRef, ManifestDigest, ProjectIdentity,
 };
 use omnifrons_domain::handoff::manifest::{Manifest, Origin, ValidationBudget};
 use omnifrons_domain::handoff::state::HandoffState;
+use omnifrons_domain::handoff::vector::StateVector;
 
 use super::candidate::{is_binary, manifest_entries};
 use super::git_port::{FetchResult, RemoteDeleted, RemoteRejection};
@@ -71,6 +73,10 @@ pub struct ReceivePreview {
     pub manifest: Manifest,
     /// Its digest.
     pub manifest_digest: ManifestDigest,
+    /// The state vector's planes beyond the workspace, task checked again
+    /// at this preview; `None` for a 1.0 handoff, which carries no task
+    /// and cannot be resumed.
+    pub vector: Option<StateVector>,
     /// This device's state: `published-unverified` on first contact
     /// (HTP-001-R10), or how an earlier claim ended.
     pub state: HandoffState,
@@ -217,6 +223,7 @@ pub fn receive_preview(
         commit,
         manifest_digest: fields.manifest,
         manifest: decoded.manifest,
+        vector: fields.vector.clone(),
         state: state_of(ports, &record)?,
     })
 }
@@ -390,8 +397,13 @@ fn validate(
 ) -> Result<Decoded, HandoffError> {
     let invalid = HandoffError::Invalid;
     let facts = ports.git.commit(repo, commit)?;
-    let decoded = message::decode(&facts.message, commit)
-        .map_err(|error| invalid(InvalidHandoff::Message(error)))?;
+    let decoded = message::decode(&facts.message, commit).map_err(|error| match error {
+        // The same R18 check the sender ran at approval: its own refusal.
+        MessageError::Envelope(EnvelopeError::Task(reason)) => {
+            invalid(InvalidHandoff::Task(reason))
+        }
+        error => invalid(InvalidHandoff::Message(error)),
+    })?;
     let over_budget = |error| invalid(InvalidHandoff::Message(MessageError::Manifest(error)));
     decoded
         .manifest

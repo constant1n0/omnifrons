@@ -52,6 +52,7 @@ use omnifrons_domain::handoff::candidate::{Drift, NotApprovable};
 use omnifrons_domain::handoff::ids::{HandoffId, ProjectIdentity};
 use omnifrons_domain::handoff::remote::{RemoteUrl, RemoteUrlError};
 use omnifrons_domain::handoff::state::HandoffState;
+use omnifrons_domain::handoff::vector::TaskError;
 use omnifrons_domain::switch_checkpoint::Unproven;
 
 use crate::clock::Clock;
@@ -66,7 +67,8 @@ pub use receiver::{
 pub use record::UncertainReason;
 pub use sender::{
     Cancelled, HarnessRun, PrepareRequest, Prepared, Published, RefCleanup, SentSummary, approve,
-    cancel, check_consent, confirm_public_remote, grant_consent, list_sent, prepare, publish,
+    approve_with_task, cancel, check_consent, confirm_public_remote, grant_consent, list_sent,
+    prepare, publish,
 };
 pub use store::{HandoffStore, HandoffStoreError, Role, Terminal};
 
@@ -139,6 +141,9 @@ pub enum InvalidHandoff {
     /// envelope's digest.
     #[error("the manifest does not match the handoff commit")]
     ManifestMismatch,
+    /// The envelope's task fails the check the sender runs at approval.
+    #[error("the handoff's task cannot travel: {0}")]
+    Task(TaskError),
     /// The local copy of the ref moved: the remote ref changed since.
     #[error("the handoff ref changed on the remote")]
     RefMoved,
@@ -184,6 +189,9 @@ pub enum HandoffError {
     /// The operation does not apply in this state.
     #[error("the handoff is `{0}`")]
     WrongState(HandoffState),
+    /// The task text cannot travel (HTP-001-R18): nothing was recorded.
+    #[error("the task cannot travel: {0}")]
+    TaskRefused(TaskError),
     /// A block remains, or no candidate was built (S4).
     #[error("{0}")]
     NotApprovable(NotApprovable),

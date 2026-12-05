@@ -2018,6 +2018,22 @@ pub enum ShellErrorCode {
     /// A block remains, or no candidate was built (S4): the handoff cannot
     /// be approved. Carries [`ShellErrorDetail::HandoffNotApprovable`].
     HandoffNotApprovable,
+    /// The task is over 2048 bytes (HTP-001-R18): nothing was recorded.
+    HandoffTaskTooLong,
+    /// The task holds a control character other than a line feed or a
+    /// tab: nothing was recorded.
+    HandoffTaskControlCharacter,
+    /// The task holds a secret-shaped value: nothing was recorded.
+    HandoffTaskSecretShaped,
+    /// The task names an absolute filesystem path, which a
+    /// repository-relative one can replace: nothing was recorded.
+    HandoffTaskAbsolutePath,
+    /// The received handoff's task fails the check the sender runs at
+    /// approval (HTP-001-R18): nothing was previewed or claimed. Carries
+    /// [`ShellErrorDetail::HandoffReason`] with the check's token
+    /// (`empty`, `too-long`, `control-character`, `secret-shaped`,
+    /// `absolute-path`).
+    HandoffReceivedTaskRefused,
     /// The candidate changed after the preview (target architecture
     /// :160): prepare and approve again. Carries
     /// [`ShellErrorDetail::HandoffDrift`].
@@ -4066,10 +4082,19 @@ pub struct HandoffPrepareDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
     pub recorded: bool,
+    /// The task the panel prefills: the outgoing run's prompt, unchecked,
+    /// or `null` when there was no run or no prompt (S4).
+    pub task: Option<String>,
     pub preview: HandoffPreviewDto,
 }
 
 impl HandoffPrepareDto {
+    /// `self` with the task prefill `task`.
+    #[must_use]
+    pub fn with_task(self, task: Option<String>) -> Self {
+        Self { task, ..self }
+    }
+
     /// The wire form of `prepared`.
     #[must_use]
     pub fn from_prepared(prepared: &omnifrons_app::handoff::Prepared) -> Self {
@@ -4077,6 +4102,7 @@ impl HandoffPrepareDto {
             schema: "omnifrons.handoff-prepare/1".to_string(),
             remote: prepared.remote.clone(),
             recorded: prepared.recorded,
+            task: None,
             preview: HandoffPreviewDto::from_preview(&prepared.preview),
         }
     }
@@ -4407,7 +4433,38 @@ pub struct HandoffReceivePreviewDto {
     pub manifest_digest: String,
     #[serde(flatten)]
     pub changes: HandoffChangesDto,
+    /// The state vector; `null` for a 1.0 handoff, which carries no task
+    /// and cannot be resumed.
+    pub vector: Option<HandoffVectorDto>,
     pub state: &'static str,
+}
+
+/// A received handoff's state vector (envelope 1.1; S4, S5): the task the
+/// sender approved (checked again here), the source adapter with how its
+/// last run ended (`none`, `exited`, `exited:<code>` or `killed`), and the
+/// memory plane, always `uncertain` with `no-sync-profile` in this slice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffVectorDto {
+    pub task: Option<String>,
+    pub adapter: String,
+    pub run: String,
+    pub memory_state: &'static str,
+    pub memory_reason: &'static str,
+}
+
+impl HandoffVectorDto {
+    /// The wire form of `vector`.
+    #[must_use]
+    pub fn from_vector(vector: &omnifrons_domain::handoff::vector::StateVector) -> Self {
+        Self {
+            task: vector.task.as_ref().map(|task| task.as_str().to_string()),
+            adapter: vector.runtime.adapter.as_str().to_string(),
+            run: vector.runtime.run.as_token(),
+            memory_state: vector.memory.state(),
+            memory_reason: vector.memory.reason(),
+        }
+    }
 }
 
 impl HandoffReceivePreviewDto {
@@ -4432,6 +4489,7 @@ impl HandoffReceivePreviewDto {
             commit: preview.commit.as_str().to_string(),
             manifest_digest: preview.manifest_digest.to_hex(),
             changes: HandoffChangesDto::from_manifest(&preview.manifest),
+            vector: preview.vector.as_ref().map(HandoffVectorDto::from_vector),
             state: preview.state.as_str(),
         }
     }

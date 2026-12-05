@@ -22,6 +22,7 @@ use omnifrons_domain::handoff::ids::{
 };
 use omnifrons_domain::handoff::manifest::{Manifest, RepoPath};
 use omnifrons_domain::handoff::state::HandoffState;
+use omnifrons_domain::handoff::vector::{AdapterToken, HandoffTask, RunOutcome, RuntimePlane};
 use omnifrons_domain::outbox::OutboxPath;
 
 /// Why a handoff ended `uncertain`.
@@ -106,6 +107,12 @@ pub struct SentRecord {
     pub pushed: bool,
     /// The candidate's manifest, kept for a retry (R12).
     pub manifest: Manifest,
+    /// The runtime plane at prepare: the source adapter and how its last
+    /// run ended. `None` for a record written before the state vector,
+    /// which publishes as envelope 1.0.
+    pub runtime: Option<RuntimePlane>,
+    /// The task the user approved (S4); `None` when there is none.
+    pub task: Option<HandoffTask>,
 }
 
 /// A handoff this device fetched and previewed, and its claim journal.
@@ -174,6 +181,13 @@ impl SentRecord {
         push(&mut out, "pushed", flag(self.pushed));
         let manifest = String::from_utf8_lossy(&self.manifest.canonical_bytes()).into_owned();
         push(&mut out, "manifest", &manifest);
+        if let Some(runtime) = &self.runtime {
+            push(&mut out, "runtime-adapter", runtime.adapter.as_str());
+            push(&mut out, "runtime-run", &runtime.run.as_token());
+        }
+        if let Some(task) = &self.task {
+            push(&mut out, "task", task.as_str());
+        }
         out
     }
 
@@ -183,6 +197,21 @@ impl SentRecord {
     /// [`RecordError`] for any other text.
     pub fn decode(text: &str) -> Result<Self, RecordError> {
         let fields = Fields::parse(text, SENT_SCHEMA)?;
+        let runtime = match (
+            fields.optional("runtime-adapter"),
+            fields.optional("runtime-run"),
+        ) {
+            (None, None) => None,
+            (Some(adapter), Some(run)) => Some(RuntimePlane {
+                adapter: AdapterToken::new(adapter).ok_or(RecordError)?,
+                run: RunOutcome::parse(run).ok_or(RecordError)?,
+            }),
+            _ => return Err(RecordError),
+        };
+        let task = fields
+            .optional("task")
+            .map(|text| HandoffTask::new(text).map_err(|_| RecordError))
+            .transpose()?;
         let handoff = HandoffId::parse(fields.one("handoff")?).map_err(|_| RecordError)?;
         let base = object(fields.one("base")?)?;
         let tree = object(fields.one("tree")?)?;
@@ -207,6 +236,8 @@ impl SentRecord {
             pushed: read_flag(fields.one("pushed")?)?,
             manifest: Manifest::decode(fields.one("manifest")?.as_bytes())
                 .map_err(|_| RecordError)?,
+            runtime,
+            task,
         })
     }
 }

@@ -16,7 +16,13 @@
 //! trees; the receiver recomputes everything else and compares digests.
 //! Neither part holds a secret or an absolute path (HTP-001-R18): the
 //! envelope holds ids and digests, the manifest repository-relative paths
-//! the tree already carries.
+//! the tree already carries. From envelope 1.1 the envelope also holds the
+//! state vector's records (the task, the runtime plane and the memory
+//! plane), inside the `envelope` record: the message still has exactly
+//! two records. The task is the one free-text field; the sender checks it
+//! at approval and the domain checks it again whenever an envelope is
+//! parsed, so a received task never holds a secret-shaped value or an
+//! absolute path.
 
 use omnifrons_domain::handoff::envelope::{Envelope, EnvelopeFields};
 use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId};

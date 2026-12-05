@@ -178,6 +178,12 @@ export interface HandoffPrepare {
   remote?: string
   /** Whether a record was stored: only a built candidate is, and approval needs one. */
   recorded: boolean
+  /**
+   * The task the panel prefills (S4): the outgoing run's prompt, unchecked,
+   * or `null` when there was no run or no prompt. An answer without the
+   * field is malformed.
+   */
+  task: string | null
   preview: HandoffPreview
 }
 
@@ -291,7 +297,24 @@ export interface HandoffReceivePreview extends HandoffChanges {
   base: string
   commit: string
   manifestDigest: string
+  /** The state vector of an envelope 1.1 handoff; `null` for a 1.0 one, which carries no task and cannot be resumed. */
+  vector: HandoffVector | null
   state: HandoffState
+}
+
+/**
+ * A received handoff's state vector (S4, S5): the task the sender
+ * approved, checked again by the shell; the source adapter and how its last
+ * run ended (`none`, `exited`, `exited:<code>` or `killed`); and the memory
+ * plane, always `uncertain` with `no-sync-profile` in this slice, so the
+ * memory does not travel.
+ */
+export interface HandoffVector {
+  task: string | null
+  adapter: string
+  run: string
+  memoryState: 'uncertain'
+  memoryReason: 'no-sync-profile'
 }
 
 /** {@link handoffClaim}'s payload: the new worktree's path, for display only. */
@@ -326,6 +349,11 @@ export const HANDOFF_SHELL_CODES = [
   'handoff-concluded',
   'handoff-wrong-state',
   'handoff-not-approvable',
+  'handoff-task-too-long',
+  'handoff-task-control-character',
+  'handoff-task-secret-shaped',
+  'handoff-task-absolute-path',
+  'handoff-received-task-refused',
   'handoff-drift',
   'handoff-not-approved',
   'public-remote-unconfirmed',
@@ -363,6 +391,10 @@ export const HANDOFF_ERROR_CODES = [
 ] as const
 export type HandoffErrorCode = (typeof HANDOFF_ERROR_CODES)[number]
 
+/** Why a received task fails the check the sender runs at approval (HTP-001-R18). */
+export const HANDOFF_TASK_REASONS = ['empty', 'too-long', 'control-character', 'secret-shaped', 'absolute-path'] as const
+export type HandoffTaskReason = (typeof HANDOFF_TASK_REASONS)[number]
+
 /**
  * The reason tokens each `HandoffReason`-carrying code may carry: a token
  * outside its code's set drops the detail rather than showing a reason
@@ -394,6 +426,7 @@ export const HANDOFF_REASON_TOKENS = {
     'manifest-mismatch',
     'ref-moved',
   ],
+  'handoff-received-task-refused': HANDOFF_TASK_REASONS,
 } as const satisfies Record<string, readonly string[]>
 export type HandoffReasonCode = keyof typeof HANDOFF_REASON_TOKENS
 
@@ -648,6 +681,20 @@ async function call<T>(
   return read(r, r.object(answer, 'payload'))
 }
 
+const RUN_OUTCOME = /^(?:none|exited|killed|exited:(?:0|-?[1-9][0-9]{0,9}))$/
+
+/** A received state vector, read strictly: the run outcome in the checkpoint's spelling, the memory plane as this slice knows it. */
+function readVector(r: Reader, value: unknown, field: string): HandoffVector {
+  const body = r.object(value, field)
+  return {
+    task: body.task === null ? null : r.text(body.task, `${field}.task`),
+    adapter: r.text(body.adapter, `${field}.adapter`, (token) => AGENT.test(token)),
+    run: r.text(body.run, `${field}.run`, (token) => RUN_OUTCOME.test(token)),
+    memoryState: r.token(body.memoryState, `${field}.memoryState`, ['uncertain'] as const),
+    memoryReason: r.token(body.memoryReason, `${field}.memoryReason`, ['no-sync-profile'] as const),
+  }
+}
+
 /**
  * Prepare a handoff of the active workspace (S2): the shell stops nothing
  * (a live run is refused `harness-not-stopped` or `run-active`), builds the
@@ -671,6 +718,7 @@ export async function handoffPrepare(adapterId: string, selected: readonly strin
       schema: 'omnifrons.handoff-prepare/1' as const,
       remote: r.optionalText(body.remote, 'remote'),
       recorded: r.flag(body.recorded, 'recorded'),
+      task: body.task === null ? null : r.anyText(body.task, 'task'),
       preview: readPreview(r, body.preview, 'preview'),
     })
   })
@@ -680,10 +728,15 @@ export async function handoffPrepare(adapterId: string, selected: readonly strin
  * Approve the prepared handoff: the shell rebuilds the candidate and
  * refuses `handoff-not-approvable` while a block remains, or
  * `handoff-drift` (naming the changed parts) when it differs from the
- * preview. Invokes `handoff_approve` with `{ handoffId }`.
+ * preview. `task` is the edited task that travels (S4): `null`, or an empty
+ * one, means no task; one holding a secret-shaped value, an absolute path,
+ * a control character or over 2048 bytes is refused with its own code
+ * (`handoff-task-secret-shaped`, `handoff-task-absolute-path`,
+ * `handoff-task-control-character`, `handoff-task-too-long`) and nothing is
+ * recorded. Invokes `handoff_approve` with `{ handoffId, task }`.
  */
-export async function handoffApprove(handoffId: string): Promise<HandoffApprove> {
-  return call('handoff_approve', { handoffId }, (r, body) => {
+export async function handoffApprove(handoffId: string, task: string | null = null): Promise<HandoffApprove> {
+  return call('handoff_approve', { handoffId, task }, (r, body) => {
     r.schema(body, 'omnifrons.handoff-approve/1')
     return {
       schema: 'omnifrons.handoff-approve/1' as const,
@@ -860,6 +913,7 @@ export async function handoffReceivePreview(managedRef: string): Promise<Handoff
       commit: r.text(body.commit, 'commit', isObjectId),
       manifestDigest: r.text(body.manifestDigest, 'manifestDigest', (hex) => DIGEST.test(hex)),
       ...readChanges(r, body, ''),
+      vector: body.vector === null ? null : readVector(r, body.vector, 'vector'),
       state: r.token(body.state, 'state', HANDOFF_STATES),
     })
   })

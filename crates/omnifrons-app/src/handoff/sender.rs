@@ -9,6 +9,9 @@ use omnifrons_domain::handoff::envelope::EnvelopeFields;
 use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, LogicalAgentId, ManagedRef};
 use omnifrons_domain::handoff::manifest::RepoPath;
 use omnifrons_domain::handoff::state::HandoffState;
+use omnifrons_domain::handoff::vector::{
+    AdapterToken, HandoffTask, MemoryPlane, RunOutcome, RuntimePlane, StateVector, TaskError,
+};
 use omnifrons_domain::outbox::{OutboxPath, RunId};
 use omnifrons_domain::scope::ProcessTerminalState;
 use omnifrons_domain::switch_checkpoint::Unproven;
@@ -49,6 +52,33 @@ impl HarnessRun {
             }
         }
     }
+}
+
+impl HarnessRun {
+    /// How the run ended, as the runtime plane carries it: only a proven
+    /// end (or no run) has an outcome.
+    ///
+    /// # Errors
+    /// What [`Self::quiescence`] refuses.
+    pub fn outcome(&self) -> Result<RunOutcome, Unproven> {
+        self.quiescence()?;
+        Ok(match self.terminal {
+            Some(ProcessTerminalState::Exited { code }) if self.run.is_some() => {
+                RunOutcome::Exited { code }
+            }
+            Some(ProcessTerminalState::Killed) if self.run.is_some() => RunOutcome::Killed,
+            _ => RunOutcome::NoRun,
+        })
+    }
+}
+
+/// The runtime plane of `agent`'s adapter after a run that ended
+/// `outcome`; `None` when the agent id is not an adapter token.
+fn runtime_plane(agent: &LogicalAgentId, outcome: RunOutcome) -> Option<RuntimePlane> {
+    AdapterToken::new(agent.as_str()).map(|adapter| RuntimePlane {
+        adapter,
+        run: outcome,
+    })
 }
 
 /// What [`prepare`] needs.
@@ -140,10 +170,11 @@ pub fn prepare(
     ports: &HandoffPorts<'_>,
     request: PrepareRequest,
 ) -> Result<Prepared, HandoffError> {
-    request
+    let outcome = request
         .harness
-        .quiescence()
+        .outcome()
         .map_err(HandoffError::HarnessActive)?;
+    let runtime = runtime_plane(&request.agent, outcome);
     let handoff = new_handoff_id(ports)?;
     let policy = CandidatePolicy::new(request.outbox.clone());
     let built = candidate::build(ports, &request.repo, &handoff, &policy, &request.selected)?;
@@ -175,6 +206,8 @@ pub fn prepare(
         ref_created: false,
         pushed: false,
         manifest,
+        runtime,
+        task: None,
     };
     save(ports, &record)?;
     Ok(Prepared {
@@ -184,22 +217,68 @@ pub fn prepare(
     })
 }
 
-/// Approve a prepared handoff: rebuild its candidate and bind it.
+/// Approve a prepared handoff with no task, keeping the runtime plane
+/// prepare recorded: rebuild its candidate and bind it. See
+/// [`approve_with_task`].
 ///
 /// # Errors
-/// [`HandoffError::NotApprovable`] while a block remains,
-/// [`HandoffError::Drift`] when the rebuilt candidate differs from the
-/// preview, [`HandoffError::WrongState`] past `prepared`,
-/// [`HandoffError::Concluded`] once ended, [`HandoffError::NotFound`].
+/// As [`approve_with_task`], except [`HandoffError::TaskRefused`] and
+/// [`HandoffError::HarnessActive`].
 pub fn approve(
     ports: &HandoffPorts<'_>,
     repo: &Path,
     handoff: &HandoffId,
 ) -> Result<ApprovalBinding, HandoffError> {
+    approve_checked(ports, repo, handoff, None, None)
+}
+
+/// Approve a prepared handoff: check the edited `task` and the `run` seen
+/// now, rebuild its candidate and bind it. A `task` that is empty or only
+/// whitespace, or `None`, means no task. The runtime plane becomes the
+/// run seen at approval, so a run that ended after prepare is the one the
+/// vector names, and a record prepared before the runtime plane existed
+/// still carries its task. Both are checked before anything else
+/// changes, so a refusal leaves the record as it was.
+///
+/// # Errors
+/// [`HandoffError::TaskRefused`] for a task that is too long, holds a
+/// control character, a secret-shaped value or an absolute path (R18),
+/// [`HandoffError::HarnessActive`] when `run` is not proven ended,
+/// [`HandoffError::NotApprovable`] while a block remains,
+/// [`HandoffError::Drift`] when the rebuilt candidate differs from the
+/// preview, [`HandoffError::WrongState`] past `prepared`,
+/// [`HandoffError::Concluded`] once ended, [`HandoffError::NotFound`].
+pub fn approve_with_task(
+    ports: &HandoffPorts<'_>,
+    repo: &Path,
+    handoff: &HandoffId,
+    task: Option<&str>,
+    run: &HarnessRun,
+) -> Result<ApprovalBinding, HandoffError> {
+    approve_checked(ports, repo, handoff, task, Some(run))
+}
+
+/// [`approve_with_task`]; with no `run`, the recorded runtime plane stays.
+fn approve_checked(
+    ports: &HandoffPorts<'_>,
+    repo: &Path,
+    handoff: &HandoffId,
+    task: Option<&str>,
+    run: Option<&HarnessRun>,
+) -> Result<ApprovalBinding, HandoffError> {
     let mut record = load_open(ports, handoff)?;
     if record.state != HandoffState::Prepared {
         return Err(HandoffError::WrongState(record.state));
     }
+    let outcome = run
+        .map(HarnessRun::outcome)
+        .transpose()
+        .map_err(HandoffError::HarnessActive)?;
+    let task = match task.map(HandoffTask::new) {
+        None | Some(Err(TaskError::Empty)) => None,
+        Some(Ok(task)) => Some(task),
+        Some(Err(reason)) => return Err(HandoffError::TaskRefused(reason)),
+    };
     let policy = CandidatePolicy::new(record.outbox.clone());
     let built = candidate::build(ports, repo, handoff, &policy, &record.selected)?;
     let binding = built
@@ -211,6 +290,10 @@ pub fn approve(
         .check(&binding)
         .map_err(HandoffError::Drift)?;
     record.approved = true;
+    record.task = task;
+    if let Some(outcome) = outcome {
+        record.runtime = runtime_plane(&record.agent, outcome);
+    }
     save(ports, &record)?;
     Ok(binding)
 }
@@ -333,7 +416,11 @@ pub fn publish(
             base: record.binding.base().clone(),
             commit: record.binding.base().clone(),
             manifest: *record.binding.manifest(),
-            vector: None,
+            vector: record.runtime.clone().map(|runtime| StateVector {
+                task: record.task.clone(),
+                runtime,
+                memory: MemoryPlane::NotObserved,
+            }),
         };
         let text =
             message::encode(fields, &record.manifest).map_err(|_| HandoffError::RecordCorrupt)?;

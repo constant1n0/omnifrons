@@ -20,3 +20,5 @@ mod prepare;
 mod publish;
 #[path = "handoff/receive.rs"]
 mod receive;
+#[path = "handoff/vector.rs"]
+mod vector;

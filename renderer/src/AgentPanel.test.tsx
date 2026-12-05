@@ -16334,6 +16334,7 @@ describe('AgentPanel hosts the portable-work handoff (task T6)', () => {
     schema: 'omnifrons.handoff-prepare/1',
     remote: 'origin',
     recorded: true,
+    task: null,
     preview: {
       handoffId: '20261201T120000Z-0123456789abcdef',
       base: 'a1'.repeat(20),
