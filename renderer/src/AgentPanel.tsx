@@ -1204,9 +1204,10 @@ function formatManagedBlockState(status: GuidanceStatus): string {
     case 'current':
       return 'block current'
     case 'outdated':
-      return status.writeRefusal === null
-        ? `block outdated (template ${status.templateVersion})`
-        : 'block left by an earlier version — remove it'
+      if (status.writeRefusal !== null) {
+        return 'block left by an earlier version — remove it'
+      }
+      return `block outdated (template ${status.templateVersion})`
     case 'modified':
       return 'block modified — resolve by hand or restore'
     case 'malformed':

@@ -705,8 +705,8 @@ pub struct EmptySkillsBody;
 /// with advice that is wrong for that outbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "the outbox is declared as the project root; no guidance block fits it: an ignore rule would \
-     ignore the whole project and the note would mark the whole project write-only"
+    "an outbox declared as the project root gets no guidance block: its ignore rule would ignore \
+     every file in the project, and its note would mark every file write-only"
 )]
 pub struct OutboxIsProjectRoot;
 
