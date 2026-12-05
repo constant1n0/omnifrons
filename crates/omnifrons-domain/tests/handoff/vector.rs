@@ -152,6 +152,9 @@ fn a_task_naming_an_absolute_path_is_refused() {
         "see ~root/.ssh",
         "\\\\?\\C:\\x",
         "/étc/x",
+        // The native review's R3-001: a POSIX path may start with `//`.
+        "edit //etc/passwd",
+        "see (//srv/share/x)",
     ] {
         assert_eq!(
             HandoffTask::new(text).map(|task| task.as_str().to_string()),
@@ -178,6 +181,9 @@ fn a_task_with_relative_paths_urls_and_slashes_is_portable() {
         "http://a.com//x and ssh://host/x",
         "C:foo is a drive-relative name",
         "keep %USERPROFILE%\\x",
+        "add a //TODO here",
+        "a //comment",
+        "see https://host/a//b",
     ] {
         assert_eq!(
             HandoffTask::new(text).map(|task| task.as_str().to_string()),

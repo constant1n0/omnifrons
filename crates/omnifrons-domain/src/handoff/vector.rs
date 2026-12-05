@@ -109,7 +109,9 @@ impl HandoffTask {
 /// text's start or after any character that is not a letter, a digit,
 /// `.`, `_`, `/` or `\` (Unicode whitespace, `:`, `>` and every other
 /// punctuation mark included):
-/// - Unix: `/` then a letter, digit, `.`, `_`, `-`, `~` or `@`;
+/// - Unix: `/` then a letter, digit, `.`, `_`, `-`, `~` or `@`, or `//`
+///   then such a character and a word holding another `/` (not after `:`,
+///   so a URL's authority and a `//comment` pass);
 /// - home: `~/` or `~user/`;
 /// - Windows: one letter, `:`, then `\` or `/`;
 /// - UNC: `\\` then a letter or digit, and the `\\?\` and `\\.\` device
@@ -122,7 +124,8 @@ impl HandoffTask {
 fn names_absolute_path(text: &str) -> bool {
     let mut previous: Option<char> = None;
     for (index, ch) in text.char_indices() {
-        if previous.is_none_or(starts_word_after) && starts_absolute_path(&text[index..]) {
+        if previous.is_none_or(starts_word_after) && starts_absolute_path(&text[index..], previous)
+        {
             return true;
         }
         previous = Some(ch);
@@ -135,12 +138,27 @@ fn starts_word_after(ch: char) -> bool {
     !(ch.is_alphanumeric() || matches!(ch, '.' | '_' | '/' | '\\'))
 }
 
-fn starts_absolute_path(rest: &str) -> bool {
+fn starts_absolute_path(rest: &str, previous: Option<char>) -> bool {
     let path_char = |ch: Option<char>| {
         ch.is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-' | '~' | '@'))
     };
     let mut chars = rest.chars();
     match (chars.next(), chars.next(), chars.next()) {
+        (Some('/'), Some('/'), next) => {
+            // POSIX may treat a leading `//` as absolute. A URL's `//`
+            // follows `:`, and a `//comment` has no second slash.
+            let word = rest[2..]
+                .split(|ch: char| {
+                    ch.is_whitespace()
+                        || matches!(
+                            ch,
+                            '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',' | ';' | '|'
+                        )
+                })
+                .next()
+                .unwrap_or_default();
+            previous != Some(':') && path_char(next) && word.contains('/')
+        }
         (Some('/'), next, _) => path_char(next),
         (Some('~'), _, _) => {
             let user = rest[1..].trim_start_matches(|ch: char| {
