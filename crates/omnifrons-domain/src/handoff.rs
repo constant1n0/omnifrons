@@ -16,6 +16,7 @@
 //! - [`credential_scan`]: credential path rules and the content check.
 //! - [`state`]: the HTP-001-R1 state machine.
 //! - [`envelope`]: the unsigned local envelope.
+//! - [`vector`]: the state vector's task, runtime and memory planes.
 //! - [`remote`]: the remote URL policy.
 //!
 //! Nothing here reads a file, runs Git or hashes: the application layer
@@ -29,5 +30,6 @@ pub mod manifest;
 mod records;
 pub mod remote;
 pub mod state;
+pub mod vector;
 
 pub use records::FramingError;

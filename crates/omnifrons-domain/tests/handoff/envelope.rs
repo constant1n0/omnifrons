@@ -34,6 +34,7 @@ fn fields() -> EnvelopeFields {
         base: oid(BASE),
         commit: oid(COMMIT),
         manifest: digest(),
+        vector: None,
     }
 }
 
@@ -67,7 +68,7 @@ fn the_envelope_is_always_published_unverified_with_a_manual_claim() {
     assert_eq!(envelope.claim(), ClaimMode::Manual);
     assert_eq!(ClaimMode::Manual.as_str(), "manual");
     assert_eq!(envelope.fields(), &fields());
-    assert_eq!(envelope.minor(), Envelope::MINOR);
+    assert_eq!(envelope.minor(), Envelope::WORKSPACE_ONLY_MINOR);
     assert_eq!(
         envelope.managed_ref(),
         ManagedRef::new(fields().agent, fields().handoff)
@@ -114,7 +115,14 @@ fn an_unknown_major_is_refused_and_a_newer_minor_keeps_its_unknown_fields() {
         Envelope::parse(&major),
         Err(EnvelopeError::UnsupportedMajor(2))
     );
-    let newer = canonical().replace("envelope/1.0", "envelope/1.3") + &rec("signature", "later");
+    // From minor 1 the state vector's records are required (handoff-resume
+    // S5), so a newer minor carries them too.
+    let newer = canonical().replace("envelope/1.0", "envelope/1.3")
+        + &rec("runtime.adapter", "agent-1")
+        + &rec("runtime.run", "none")
+        + &rec("memory.state", "uncertain")
+        + &rec("memory.reason", "no-sync-profile")
+        + &rec("signature", "later");
     let envelope = Envelope::parse(&newer).expect("a newer minor parses");
     assert_eq!(envelope.minor(), 3);
     assert_eq!(

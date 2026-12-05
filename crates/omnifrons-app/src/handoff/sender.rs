@@ -333,6 +333,7 @@ pub fn publish(
             base: record.binding.base().clone(),
             commit: record.binding.base().clone(),
             manifest: *record.binding.manifest(),
+            vector: None,
         };
         let text =
             message::encode(fields, &record.manifest).map_err(|_| HandoffError::RecordCorrupt)?;

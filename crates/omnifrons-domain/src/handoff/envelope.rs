@@ -8,24 +8,35 @@
 //!
 //! Fields: the handoff id (whose timestamp is the creation time), the
 //! logical agent, the project identity (S9), the optional predecessor
-//! handoff, the state, the claim mode, and the workspace state vector:
-//! base commit, handoff commit and manifest digest. The managed ref is
-//! derived from the agent and the handoff, never stored. The task, scope,
-//! inventory digest, source device and signature are not part of this
-//! minor. Nothing in it is a secret, an approval or a raw filesystem path
-//! (HTP-001-R18): every value is a validated id or digest.
+//! handoff, the state, the claim mode, the workspace plane (base commit,
+//! handoff commit and manifest digest) and, from minor 1, the rest of the
+//! state vector ([`super::vector`]): the task, the runtime plane and the
+//! memory plane. The managed ref is derived from the agent and the
+//! handoff, never stored. Scope, inventory digest, source device, writer
+//! epoch and signature are not part of this minor. Nothing in it is a
+//! secret, an approval or a raw filesystem path (HTP-001-R18): every
+//! value is a validated id, digest or token, and the task text passes
+//! [`HandoffTask::new`]'s check on both sides.
 //!
 //! # Encoding
 //!
 //! The manifest's record framing (`key=<byte length>:<value>\n`), first
 //! `schema=omnifrons.handoff-envelope/<major>.<minor>`. A parser rejects
 //! an unknown major and keeps unknown fields, in order (HTP-001-R13).
+//! Minor 0 holds the workspace plane only; from minor 1 the vector's
+//! records follow it (`task`, when there is one, `runtime.adapter`,
+//! `runtime.run`, `memory.state`, `memory.reason`) and every one but
+//! `task` is required. A 1.0 reader keeps them as unknown fields. A
+//! minor-0 text holding a vector record is refused.
 
 use super::ids::{
     GitObjectId, HandoffId, LogicalAgentId, ManagedRef, ManifestDigest, ProjectIdentity,
 };
 use super::records::{self, FramingError};
 use super::state::HandoffState;
+use super::vector::{
+    AdapterToken, HandoffTask, MemoryPlane, RunOutcome, RuntimePlane, StateVector, TaskError,
+};
 
 /// The envelope's values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +55,8 @@ pub struct EnvelopeFields {
     pub commit: GitObjectId,
     /// The digest of the approved manifest's canonical bytes.
     pub manifest: ManifestDigest,
+    /// The rest of the state vector; `None` only in a minor-0 envelope.
+    pub vector: Option<StateVector>,
 }
 
 /// How a handoff may be claimed.
@@ -98,10 +111,13 @@ pub enum EnvelopeError {
     /// The schema's major version is not [`Envelope::MAJOR`].
     #[error("the envelope's schema major {0} is not supported")]
     UnsupportedMajor(u32),
+    /// The task fails [`HandoffTask::new`]'s check.
+    #[error("the envelope's task cannot travel: {0}")]
+    Task(TaskError),
 }
 
 /// The known keys, in encoding order.
-const KEYS: [&str; 9] = [
+const KEYS: [&str; 14] = [
     "handoff",
     "agent",
     "project",
@@ -111,6 +127,20 @@ const KEYS: [&str; 9] = [
     "workspace.base",
     "workspace.commit",
     "workspace.manifest",
+    "task",
+    "runtime.adapter",
+    "runtime.run",
+    "memory.state",
+    "memory.reason",
+];
+
+/// The vector's keys, which only minor 1 and later hold.
+const VECTOR_KEYS: [&str; 5] = [
+    "task",
+    "runtime.adapter",
+    "runtime.run",
+    "memory.state",
+    "memory.reason",
 ];
 
 impl Envelope {
@@ -118,12 +148,17 @@ impl Envelope {
     pub const SCHEMA_NAME: &'static str = "omnifrons.handoff-envelope";
     /// The schema major this build reads and writes.
     pub const MAJOR: u32 = 1;
-    /// The schema minor this build writes.
-    pub const MINOR: u32 = 0;
+    /// The schema minor this build writes when the fields hold a state
+    /// vector.
+    pub const MINOR: u32 = 1;
+    /// The schema minor of fields without a state vector: the workspace
+    /// plane alone.
+    pub const WORKSPACE_ONLY_MINOR: u32 = 0;
     /// The largest envelope text a parser reads.
     pub const MAX_BYTES: usize = 256 * 1024;
 
-    /// The envelope of `fields`, at [`Self::MINOR`].
+    /// The envelope of `fields`: at [`Self::MINOR`] with a state vector,
+    /// at [`Self::WORKSPACE_ONLY_MINOR`] without one.
     ///
     /// # Errors
     ///
@@ -137,9 +172,14 @@ impl Envelope {
         if fields.predecessor.as_ref() == Some(&fields.handoff) {
             return Err(EnvelopeError::PredecessorIsSelf);
         }
+        let minor = if fields.vector.is_some() {
+            Self::MINOR
+        } else {
+            Self::WORKSPACE_ONLY_MINOR
+        };
         Ok(Self {
             fields,
-            minor: Self::MINOR,
+            minor,
             extra: Vec::new(),
         })
     }
@@ -199,6 +239,15 @@ impl Envelope {
         records::push(&mut out, "workspace.base", fields.base.as_str());
         records::push(&mut out, "workspace.commit", fields.commit.as_str());
         records::push(&mut out, "workspace.manifest", &fields.manifest.to_hex());
+        if let Some(vector) = &fields.vector {
+            if let Some(task) = &vector.task {
+                records::push(&mut out, "task", task.as_str());
+            }
+            records::push(&mut out, "runtime.adapter", vector.runtime.adapter.as_str());
+            records::push(&mut out, "runtime.run", &vector.runtime.run.as_token());
+            records::push(&mut out, "memory.state", vector.memory.state());
+            records::push(&mut out, "memory.reason", vector.memory.reason());
+        }
         for (key, value) in &self.extra {
             records::push(&mut out, key, value);
         }
@@ -212,8 +261,11 @@ impl Envelope {
     /// An [`EnvelopeError`] naming the first rule the text breaks: size,
     /// framing, `schema` not first, an unknown major, a repeated or
     /// missing known record, a malformed value, a state other than
-    /// `published-unverified`, a claim other than `manual`, or what
-    /// [`Self::new`] refuses.
+    /// `published-unverified`, a claim other than `manual`, a vector record
+    /// in a minor-0 text, a missing or malformed vector record from minor
+    /// 1 (a run end that is not proven, a memory plane other than
+    /// `uncertain`/`no-sync-profile`), a task [`HandoffTask::new`]
+    /// refuses, or what [`Self::new`] refuses.
     pub fn parse(text: &str) -> Result<Self, EnvelopeError> {
         if text.len() > Self::MAX_BYTES {
             return Err(EnvelopeError::TooLarge);
@@ -272,12 +324,47 @@ impl Envelope {
                 .map_err(invalid("workspace.commit"))?,
             manifest: ManifestDigest::from_hex(required("workspace.manifest")?)
                 .ok_or(EnvelopeError::InvalidValue("workspace.manifest"))?,
+            vector: if minor == Self::WORKSPACE_ONLY_MINOR {
+                if let Some(key) = VECTOR_KEYS.into_iter().find(|key| optional(key).is_some()) {
+                    return Err(EnvelopeError::InvalidValue(key));
+                }
+                None
+            } else {
+                Some(parse_vector(&optional)?)
+            },
         };
         let mut envelope = Self::new(fields)?;
         envelope.minor = minor;
         envelope.extra = extra;
         Ok(envelope)
     }
+}
+
+/// The vector a minor-1 or later text holds, from its known records.
+fn parse_vector<'a>(
+    optional: &dyn Fn(&'static str) -> Option<&'a str>,
+) -> Result<StateVector, EnvelopeError> {
+    let required = |name: &'static str| optional(name).ok_or(EnvelopeError::MissingField(name));
+    let task = optional("task")
+        .map(HandoffTask::new)
+        .transpose()
+        .map_err(EnvelopeError::Task)?;
+    let adapter = AdapterToken::new(required("runtime.adapter")?)
+        .ok_or(EnvelopeError::InvalidValue("runtime.adapter"))?;
+    let run = RunOutcome::parse(required("runtime.run")?)
+        .ok_or(EnvelopeError::InvalidValue("runtime.run"))?;
+    let state = required("memory.state")?;
+    let reason = required("memory.reason")?;
+    if state != MemoryPlane::NotObserved.state() {
+        return Err(EnvelopeError::InvalidValue("memory.state"));
+    }
+    let memory =
+        MemoryPlane::parse(state, reason).ok_or(EnvelopeError::InvalidValue("memory.reason"))?;
+    Ok(StateVector {
+        task,
+        runtime: RuntimePlane { adapter, run },
+        memory,
+    })
 }
 
 /// A `map_err` adapter that reports `name` as malformed, whatever the

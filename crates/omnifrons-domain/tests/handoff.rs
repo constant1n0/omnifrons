@@ -12,4 +12,5 @@ mod handoff {
     mod manifest;
     mod remote;
     mod state;
+    mod vector;
 }
