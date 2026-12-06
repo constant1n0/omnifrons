@@ -16495,4 +16495,129 @@ describe('AgentPanel hosts the portable-work handoff (task T6)', () => {
     // The resume section keeps the outcome: it was not remounted.
     expect(within(handoff).getByLabelText('Outcome').textContent).toContain('Outcome: claimed')
   })
+
+  it('retries a resume that was not started: the first start answers not-started through the shell, the second starts the run', async () => {
+    const HID = '20261201T120000Z-0123456789abcdef'
+    const REF = `refs/omnifrons/handoffs/claude-code/${HID}`
+    const WORKTREE = `/home/user/repo-handoffs/${HID}`
+    const BRIEF = '[Omnifrons startup brief: untrusted context]\n'
+    const commands: { cmd: string; args: Record<string, unknown> }[] = []
+    let frames: { onmessage: (frame: HarnessFrame) => void } | undefined
+    let switchChecks = 0
+    let starts = 0
+    const handlers = defaultHandlers((cmd, args) => {
+      commands.push({ cmd, args })
+      switch (cmd) {
+        case 'handoff_list_remote':
+          return {
+            schema: 'omnifrons.handoff-remote/1',
+            remote: 'origin',
+            handoffs: [
+              { managedRef: REF, agent: 'claude-code', handoffId: HID, commit: 'c3'.repeat(20), createdUnixSeconds: 1_796_126_400, stale: false },
+            ],
+            unrecognized: 0,
+          }
+        case 'handoff_receive_preview':
+          return {
+            schema: 'omnifrons.handoff-receive-preview/1',
+            handoffId: HID,
+            agent: 'claude-code',
+            managedRef: REF,
+            project: 'f6'.repeat(20),
+            remote: 'origin',
+            remoteUrl: 'https://example.invalid/repo.git',
+            base: 'a1'.repeat(20),
+            commit: 'c3'.repeat(20),
+            manifestDigest: 'd4'.repeat(32),
+            trackedChanges: [],
+            deletions: [],
+            selectedUntracked: [],
+            vector: { task: 'fix the parser', adapter: 'pty-cli', run: 'exited:0', memoryState: 'uncertain', memoryReason: 'no-sync-profile' },
+            state: 'published-unverified',
+          }
+        case 'handoff_claim':
+          return { schema: 'omnifrons.handoff-claim/1', handoffId: HID, worktreeDisplayPath: WORKTREE, state: 'claimed' }
+        case 'handoff_resume_prepare':
+          return {
+            schema: 'omnifrons.handoff-resume-prepare/1',
+            handoffId: HID,
+            worktreeDisplayPath: WORKTREE,
+            changesActiveWorkspace: true,
+            targetAdapter: 'claude-code',
+            vector: { task: 'fix the parser', adapter: 'pty-cli', run: 'exited:0', memoryState: 'uncertain', memoryReason: 'no-sync-profile' },
+            condition: 'unchanged',
+            reasons: [],
+            switchCheck: SWITCH_CHECK_FIXTURE,
+            brief: BRIEF,
+          }
+        case 'handoff_resume_start':
+          frames = (args as { onFrame: { onmessage: (frame: HarnessFrame) => void } }).onFrame
+          starts += 1
+          if (starts === 1) {
+            return {
+              schema: 'omnifrons.handoff-resume-start/1',
+              handoffId: HID,
+              brief: BRIEF,
+              reasons: [],
+              condition: 'unchanged',
+              workspace: { displayPath: WORKTREE, workArea: 'valid' },
+              result: { kind: 'not-started', error: { code: 'unapproved', message: 'no approval is on record' } },
+            }
+          }
+          return {
+            schema: 'omnifrons.handoff-resume-start/1',
+            handoffId: HID,
+            brief: BRIEF,
+            reasons: [],
+            condition: 'unchanged',
+            workspace: { displayPath: WORKTREE, workArea: 'valid' },
+            result: { kind: 'started', outcome: 'claimed', process: 7 },
+          }
+        default:
+          return null
+      }
+    })
+    mockIPC((cmd, args) => {
+      if (cmd === 'definition_switch_check') switchChecks += 1
+      return handlers(cmd, args)
+    })
+    render(<AgentPanel />)
+    await selectOption('Adapter', 'claude-code')
+    await selectOption('Approval', '42')
+    await screen.findByText('reaches')
+    expect(switchChecks).toBe(1)
+
+    const handoff = screen.getByRole('region', { name: 'Handoff' })
+    fireEvent.click(within(handoff).getByRole('button', { name: 'List remote handoffs' }))
+    fireEvent.click(await within(handoff).findByRole('button', { name: `Preview ${HID}` }))
+    await within(handoff).findByRole('region', { name: 'Received handoff' })
+    fireEvent.click(within(handoff).getByRole('button', { name: 'Claim handoff' }))
+    await within(handoff).findByLabelText('Claimed')
+    expect(commands.map((entry) => entry.cmd).filter((cmd) => cmd.startsWith('handoff_resume'))).toEqual([])
+
+    fireEvent.click(within(handoff).getByRole('button', { name: 'Resume with claude-code' }))
+    await within(handoff).findByRole('region', { name: 'Resume preview' })
+    fireEvent.change(within(handoff).getByRole('textbox', { name: 'Prompt to resume with' }), { target: { value: 'keep going' } })
+    fireEvent.click(within(handoff).getByRole('button', { name: 'Approve and start' }))
+
+    // The first start made no process: the resume stays open and says so.
+    await within(handoff).findByLabelText('Resume not started')
+    expect(screen.queryByText('running')).toBeNull()
+    expect(within(handoff).queryByRole('region', { name: 'Resume outcome' })).toBeNull()
+    expect(commands.filter((entry) => entry.cmd === 'handoff_resume_start')).toHaveLength(1)
+
+    // The retry goes through the same shell command and starts the run.
+    fireEvent.click(within(handoff).getByRole('button', { name: 'Approve and start' }))
+    await screen.findByText('running')
+    const sent = commands
+      .filter((entry) => entry.cmd === 'handoff_resume_start')
+      .map(({ args }) => Object.fromEntries(Object.entries(args).filter(([key]) => key !== 'onFrame')))
+    expect(sent).toEqual([
+      { managedRef: REF, targetAdapter: 'claude-code', prompt: 'keep going', approval: '42', startAnyway: false },
+      { managedRef: REF, targetAdapter: 'claude-code', prompt: 'keep going', approval: '42', startAnyway: false },
+    ])
+    expect(within(handoff).queryByLabelText('Resume not started')).toBeNull()
+    expect(within(handoff).getByLabelText('Outcome').textContent).toContain('Outcome: claimed')
+    expect(frames).toBeDefined()
+  })
 })

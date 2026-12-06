@@ -179,6 +179,25 @@ fn with_no_run_the_runtime_plane_keeps_the_logical_agent() {
 }
 
 #[test]
+fn an_adapter_named_without_a_run_is_dropped_and_the_logical_agent_stands() {
+    // A caller that names an adapter but has no run to attribute it to:
+    // the plane is the logical agent's, never the stray adapter's.
+    let device = device();
+    let stray = HarnessRun {
+        run: None,
+        terminal: None,
+        adapter: Some(AdapterId::parse("pty-cli").expect("a built-in adapter")),
+    };
+    let id = ready_with(&device, &stray, None);
+    assert_eq!(sent(&device, &id).runtime, Some(plane(RunOutcome::NoRun)));
+    // Approving with the same stray adapter keeps it out too.
+    let later = self::device();
+    let id = ready_with(&later, &exited(Some(0)), None);
+    approve_with_task(&later.ports(), later.repo(), &id, None, &stray).expect("approve");
+    assert_eq!(sent(&later, &id).runtime, Some(plane(RunOutcome::NoRun)));
+}
+
+#[test]
 fn approve_stores_the_edited_task_trimmed() {
     let device = device();
     let id = ready_with(
