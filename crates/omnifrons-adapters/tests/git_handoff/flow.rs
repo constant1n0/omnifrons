@@ -3,19 +3,30 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use omnifrons_adapters::{FsHandoffStore, GitCli, Sha2Hasher};
+use omnifrons_adapters::{FsDefinitionTree, FsHandoffStore, GitCli, Sha2Hasher};
 use omnifrons_app::clock::Clock;
+use omnifrons_app::definition::DefinitionPorts;
+use omnifrons_app::handoff::record::{ReceivedRecord, ResumeMark};
 use omnifrons_app::handoff::store::{HandoffStore as _, Role, Terminal};
 use omnifrons_app::handoff::{
-    Claim, ClaimRequest, ConsentCheck, HandoffError, HandoffPorts, HarnessRun, PrepareRequest,
-    Published, approve, check_consent, claim, confirm_public_remote, grant_consent, list_remote,
-    prepare, publish, receive_preview,
+    Claim, ClaimRequest, ConsentCheck, HandoffError, HandoffPorts, HarnessRun, PlanRequest,
+    PrepareRequest, Published, ResumeEnd, ResumeRefusal, ResumeRequest, ResumeState, approve,
+    approve_with_task, begin_resume, check_consent, claim, confirm_public_remote, grant_consent,
+    list_remote, plan_resume, prepare, prepare_resume, publish, receive_preview, record_resume,
 };
+use omnifrons_app::switch::SwitchOutcome;
+use omnifrons_domain::adapter::{AdapterId, AgentPrompt};
 use omnifrons_domain::handoff::candidate::ExclusionClass;
 use omnifrons_domain::handoff::ids::{LogicalAgentId, ManagedRef};
 use omnifrons_domain::handoff::manifest::RepoPath;
 use omnifrons_domain::handoff::state::HandoffState;
+use omnifrons_domain::handoff::vector::{
+    AdapterToken, HandoffTask, MemoryPlane, RunOutcome, RuntimePlane, StateVector,
+};
 use omnifrons_domain::outbox::OutboxPath;
+use omnifrons_domain::outbox::RunId;
+use omnifrons_domain::scope::ProcessTerminalState;
+use omnifrons_domain::switch_brief::WorktreeCondition;
 
 use crate::support::{Sandbox, index_bytes, write};
 
@@ -521,4 +532,303 @@ fn a_claim_from_a_linked_worktree_nests_inside_no_worktree() {
     for root in [&main, &linked] {
         assert!(!expected.starts_with(root), "{}", root.display());
     }
+}
+
+// -- Resume after a claim (handoff-resume S3, S2, S5), end to end --
+
+/// The adapter the sender ran, as the vector names it.
+const SOURCE: &str = "stream-json-cli";
+/// The task the sender approved: a repository-relative path is allowed.
+const TASK: &str = "finish the parser tests in src/lib.rs";
+
+/// What a resume test needs once a handoff with a vector is claimed.
+struct Claimed {
+    fixture: Fixture,
+    published: Published,
+    claim: Claim,
+}
+
+/// The second clone's device, over the receiver's own store.
+fn receiver_device<'a>(sandbox: &'a Sandbox, fixture: &Fixture) -> Device<'a> {
+    Device {
+        repo: canonical(&fixture.receiver_repo),
+        git: &sandbox.cli,
+        store: FsHandoffStore::under(&sandbox.path("receiver-data")),
+    }
+}
+
+/// The sender prepares with a stopped `stream-json-cli` run, approves with
+/// a task and publishes; the second clone previews (the vector is exactly
+/// what was sent) and claims. Neither checkout moves.
+fn send_and_claim_with_a_vector(sandbox: &Sandbox) -> Claimed {
+    let fixture = fixture(sandbox);
+    write(&fixture.sender_repo, "a.txt", b"changed\n");
+    let sender = Device {
+        repo: canonical(&fixture.sender_repo),
+        git: &sandbox.cli,
+        store: FsHandoffStore::under(&sandbox.path("sender-data")),
+    };
+    let sender_before = checkout_state(sandbox, &fixture.sender_repo);
+    let harness = HarnessRun {
+        run: Some(RunId::new("run-1").expect("run id")),
+        terminal: Some(ProcessTerminalState::Exited { code: Some(0) }),
+        adapter: None,
+    };
+    let prepared = prepare(
+        &sender.ports(),
+        PrepareRequest {
+            repo: sender.repo.clone(),
+            agent: LogicalAgentId::new(SOURCE).expect("agent"),
+            harness: harness.clone(),
+            outbox: OutboxPath::default_path(),
+            selected: Vec::new(),
+        },
+    )
+    .expect("prepare");
+    let id = prepared.preview.handoff().clone();
+    approve_with_task(&sender.ports(), &sender.repo, &id, Some(TASK), &harness).expect("approve");
+    sender.consent();
+    confirm_public_remote(&sender.ports(), &id).expect("confirm");
+    let published = publish(&sender.ports(), &sender.repo, &id).expect("publish");
+    assert_eq!(checkout_state(sandbox, &fixture.sender_repo), sender_before);
+
+    let receiver = receiver_device(sandbox, &fixture);
+    let receiver_before = checkout_state(sandbox, &fixture.receiver_repo);
+    receiver.consent();
+    let previewed = receive_preview(&receiver.ports(), &receiver.repo, &published.managed_ref)
+        .expect("preview");
+    assert_eq!(
+        previewed.vector,
+        Some(StateVector {
+            task: Some(HandoffTask::new(TASK).expect("task")),
+            runtime: RuntimePlane {
+                adapter: AdapterToken::new(SOURCE).expect("adapter"),
+                run: RunOutcome::Exited { code: Some(0) },
+            },
+            memory: MemoryPlane::NotObserved,
+        })
+    );
+    let memory = previewed.vector.as_ref().expect("a vector").memory;
+    assert_eq!(
+        (memory.state(), memory.reason()),
+        ("uncertain", "no-sync-profile")
+    );
+    // The memory does not travel, so nothing is claimable.
+    assert_eq!(previewed.state, HandoffState::PublishedUnverified);
+
+    let claim = claim(
+        &receiver.ports(),
+        ClaimRequest {
+            repo: receiver.repo.clone(),
+            managed_ref: published.managed_ref.clone(),
+            worktree: None,
+        },
+    )
+    .expect("claim");
+    assert_eq!(claim.state, HandoffState::Claimed);
+    assert_eq!(
+        checkout_state(sandbox, &fixture.receiver_repo),
+        receiver_before
+    );
+    Claimed {
+        fixture,
+        published,
+        claim,
+    }
+}
+
+/// The resume's target check runs over the real filesystem definition
+/// tree and the real hasher, the adapters the shell's switch uses.
+fn definition_ports(tree: &FsDefinitionTree) -> DefinitionPorts<'_> {
+    DefinitionPorts {
+        tree,
+        hasher: &Sha2Hasher,
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one end-to-end flow, asserted step by step
+fn a_claimed_handoff_resumes_through_a_different_adapter_from_its_validated_vector() {
+    let sandbox = Sandbox::new("handoff-resume");
+    let claimed = send_and_claim_with_a_vector(&sandbox);
+    let Claimed {
+        fixture,
+        published,
+        claim,
+    } = &claimed;
+    let receiver = receiver_device(&sandbox, fixture);
+    let receiver_before = checkout_state(&sandbox, &fixture.receiver_repo);
+    let sender_before = checkout_state(&sandbox, &fixture.sender_repo);
+    let worktree = canonical(&claim.worktree);
+    let target = AdapterId::claude_code();
+    assert_ne!(
+        target.as_str(),
+        SOURCE,
+        "a different adapter than the source"
+    );
+
+    // The preview: validated again from the kept received ref.
+    let tree = FsDefinitionTree::from_environment();
+    let preview = prepare_resume(
+        &receiver.ports(),
+        &definition_ports(&tree),
+        &ResumeRequest {
+            repo: &receiver.repo,
+            managed_ref: &published.managed_ref,
+            target: &target,
+            chosen_host: None,
+        },
+    )
+    .expect("prepare the resume");
+    assert_eq!(preview.condition, WorktreeCondition::Unchanged);
+    let brief = &preview.brief;
+    assert!(
+        brief.contains(&format!("resumed from handoff {}", published.handoff)),
+        "{brief}"
+    );
+    assert!(
+        brief.contains(&format!("source adapter {SOURCE}")),
+        "{brief}"
+    );
+    assert!(brief.contains("its last run exited with code 0"), "{brief}");
+    assert!(brief.contains(&format!("> {TASK}")), "{brief}");
+    assert!(
+        brief.contains("the memory did not travel: uncertain (no-sync-profile)"),
+        "{brief}"
+    );
+    assert!(brief.contains("Resume state: ready"), "{brief}");
+    for raw in [
+        sandbox.path("").to_string_lossy().into_owned(),
+        worktree.to_string_lossy().into_owned(),
+    ] {
+        assert!(!brief.contains(&raw), "no raw path in the brief: {brief}");
+    }
+
+    // The plan: the brief, then the user's prompt, and not uncertain.
+    let plan = plan_resume(
+        &receiver.ports(),
+        &PlanRequest {
+            repo: &receiver.repo,
+            managed_ref: &published.managed_ref,
+            target: target.clone(),
+            prompt: AgentPrompt::new("Continue with the lexer.").expect("prompt"),
+        },
+    )
+    .expect("plan the resume");
+    assert_eq!(plan.state(), &ResumeState::Ready);
+    assert_eq!(plan.worktree().path(), worktree.as_path());
+    assert_eq!(plan.target(), &target);
+    assert_eq!(plan.brief(), preview.brief);
+    assert_eq!(
+        plan.prompt().as_str(),
+        format!("{}\nContinue with the lexer.", plan.brief())
+    );
+
+    // Write-ahead, then the shell's spawn (not run here), then the outcome.
+    begin_resume(&receiver.ports(), &published.managed_ref, &plan).expect("begin");
+    let marked = ReceivedRecord::decode(
+        &receiver
+            .store
+            .load(Role::Receiver, &published.handoff)
+            .expect("record"),
+    )
+    .expect("decode");
+    assert_eq!(marked.resume, Some(ResumeMark::Starting));
+    assert_eq!(
+        record_resume(
+            &receiver.ports(),
+            &published.managed_ref,
+            ResumeEnd::Spawned(&plan)
+        ),
+        Ok(SwitchOutcome::Claimed)
+    );
+    let recorded = ReceivedRecord::decode(
+        &receiver
+            .store
+            .load(Role::Receiver, &published.handoff)
+            .expect("record"),
+    )
+    .expect("decode");
+    assert_eq!(
+        recorded.resume,
+        Some(ResumeMark::Outcome(SwitchOutcome::Claimed))
+    );
+    assert_eq!(
+        receiver.store.terminal(Role::Receiver, &published.handoff),
+        Ok(Some(Terminal::Claimed))
+    );
+    // A second resume is refused: the outcome is final.
+    assert!(matches!(
+        prepare_resume(
+            &receiver.ports(),
+            &definition_ports(&tree),
+            &ResumeRequest {
+                repo: &receiver.repo,
+                managed_ref: &published.managed_ref,
+                target: &target,
+                chosen_host: None,
+            },
+        ),
+        Err(HandoffError::Resume(ResumeRefusal::Concluded(
+            SwitchOutcome::Claimed
+        )))
+    ));
+
+    // Nothing moved: neither checkout, nor the claimed worktree.
+    assert_eq!(
+        checkout_state(&sandbox, &fixture.receiver_repo),
+        receiver_before
+    );
+    assert_eq!(
+        checkout_state(&sandbox, &fixture.sender_repo),
+        sender_before
+    );
+    assert_eq!(
+        sandbox.git(&worktree, &["rev-parse", "HEAD"]),
+        published.commit.to_string()
+    );
+    assert_eq!(sandbox.git(&worktree, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn an_edit_in_the_claimed_worktree_makes_the_resume_uncertain() {
+    let sandbox = Sandbox::new("handoff-resume-edit");
+    let claimed = send_and_claim_with_a_vector(&sandbox);
+    let Claimed {
+        fixture,
+        published,
+        claim,
+    } = &claimed;
+    let receiver = receiver_device(&sandbox, fixture);
+    let worktree = canonical(&claim.worktree);
+    write(&worktree, "a.txt", b"edited after the claim\n");
+
+    let plan = plan_resume(
+        &receiver.ports(),
+        &PlanRequest {
+            repo: &receiver.repo,
+            managed_ref: &published.managed_ref,
+            target: AdapterId::claude_code(),
+            prompt: AgentPrompt::new("go").expect("prompt"),
+        },
+    )
+    .expect("plan the resume");
+
+    assert_eq!(plan.condition(), WorktreeCondition::Changed);
+    assert_eq!(plan.state(), &ResumeState::Uncertain("workspace-changed"));
+    assert!(
+        plan.brief().contains("Resume state: uncertain"),
+        "{}",
+        plan.brief()
+    );
+    // Started anyway, it is recorded uncertain, never claimed.
+    begin_resume(&receiver.ports(), &published.managed_ref, &plan).expect("begin");
+    assert_eq!(
+        record_resume(
+            &receiver.ports(),
+            &published.managed_ref,
+            ResumeEnd::Spawned(&plan)
+        ),
+        Ok(SwitchOutcome::Uncertain)
+    );
 }
