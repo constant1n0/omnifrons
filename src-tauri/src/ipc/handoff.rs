@@ -913,18 +913,42 @@ pub(crate) struct ResumeSteps<Preflight, Begin, Activate, Spawn, Record, Clear> 
     pub clear: Clear,
 }
 
-/// Whether a spawn that failed with `code` may have made a process: a
-/// launch that timed out or panicked, or a subscription that failed after
-/// the child existed. Every other refusal (the gate's denials, an unknown
-/// or unlaunchable adapter, a failed exec, an outbox that could not be
-/// prepared) comes before any process exists.
-const fn process_may_exist(code: ShellErrorCode) -> bool {
+/// Whether `code` is known to come before any process exists, traced
+/// through `spawn_harness` and `spawn_adapter_harness` and their `From`
+/// impls: the adapter and prompt checks (`unknown-adapter`,
+/// `prompt-too-large`, `invalid-request`), the active workspace
+/// (`workspace-unavailable`), the launch gate's denials (`unapproved`,
+/// `revoked`, `shadowed-path`, `changed-since-approval`, and a failed probe's
+/// `probe-failed`, `not-executable`, `too-large`) and its store
+/// (`approval-store-unavailable`), the adapter's own launch plan
+/// (`secret-shaped-env`, `prompt-not-typeable`, and the defensive
+/// `invalid-request` and `workspace-unavailable`), the run subdirectory
+/// (`outbox-unavailable`) and the launch slot (`run-active`).
+///
+/// It is the only list: every other code, an unknown or a future one
+/// included, counts as "a process may exist". That includes the
+/// supervisor's `spawn-failed`, whose no-pid path comes after the child
+/// exists, `launch-timed-out`, `launch-panicked` and the subscription's
+/// codes. The resume is then recorded `uncertain` and its marker stays.
+const fn precedes_any_process(code: ShellErrorCode) -> bool {
     matches!(
         code,
-        ShellErrorCode::LaunchTimedOut
-            | ShellErrorCode::LaunchPanicked
-            | ShellErrorCode::UnknownProcess
-            | ShellErrorCode::AlreadySubscribed
+        ShellErrorCode::UnknownAdapter
+            | ShellErrorCode::PromptTooLarge
+            | ShellErrorCode::InvalidRequest
+            | ShellErrorCode::WorkspaceUnavailable
+            | ShellErrorCode::Unapproved
+            | ShellErrorCode::Revoked
+            | ShellErrorCode::ShadowedPath
+            | ShellErrorCode::ChangedSinceApproval
+            | ShellErrorCode::ProbeFailed
+            | ShellErrorCode::NotExecutable
+            | ShellErrorCode::TooLarge
+            | ShellErrorCode::ApprovalStoreUnavailable
+            | ShellErrorCode::SecretShapedEnv
+            | ShellErrorCode::PromptNotTypeable
+            | ShellErrorCode::OutboxUnavailable
+            | ShellErrorCode::RunActive
     )
 }
 
@@ -943,14 +967,15 @@ const fn process_may_exist(code: ShellErrorCode) -> bool {
 /// origin, which carries `goal` and a share of `slot`, as a switch's
 /// restart does ([`crate::ipc::switch::conclude_restart`]).
 ///
-/// A spawn that fails before any process exists ([`process_may_exist`]) is
-/// not a terminal outcome: `clear` puts the marker back to none, nothing is
+/// A spawn that fails with a code that [`precedes_any_process`] is not a
+/// terminal outcome: `clear` puts the marker back to none, nothing is
 /// recorded, and the refusal is reported as
 /// [`HandoffResumeResultDto::NotStarted`] with the workspace, which stays
 /// the worktree, so the user can try again. If `clear` fails the marker
-/// stays and the handoff reads `uncertain`. Any other failure, and a
-/// success, go through `record`; an outcome that cannot be recorded is
-/// reported `uncertain`, never `claimed`.
+/// stays, so the resume is not open: it is recorded `uncertain` like any
+/// other failure, and never reported as one to retry. Every other failure,
+/// and a success, go through `record`; an outcome that cannot be recorded
+/// is reported `uncertain`, never `claimed`.
 ///
 /// # Errors
 ///
@@ -997,11 +1022,12 @@ where
     };
     let origin = slot.origin(goal);
     let spawned = spawn(launch.target, launch.prompt, origin).await;
+    let reopened = match &spawned {
+        Err(error) if precedes_any_process(error.code) => clear_marker(clear).await,
+        _ => false,
+    };
     let result = match spawned {
-        Err(error) if !process_may_exist(error.code) => {
-            clear_marker(clear).await;
-            HandoffResumeResultDto::NotStarted { error }
-        }
+        Err(error) if reopened => HandoffResumeResultDto::NotStarted { error },
         spawned => {
             let outcome = match record(spawned.is_ok()).await {
                 Ok(outcome) => SwitchOutcomeTag::from(outcome),
@@ -1025,17 +1051,21 @@ where
     })
 }
 
-/// Put the `starting` marker back to none; a failure leaves it, which the
-/// next resume reads as `uncertain`.
-async fn clear_marker<Clear>(clear: Clear)
+/// Put the `starting` marker back to none; whether it was. A failure
+/// leaves it, which the next resume reads as `uncertain`.
+async fn clear_marker<Clear>(clear: Clear) -> bool
 where
     Clear: FnOnce() -> StepFuture,
 {
-    if let Err(error) = clear().await {
-        tracing::warn!(
-            code = ?error.code,
-            "the resume marker could not be cleared; the handoff reads uncertain"
-        );
+    match clear().await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                code = ?error.code,
+                "the resume marker could not be cleared; the handoff reads uncertain"
+            );
+            false
+        }
     }
 }
 
@@ -3133,7 +3163,7 @@ mod tests {
         }
 
         #[test]
-        fn an_uncertain_resume_without_start_anyway_checks_marks_activates_and_spawns_nothing() {
+        fn an_uncertain_resume_without_start_anyway_is_held_before_any_step_runs() {
             let run = start(true, false, Script::default());
             let concluded = run.result.expect("held for review");
             assert!(run.events.is_empty(), "{:?}", run.events);
@@ -3242,30 +3272,100 @@ mod tests {
         }
 
         #[test]
-        fn a_clear_that_fails_still_reports_the_refusal() {
-            let refusal = ShellError::new(ShellErrorCode::SpawnFailed, "could not start");
+        fn a_clear_that_fails_is_recorded_uncertain_and_never_says_try_again() {
+            let refusal = ShellError::new(ShellErrorCode::Unapproved, "no approval is on record");
             let run = start(
                 false,
                 false,
                 Script {
                     spawned: Err(refusal.clone()),
                     cleared: Err(store_unavailable()),
+                    recorded: Ok(SwitchOutcome::Uncertain),
+                    ..Script::default()
+                },
+            );
+            let events: Vec<&str> = run.events.iter().map(String::as_str).collect();
+            assert_eq!(&events[events.len() - 2..], ["clear", "record false"]);
+            assert_eq!(
+                run.result.expect("reported").result,
+                HandoffResumeResultDto::SpawnFailed {
+                    outcome: SwitchOutcomeTag::Uncertain,
+                    error: refusal.clone(),
+                }
+            );
+            // Even when recording fails too, the panel is told uncertain.
+            let lost = start(
+                false,
+                false,
+                Script {
+                    spawned: Err(refusal.clone()),
+                    cleared: Err(store_unavailable()),
+                    recorded: Err(store_unavailable()),
                     ..Script::default()
                 },
             );
             assert_eq!(
-                run.result.expect("reported").result,
-                HandoffResumeResultDto::NotStarted { error: refusal }
+                lost.result.expect("reported").result,
+                HandoffResumeResultDto::SpawnFailed {
+                    outcome: SwitchOutcomeTag::Uncertain,
+                    error: refusal,
+                }
             );
         }
 
         #[test]
-        fn a_failure_after_a_process_may_exist_is_recorded_uncertain_and_keeps_the_marker_path() {
+        fn every_code_known_to_precede_any_process_reopens_the_resume() {
             for code in [
+                ShellErrorCode::Unapproved,
+                ShellErrorCode::Revoked,
+                ShellErrorCode::ShadowedPath,
+                ShellErrorCode::ChangedSinceApproval,
+                ShellErrorCode::ProbeFailed,
+                ShellErrorCode::NotExecutable,
+                ShellErrorCode::TooLarge,
+                ShellErrorCode::UnknownAdapter,
+                ShellErrorCode::WorkspaceUnavailable,
+                ShellErrorCode::OutboxUnavailable,
+                ShellErrorCode::RunActive,
+                ShellErrorCode::SecretShapedEnv,
+                ShellErrorCode::PromptNotTypeable,
+                ShellErrorCode::PromptTooLarge,
+                ShellErrorCode::InvalidRequest,
+                ShellErrorCode::ApprovalStoreUnavailable,
+            ] {
+                let error = ShellError::new(code, "before any process");
+                let run = start(
+                    false,
+                    false,
+                    Script {
+                        spawned: Err(error.clone()),
+                        ..Script::default()
+                    },
+                );
+                let events: Vec<&str> = run.events.iter().map(String::as_str).collect();
+                assert_eq!(events.last(), Some(&"clear"), "{code:?}");
+                assert_eq!(
+                    run.result.expect("reported").result,
+                    HandoffResumeResultDto::NotStarted { error },
+                    "{code:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn any_other_code_may_follow_a_process_so_it_is_recorded_uncertain_and_keeps_the_marker() {
+            // The supervisor's own `spawn-failed` comes after the child
+            // exists on its no-pid path, so it is not a pre-process code;
+            // nor is any code this list does not name, a future one included.
+            for code in [
+                ShellErrorCode::SpawnFailed,
                 ShellErrorCode::LaunchTimedOut,
                 ShellErrorCode::LaunchPanicked,
                 ShellErrorCode::UnknownProcess,
                 ShellErrorCode::AlreadySubscribed,
+                ShellErrorCode::TooManyProcesses,
+                ShellErrorCode::PtyUnsupported,
+                ShellErrorCode::HandoffStoreUnavailable,
             ] {
                 let error = ShellError::new(code, "after the spawn");
                 let run = start(
@@ -3277,13 +3377,19 @@ mod tests {
                         ..Script::default()
                     },
                 );
-                assert_eq!(run.events.last().map(String::as_str), Some("record false"));
+                assert_eq!(
+                    run.events.last().map(String::as_str),
+                    Some("record false"),
+                    "{code:?}"
+                );
+                assert!(!run.events.iter().any(|event| event == "clear"), "{code:?}");
                 assert_eq!(
                     run.result.expect("concluded").result,
                     HandoffResumeResultDto::SpawnFailed {
                         outcome: SwitchOutcomeTag::Uncertain,
                         error,
-                    }
+                    },
+                    "{code:?}"
                 );
             }
         }

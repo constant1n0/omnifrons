@@ -832,3 +832,55 @@ fn an_edit_in_the_claimed_worktree_makes_the_resume_uncertain() {
         Ok(SwitchOutcome::Uncertain)
     );
 }
+
+/// A retry runs once the claimed worktree is the active workspace, so the
+/// shell then names that linked worktree as the repository: the kept
+/// received ref lives in the repository's shared refs, and the preview
+/// and the plan resolve it, validate again and plan from there.
+#[test]
+fn a_retry_from_the_claimed_worktree_resolves_the_kept_ref_and_plans() {
+    let sandbox = Sandbox::new("handoff-resume-retry");
+    let claimed = send_and_claim_with_a_vector(&sandbox);
+    let Claimed {
+        published, claim, ..
+    } = &claimed;
+    let worktree = canonical(&claim.worktree);
+    let from_worktree = Device {
+        repo: worktree.clone(),
+        git: &sandbox.cli,
+        store: FsHandoffStore::under(&sandbox.path("receiver-data")),
+    };
+    let target = AdapterId::claude_code();
+    let tree = FsDefinitionTree::from_environment();
+
+    let preview = prepare_resume(
+        &from_worktree.ports(),
+        &definition_ports(&tree),
+        &ResumeRequest {
+            repo: &from_worktree.repo,
+            managed_ref: &published.managed_ref,
+            target: &target,
+            chosen_host: None,
+        },
+    )
+    .expect("prepare the resume from the claimed worktree");
+    assert_eq!(preview.condition, WorktreeCondition::Unchanged);
+    assert!(
+        preview.brief.contains(&format!("> {TASK}")),
+        "{}",
+        preview.brief
+    );
+
+    let plan = plan_resume(
+        &from_worktree.ports(),
+        &PlanRequest {
+            repo: &from_worktree.repo,
+            managed_ref: &published.managed_ref,
+            target,
+            prompt: AgentPrompt::new("Try again.").expect("prompt"),
+        },
+    )
+    .expect("plan the resume from the claimed worktree");
+    assert_eq!(plan.state(), &ResumeState::Ready);
+    assert_eq!(plan.worktree().path(), worktree.as_path());
+}
