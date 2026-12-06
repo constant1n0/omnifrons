@@ -272,6 +272,29 @@ export interface HandoffSentList {
   handoffs: HandoffSent[]
 }
 
+/** What a claimed handoff's resume has come to: `starting` is an unfinished start, read as `uncertain`. */
+export const HANDOFF_RESUME_MARKS = ['starting', 'claimed', 'uncertain', 'aborted'] as const
+export type HandoffResumeMark = (typeof HANDOFF_RESUME_MARKS)[number]
+
+/** One handoff this device claimed; `resume` is `null` while it was never resumed. */
+export interface HandoffClaimedEntry {
+  handoffId: string
+  agent: string
+  managedRef: string
+  /** The worktree the claim created, for display only. */
+  worktreeDisplayPath: string
+  /** The worktree is still there: a resume is only offered then. */
+  worktreePresent: boolean
+  resume: HandoffResumeMark | null
+  /** When the handoff was prepared (the record keeps no claim time). */
+  createdUnixSeconds: number
+}
+
+export interface HandoffClaimedList {
+  schema: 'omnifrons.handoff-claimed/1'
+  handoffs: HandoffClaimedEntry[]
+}
+
 /** One handoff ref the upstream remote advertises; `stale` past the 7-day cleanup age (S8). */
 export interface HandoffRemote {
   managedRef: string
@@ -953,6 +976,32 @@ export async function handoffListSent(): Promise<HandoffSentList> {
           commit: r.optionalText(sent.commit, at(field, 'commit'), isObjectId),
           createdUnixSeconds: r.count(sent.createdUnixSeconds, at(field, 'createdUnixSeconds')),
         })
+      }),
+    }
+  })
+}
+
+/**
+ * The handoffs this device claimed in the workspace's project, ascending,
+ * each with its resume state and whether its worktree is still there, so a
+ * resume is offered after a restart too. Invokes `handoff_list_claimed`.
+ */
+export async function handoffListClaimed(): Promise<HandoffClaimedList> {
+  return call('handoff_list_claimed', undefined, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-claimed/1')
+    return {
+      schema: 'omnifrons.handoff-claimed/1' as const,
+      handoffs: r.list(body.handoffs, 'handoffs', (value, field) => {
+        const claimed = r.object(value, field)
+        return {
+          handoffId: r.text(claimed.handoffId, at(field, 'handoffId'), isHandoffId),
+          agent: r.text(claimed.agent, at(field, 'agent'), isAgent),
+          managedRef: r.text(claimed.managedRef, at(field, 'managedRef'), isManagedRef),
+          worktreeDisplayPath: r.text(claimed.worktreeDisplayPath, at(field, 'worktreeDisplayPath')),
+          worktreePresent: r.flag(claimed.worktreePresent, at(field, 'worktreePresent')),
+          resume: claimed.resume === null ? null : r.token(claimed.resume, at(field, 'resume'), HANDOFF_RESUME_MARKS),
+          createdUnixSeconds: r.count(claimed.createdUnixSeconds, at(field, 'createdUnixSeconds')),
+        }
       }),
     }
   })

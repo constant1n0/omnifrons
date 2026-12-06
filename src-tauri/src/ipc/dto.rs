@@ -4522,6 +4522,59 @@ pub struct HandoffClaimDto {
     pub state: &'static str,
 }
 
+/// One handoff this device claimed: its managed ref, the worktree the
+/// claim created (`worktree_display_path`, for display only, like the
+/// claim's), whether that worktree is still there, and what its resume
+/// has come to. `resume` is `starting`, `claimed`, `uncertain` or
+/// `aborted`, and an explicit `null` for a handoff never resumed.
+/// `created_unix_seconds` is when it was prepared, from its id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffClaimedDto {
+    pub handoff_id: String,
+    pub agent: String,
+    pub managed_ref: String,
+    pub worktree_display_path: String,
+    pub worktree_present: bool,
+    pub resume: Option<&'static str>,
+    pub created_unix_seconds: u64,
+}
+
+/// `handoff_list_claimed`'s payload: this project's claimed handoffs,
+/// ascending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffClaimedListDto {
+    pub schema: String,
+    pub handoffs: Vec<HandoffClaimedDto>,
+}
+
+impl HandoffClaimedListDto {
+    /// The wire form of `claimed`.
+    #[must_use]
+    pub fn from_claimed(claimed: &[omnifrons_app::handoff::ClaimedSummary]) -> Self {
+        use omnifrons_domain::handoff::ids::ManagedRef;
+        Self {
+            schema: "omnifrons.handoff-claimed/1".to_string(),
+            handoffs: claimed
+                .iter()
+                .map(|summary| HandoffClaimedDto {
+                    handoff_id: summary.handoff.as_str().to_string(),
+                    agent: summary.agent.as_str().to_string(),
+                    managed_ref: ManagedRef::new(summary.agent.clone(), summary.handoff.clone())
+                        .to_string(),
+                    worktree_display_path: summary.worktree.to_string_lossy().into_owned(),
+                    worktree_present: summary.worktree_present,
+                    resume: summary
+                        .resume
+                        .map(omnifrons_app::handoff::record::ResumeMark::as_str),
+                    created_unix_seconds: summary.created_unix_seconds,
+                })
+                .collect(),
+        }
+    }
+}
+
 /// `handoff_resume_prepare`'s payload: what the user approves before the
 /// claimed worktree becomes the active workspace and the target starts
 /// there. `brief` is the startup brief exactly as the target would receive

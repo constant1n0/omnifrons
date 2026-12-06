@@ -38,7 +38,7 @@ use ipc::guidance::{
 use ipc::handoff::{
     handoff_approve, handoff_cancel, handoff_claim, handoff_cleanup_stale,
     handoff_confirm_public_remote, handoff_consent_check, handoff_consent_grant,
-    handoff_list_remote, handoff_list_sent, handoff_prepare, handoff_publish,
+    handoff_list_claimed, handoff_list_remote, handoff_list_sent, handoff_prepare, handoff_publish,
     handoff_receive_preview, handoff_resume_cancel, handoff_resume_prepare, handoff_resume_start,
 };
 use ipc::publication::{artifact_approve, artifact_publish, publications_list};
@@ -208,6 +208,7 @@ pub fn run() {
             handoff_publish,
             handoff_cancel,
             handoff_list_sent,
+            handoff_list_claimed,
             handoff_list_remote,
             handoff_receive_preview,
             handoff_claim,

@@ -12,7 +12,9 @@
 //! `handoff_consent_grant` (the digest the user was shown, so a
 //! configuration changed in between is refused), `handoff_confirm_public_remote`,
 //! `handoff_publish`, `handoff_cancel`, `handoff_list_sent`. Receiver:
-//! `handoff_list_remote`, `handoff_receive_preview`, `handoff_claim` (an
+//! `handoff_list_remote`, `handoff_list_claimed` (the claimed handoffs
+//! with their resume state, so a resume is offered after a restart too),
+//! `handoff_receive_preview`, `handoff_claim` (an
 //! optional worktree path; by default `<repo>-handoffs/<handoff-id>` beside
 //! the repository), `handoff_cleanup_stale`. After a claim, the resume
 //! (handoff-resume S3): `handoff_resume_prepare` previews it, validating
@@ -72,8 +74,8 @@ use omnifrons_app::handoff::{
     ClaimRequest, GitPortError, HandoffError, HandoffPorts, HarnessRun, InvalidHandoff,
     PlanRequest, PrepareRequest, RemoteRejection, ResumeEnd, ResumePlan, ResumeRefusal,
     ResumeRequest, ResumeState, StaleCleanup, approve_with_task, cancel, check_consent, claim,
-    cleanup_stale, confirm_public_remote, grant_consent, list_remote, list_sent, plan_resume,
-    prepare, prepare_resume, publish, receive_preview, record_resume,
+    cleanup_stale, confirm_public_remote, grant_consent, list_claimed, list_remote, list_sent,
+    plan_resume, prepare, prepare_resume, publish, receive_preview, record_resume,
 };
 use omnifrons_app::handoff::{abandon_resume, begin_resume};
 use omnifrons_app::launch_gate::GateDecision;
@@ -94,9 +96,9 @@ use crate::handoff_state::HandoffShellState;
 use crate::ipc::commands::{run_blocking, task_panicked, with_gate};
 use crate::ipc::dto::{
     ApprovalIdDto, HANDOFF_GIT_MESSAGE_MAX_CHARS, HandoffApproveDto, HandoffCancelDto,
-    HandoffClaimDto, HandoffCleanupDto, HandoffConfirmDto, HandoffConsentCheckDto,
-    HandoffConsentDto, HandoffConsentGrantDto, HandoffPrepareDto, HandoffPublishDto,
-    HandoffReceivePreviewDto, HandoffRemoteListDto, HandoffResumeCancelDto,
+    HandoffClaimDto, HandoffClaimedListDto, HandoffCleanupDto, HandoffConfirmDto,
+    HandoffConsentCheckDto, HandoffConsentDto, HandoffConsentGrantDto, HandoffPrepareDto,
+    HandoffPublishDto, HandoffReceivePreviewDto, HandoffRemoteListDto, HandoffResumeCancelDto,
     HandoffResumePrepareDto, HandoffResumeResultDto, HandoffResumeStartDto, HandoffSentListDto,
     HarnessFrame, HarnessKindDto, ProcessIdDto, ShellError, ShellErrorCode, ShellErrorDetail,
     SwitchOutcomeTag, WorkspaceDto,
@@ -739,6 +741,16 @@ pub(crate) fn list_sent_for(
         .map_err(handoff_error)
 }
 
+/// The handoffs this device claimed in the workspace's project.
+pub(crate) fn list_claimed_for(
+    ports: &HandoffPorts<'_>,
+    workspace: &WorkspaceRoot,
+) -> Result<HandoffClaimedListDto, ShellError> {
+    list_claimed(ports, workspace.path())
+        .map(|claimed| HandoffClaimedListDto::from_claimed(&claimed))
+        .map_err(handoff_error)
+}
+
 /// The upstream remote's handoff refs.
 pub(crate) fn list_remote_for(
     ports: &HandoffPorts<'_>,
@@ -1289,6 +1301,24 @@ pub async fn handoff_list_sent(app: AppHandle) -> Result<HandoffSentListDto, She
     with_ports(app, "the sent handoffs could not be listed", move |ports| {
         list_sent_for(ports, &workspace)
     })
+    .await
+}
+
+/// The handoffs this device claimed in the active workspace's project,
+/// each with its resume state and whether its worktree is still there.
+///
+/// # Errors
+///
+/// `workspace-unavailable`, `git-unavailable`, [`handoff_error`]'s codes,
+/// `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_list_claimed(app: AppHandle) -> Result<HandoffClaimedListDto, ShellError> {
+    let workspace = workspace(&app)?;
+    with_ports(
+        app,
+        "the claimed handoffs could not be listed",
+        move |ports| list_claimed_for(ports, &workspace),
+    )
     .await
 }
 
@@ -2828,6 +2858,67 @@ mod tests {
             assert!(wire.get(absent).is_none(), "{absent}: {wire}");
         }
         assert_eq!(wire["trackedChanges"], json!([]));
+    }
+
+    /// The claimed listing maps each record's resume mark to its token,
+    /// `null` when never resumed, and flags a worktree that is gone.
+    #[test]
+    fn the_claimed_listing_carries_the_resume_mark_and_the_worktree_presence() {
+        use omnifrons_app::handoff::ClaimedSummary;
+        use omnifrons_app::handoff::record::ResumeMark;
+        use omnifrons_app::switch::SwitchOutcome;
+        use omnifrons_domain::handoff::ids::LogicalAgentId;
+
+        use crate::ipc::dto::HandoffClaimedListDto;
+
+        let agent = LogicalAgentId::new("claude-code").expect("agent");
+        let entry = |resume: Option<ResumeMark>, present: bool| ClaimedSummary {
+            handoff: handoff_id(),
+            agent: agent.clone(),
+            worktree: std::path::PathBuf::from("/work/claimed"),
+            worktree_present: present,
+            resume,
+            created_unix_seconds: 1_790_000_000,
+        };
+        let ref_name = format!("refs/omnifrons/handoffs/claude-code/{}", handoff_id());
+        let claimed = [
+            entry(None, true),
+            entry(Some(ResumeMark::Starting), true),
+            entry(Some(ResumeMark::Outcome(SwitchOutcome::Claimed)), true),
+            entry(Some(ResumeMark::Outcome(SwitchOutcome::Uncertain)), false),
+            entry(Some(ResumeMark::Outcome(SwitchOutcome::Aborted)), true),
+        ];
+        let wire = json_of(&HandoffClaimedListDto::from_claimed(&claimed));
+        assert_eq!(wire["schema"], json!("omnifrons.handoff-claimed/1"));
+        assert_eq!(
+            wire["handoffs"][0],
+            json!({
+                "handoffId": handoff_id().as_str(),
+                "agent": "claude-code",
+                "managedRef": ref_name,
+                "worktreeDisplayPath": "/work/claimed",
+                "worktreePresent": true,
+                "resume": null,
+                "createdUnixSeconds": 1_790_000_000,
+            })
+        );
+        let marks: Vec<&Value> = wire["handoffs"]
+            .as_array()
+            .expect("handoffs")
+            .iter()
+            .map(|entry| &entry["resume"])
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                &Value::Null,
+                &json!("starting"),
+                &json!("claimed"),
+                &json!("uncertain"),
+                &json!("aborted"),
+            ]
+        );
+        assert_eq!(wire["handoffs"][3]["worktreePresent"], json!(false));
     }
 
     /// The receiver's preview and the listings carry every field the

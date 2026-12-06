@@ -12,6 +12,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { HandoffSection, type HandoffResumeAnswer, type HandoffResumeRequest } from './HandoffSection'
 import type {
   HandoffApprove,
+  HandoffClaimedEntry,
+  HandoffClaimedList,
   HandoffConsent,
   HandoffPrepare,
   HandoffPreview,
@@ -168,6 +170,9 @@ const RECEIVED: HandoffReceivePreview = {
   state: 'published-unverified',
 }
 
+/** The claimed list a fresh device answers: nothing claimed. */
+const NO_CLAIMED: HandoffClaimedList = { schema: 'omnifrons.handoff-claimed/1', handoffs: [] }
+
 interface Call {
   cmd: string
   args: Record<string, unknown>
@@ -207,9 +212,10 @@ function mount(
 
 /** Answers each command from `answers`; any other command fails the test. */
 function answers(table: Record<string, unknown | ((args: Record<string, unknown>) => unknown)>): Handler {
+  const all: Record<string, unknown | ((args: Record<string, unknown>) => unknown)> = { handoff_list_claimed: NO_CLAIMED, ...table }
   return (cmd, args) => {
-    if (!(cmd in table)) throw new Error(`unexpected command: ${cmd}`)
-    const answer = table[cmd]
+    if (!(cmd in all)) throw new Error(`unexpected command: ${cmd}`)
+    const answer = all[cmd]
     return typeof answer === 'function' ? (answer as (args: Record<string, unknown>) => unknown)(args) : answer
   }
 }
@@ -1071,7 +1077,13 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
     await screen.findByLabelText('Claimed')
 
     expect(button('Resume with claude-code')).toBeTruthy()
-    expect(calls.map((call) => call.cmd)).toEqual(['handoff_list_remote', 'handoff_receive_preview', 'handoff_claim'])
+    expect(calls.map((call) => call.cmd)).toEqual([
+      'handoff_list_claimed',
+      'handoff_list_remote',
+      'handoff_receive_preview',
+      'handoff_claim',
+      'handoff_list_claimed',
+    ])
   })
 
   it('says a claimed 1.0 handoff cannot be resumed, and offers no resume', async () => {
@@ -1273,5 +1285,137 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
 
     expect(button('Resume with claude-code').disabled).toBe(true)
     expect(screen.getByText('Resume needs: the run to end.')).toBeTruthy()
+  })
+
+  describe('claimed handoffs after a restart', () => {
+    const entry = (id: string, resume: HandoffClaimedEntry['resume'], present = true): HandoffClaimedEntry => ({
+      handoffId: id,
+      agent: 'claude-code',
+      managedRef: `refs/omnifrons/handoffs/claude-code/${id}`,
+      worktreeDisplayPath: `/home/u/repo-handoffs/${id}`,
+      worktreePresent: present,
+      resume,
+      createdUnixSeconds: 1_796_126_400,
+    })
+    const ID_STARTING = '20261201T130000Z-0000000000000001'
+    const ID_CLAIMED = '20261201T130000Z-0000000000000002'
+    const ID_UNCERTAIN = '20261201T130000Z-0000000000000003'
+    const ID_ABORTED = '20261201T130000Z-0000000000000004'
+    const ID_GONE = '20261201T130000Z-0000000000000005'
+    const LISTED: HandoffClaimedList = {
+      schema: 'omnifrons.handoff-claimed/1',
+      handoffs: [
+        entry(HID, null),
+        entry(ID_STARTING, 'starting'),
+        entry(ID_CLAIMED, 'claimed'),
+        entry(ID_UNCERTAIN, 'uncertain'),
+        entry(ID_ABORTED, 'aborted'),
+        entry(ID_GONE, null, false),
+      ],
+    }
+
+    it('lists the claimed handoffs from the store on a fresh mount, each with its resume state', async () => {
+      const calls = mount(answers({ handoff_list_claimed: LISTED }))
+
+      await screen.findByRole('region', { name: 'Claimed handoffs' })
+      const rows = items('Claimed handoff list')
+      expect(rows).toHaveLength(6)
+      expect(rows[0]).toContain(`${HID} (claude-code, 2026-12-01T12:00:00Z, worktree /home/u/repo-handoffs/${HID}): not resumed`)
+      expect(rows[1]).toContain('resume started, outcome unknown: it needs review')
+      expect(rows[2]).toContain('resumed: the target started in the worktree')
+      expect(rows[3]).toContain('resumed, but not every condition was proven: it needs review')
+      expect(rows[4]).toContain('resume cancelled')
+      expect(rows[5]).toContain('the worktree is gone (handoff-worktree-missing)')
+      expect(calls.map((call) => call.cmd)).toEqual(['handoff_list_claimed'])
+    })
+
+    it('offers resume only on a handoff not resumed whose worktree is present', async () => {
+      mount(answers({ handoff_list_claimed: LISTED }))
+      await screen.findByRole('region', { name: 'Claimed handoffs' })
+
+      const offered = screen.getAllByRole('button', { name: /^Resume 2026.* with claude-code$/ })
+      expect(offered.map((each) => each.getAttribute('aria-label'))).toEqual([`Resume ${HID} with claude-code`])
+    })
+
+    it('says an empty store claimed nothing', async () => {
+      mount(answers({}))
+
+      const region = await screen.findByRole('region', { name: 'Claimed handoffs' })
+      expect(within(region).getByRole('list', { name: 'Claimed handoff list' }).textContent).toContain('none')
+    })
+
+    it('shows why the list could not be read, without an alert, and still works', async () => {
+      mount(
+        answers({
+          handoff_list_claimed: () => {
+            throw { code: 'handoff-store-unavailable', message: 'the handoff store is unavailable' }
+          },
+        }),
+      )
+
+      const note = await screen.findByLabelText('Claimed handoffs unavailable')
+      expect(note.textContent).toContain('handoff-store-unavailable')
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(button('List remote handoffs').disabled).toBe(false)
+    })
+
+    it('resumes from a row through the existing flow, then refreshes the list', async () => {
+      let listed = 0
+      const requests: HandoffResumeRequest[] = []
+      const calls = mount(
+        answers({
+          handoff_list_claimed: () => (listed++ === 0 ? LISTED : { ...LISTED, handoffs: [entry(HID, 'claimed')] }),
+          handoff_resume_prepare: PREPARED_WIRE,
+        }),
+        {
+          resume: (request) => {
+            requests.push(request)
+            return Promise.resolve(answered(STARTED))
+          },
+        },
+      )
+      await screen.findByRole('region', { name: 'Claimed handoffs' })
+
+      fireEvent.click(screen.getByRole('button', { name: `Resume ${HID} with claude-code` }))
+      await screen.findByRole('region', { name: 'Resume preview' })
+      expect(argsOf(calls, 'handoff_resume_prepare')).toEqual([{ managedRef: REF, targetAdapter: 'claude-code', chosenHost: null }])
+      fireEvent.change(promptBox(), { target: { value: 'keep going' } })
+      fireEvent.click(button('Approve and start'))
+
+      await screen.findByRole('region', { name: 'Resume outcome' })
+      expect(requests).toEqual([
+        { managedRef: REF, targetAdapter: 'claude-code', prompt: 'keep going', approval: '000000000000002a', startAnyway: false },
+      ])
+      await waitFor(() => expect(items('Claimed handoff list')).toHaveLength(1))
+      expect(items('Claimed handoff list')[0]).toContain('resumed: the target started in the worktree')
+      expect(screen.queryByRole('button', { name: /^Resume 2026/ })).toBeNull()
+    })
+
+    it('cancels a resume opened from a row and refreshes the list', async () => {
+      const calls = mount(
+        answers({
+          handoff_list_claimed: LISTED,
+          handoff_resume_prepare: PREPARED_WIRE,
+          handoff_resume_cancel: { schema: 'omnifrons.handoff-resume-cancel/1', handoffId: HID, outcome: 'aborted' },
+        }),
+      )
+      await screen.findByRole('region', { name: 'Claimed handoffs' })
+      fireEvent.click(screen.getByRole('button', { name: `Resume ${HID} with claude-code` }))
+      await screen.findByRole('region', { name: 'Resume preview' })
+
+      fireEvent.click(button('Cancel resume'))
+
+      await screen.findByRole('region', { name: 'Resume outcome' })
+      expect(argsOf(calls, 'handoff_resume_cancel')).toEqual([{ managedRef: REF }])
+      await waitFor(() => expect(argsOf(calls, 'handoff_list_claimed')).toHaveLength(2))
+    })
+
+    it('holds a row resume while a run is active, and says why', async () => {
+      mount(answers({ handoff_list_claimed: LISTED }), { runActive: true })
+      await screen.findByRole('region', { name: 'Claimed handoffs' })
+
+      expect((screen.getByRole('button', { name: `Resume ${HID} with claude-code` }) as HTMLButtonElement).disabled).toBe(true)
+      expect(screen.getByText('Resume needs: the run to end.')).toBeTruthy()
+    })
   })
 })

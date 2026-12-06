@@ -13,6 +13,7 @@ import {
   handoffConsentCheck,
   handoffConsentGrant,
   handoffFailure,
+  handoffListClaimed,
   handoffListRemote,
   handoffListSent,
   handoffPrepare,
@@ -25,6 +26,8 @@ import {
   type HandoffCancel,
   type HandoffChanges,
   type HandoffClaim,
+  type HandoffClaimedEntry,
+  type HandoffClaimedList,
   type HandoffCleanupResult,
   type HandoffConsent,
   type HandoffConsentCheck,
@@ -38,6 +41,7 @@ import {
   type HandoffRemoteList,
   type HandoffRepositoryBlock,
   type HandoffResumeCancel,
+  type HandoffResumeMark,
   type HandoffResumePrepare,
   type HandoffResumeStart,
   type HandoffSecretRule,
@@ -189,6 +193,25 @@ const UNCERTAIN_SENTENCES: Record<HandoffUncertainReason, string> = {
 
 /** States a handoff has ended in: nothing can cancel it any more. */
 const ENDED: ReadonlySet<HandoffState> = new Set(['claimed', 'aborted'])
+
+/** What each resume mark of a claimed handoff means, in the claimed list. */
+const RESUME_SENTENCES: Record<HandoffResumeMark, string> = {
+  starting: 'resume started, outcome unknown: it needs review',
+  claimed: 'resumed: the target started in the worktree',
+  uncertain: 'resumed, but not every condition was proven: it needs review',
+  aborted: 'resume cancelled',
+}
+
+/** What a claimed handoff's row says about its resume. */
+function claimedSentence(entry: HandoffClaimedEntry): string {
+  if (entry.resume !== null) return RESUME_SENTENCES[entry.resume]
+  return entry.worktreePresent ? 'not resumed' : 'not resumed; the worktree is gone (handoff-worktree-missing), so it cannot be resumed'
+}
+
+/** A claimed handoff is resumed from its row only while it was never resumed and its worktree is still there. */
+function canResumeClaimed(entry: HandoffClaimedEntry): boolean {
+  return entry.resume === null && entry.worktreePresent
+}
 
 /** `seconds` as a UTC timestamp to the second. */
 function formatInstant(seconds: number): string {
@@ -618,7 +641,8 @@ type ResumeOutcome = { kind: 'started'; start: HandoffResumeStart } | { kind: 'c
  * the previewed binding, consents to the remote's Git configuration,
  * confirms the possibly public remote and publishes; the receiver lists
  * the remote's handoffs, previews one, claims it into a new worktree, and
- * cleans up stale ones. Nothing runs on mount: every step is a click.
+ * cleans up stale ones. Every step is a click; the one read on mount is
+ * the claimed list, so a handoff claimed before a restart can be resumed.
  */
 export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, resume: startResume }: HandoffSectionProps) {
   const [step, setStep] = useState<Step>('idle')
@@ -639,6 +663,11 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
   const [resumeOutcome, setResumeOutcome] = useState<ResumeOutcome | null>(null)
   /** The workspace a start that made no process left active: the resume is still open, and a retry works from it. */
   const [notStarted, setNotStarted] = useState<string | null>(null)
+  /** The handoffs this device claimed, read from the store: they outlive the panel, so a resume is offered after a restart. */
+  const [claimedList, setClaimedList] = useState<HandoffClaimedList | null>(null)
+  const [claimedFailure, setClaimedFailure] = useState<HandoffFailure | null>(null)
+  /** The managed ref of the claimed-list row whose resume is open, or `null` when the open resume follows a claim in this panel. */
+  const [resumeRow, setResumeRow] = useState<string | null>(null)
 
   /** One step at a time, readable in the tick a second click lands in. */
   const busyRef = useRef(false)
@@ -648,6 +677,30 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
     return () => {
       mountedRef.current = false
     }
+  }, [])
+
+  /** The last claimed-list read that was asked for: an older answer never replaces a newer one. */
+  const claimedReadRef = useRef(0)
+
+  /** Reads the claimed list again, quietly: it is not a step, so a failure only marks the list. */
+  function refreshClaimed() {
+    const read = ++claimedReadRef.current
+    handoffListClaimed().then(
+      (list) => {
+        if (!mountedRef.current || read !== claimedReadRef.current) return
+        setClaimedList(list)
+        setClaimedFailure(null)
+      },
+      (error: unknown) => {
+        if (!mountedRef.current || read !== claimedReadRef.current) return
+        setClaimedFailure(handoffFailure(error))
+      },
+    )
+  }
+
+  useEffect(() => {
+    refreshClaimed()
+    // The list is read once when the section mounts; every later read follows an action.
   }, [])
 
   /**
@@ -837,6 +890,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
         setClaimed(null)
         setWorktree('')
         setResume(null)
+        setResumeRow(null)
         setResumeOutcome(null)
         setNotStarted(null)
       },
@@ -848,28 +902,39 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
     if (received === null) return
     const managedRef = received.managedRef
     const path = worktree.trim()
-    void run('claiming', () => handoffClaim(managedRef, path === '' ? undefined : path), setClaimed)
+    void run(
+      'claiming',
+      () => handoffClaim(managedRef, path === '' ? undefined : path),
+      (claim) => {
+        setClaimed(claim)
+        refreshClaimed()
+      },
+      refreshClaimed,
+    )
   }
 
-  function handleResumePreview() {
-    if (received === null || adapterId === null) return
-    const managedRef = received.managedRef
+  /** `row` is the claimed-list row the resume opens from; `null` for the handoff just claimed in this panel. */
+  function handleResumePreview(managedRef: string, row: boolean) {
+    if (adapterId === null) return
     const target = adapterId
     setResumeOutcome(null)
     setNotStarted(null)
     void run(
       'previewing resume',
       () => handoffResumePrepare(managedRef, target, chosenHost ?? undefined),
-      (preview) => setResume({ preview, target, review: null, closed: false }),
+      (preview) => {
+        setResumeRow(row ? managedRef : null)
+        setResume({ preview, target, review: null, closed: false })
+      },
     )
   }
 
-  function handleResumeStart(startAnyway: boolean) {
-    if (received === null || resume === null || resume.closed || approvalId === null) return
+  function handleResumeStart(managedRef: string, startAnyway: boolean) {
+    if (resume === null || resume.closed || approvalId === null) return
     const current = resume
     setNotStarted(null)
     const request: HandoffResumeRequest = {
-      managedRef: received.managedRef,
+      managedRef,
       targetAdapter: current.target,
       prompt: resumePrompt,
       approval: approvalId,
@@ -883,6 +948,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
           const read = handoffFailure(answer.error)
           setFailure(read)
           if (read.kind === 'handoff' && RESUME_CLOSING_CODES.has(read.error.code)) setResume({ ...current, closed: true })
+          refreshClaimed()
           return
         }
         if (answer.value.result.kind === 'needs-review') {
@@ -895,23 +961,25 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
         } else {
           setResume(null)
           setResumeOutcome({ kind: 'started', start: answer.value })
+          refreshClaimed()
         }
       },
     )
   }
 
-  function handleResumeCancel() {
-    if (received === null || resume === null) return
-    const managedRef = received.managedRef
+  function handleResumeCancel(managedRef: string) {
+    if (resume === null) return
     void run(
       'cancelling resume',
       () => handoffResumeCancel(managedRef),
       (cancel) => {
         setResume(null)
         setResumeOutcome({ kind: 'cancelled', cancel })
+        refreshClaimed()
       },
       (read) => {
         if (read.kind === 'handoff' && RESUME_CLOSING_CODES.has(read.error.code)) setResume({ ...resume, closed: true })
+        refreshClaimed()
       },
     )
   }
@@ -1148,6 +1216,60 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
         </section>
       )}
 
+      <section aria-label="Claimed handoffs">
+        <h4>Claimed handoffs</h4>
+        {claimedFailure !== null && (
+          <p aria-label="Claimed handoffs unavailable">
+            {'The claimed handoffs could not be listed: '}
+            <HandoffErrorLine failure={claimedFailure} />
+          </p>
+        )}
+        {claimedList !== null && (
+          <FactList label="Claimed handoff list">
+            {claimedList.handoffs.map((entry) => (
+              <li key={entry.handoffId}>
+                {`${entry.handoffId} (${entry.agent}, ${formatInstant(entry.createdUnixSeconds)}, worktree `}
+                <PlainTextLine text={entry.worktreeDisplayPath} />
+                {`): ${claimedSentence(entry)}`}
+                {canResumeClaimed(entry) && (
+                  <button
+                    type="button"
+                    aria-label={`Resume ${entry.handoffId} with ${adapterId === null ? 'an adapter' : stripControlCharacters(adapterId)}`}
+                    onClick={() => handleResumePreview(entry.managedRef, true)}
+                    disabled={busy || resumeNeeds.length > 0}
+                  >
+                    {adapterId === null ? 'Resume with an adapter' : `Resume with ${stripControlCharacters(adapterId)}`}
+                  </button>
+                )}
+              </li>
+            ))}
+          </FactList>
+        )}
+        {!busy && resumeNeeds.length > 0 && claimedList !== null && claimedList.handoffs.some(canResumeClaimed) && (
+          <p>{`Resume needs: ${resumeNeeds.join(', ')}.`}</p>
+        )}
+        {resumeRow !== null && resume !== null && (
+          <ResumeBlock
+            resumable
+            showPreview={false}
+            adapterId={adapterId}
+            busy={busy}
+            resumeNeeds={resumeNeeds}
+            resume={resume}
+            notStarted={notStarted}
+            prompt={resumePrompt}
+            promptBytes={resumePromptBytes}
+            approveNeeds={resumeApproveNeeds}
+            startNeeds={startNeeds}
+            planUncertain={planUncertain}
+            onPreview={() => handleResumePreview(resumeRow, true)}
+            onPrompt={setResumePrompt}
+            onStart={(startAnyway) => handleResumeStart(resumeRow, startAnyway)}
+            onCancel={() => handleResumeCancel(resumeRow)}
+          />
+        )}
+      </section>
+
       {received !== null && (
         <section aria-label="Received handoff">
           <ReceivedBlock received={received} />
@@ -1174,17 +1296,17 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
               adapterId={adapterId}
               busy={busy}
               resumeNeeds={resumeNeeds}
-              resume={resume}
+              resume={resumeRow === null ? resume : null}
               notStarted={notStarted}
               prompt={resumePrompt}
               promptBytes={resumePromptBytes}
               approveNeeds={resumeApproveNeeds}
               startNeeds={startNeeds}
               planUncertain={planUncertain}
-              onPreview={handleResumePreview}
+              onPreview={() => handleResumePreview(received.managedRef, false)}
               onPrompt={setResumePrompt}
-              onStart={handleResumeStart}
-              onCancel={handleResumeCancel}
+              onStart={(startAnyway) => handleResumeStart(received.managedRef, startAnyway)}
+              onCancel={() => handleResumeCancel(received.managedRef)}
             />
           )}
         </section>
@@ -1217,6 +1339,8 @@ const CONDITION_SENTENCES: Record<HandoffResumePrepare['condition'], string> = {
 interface ResumeBlockProps {
   /** The received handoff carries a state vector (envelope 1.1). */
   resumable: boolean
+  /** Show the "Resume with" button: a claimed-list row has its own. */
+  showPreview?: boolean
   adapterId: string | null
   busy: boolean
   resumeNeeds: string[]
@@ -1242,6 +1366,7 @@ interface ResumeBlockProps {
  */
 function ResumeBlock({
   resumable,
+  showPreview = true,
   adapterId,
   busy,
   resumeNeeds,
@@ -1264,10 +1389,14 @@ function ResumeBlock({
   return (
     <>
       <h4>Resume</h4>
-      <button type="button" onClick={onPreview} disabled={busy || resumeNeeds.length > 0}>
-        {adapterId === null ? 'Resume with an adapter' : `Resume with ${stripControlCharacters(adapterId)}`}
-      </button>
-      {!busy && resumeNeeds.length > 0 && <p>{`Resume needs: ${resumeNeeds.join(', ')}.`}</p>}
+      {showPreview && (
+        <>
+          <button type="button" onClick={onPreview} disabled={busy || resumeNeeds.length > 0}>
+            {adapterId === null ? 'Resume with an adapter' : `Resume with ${stripControlCharacters(adapterId)}`}
+          </button>
+          {!busy && resumeNeeds.length > 0 && <p>{`Resume needs: ${resumeNeeds.join(', ')}.`}</p>}
+        </>
+      )}
       {resume !== null && (
         <section aria-label="Resume preview">
           <p>

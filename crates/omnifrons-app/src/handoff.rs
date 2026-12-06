@@ -67,8 +67,9 @@ pub use receiver::{
 };
 pub use record::UncertainReason;
 pub use resume::{
-    PlanRequest, ResumeEnd, ResumePlan, ResumePreview, ResumeRefusal, ResumeRequest, ResumeState,
-    abandon_resume, begin_resume, plan_resume, prepare_resume, record_resume,
+    ClaimedSummary, PlanRequest, ResumeEnd, ResumePlan, ResumePreview, ResumeRefusal,
+    ResumeRequest, ResumeState, abandon_resume, begin_resume, list_claimed, plan_resume,
+    prepare_resume, record_resume,
 };
 pub use sender::{
     Cancelled, HarnessRun, PrepareRequest, Prepared, Published, RefCleanup, SentSummary, approve,

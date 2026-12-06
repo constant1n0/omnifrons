@@ -17,7 +17,7 @@ use omnifrons_app::handoff::store::Role;
 use omnifrons_app::handoff::{
     ClaimRequest, HandoffError, HandoffStore, HarnessRun, InvalidHandoff, PlanRequest, ResumeEnd,
     ResumeRefusal, ResumeRequest, ResumeState, approve_with_task, claim, confirm_public_remote,
-    plan_resume, prepare, prepare_resume, publish, receive_preview, record_resume,
+    list_claimed, plan_resume, prepare, prepare_resume, publish, receive_preview, record_resume,
 };
 use omnifrons_app::handoff::{abandon_resume, begin_resume};
 use omnifrons_app::switch::SwitchOutcome;
@@ -53,6 +53,7 @@ impl Drop for Scratch {
 /// A sender with a published handoff carrying a vector, a receiving clone
 /// that previewed and claimed it into a real directory.
 struct Pair {
+    sender: Device,
     receiver: Device,
     id: HandoffId,
     worktree: PathBuf,
@@ -100,6 +101,7 @@ impl Pair {
         let worktree = scratch.0.join("claimed");
         std::fs::create_dir_all(&worktree).expect("worktree dir");
         let pair = Self {
+            sender,
             receiver,
             id,
             worktree,
@@ -582,4 +584,59 @@ fn the_starting_token_round_trips_and_an_unknown_one_is_refused() {
     assert!(text.contains("resume=8:starting\n"), "{text}");
     assert_eq!(ReceivedRecord::decode(&text), Ok(record));
     assert!(ReceivedRecord::decode(&text.replace("starting", "started!")).is_err());
+}
+
+#[test]
+fn the_receiver_lists_its_claimed_handoffs_with_their_resume_marks() {
+    let pair = Pair::new(None);
+    let ports = pair.receiver.ports();
+    let listed = list_claimed(&ports, pair.receiver.repo()).expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].handoff, pair.id);
+    assert_eq!(listed[0].agent, agent());
+    assert_eq!(listed[0].worktree, pair.worktree);
+    assert!(listed[0].worktree_present);
+    assert_eq!(listed[0].resume, None);
+    assert_eq!(listed[0].created_unix_seconds, pair.id.unix_seconds());
+
+    let plan = pair.plan("go").expect("plan");
+    begin_resume(&ports, &pair.managed(), &plan).expect("begin");
+    let listed = list_claimed(&ports, pair.receiver.repo()).expect("list");
+    assert_eq!(listed[0].resume, Some(ResumeMark::Starting));
+    record_resume(&ports, &pair.managed(), ResumeEnd::SpawnFailed(&plan)).expect("record");
+    let listed = list_claimed(&ports, pair.receiver.repo()).expect("list");
+    assert_eq!(
+        listed[0].resume,
+        Some(ResumeMark::Outcome(SwitchOutcome::Uncertain))
+    );
+}
+
+#[test]
+fn an_unclaimed_handoff_is_not_listed() {
+    let previewed = Pair::build(None, false, false);
+    let listed = list_claimed(&previewed.receiver.ports(), previewed.receiver.repo());
+    assert_eq!(listed, Ok(Vec::new()));
+}
+
+#[test]
+fn a_sent_handoff_is_not_listed_as_claimed() {
+    let pair = Pair::new(None);
+    let sent = pair.sender.store.list(Role::Sender).expect("sent records");
+    assert_eq!(
+        sent,
+        vec![pair.id.clone()],
+        "the sender holds a sent record"
+    );
+    let listed = list_claimed(&pair.sender.ports(), pair.sender.repo());
+    assert_eq!(listed, Ok(Vec::new()));
+}
+
+#[test]
+fn a_claimed_handoff_whose_worktree_is_gone_is_flagged_not_present() {
+    let pair = Pair::new(None);
+    pair.receiver.git.worktrees.borrow_mut().clear();
+    let listed = list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list");
+    assert_eq!(listed.len(), 1);
+    assert!(!listed[0].worktree_present);
+    assert_eq!(listed[0].worktree, pair.worktree);
 }

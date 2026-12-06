@@ -22,7 +22,7 @@
 use std::path::{Path, PathBuf};
 
 use omnifrons_domain::adapter::{AdapterId, AgentPrompt, PromptError};
-use omnifrons_domain::handoff::ids::{HandoffId, ManagedRef};
+use omnifrons_domain::handoff::ids::{HandoffId, LogicalAgentId, ManagedRef};
 use omnifrons_domain::handoff::vector::StateVector;
 use omnifrons_domain::switch_brief::{WorktreeCondition, compose_prompt, render_resume_brief};
 
@@ -209,6 +209,64 @@ impl<'a> ResumeEnd<'a> {
             Self::Cancelled(_) => SwitchOutcome::Aborted,
         }
     }
+}
+
+/// One handoff this device claimed, as the store holds it: no Git
+/// validation, so listing never moves a ref or a record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedSummary {
+    /// The handoff.
+    pub handoff: HandoffId,
+    /// The logical agent that handed off.
+    pub agent: LogicalAgentId,
+    /// The worktree the claim created.
+    pub worktree: PathBuf,
+    /// Whether Git still finds a checkout at `worktree`. A Git failure
+    /// reads as absent: the entry is then not offered.
+    pub worktree_present: bool,
+    /// What the resume has come to; `None` while it was never started.
+    pub resume: Option<ResumeMark>,
+    /// When the handoff was prepared, from its id (the record keeps no
+    /// claim time).
+    pub created_unix_seconds: u64,
+}
+
+/// Every handoff this device claimed in `repo`'s project, ascending, with
+/// its resume mark and whether its worktree is still there. Records that
+/// are not claimed (previewed, aborted) are not listed.
+///
+/// # Errors
+/// [`HandoffError::NotRepositoryRoot`], [`HandoffError::RecordCorrupt`] for
+/// a claimed record without a worktree, or a Git or store failure.
+pub fn list_claimed(
+    ports: &HandoffPorts<'_>,
+    repo: &Path,
+) -> Result<Vec<ClaimedSummary>, HandoffError> {
+    let facts = repository(ports, repo)?;
+    let Some(project) = project_of(&facts.root_commits) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for handoff in ports.store.list(Role::Receiver)? {
+        let record = ReceivedRecord::decode(&ports.store.load(Role::Receiver, &handoff)?)?;
+        if record.project != project {
+            continue;
+        }
+        if ports.store.terminal(Role::Receiver, &handoff)? != Some(Terminal::Claimed) {
+            continue;
+        }
+        let worktree = record.worktree.ok_or(HandoffError::RecordCorrupt)?;
+        let worktree_present = matches!(ports.git.worktree_head(&worktree), Ok(Some(_)));
+        out.push(ClaimedSummary {
+            created_unix_seconds: handoff.unix_seconds(),
+            handoff,
+            agent: record.agent,
+            worktree,
+            worktree_present,
+            resume: record.resume,
+        });
+    }
+    Ok(out)
 }
 
 /// A claimed handoff, validated again from its received ref.

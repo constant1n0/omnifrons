@@ -17,6 +17,7 @@ import {
   handoffConsentCheck,
   handoffConsentGrant,
   handoffFailure,
+  handoffListClaimed,
   handoffListRemote,
   handoffListSent,
   handoffPrepare,
@@ -37,6 +38,7 @@ import {
   type HandoffVector,
   type HandoffPublish,
   type HandoffReceivePreview,
+  type HandoffClaimedList,
   type HandoffRemoteList,
   type HandoffResumePrepare,
   type HandoffResumeStart,
@@ -144,6 +146,30 @@ const SENT: HandoffSentList = {
       createdUnixSeconds: 1_796_126_400,
     },
     { handoffId: OLD_HID, agent: 'claude-code', managedRef: OLD_REF, state: 'prepared', createdUnixSeconds: 1_795_165_200 },
+  ],
+}
+
+const CLAIMED_LIST: HandoffClaimedList = {
+  schema: 'omnifrons.handoff-claimed/1',
+  handoffs: [
+    {
+      handoffId: HID,
+      agent: 'claude-code',
+      managedRef: REF,
+      worktreeDisplayPath: '/home/u/repo-handoffs/claimed',
+      worktreePresent: true,
+      resume: null,
+      createdUnixSeconds: 1_796_126_400,
+    },
+    {
+      handoffId: OLD_HID,
+      agent: 'claude-code',
+      managedRef: OLD_REF,
+      worktreeDisplayPath: '/home/u/repo-handoffs/old',
+      worktreePresent: false,
+      resume: 'uncertain',
+      createdUnixSeconds: 1_795_165_200,
+    },
   ],
 }
 
@@ -505,6 +531,36 @@ describe('handoffListSent', () => {
     answer('handoff_list_sent', value)
 
     expect(await malformedField(handoffListSent())).toBe(field)
+  })
+})
+
+describe('handoffListClaimed', () => {
+  it('invokes handoff_list_claimed with no arguments and returns every claimed handoff', async () => {
+    const calls = answer('handoff_list_claimed', CLAIMED_LIST)
+
+    await expect(handoffListClaimed()).resolves.toEqual(CLAIMED_LIST)
+
+    expect(calls).toEqual([{ cmd: 'handoff_list_claimed', args: {} }])
+  })
+
+  it.each(['starting', 'claimed', 'uncertain', 'aborted'])('reads the resume mark %s', async (mark) => {
+    const list = broken(CLAIMED_LIST, (copy) => ((copy.handoffs as Record<string, unknown>[])[0]!.resume = mark))
+    answer('handoff_list_claimed', list)
+
+    await expect(handoffListClaimed()).resolves.toEqual(list)
+  })
+
+  it.each([
+    ['handoffs[0].resume', broken(CLAIMED_LIST, (copy) => ((copy.handoffs as Record<string, unknown>[])[0]!.resume = 'released-ish'))],
+    ['handoffs[0].resume', broken(CLAIMED_LIST, (copy) => delete (copy.handoffs as Record<string, unknown>[])[0]!.resume)],
+    ['handoffs[1].worktreePresent', broken(CLAIMED_LIST, (copy) => ((copy.handoffs as Record<string, unknown>[])[1]!.worktreePresent = 'no'))],
+    ['handoffs[1].worktreeDisplayPath', broken(CLAIMED_LIST, (copy) => delete (copy.handoffs as Record<string, unknown>[])[1]!.worktreeDisplayPath)],
+    ['handoffs[0].managedRef', broken(CLAIMED_LIST, (copy) => ((copy.handoffs as Record<string, unknown>[])[0]!.managedRef = 'refs/heads/main'))],
+    ['handoffs', broken(CLAIMED_LIST, (copy) => (copy.handoffs = {}))],
+  ])('refuses an answer malformed at %s', async (field, value) => {
+    answer('handoff_list_claimed', value)
+
+    expect(await malformedField(handoffListClaimed())).toBe(field)
   })
 })
 
