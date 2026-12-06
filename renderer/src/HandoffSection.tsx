@@ -104,6 +104,7 @@ const ERROR_SENTENCES: Record<HandoffErrorCode, string> = {
   'handoff-not-releasable': 'Only a resume that is uncertain or unfinished can be released.',
   'handoff-release-unconfirmed': 'Releasing a resume needs your explicit confirmation.',
   'handoff-release-drifted': 'The worktree changed since the release preview; preview it again.',
+  'handoff-release-too-large': 'The worktree has too many or too large changes to release over; resolve them first.',
   'handoff-resume-concluded': 'This resume has already concluded.',
   'handoff-record-corrupt': 'The handoff record cannot be read by this version.',
   'handoff-store-unavailable': 'The handoff store could not be read or written. Try again: completed steps are resumed.',
@@ -119,6 +120,7 @@ const STALE_CODES: ReadonlySet<HandoffErrorCode> = new Set(['handoff-drift', 'wo
 const RELEASE_CLOSING_CODES: ReadonlySet<HandoffErrorCode> = new Set([
   'handoff-not-releasable',
   'handoff-release-drifted',
+  'handoff-release-too-large',
   'handoff-not-claimed',
   'handoff-worktree-missing',
   'handoff-record-corrupt',

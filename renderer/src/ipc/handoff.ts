@@ -537,6 +537,7 @@ export const HANDOFF_SHELL_CODES = [
   'handoff-not-releasable',
   'handoff-release-unconfirmed',
   'handoff-release-drifted',
+  'handoff-release-too-large',
   'handoff-record-corrupt',
   'handoff-store-unavailable',
   'git-failed',

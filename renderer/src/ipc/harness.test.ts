@@ -1842,6 +1842,7 @@ describe('slice 5b closed sets', () => {
         case 'handoff-not-releasable':
         case 'handoff-release-unconfirmed':
         case 'handoff-release-drifted':
+        case 'handoff-release-too-large':
         case 'handoff-record-corrupt':
         case 'handoff-store-unavailable':
         case 'git-failed':
@@ -1953,12 +1954,13 @@ describe('slice 5b closed sets', () => {
       'handoff-not-releasable',
       'handoff-release-unconfirmed',
       'handoff-release-drifted',
+      'handoff-release-too-large',
       'handoff-record-corrupt',
       'handoff-store-unavailable',
       'git-failed',
       'filter-driver-unsupported',
     ]
-    expect(new Set(codes).size).toBe(102)
+    expect(new Set(codes).size).toBe(103)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -4018,6 +4020,7 @@ const SHELL_ERROR_CODES = [
   'handoff-not-releasable',
   'handoff-release-unconfirmed',
   'handoff-release-drifted',
+  'handoff-release-too-large',
   'handoff-record-corrupt',
   'handoff-store-unavailable',
   'git-failed',

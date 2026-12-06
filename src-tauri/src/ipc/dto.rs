@@ -2087,6 +2087,9 @@ pub enum ShellErrorCode {
     /// The worktree's commit or changes differ from what the release
     /// preview showed, so the release was not recorded.
     HandoffReleaseDrifted,
+    /// The worktree's changes are too many or too large to bind a release
+    /// to their contents, so no release was previewed or recorded.
+    HandoffReleaseTooLarge,
     /// A stored handoff record is not one this version reads.
     HandoffRecordCorrupt,
     /// The handoff store could not be read or written, or a handoff

@@ -30,7 +30,9 @@ use omnifrons_domain::outbox::RunId;
 use omnifrons_domain::scope::ProcessTerminalState;
 use omnifrons_domain::switch_brief::WorktreeCondition;
 
-use crate::support::{Device, FakeGit, World, absolute, agent, consent, oid, path, request, sent};
+use crate::support::{
+    Device, FakeGit, Node, World, absolute, agent, consent, oid, path, request, sent,
+};
 
 /// A directory under the system temporary directory, removed on drop.
 struct Scratch(PathBuf);
@@ -1013,4 +1015,119 @@ fn a_claimed_record_without_a_worktree_is_a_row_not_an_error() {
         ClaimedItem::Unreadable(entry)
             if entry.handoff == id && entry.reason == UnreadableReason::WorktreeNotRecorded
     )));
+}
+
+/// A claimed worktree already dirty: `a.txt` is modified (and holds
+/// `edit 1`), and `n.txt` is untracked.
+fn dirty_worktree(pair: &Pair) {
+    pair.receiver.git.write("a.txt", b"edit 1\n");
+    pair.receiver.git.write("n.txt", b"new 1\n");
+    let mut status = StatusFacts::default();
+    status.tracked.push((path("a.txt"), ChangeKind::Modified));
+    status.untracked.push(path("n.txt"));
+    pair.receiver
+        .git
+        .worktree_status
+        .borrow_mut()
+        .insert(pair.worktree.clone(), status);
+}
+
+fn drifts_after(edit: impl Fn(&Pair)) -> bool {
+    let pair = Pair::new(None);
+    make_uncertain(&pair);
+    dirty_worktree(&pair);
+    let view = inspect_release(&pair.receiver.ports(), &pair.managed()).expect("inspect");
+    edit(&pair);
+    let result = release_resume(&pair.receiver.ports(), &pair.managed(), &view.state);
+    let drifted = result == Err(HandoffError::Resume(ResumeRefusal::ReleaseDrifted));
+    assert_eq!(
+        pair.record().released.is_none(),
+        drifted,
+        "a refused release records nothing, an accepted one does"
+    );
+    drifted
+}
+
+#[test]
+fn editing_the_same_dirty_tracked_file_after_the_preview_is_refused() {
+    assert!(drifts_after(|pair| pair
+        .receiver
+        .git
+        .write("a.txt", b"edit 2\n")));
+}
+
+#[test]
+fn editing_the_same_existing_untracked_file_after_the_preview_is_refused() {
+    assert!(drifts_after(|pair| pair
+        .receiver
+        .git
+        .write("n.txt", b"new 2\n")));
+}
+
+#[test]
+fn a_mode_change_after_the_preview_is_refused() {
+    assert!(drifts_after(|pair| pair
+        .receiver
+        .git
+        .put("a.txt", Node::Executable(b"edit 1\n".to_vec()))));
+    assert!(drifts_after(|pair| pair
+        .receiver
+        .git
+        .put("n.txt", Node::Link("a.txt".to_owned()))));
+}
+
+#[test]
+fn an_unchanged_dirty_worktree_still_releases() {
+    assert!(!drifts_after(|_| {}));
+}
+
+#[test]
+fn a_deleted_file_keeps_its_path_and_kind_and_needs_no_content() {
+    let pair = Pair::new(None);
+    make_uncertain(&pair);
+    let mut status = StatusFacts::default();
+    status.tracked.push((path("a.txt"), ChangeKind::Deleted));
+    pair.receiver
+        .git
+        .worktree_status
+        .borrow_mut()
+        .insert(pair.worktree.clone(), status);
+    pair.receiver.git.remove("a.txt");
+    let view = inspect_release(&pair.receiver.ports(), &pair.managed()).expect("inspect");
+    assert!(release_resume(&pair.receiver.ports(), &pair.managed(), &view.state).is_ok());
+}
+
+#[test]
+fn a_changed_file_over_the_cap_or_too_many_changes_refuse_the_release_fixed() {
+    let big = Pair::new(None);
+    make_uncertain(&big);
+    dirty_worktree(&big);
+    let cap =
+        usize::try_from(omnifrons_domain::handoff::candidate::DEFAULT_MAX_FILE_BYTES).expect("cap");
+    big.receiver.git.write("n.txt", &vec![b'x'; cap + 1]);
+    assert_eq!(
+        refusal(inspect_release(&big.receiver.ports(), &big.managed()).unwrap_err()),
+        ResumeRefusal::ReleaseTooLarge
+    );
+    assert_eq!(
+        refusal(release(&big).unwrap_err()),
+        ResumeRefusal::ReleaseTooLarge
+    );
+    assert_eq!(big.record().released, None);
+
+    let many = Pair::new(None);
+    make_uncertain(&many);
+    let status = StatusFacts {
+        untracked: (0..=2048).map(|n| path(&format!("u{n}.txt"))).collect(),
+        ..StatusFacts::default()
+    };
+    many.receiver
+        .git
+        .worktree_status
+        .borrow_mut()
+        .insert(many.worktree.clone(), status);
+    assert_eq!(
+        refusal(inspect_release(&many.receiver.ports(), &many.managed()).unwrap_err()),
+        ResumeRefusal::ReleaseTooLarge
+    );
 }

@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 
 use omnifrons_domain::adapter::{AdapterId, AgentPrompt, PromptError};
 use omnifrons_domain::executable::Sha256Digest;
+use omnifrons_domain::handoff::candidate::DEFAULT_MAX_FILE_BYTES;
 use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, LogicalAgentId, ManagedRef};
+use omnifrons_domain::handoff::manifest::ChangeKind;
 use omnifrons_domain::handoff::vector::StateVector;
 use omnifrons_domain::switch_brief::{WorktreeCondition, compose_prompt, render_resume_brief};
 
@@ -32,7 +34,7 @@ use crate::harness_adapter::WorkspaceRoot;
 use crate::switch::SwitchOutcome;
 use crate::switch_check::{SwitchCheck, switch_check};
 
-use super::git_port::StatusFacts;
+use super::git_port::{CandidateBuild, GitFailure, StatusFacts, WorktreeEntry};
 use super::receiver::{received_ref, validate};
 use super::record::{ReceivedRecord, ReleasedMark, ResumeMark, ResumeRelease};
 use super::store::{Role, Terminal};
@@ -66,6 +68,11 @@ pub enum ResumeRefusal {
     /// preview showed.
     #[error("the worktree changed since the release preview")]
     ReleaseDrifted,
+    /// The worktree's changes are too many or too large to bind a release
+    /// to their contents, so the release is refused rather than bound to
+    /// less.
+    #[error("the worktree's changes are too many or too large to release over")]
+    ReleaseTooLarge,
     /// The brief and the user's prompt together exceed the prompt cap.
     #[error("the startup brief and the prompt together exceed the prompt size cap")]
     PromptTooLarge,
@@ -405,7 +412,7 @@ pub fn inspect_release(
         .ok_or(ResumeRefusal::WorktreeMissing)?;
     let status = ports.git.status(&worktree)?;
     let changed = !status_is_clean(&status);
-    let state = worktree_digest(ports, &head, &status);
+    let state = worktree_digest(ports, &worktree, &head, &status)?;
     Ok(ReleaseView {
         handoff: record.handoff,
         worktree,
@@ -535,15 +542,89 @@ fn status_is_clean(status: &StatusFacts) -> bool {
         && status.unrepresentable == 0
 }
 
+/// The most changed paths (tracked and untracked) a release binds to
+/// their contents; more is refused rather than bound to less.
+const MAX_RELEASE_PATHS: usize = 2048;
+
+/// The most bytes of changed files a release reads in one preview.
+const MAX_RELEASE_BYTES: u64 = 256 * 1024 * 1024;
+
 /// A digest of the worktree's `HEAD` and every status entry that counts
-/// as a change (not the ignored ones), in a fixed order: two worktrees
-/// share it only with the same commit and the same changed paths.
+/// as a change (not the ignored ones), in a fixed order, binding each
+/// changed tracked file that still exists and each untracked file to its
+/// content and mode: two worktrees share it only with the same commit,
+/// the same changed paths and the same bytes and modes in them.
+///
+/// The contents are read by the path candidate building reads worktree
+/// bytes by: `worktree_entry` for what a path is and its size (checked
+/// against the caps first), then `build_candidate` over those paths, which
+/// reads one file at a time, refuses one over the per-file limit, and
+/// answers each path's mode and blob id (a link's target is its blob).
+/// Nothing is held beyond those ids. A deleted file keeps its path and
+/// kind; a special file or a directory keeps its entry with no content.
+///
+/// # Errors
+/// [`ResumeRefusal::ReleaseTooLarge`] over the caps,
+/// [`ResumeRefusal::ReleaseDrifted`] for a path that vanished or was
+/// refused during the read, and Git failures.
 fn worktree_digest(
     ports: &HandoffPorts<'_>,
+    worktree: &Path,
     head: &GitObjectId,
     status: &StatusFacts,
-) -> Sha256Digest {
+) -> Result<Sha256Digest, HandoffError> {
+    let candidates = status
+        .tracked
+        .iter()
+        .filter(|(_, kind)| *kind != ChangeKind::Deleted)
+        .map(|(path, _)| path)
+        .chain(&status.untracked);
+    let changed = status.tracked.len() + status.untracked.len();
+    if changed > MAX_RELEASE_PATHS {
+        return Err(ResumeRefusal::ReleaseTooLarge.into());
+    }
     let mut lines = vec![format!("head {}", head.as_str())];
+    let (mut include, mut total) = (Vec::new(), 0_u64);
+    for path in candidates {
+        match ports.git.worktree_entry(worktree, path)? {
+            WorktreeEntry::File { size, .. } => {
+                total = total.saturating_add(size);
+                if size > DEFAULT_MAX_FILE_BYTES || total > MAX_RELEASE_BYTES {
+                    return Err(ResumeRefusal::ReleaseTooLarge.into());
+                }
+                include.push(path.clone());
+            }
+            WorktreeEntry::Symlink { .. } => include.push(path.clone()),
+            WorktreeEntry::Directory => lines.push(format!("directory {}", path.as_str())),
+            WorktreeEntry::Special => lines.push(format!("special {}", path.as_str())),
+            WorktreeEntry::Missing => lines.push(format!("missing {}", path.as_str())),
+        }
+    }
+    if !include.is_empty() {
+        let built = ports
+            .git
+            .build_candidate(
+                worktree,
+                &CandidateBuild {
+                    base: head,
+                    include: &include,
+                    delete: &[],
+                    max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+                },
+            )
+            .map_err(|error| match error.kind {
+                GitFailure::PathRefused => HandoffError::Resume(ResumeRefusal::ReleaseDrifted),
+                _ => HandoffError::from(error),
+            })?;
+        lines.extend(built.written.iter().map(|written| {
+            format!(
+                "content {} {} {}",
+                written.mode.as_str(),
+                written.object.as_str(),
+                written.path.as_str()
+            )
+        }));
+    }
     lines.extend(
         status
             .tracked
@@ -570,7 +651,7 @@ fn worktree_digest(
     );
     lines.push(format!("unrepresentable {}", status.unrepresentable));
     lines[1..].sort();
-    ports.hasher.sha256(lines.join("\n").as_bytes())
+    Ok(ports.hasher.sha256(lines.join("\n").as_bytes()))
 }
 
 /// Preview a resume of the claimed handoff with `request.target`: the

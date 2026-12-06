@@ -572,6 +572,10 @@ fn resume_refusal(refusal: ResumeRefusal) -> ShellError {
             Code::HandoffReleaseDrifted,
             "the worktree changed since the release preview; preview it again",
         ),
+        ResumeRefusal::ReleaseTooLarge => ShellError::new(
+            Code::HandoffReleaseTooLarge,
+            "the worktree's changes are too many or too large to release over; resolve them first",
+        ),
         ResumeRefusal::Definition(error) => ShellError::from(error),
         ResumeRefusal::PromptTooLarge => ShellError::new(
             Code::PromptTooLarge,
@@ -3925,6 +3929,7 @@ mod tests {
                 ),
                 (ResumeRefusal::NotReleasable, "handoff-not-releasable"),
                 (ResumeRefusal::ReleaseDrifted, "handoff-release-drifted"),
+                (ResumeRefusal::ReleaseTooLarge, "handoff-release-too-large"),
                 (ResumeRefusal::PromptTooLarge, "prompt-too-large"),
                 (ResumeRefusal::PromptContainsNul, "invalid-request"),
             ] {

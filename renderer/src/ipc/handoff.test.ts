@@ -1012,6 +1012,7 @@ describe('handoffFailure', () => {
     'handoff-not-releasable',
     'handoff-release-unconfirmed',
     'handoff-release-drifted',
+    'handoff-release-too-large',
   ])('reads %s as a handoff code with no detail', (code) => {
     const error = { code, message: 'the shell says so' }
 
@@ -1057,7 +1058,7 @@ describe('HANDOFF_ERROR_CODES, read against the shell', () => {
     const { default: source } = await import('../../../src-tauri/src/ipc/dto.rs?raw')
     const codes = shellHandoffCodes(source)
 
-    expect(codes.length).toBe(40)
+    expect(codes.length).toBe(41)
     expect(codes.filter((code) => !(HANDOFF_ERROR_CODES as readonly string[]).includes(code))).toEqual([])
   })
 })
