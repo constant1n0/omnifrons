@@ -142,16 +142,19 @@ pub(crate) fn harness_run(tracker: &RunTracker, workspace: &WorkspaceRoot) -> Ha
         return HarnessRun {
             run: Some(live.run_id),
             terminal: None,
+            adapter: Some(live.adapter),
         };
     }
     tracker.last_finished_in(workspace).map_or(
         HarnessRun {
             run: None,
             terminal: None,
+            adapter: None,
         },
         |finished| HarnessRun {
             run: Some(finished.run.run_id),
             terminal: finished.terminal,
+            adapter: Some(finished.run.adapter),
         },
     )
 }
@@ -1517,14 +1520,20 @@ mod tests {
         let workspace = scratch.workspace();
         let tracker = RunTracker::default();
         let none = harness_run(&tracker, &workspace);
-        assert_eq!((none.run, none.terminal), (None, None));
+        assert_eq!((none.run, none.terminal, none.adapter), (None, None, None));
         let run = tracked(&workspace, "run-1790000000-0-1");
         tracker.record_live(run.clone());
         let live = harness_run(&tracker, &workspace);
         assert_eq!((live.run, live.terminal), (Some(run.run_id.clone()), None));
+        assert_eq!(
+            live.adapter,
+            Some(run.adapter.clone()),
+            "the run's own adapter"
+        );
         let exited = ProcessTerminalState::Exited { code: Some(0) };
         tracker.record_finished(&run.run_id, Some(exited));
         let finished = harness_run(&tracker, &workspace);
+        assert_eq!(finished.adapter, Some(run.adapter.clone()));
         assert_eq!(
             (finished.run, finished.terminal),
             (Some(run.run_id), Some(exited))

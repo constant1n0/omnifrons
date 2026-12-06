@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use omnifrons_domain::adapter::AdapterId;
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::handoff::candidate::{ApprovalBinding, CandidatePolicy};
 use omnifrons_domain::handoff::envelope::EnvelopeFields;
@@ -25,13 +26,18 @@ use super::{
 };
 
 /// The harness run as the shell observed it after stopping it: the same
-/// facts the switch's `OutgoingRun` carries, without the adapter.
+/// facts the switch's `OutgoingRun` carries, adapter included.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarnessRun {
     /// The run, or `None` when no run was live.
     pub run: Option<RunId>,
     /// Its terminal state, or `None` when it was not seen to end.
     pub terminal: Option<ProcessTerminalState>,
+    /// The adapter that ran it: the runtime plane names this adapter, not
+    /// the one the panel has selected since, which may differ. `None` when
+    /// there is no run, or the caller could not name it; the plane then
+    /// falls back to the handoff's logical agent.
+    pub adapter: Option<AdapterId>,
 }
 
 impl HarnessRun {
@@ -72,10 +78,20 @@ impl HarnessRun {
     }
 }
 
-/// The runtime plane of `agent`'s adapter after a run that ended
-/// `outcome`; `None` when the agent id is not an adapter token.
-fn runtime_plane(agent: &LogicalAgentId, outcome: RunOutcome) -> Option<RuntimePlane> {
-    AdapterToken::new(agent.as_str()).map(|adapter| RuntimePlane {
+/// The runtime plane after `run` ended `outcome`: the adapter that ran
+/// it, so a run of another adapter than the panel's current one is never
+/// attributed to that one; with no run, or none the caller could name,
+/// the logical `agent`. `None` when the adapter is not an adapter token.
+fn runtime_plane(
+    run: &HarnessRun,
+    agent: &LogicalAgentId,
+    outcome: RunOutcome,
+) -> Option<RuntimePlane> {
+    let named = run
+        .run
+        .as_ref()
+        .and_then(|_| run.adapter.as_ref().map(AdapterId::as_str));
+    AdapterToken::new(named.unwrap_or_else(|| agent.as_str())).map(|adapter| RuntimePlane {
         adapter,
         run: outcome,
     })
@@ -174,7 +190,7 @@ pub fn prepare(
         .harness
         .outcome()
         .map_err(HandoffError::HarnessActive)?;
-    let runtime = runtime_plane(&request.agent, outcome);
+    let runtime = runtime_plane(&request.harness, &request.agent, outcome);
     let handoff = new_handoff_id(ports)?;
     let policy = CandidatePolicy::new(request.outbox.clone());
     let built = candidate::build(ports, &request.repo, &handoff, &policy, &request.selected)?;
@@ -270,8 +286,8 @@ fn approve_checked(
     if record.state != HandoffState::Prepared {
         return Err(HandoffError::WrongState(record.state));
     }
-    let outcome = run
-        .map(HarnessRun::outcome)
+    let observed = run
+        .map(|run| run.outcome().map(|outcome| (run, outcome)))
         .transpose()
         .map_err(HandoffError::HarnessActive)?;
     let task = match task.map(HandoffTask::new) {
@@ -291,8 +307,8 @@ fn approve_checked(
         .map_err(HandoffError::Drift)?;
     record.approved = true;
     record.task = task;
-    if let Some(outcome) = outcome {
-        record.runtime = runtime_plane(&record.agent, outcome);
+    if let Some((run, outcome)) = observed {
+        record.runtime = runtime_plane(run, &record.agent, outcome);
     }
     save(ports, &record)?;
     Ok(binding)

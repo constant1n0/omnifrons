@@ -11,6 +11,7 @@ use omnifrons_app::handoff::{
     HandoffError, HandoffStore, HarnessRun, InvalidHandoff, approve, approve_with_task, claim,
     confirm_public_remote, prepare, publish, receive_preview,
 };
+use omnifrons_domain::adapter::AdapterId;
 use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, ManagedRef};
 use omnifrons_domain::handoff::state::HandoffState;
 use omnifrons_domain::handoff::vector::{
@@ -35,6 +36,7 @@ fn exited(code: Option<i32>) -> HarnessRun {
     HarnessRun {
         run: Some(RunId::new("run-1").expect("run id")),
         terminal: Some(ProcessTerminalState::Exited { code }),
+        adapter: None,
     }
 }
 
@@ -69,12 +71,14 @@ fn prepare_keeps_the_runtime_plane_of_the_stopped_run() {
     let killed = HarnessRun {
         run: Some(RunId::new("run-2").expect("run id")),
         terminal: Some(ProcessTerminalState::Killed),
+        adapter: None,
     };
     for (harness, outcome) in [
         (
             HarnessRun {
                 run: None,
                 terminal: None,
+                adapter: None,
             },
             RunOutcome::NoRun,
         ),
@@ -95,6 +99,83 @@ fn prepare_keeps_the_runtime_plane_of_the_stopped_run() {
         assert_eq!(record.task, None);
         assert!(!record.approved);
     }
+}
+
+/// A run of `adapter` that ended `terminal`.
+fn run_of(adapter: &str, terminal: ProcessTerminalState) -> HarnessRun {
+    HarnessRun {
+        run: Some(RunId::new("run-b").expect("run id")),
+        terminal: Some(terminal),
+        adapter: Some(AdapterId::parse(adapter).expect("a built-in adapter")),
+    }
+}
+
+#[test]
+fn prepare_records_the_adapter_of_the_run_not_the_one_selected_on_the_panel() {
+    // The panel selects `agent-1`; the workspace's last run was `pty-cli`'s.
+    let device = device();
+    let mut prepared = request(&device, &[]);
+    prepared.harness = run_of("pty-cli", ProcessTerminalState::Exited { code: Some(3) });
+    let id = prepare(&device.ports(), prepared)
+        .expect("prepare")
+        .preview
+        .handoff()
+        .clone();
+    let record = sent(&device, &id);
+    assert_eq!(
+        record.runtime,
+        Some(RuntimePlane {
+            adapter: AdapterToken::new("pty-cli").expect("adapter"),
+            run: RunOutcome::Exited { code: Some(3) },
+        })
+    );
+}
+
+#[test]
+fn approve_after_a_later_run_of_another_adapter_records_that_adapter_with_its_outcome() {
+    // Prepared with no run, on `agent-1`; adapter B then ran and ended.
+    let device = device();
+    let id = prepare(&device.ports(), request(&device, &[]))
+        .expect("prepare")
+        .preview
+        .handoff()
+        .clone();
+    assert_eq!(sent(&device, &id).runtime, Some(plane(RunOutcome::NoRun)));
+    let later = run_of("pty-cli", ProcessTerminalState::Killed);
+
+    approve_with_task(&device.ports(), device.repo(), &id, None, &later).expect("approve");
+
+    assert_eq!(
+        sent(&device, &id).runtime,
+        Some(RuntimePlane {
+            adapter: AdapterToken::new("pty-cli").expect("adapter"),
+            run: RunOutcome::Killed,
+        })
+    );
+}
+
+#[test]
+fn with_no_run_the_runtime_plane_keeps_the_logical_agent() {
+    let device = device();
+    let id = ready_with(
+        &device,
+        &HarnessRun {
+            run: None,
+            terminal: None,
+            adapter: None,
+        },
+        None,
+    );
+    assert_eq!(sent(&device, &id).runtime, Some(plane(RunOutcome::NoRun)));
+    // A run whose adapter the caller could not name falls back to it too.
+    let device = self::device();
+    let unnamed = exited(Some(0));
+    assert_eq!(unnamed.adapter, None);
+    let id = ready_with(&device, &unnamed, None);
+    assert_eq!(
+        sent(&device, &id).runtime,
+        Some(plane(RunOutcome::Exited { code: Some(0) }))
+    );
 }
 
 #[test]
@@ -225,6 +306,7 @@ fn a_handoff_without_a_task_still_publishes_the_runtime_and_memory_planes() {
         &HarnessRun {
             run: None,
             terminal: None,
+            adapter: None,
         },
         None,
     );
@@ -472,6 +554,7 @@ fn approve_records_the_run_it_sees_and_refuses_an_unproven_one() {
     let unproven = HarnessRun {
         run: Some(RunId::new("run-3").expect("run id")),
         terminal: Some(ProcessTerminalState::OrphanRiskUncertain),
+        adapter: None,
     };
     assert!(matches!(
         approve_with_task(&device.ports(), device.repo(), &id, None, &unproven),
@@ -481,6 +564,7 @@ fn approve_records_the_run_it_sees_and_refuses_an_unproven_one() {
     let killed = HarnessRun {
         run: Some(RunId::new("run-3").expect("run id")),
         terminal: Some(ProcessTerminalState::Killed),
+        adapter: None,
     };
     approve_with_task(&device.ports(), device.repo(), &id, None, &killed).expect("approve");
     assert_eq!(sent(&device, &id).runtime, Some(plane(RunOutcome::Killed)));

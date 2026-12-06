@@ -72,6 +72,7 @@ impl Device<'_> {
                 harness: HarnessRun {
                     run: None,
                     terminal: None,
+                    adapter: None,
                 },
                 outbox: OutboxPath::default_path(),
                 selected: selected
@@ -1136,6 +1137,7 @@ fn probe_preconditions_and_repository_blocks() {
             harness: HarnessRun {
                 run: Some(RunId::new("run-1").expect("run")),
                 terminal: None,
+                adapter: None,
             },
             outbox: OutboxPath::default_path(),
             selected: Vec::new(),

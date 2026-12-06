@@ -881,6 +881,7 @@ pub fn stopped() -> HarnessRun {
     HarnessRun {
         run: None,
         terminal: None,
+        adapter: None,
     }
 }
 

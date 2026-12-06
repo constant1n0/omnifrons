@@ -183,6 +183,7 @@ fn send(sandbox: &Sandbox, fixture: &Fixture) -> Published {
             harness: HarnessRun {
                 run: None,
                 terminal: None,
+                adapter: None,
             },
             outbox: OutboxPath::default_path(),
             selected: vec![RepoPath::new("new.txt").expect("path")],
@@ -390,6 +391,7 @@ fn prepare_from_the_claim(sandbox: &Sandbox, fixture: &Fixture, claimed: &Claim)
             harness: HarnessRun {
                 run: None,
                 terminal: None,
+                adapter: None,
             },
             outbox: OutboxPath::default_path(),
             selected: Vec::new(),

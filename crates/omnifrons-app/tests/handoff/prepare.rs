@@ -49,6 +49,7 @@ fn prepare_refuses_while_the_harness_run_is_not_proven_stopped() {
         request.harness = HarnessRun {
             run: run.clone(),
             terminal,
+            adapter: None,
         };
         let error = prepare(&device.ports(), request).expect_err("refused");
         assert_eq!(error, HandoffError::HarnessActive(reason));
@@ -63,6 +64,7 @@ fn prepare_refuses_while_the_harness_run_is_not_proven_stopped() {
     request.harness = HarnessRun {
         run,
         terminal: Some(ProcessTerminalState::Exited { code: Some(0) }),
+        adapter: None,
     };
     prepare(&device.ports(), request).expect("prepared");
 }
