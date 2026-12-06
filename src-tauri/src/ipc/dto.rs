@@ -2065,6 +2065,19 @@ pub enum ShellErrorCode {
     HandoffNotPreviewed,
     /// The handoff ref is younger than the 7-day cleanup age (S8).
     HandoffNotStale,
+    /// A resume of a handoff this device has not claimed: resume follows
+    /// a claim. Nothing was started.
+    HandoffNotClaimed,
+    /// A 1.0 handoff carries no state vector, so it cannot be resumed.
+    /// Nothing was started.
+    HandoffNotResumable,
+    /// The claimed worktree is gone or cannot be used as a workspace.
+    /// Nothing was started.
+    HandoffWorktreeMissing,
+    /// The resume already came to an outcome, which stays. Carries
+    /// [`ShellErrorDetail::CheckpointConcluded`] with the outcome. Nothing
+    /// was started.
+    HandoffResumeConcluded,
     /// A stored handoff record is not one this version reads.
     HandoffRecordCorrupt,
     /// The handoff store could not be read or written, or a handoff
@@ -2108,8 +2121,9 @@ pub enum ShellErrorDetail {
     /// token (ADR-0005 sub-slice 1h; never a path -- see its own `reason`
     /// method).
     DefinitionReason { reason: String },
-    /// [`ShellErrorCode::CheckpointConcluded`]: the outcome the switch
-    /// already came to, which stays.
+    /// [`ShellErrorCode::CheckpointConcluded`] and
+    /// [`ShellErrorCode::HandoffResumeConcluded`]: the outcome the switch
+    /// or the resume already came to, which stays.
     CheckpointConcluded { outcome: SwitchOutcomeTag },
     /// A handoff refusal's fixed reason token: the domain's or the
     /// application's own `as_str`, never free text.
@@ -4506,6 +4520,111 @@ pub struct HandoffClaimDto {
     pub handoff_id: String,
     pub worktree_display_path: String,
     pub state: &'static str,
+}
+
+/// `handoff_resume_prepare`'s payload: what the user approves before the
+/// claimed worktree becomes the active workspace and the target starts
+/// there. `brief` is the startup brief exactly as the target would receive
+/// it ahead of the prompt; `vector.memory*` says the memory did not travel.
+/// `worktree_display_path` is for display only, like the claim's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffResumePrepareDto {
+    pub schema: String,
+    pub handoff_id: String,
+    pub worktree_display_path: String,
+    /// Approving makes the worktree the active workspace and the current
+    /// one stops being active: always `true`.
+    pub changes_active_workspace: bool,
+    pub target_adapter: String,
+    pub vector: HandoffVectorDto,
+    /// `unchanged`, `moved` or `changed`: what the worktree shows now.
+    pub condition: &'static str,
+    /// Why the resume would be uncertain; empty when it is ready.
+    pub reasons: Vec<&'static str>,
+    pub switch_check: DefinitionSwitchCheckDto,
+    pub brief: String,
+}
+
+impl HandoffResumePrepareDto {
+    /// The wire form of `preview` for `target`.
+    #[must_use]
+    pub fn from_preview(
+        preview: &omnifrons_app::handoff::ResumePreview,
+        target: &omnifrons_domain::adapter::AdapterId,
+    ) -> Self {
+        Self {
+            schema: "omnifrons.handoff-resume-prepare/1".to_string(),
+            handoff_id: preview.handoff.as_str().to_string(),
+            worktree_display_path: preview.worktree.to_string_lossy().into_owned(),
+            changes_active_workspace: true,
+            target_adapter: target.as_str().to_string(),
+            vector: HandoffVectorDto::from_vector(&preview.vector),
+            condition: resume_condition(preview.condition),
+            reasons: preview.condition.risk().into_iter().collect(),
+            switch_check: DefinitionSwitchCheckDto::from_check(target, &preview.switch_check),
+            brief: preview.brief.clone(),
+        }
+    }
+}
+
+/// The wire token of a worktree's condition.
+const fn resume_condition(
+    condition: omnifrons_domain::switch_brief::WorktreeCondition,
+) -> &'static str {
+    use omnifrons_domain::switch_brief::WorktreeCondition;
+    match condition {
+        WorktreeCondition::Unchanged => "unchanged",
+        WorktreeCondition::Moved => "moved",
+        WorktreeCondition::Changed => "changed",
+    }
+}
+
+/// `handoff_resume_start`'s payload. `workspace` is the active workspace
+/// after the step: the claimed worktree, once it was activated (`null`
+/// when the plan was held for review and nothing changed). `result` is the
+/// switch restart's own: held for review, started, or a failed spawn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffResumeStartDto {
+    pub schema: String,
+    pub handoff_id: String,
+    /// The startup brief exactly as the target receives it ahead of the prompt.
+    pub brief: String,
+    /// Why the plan is uncertain; empty when it is ready.
+    pub reasons: Vec<&'static str>,
+    pub condition: &'static str,
+    pub workspace: Option<WorkspaceDto>,
+    pub result: SwitchRestartResultDto,
+}
+
+impl HandoffResumeStartDto {
+    /// The payload for `plan`, which ended in `result` over `workspace`.
+    #[must_use]
+    pub fn from_plan(
+        plan: &omnifrons_app::handoff::ResumePlan,
+        workspace: Option<WorkspaceDto>,
+        result: SwitchRestartResultDto,
+    ) -> Self {
+        Self {
+            schema: "omnifrons.handoff-resume-start/1".to_string(),
+            handoff_id: plan.handoff().as_str().to_string(),
+            brief: plan.brief().to_string(),
+            reasons: plan.condition().risk().into_iter().collect(),
+            condition: resume_condition(plan.condition()),
+            workspace,
+            result,
+        }
+    }
+}
+
+/// `handoff_resume_cancel`'s payload: the outcome recorded, always `aborted`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffResumeCancelDto {
+    pub schema: String,
+    pub handoff_id: String,
+    pub outcome: SwitchOutcomeTag,
 }
 
 /// `handoff_cleanup_stale`'s payload: `deleted`, or `not-at-expected`

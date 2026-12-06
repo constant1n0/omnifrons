@@ -25,6 +25,8 @@ use omnifrons_domain::handoff::state::HandoffState;
 use omnifrons_domain::handoff::vector::{AdapterToken, HandoffTask, RunOutcome, RuntimePlane};
 use omnifrons_domain::outbox::OutboxPath;
 
+use crate::switch::SwitchOutcome;
+
 /// Why a handoff ended `uncertain`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UncertainReason {
@@ -140,6 +142,10 @@ pub struct ReceivedRecord {
     pub worktree: Option<PathBuf>,
     /// Journal: the claim deleted the remote ref.
     pub remote_deleted: bool,
+    /// What became of the resume after the claim, the first outcome
+    /// recorded (the switch's vocabulary); `None` before any. A record
+    /// written before resume holds none.
+    pub resume: Option<SwitchOutcome>,
 }
 
 const SENT_SCHEMA: &str = "omnifrons.handoff-sent/1.0";
@@ -263,6 +269,9 @@ impl ReceivedRecord {
             push(&mut out, "worktree", &worktree.to_string_lossy());
         }
         push(&mut out, "remote-deleted", flag(self.remote_deleted));
+        if let Some(resume) = self.resume {
+            push(&mut out, "resume", resume.as_str());
+        }
         out
     }
 
@@ -285,6 +294,10 @@ impl ReceivedRecord {
                 .ok_or(RecordError)?,
             worktree: fields.optional("worktree").map(PathBuf::from),
             remote_deleted: read_flag(fields.one("remote-deleted")?)?,
+            resume: fields
+                .optional("resume")
+                .map(|token| outcome(token).ok_or(RecordError))
+                .transpose()?,
         })
     }
 }
@@ -378,6 +391,16 @@ fn read_flag(text: &str) -> Result<bool, RecordError> {
         "false" => Ok(false),
         _ => Err(RecordError),
     }
+}
+
+fn outcome(text: &str) -> Option<SwitchOutcome> {
+    [
+        SwitchOutcome::Claimed,
+        SwitchOutcome::Uncertain,
+        SwitchOutcome::Aborted,
+    ]
+    .into_iter()
+    .find(|outcome| outcome.as_str() == text)
 }
 
 fn object(text: &str) -> Result<GitObjectId, RecordError> {

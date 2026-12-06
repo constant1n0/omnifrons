@@ -462,6 +462,13 @@ pub trait HandoffGit {
         expected: &GitObjectId,
     ) -> Result<RefDeleted, GitPortError>;
 
+    /// The commit the local ref `name` points at, or `None` when the ref
+    /// does not exist.
+    ///
+    /// # Errors
+    /// A failed Git call.
+    fn resolve_ref(&self, repo: &Path, name: &str) -> Result<Option<GitObjectId>, GitPortError>;
+
     /// `remote`'s URLs; nothing is sent to it.
     ///
     /// # Errors

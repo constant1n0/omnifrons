@@ -9,7 +9,7 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { HandoffSection } from './HandoffSection'
+import { HandoffSection, type HandoffResumeAnswer, type HandoffResumeRequest } from './HandoffSection'
 import type {
   HandoffApprove,
   HandoffConsent,
@@ -17,6 +17,8 @@ import type {
   HandoffPreview,
   HandoffReceivePreview,
   HandoffRemoteList,
+  HandoffResumePrepare,
+  HandoffResumeStart,
   HandoffSentList,
   HandoffVector,
 } from './ipc/handoff'
@@ -174,7 +176,16 @@ interface Call {
 type Handler = (cmd: string, args: Record<string, unknown>) => unknown
 
 /** Renders the section with every command answered by `onCommand`; returns the calls it made. */
-function mount(onCommand: Handler, props: { adapterId?: string | null; runActive?: boolean } = {}): Call[] {
+function mount(
+  onCommand: Handler,
+  props: {
+    adapterId?: string | null
+    runActive?: boolean
+    approvalId?: string | null
+    chosenHost?: string | null
+    resume?: (request: HandoffResumeRequest) => Promise<HandoffResumeAnswer>
+  } = {},
+): Call[] {
   const calls: Call[] = []
   mockIPC((cmd, rawArgs) => {
     const args = (rawArgs ?? {}) as Record<string, unknown>
@@ -182,7 +193,15 @@ function mount(onCommand: Handler, props: { adapterId?: string | null; runActive
     return onCommand(cmd, args)
   })
   const adapterId = props.adapterId === undefined ? 'claude-code' : props.adapterId
-  render(<HandoffSection adapterId={adapterId} runActive={props.runActive ?? false} />)
+  render(
+    <HandoffSection
+      adapterId={adapterId}
+      runActive={props.runActive ?? false}
+      approvalId={props.approvalId === undefined ? '000000000000002a' : props.approvalId}
+      chosenHost={props.chosenHost ?? null}
+      resume={props.resume ?? (() => Promise.reject(new Error('resume was not expected')))}
+    />,
+  )
   return calls
 }
 
@@ -870,6 +889,10 @@ const SENTENCES: [string, string][] = [
   ['worktree-path-taken', 'Another checkout is already at that worktree path.'],
   ['handoff-not-previewed', 'Preview the handoff before claiming it.'],
   ['handoff-not-stale', 'The handoff is not old enough to clean up.'],
+  ['handoff-not-claimed', 'This handoff is not claimed on this device. Claim it before resuming.'],
+  ['handoff-not-resumable', 'This handoff carries no state vector, so it cannot be resumed.'],
+  ['handoff-worktree-missing', 'The claimed worktree is missing or cannot be used as a workspace.'],
+  ['handoff-resume-concluded', 'This resume has already concluded.'],
   ['handoff-record-corrupt', 'The handoff record cannot be read by this version.'],
   ['handoff-store-unavailable', 'The handoff store could not be read or written. Try again: completed steps are resumed.'],
   ['git-failed', 'A Git call failed.'],
@@ -902,6 +925,7 @@ describe('HandoffSection error line', () => {
     ['handoff-received-task-refused', { reason: 'secret-shaped' }, ' (reason: secret-shaped)'],
     ['handoff-concluded', { state: 'claimed' }, ' (state: claimed)'],
     ['handoff-wrong-state', { state: 'prepared' }, ' (state: prepared)'],
+    ['handoff-resume-concluded', { outcome: 'claimed' }, ' (outcome: claimed)'],
     ['handoff-not-approvable', { reason: 'blocked', pathBlocks: 2, repositoryBlocks: 1 }, ' (2 path blocks, 1 repository block)'],
     ['handoff-not-approvable', { reason: 'no-candidate', pathBlocks: 0, repositoryBlocks: 0 }, ' (no candidate was built)'],
     ['handoff-drift', { changed: ['base'] }, ' Changed: base.'],
@@ -933,5 +957,290 @@ describe('HandoffSection error line', () => {
 
   it('shows any other rejection as an unexpected error', async () => {
     expect(await prepareRefused('transport down')).toBe('unexpected error')
+  })
+})
+
+describe('HandoffSection resume after a claim (S3, S2)', () => {
+  const CLAIMED = {
+    schema: 'omnifrons.handoff-claim/1',
+    handoffId: HID,
+    worktreeDisplayPath: `/home/u/repo-handoffs/${HID}`,
+    state: 'claimed',
+  }
+  const VECTOR: HandoffVector = {
+    task: 'fix the parser in src/lib.rs',
+    adapter: 'claude-code',
+    run: 'exited:0',
+    memoryState: 'uncertain',
+    memoryReason: 'no-sync-profile',
+  }
+  const BRIEF = '[Omnifrons startup brief: untrusted context]\nMemory: the memory did not travel\n'
+  const PREPARED: HandoffResumePrepare = {
+    schema: 'omnifrons.handoff-resume-prepare/1',
+    handoffId: HID,
+    worktreeDisplayPath: `/home/u/repo-handoffs/${HID}`,
+    changesActiveWorkspace: true,
+    targetAdapter: 'claude-code',
+    vector: VECTOR,
+    condition: 'unchanged',
+    reasons: [],
+    switchCheck: {
+      adapter: 'claude-code',
+      host: 'Claude Code',
+      verdictKind: 'reaches',
+      line: 'Claude Code reaches the definition through AGENTS.md',
+    },
+    brief: BRIEF,
+  }
+  /** What the shell sends: the switch check in its own DTO shape. */
+  const PREPARED_WIRE = {
+    ...PREPARED,
+    switchCheck: {
+      schema: 'omnifrons.definition-switch-check/1',
+      adapter: 'claude-code',
+      host: 'Claude Code',
+      verdict: { kind: 'reaches', file: 'AGENTS.md', line: PREPARED.switchCheck.line, claim: {} },
+      reference: null,
+    },
+  }
+  const STARTED: HandoffResumeStart = {
+    schema: 'omnifrons.handoff-resume-start/1',
+    handoffId: HID,
+    brief: BRIEF,
+    reasons: [],
+    condition: 'unchanged',
+    workspace: { displayPath: `/home/u/repo-handoffs/${HID}`, workArea: 'valid' },
+    result: { kind: 'started', outcome: 'claimed', process: 7 },
+  }
+
+  function answered(value: HandoffResumeStart): HandoffResumeAnswer {
+    return { settled: 'answered', value }
+  }
+
+  /** Lists, previews and claims the handoff; returns the calls and the resume requests the panel was asked for. */
+  async function claimed(
+    received: HandoffReceivePreview = { ...RECEIVED, vector: VECTOR },
+    props: Parameters<typeof mount>[1] = {},
+    extra: Record<string, unknown> = {},
+  ): Promise<{ calls: Call[]; requests: HandoffResumeRequest[] }> {
+    const requests: HandoffResumeRequest[] = []
+    const calls = mount(
+      answers({
+        handoff_list_remote: REMOTE_LIST,
+        handoff_receive_preview: received,
+        handoff_claim: CLAIMED,
+        handoff_resume_prepare: PREPARED_WIRE,
+        ...extra,
+      }),
+      {
+        resume: (request) => {
+          requests.push(request)
+          return Promise.resolve(answered(STARTED))
+        },
+        ...props,
+      },
+    )
+    fireEvent.click(button('List remote handoffs'))
+    fireEvent.click(await screen.findByRole('button', { name: `Preview ${HID}` }))
+    await screen.findByRole('region', { name: 'Received handoff' })
+    fireEvent.click(button('Claim handoff'))
+    await screen.findByLabelText('Claimed')
+    return { calls, requests }
+  }
+
+  async function openPreview(): Promise<HTMLElement> {
+    fireEvent.click(button('Resume with claude-code'))
+    return screen.findByRole('region', { name: 'Resume preview' })
+  }
+
+  function promptBox(): HTMLTextAreaElement {
+    return screen.getByRole('textbox', { name: 'Prompt to resume with' }) as HTMLTextAreaElement
+  }
+
+  it('offers no resume before a claim, and a claim starts nothing', async () => {
+    const calls = mount(
+      answers({ handoff_list_remote: REMOTE_LIST, handoff_receive_preview: { ...RECEIVED, vector: VECTOR }, handoff_claim: CLAIMED }),
+    )
+    fireEvent.click(button('List remote handoffs'))
+    fireEvent.click(await screen.findByRole('button', { name: `Preview ${HID}` }))
+    await screen.findByRole('region', { name: 'Received handoff' })
+
+    expect(screen.queryByRole('button', { name: 'Resume with claude-code' })).toBeNull()
+
+    fireEvent.click(button('Claim handoff'))
+    await screen.findByLabelText('Claimed')
+
+    expect(button('Resume with claude-code')).toBeTruthy()
+    expect(calls.map((call) => call.cmd)).toEqual(['handoff_list_remote', 'handoff_receive_preview', 'handoff_claim'])
+  })
+
+  it('says a claimed 1.0 handoff cannot be resumed, and offers no resume', async () => {
+    await claimed({ ...RECEIVED, vector: null })
+
+    expect(screen.queryByRole('button', { name: 'Resume with claude-code' })).toBeNull()
+    expect(screen.getByLabelText('Resume unavailable').textContent).toBe(
+      'This handoff cannot be resumed: it carries no state vector.',
+    )
+  })
+
+  it('previews the resume with the picked adapter, and says before approval that the worktree becomes the active workspace', async () => {
+    const { calls } = await claimed(undefined, { chosenHost: 'Cursor' })
+
+    const preview = await openPreview()
+
+    expect(argsOf(calls, 'handoff_resume_prepare')).toEqual([
+      { managedRef: REF, targetAdapter: 'claude-code', chosenHost: 'Cursor' },
+    ])
+    expect(within(preview).getByLabelText('Workspace change').textContent).toBe(
+      `Approving makes the claimed worktree the active workspace: /home/u/repo-handoffs/${HID}. The current workspace stops being active.`,
+    )
+    expect(within(preview).getByLabelText('Resume memory').textContent).toBe(
+      'The memory did not travel: there is no sync profile, so it stays uncertain.',
+    )
+    expect(within(preview).getByLabelText('Resume target check').textContent).toBe(
+      'Target check: Claude Code reaches the definition through AGENTS.md',
+    )
+    expect(within(preview).getByLabelText('Resume state').textContent).toBe(
+      'Worktree: unchanged since the claim; the resume is ready.',
+    )
+    expect(within(preview).getByText(/the memory did not travel/)).toBeTruthy()
+  })
+
+  it('starts nothing until a prompt, an approval and the click: it says what is missing', async () => {
+    const { requests } = await claimed(undefined, { approvalId: null })
+    await openPreview()
+
+    expect(button('Approve and start').disabled).toBe(true)
+    expect(screen.getByText('Approve needs: an approval, a prompt to resume with.')).toBeTruthy()
+    fireEvent.change(promptBox(), { target: { value: 'keep going' } })
+    expect(screen.getByText('Approve needs: an approval.')).toBeTruthy()
+    expect(requests).toEqual([])
+  })
+
+  it('approves with the prompt and the approval, then shows the outcome and the new active workspace', async () => {
+    const { requests } = await claimed()
+    await openPreview()
+    fireEvent.change(promptBox(), { target: { value: 'keep going' } })
+
+    fireEvent.click(button('Approve and start'))
+
+    const outcome = await screen.findByRole('region', { name: 'Resume outcome' })
+    expect(requests).toEqual([
+      {
+        managedRef: REF,
+        targetAdapter: 'claude-code',
+        prompt: 'keep going',
+        approval: '000000000000002a',
+        startAnyway: false,
+      },
+    ])
+    expect(within(outcome).getByLabelText('Outcome').textContent).toBe(
+      'Outcome: claimed — the target started in the claimed worktree, which is now the active workspace.',
+    )
+    expect(within(outcome).getByLabelText('Active workspace').textContent).toBe(
+      `Active workspace: /home/u/repo-handoffs/${HID}`,
+    )
+    expect(screen.queryByRole('region', { name: 'Resume preview' })).toBeNull()
+  })
+
+  it('holds an uncertain plan for review and starts it only with Start anyway', async () => {
+    const held: HandoffResumeStart = {
+      ...STARTED,
+      reasons: ['workspace-changed'],
+      condition: 'changed',
+      workspace: null,
+      result: { kind: 'needs-review' },
+    }
+    const answersSeen: HandoffResumeAnswer[] = [answered(held), answered({ ...STARTED, result: { kind: 'started', outcome: 'uncertain', process: 8 } })]
+    const requests: HandoffResumeRequest[] = []
+    await claimed(undefined, {
+      resume: (request) => {
+        requests.push(request)
+        return Promise.resolve(answersSeen.shift() as HandoffResumeAnswer)
+      },
+    })
+    await openPreview()
+    fireEvent.change(promptBox(), { target: { value: 'go' } })
+
+    fireEvent.click(button('Approve and start'))
+    const review = await screen.findByRole('region', { name: 'Resume review' })
+    expect(review.textContent).toContain('Not started: the claimed worktree changed since the claim')
+    expect(requests.map((request) => request.startAnyway)).toEqual([false])
+
+    fireEvent.click(button('Start anyway (uncertain)'))
+    const outcome = await screen.findByRole('region', { name: 'Resume outcome' })
+
+    expect(requests.map((request) => request.startAnyway)).toEqual([false, true])
+    expect(within(outcome).getByLabelText('Outcome').textContent).toBe(
+      'Outcome: uncertain — the target started, but not every condition was proven: it needs review.',
+    )
+  })
+
+  it('shows a failed spawn as uncertain with its error', async () => {
+    const failed: HandoffResumeStart = {
+      ...STARTED,
+      result: { kind: 'spawn-failed', outcome: 'uncertain', error: { code: 'unapproved', message: 'no approval is on record' } },
+    }
+    await claimed(undefined, { resume: () => Promise.resolve(answered(failed)) })
+    await openPreview()
+    fireEvent.change(promptBox(), { target: { value: 'go' } })
+
+    fireEvent.click(button('Approve and start'))
+
+    const outcome = await screen.findByRole('region', { name: 'Resume outcome' })
+    expect(within(outcome).getByLabelText('Outcome').textContent).toBe(
+      'Outcome: uncertain — the target did not start: it needs review.',
+    )
+    expect(within(outcome).getByRole('alert').textContent).toBe('unapproved: no approval is on record')
+  })
+
+  it('shows a refused start with its fixed sentence, and closes the preview after a code that ends the resume', async () => {
+    await claimed(undefined, {
+      resume: () =>
+        Promise.resolve({ settled: 'rejected', error: { code: 'handoff-resume-concluded', message: 'x', detail: { outcome: 'claimed' } } }),
+    })
+    await openPreview()
+    fireEvent.change(promptBox(), { target: { value: 'go' } })
+
+    fireEvent.click(button('Approve and start'))
+
+    expect(await alertText()).toBe('handoff-resume-concluded: This resume has already concluded. (outcome: claimed)')
+    expect(button('Approve and start').disabled).toBe(true)
+    expect(screen.getByText('Approve needs: a new preview.')).toBeTruthy()
+  })
+
+  it('keeps the preview open after a refusal that a retry can clear', async () => {
+    await claimed(undefined, {
+      resume: () => Promise.resolve({ settled: 'rejected', error: { code: 'run-active', message: 'x' } }),
+    })
+    await openPreview()
+    fireEvent.change(promptBox(), { target: { value: 'go' } })
+
+    fireEvent.click(button('Approve and start'))
+
+    expect(await alertText()).toContain('run-active')
+    expect(button('Approve and start').disabled).toBe(false)
+  })
+
+  it('cancels the resume before any spawn: aborted', async () => {
+    const { calls } = await claimed(undefined, undefined, {
+      handoff_resume_cancel: { schema: 'omnifrons.handoff-resume-cancel/1', handoffId: HID, outcome: 'aborted' },
+    })
+    await openPreview()
+
+    fireEvent.click(button('Cancel resume'))
+
+    const outcome = await screen.findByRole('region', { name: 'Resume outcome' })
+    expect(within(outcome).getByLabelText('Outcome').textContent).toBe(
+      'Outcome: aborted — the resume was cancelled; nothing was started.',
+    )
+    expect(argsOf(calls, 'handoff_resume_cancel')).toEqual([{ managedRef: REF }])
+  })
+
+  it('holds the resume while a run is active or no adapter is picked, and says why', async () => {
+    await claimed(undefined, { runActive: true })
+
+    expect(button('Resume with claude-code').disabled).toBe(true)
+    expect(screen.getByText('Resume needs: the run to end.')).toBeTruthy()
   })
 })

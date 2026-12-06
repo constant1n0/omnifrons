@@ -87,7 +87,8 @@ import {
   type WrongRootStatus,
 } from './ipc/harness'
 import { DefinitionSection } from './DefinitionSection'
-import { HandoffSection } from './HandoffSection'
+import { HandoffSection, type HandoffResumeAnswer, type HandoffResumeRequest } from './HandoffSection'
+import { handoffResumeStart } from './ipc/handoff'
 import { PlainTextLine } from './PlainTextLine'
 import { PROMPT_MAX_BYTES, promptByteLength } from './promptLimits'
 import { SwitchCheckLine } from './SwitchCheckLine'
@@ -2414,6 +2415,8 @@ export function AgentPanel() {
    * scan that could only ever repeat the first one's result.
    */
   const [definitionGeneration, setDefinitionGeneration] = useState(0)
+  /** Bumped with `definitionGeneration` on a pick, not on a handoff resume: the section keeps its outcome. */
+  const [handoffGeneration, setHandoffGeneration] = useState(0)
 
   const [adapters, setAdapters] = useState<AdapterDescriptor[]>([])
   const [adapterId, setAdapterId] = useState<string | null>(null)
@@ -3632,6 +3635,77 @@ export function AgentPanel() {
     if (entry !== null) updateTranscript((previous) => appendTranscriptEntry(previous, entry))
   }, [appendRunEntry, fetchRunCandidates, refreshWrongRoot, updateTranscript])
 
+  /**
+   * Everything the panel holds for a project, refreshed for `picked`, the
+   * workspace now active: a pick's (`handlePickWorkspace`) and a handoff
+   * resume's, which the shell activated before it started the target there.
+   * `remountHandoff` is false for the resume, whose own section holds the
+   * outcome it is still showing.
+   */
+  function applyWorkspace(picked: Workspace, remountHandoff: boolean) {
+    setWorkspaceStatus(null)
+    setWorkspace(picked)
+    // The agent-definition section is the project's too, and it owns
+    // every bit of its own state internally with no prop this panel
+    // could reset -- so, unlike every refresh below, this one works by
+    // remounting it fresh instead (its own `key`, where it is mounted).
+    setDefinitionGeneration((generation) => generation + 1)
+    // The outbox is declared per project: a new workspace means a new
+    // status, fetched afresh rather than carried over -- and the Catalog
+    // is the project's too, so its publications are fetched afresh.
+    refreshOutboxStatus()
+    refreshPublications()
+    // The managed files are the project's as well: the open write block
+    // and the last result belong to the project that was active when
+    // they were made, so the section is reset before both kinds are
+    // fetched afresh (slice 5c). The context generation bumps with the
+    // reset, so a preview still in flight for the previous project opens
+    // no block over the new one (R1-001).
+    guidanceContextRef.current += 1
+    setGuidanceWrite(null)
+    setGuidanceInput('')
+    setGuidanceResult(null)
+    refreshGuidance()
+    // The findings are the project's too, and the shell clears them when
+    // the active workspace changes (slice 5d, D5): the open quarantine
+    // block, its typed gate, the last scan's counts and the last remedy's
+    // receipt all belong to the project that was active when they were
+    // made, so the section is reset before it is fetched afresh. The
+    // context generation bumps with the reset, so a scan or a remedy
+    // still in flight for the previous project posts nothing here
+    // (R1-001) -- the shell's own name-and-digest binding cannot tell two
+    // projects apart whose `docs/report.pdf` came from one template.
+    wrongRootContextRef.current += 1
+    setWrongRoot(null)
+    setMisplaced([])
+    setMisplacedFault(null)
+    setScanSummary(null)
+    setRemedyResult(null)
+    closeQuarantineBlock()
+    refreshWrongRoot()
+    // The Catalog is the project's and the recovery entries are read
+    // against it, so both blocks reset before either is asked again
+    // (slice 5e): the plan, its typed gate, the last receipt, the open
+    // approval and every entry's publication progress belong to the
+    // project that was active when they were made. Each context
+    // generation bumps with its reset, so a preview, a repair, a listing
+    // or an approval still in flight for the previous project posts
+    // nothing here -- and the Catalog's digest binding is precisely the
+    // fact two projects whose catalogs came from one template share.
+    catalogContextRef.current += 1
+    setCatalogPreview(null)
+    setCatalogFault(false)
+    setCatalogInput('')
+    setCatalogResult(null)
+    recoveryContextRef.current += 1
+    setRecovery([])
+    setRecoveryFault(null)
+    setRecoveryProgress(EMPTY_RECOVERY_PROGRESS)
+    closeRecoveryApproval()
+    refreshRecovery()
+    if (remountHandoff) setHandoffGeneration((generation) => generation + 1)
+  }
+
   async function handlePickWorkspace() {
     // Belt and braces with the button's own `disabled`: never move the
     // workspace under an active run. The ref is read first because the
@@ -3657,65 +3731,7 @@ export function AgentPanel() {
     try {
       const picked = await workspacePick()
       if (!mountedRef.current) return
-      setWorkspace(picked)
-      // The agent-definition section is the project's too, and it owns
-      // every bit of its own state internally with no prop this panel
-      // could reset -- so, unlike every refresh below, this one works by
-      // remounting it fresh instead (its own `key`, where it is mounted).
-      setDefinitionGeneration((generation) => generation + 1)
-      // The outbox is declared per project: a new workspace means a new
-      // status, fetched afresh rather than carried over -- and the Catalog
-      // is the project's too, so its publications are fetched afresh.
-      refreshOutboxStatus()
-      refreshPublications()
-      // The managed files are the project's as well: the open write block
-      // and the last result belong to the project that was active when
-      // they were made, so the section is reset before both kinds are
-      // fetched afresh (slice 5c). The context generation bumps with the
-      // reset, so a preview still in flight for the previous project opens
-      // no block over the new one (R1-001).
-      guidanceContextRef.current += 1
-      setGuidanceWrite(null)
-      setGuidanceInput('')
-      setGuidanceResult(null)
-      refreshGuidance()
-      // The findings are the project's too, and the shell clears them when
-      // the active workspace changes (slice 5d, D5): the open quarantine
-      // block, its typed gate, the last scan's counts and the last remedy's
-      // receipt all belong to the project that was active when they were
-      // made, so the section is reset before it is fetched afresh. The
-      // context generation bumps with the reset, so a scan or a remedy
-      // still in flight for the previous project posts nothing here
-      // (R1-001) -- the shell's own name-and-digest binding cannot tell two
-      // projects apart whose `docs/report.pdf` came from one template.
-      wrongRootContextRef.current += 1
-      setWrongRoot(null)
-      setMisplaced([])
-      setMisplacedFault(null)
-      setScanSummary(null)
-      setRemedyResult(null)
-      closeQuarantineBlock()
-      refreshWrongRoot()
-      // The Catalog is the project's and the recovery entries are read
-      // against it, so both blocks reset before either is asked again
-      // (slice 5e): the plan, its typed gate, the last receipt, the open
-      // approval and every entry's publication progress belong to the
-      // project that was active when they were made. Each context
-      // generation bumps with its reset, so a preview, a repair, a listing
-      // or an approval still in flight for the previous project posts
-      // nothing here -- and the Catalog's digest binding is precisely the
-      // fact two projects whose catalogs came from one template share.
-      catalogContextRef.current += 1
-      setCatalogPreview(null)
-      setCatalogFault(false)
-      setCatalogInput('')
-      setCatalogResult(null)
-      recoveryContextRef.current += 1
-      setRecovery([])
-      setRecoveryFault(null)
-      setRecoveryProgress(EMPTY_RECOVERY_PROGRESS)
-      closeRecoveryApproval()
-      refreshRecovery()
+      applyWorkspace(picked, true)
     } catch (pickError: unknown) {
       if (!mountedRef.current) return
       if (isShellError(pickError) && pickError.code === 'no-workspace') {
@@ -3786,6 +3802,43 @@ export function AgentPanel() {
         switchRestart(request.checkpointId, request.prompt, request.approval, request.startAnyway, onFrame),
       (answer) => (answer.result.kind === 'started' ? answer.result.process : null),
     )
+  }
+
+  /**
+   * Resumes a claimed handoff (handoff-resume S3) through {@link launchRun},
+   * so a target the shell starts is this panel's run exactly as a Start's
+   * is. The shell makes the claimed worktree the active workspace before it
+   * spawns the target there; once it answers with that workspace the panel
+   * refreshes everything it holds for a project, as a pick does. A held
+   * plan or a refusal changed nothing and refreshes nothing. Refused while
+   * a run is in flight, as Start is: a second launch would replace the
+   * live run's generation and strand its process.
+   */
+  async function handleHandoffResume(request: HandoffResumeRequest): Promise<HandoffResumeAnswer> {
+    if (runActiveRef.current) {
+      return {
+        settled: 'rejected',
+        error: { code: 'run-active', message: 'a run is active on this panel' },
+      }
+    }
+    const outcome = await launchRun(
+      request.prompt,
+      request.targetAdapter,
+      (onFrame) =>
+        handoffResumeStart(
+          request.managedRef,
+          request.targetAdapter,
+          request.prompt,
+          request.approval,
+          request.startAnyway,
+          onFrame,
+        ),
+      (answer) => (answer.result.kind === 'started' ? answer.result.process : null),
+    )
+    if (outcome.settled === 'answered' && outcome.value.workspace !== null && mountedRef.current) {
+      applyWorkspace(outcome.value.workspace, false)
+    }
+    return outcome
   }
 
   /**
@@ -5428,9 +5481,12 @@ export function AgentPanel() {
         project is never offered under the next.
       */}
       <HandoffSection
-        key={`handoff-${definitionGeneration}`}
+        key={`handoff-${handoffGeneration}`}
         adapterId={adapterId}
         runActive={runActive || switchPreparing}
+        approvalId={chosenApprovalId}
+        chosenHost={switchHost}
+        resume={handleHandoffResume}
       />
 
       <p>

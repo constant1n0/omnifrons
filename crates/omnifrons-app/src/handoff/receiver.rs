@@ -206,6 +206,7 @@ pub fn receive_preview(
                 manifest: fields.manifest,
                 worktree: None,
                 remote_deleted: false,
+                resume: None,
             };
             save(ports, &record)?;
             record
@@ -389,7 +390,7 @@ pub fn cleanup_stale(
 /// envelope's project is the base's root commits, and the manifest
 /// recomputed from base..commit, with the sender's origins, digests to
 /// the envelope's value, as do the sender's own manifest bytes.
-fn validate(
+pub(super) fn validate(
     ports: &HandoffPorts<'_>,
     repo: &Path,
     managed_ref: &ManagedRef,
@@ -543,7 +544,7 @@ fn upstream(ports: &HandoffPorts<'_>, repo: &Path) -> Result<(String, CheckedUrl
 
 /// The local ref a receiver fetches `managed_ref` into:
 /// `refs/omnifrons/received/<agent>/<handoff>`.
-fn received_ref(managed_ref: &ManagedRef) -> String {
+pub(super) fn received_ref(managed_ref: &ManagedRef) -> String {
     format!(
         "{RECEIVED_PREFIX}{}/{}",
         managed_ref.agent(),

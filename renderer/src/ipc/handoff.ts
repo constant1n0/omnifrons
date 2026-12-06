@@ -1,6 +1,6 @@
 /**
  * The portable-work handoff's IPC wrappers (S2-S9 of
- * `odd/tasks/portable-work-handoff.md`; HTP-001), over the twelve commands
+ * `odd/tasks/portable-work-handoff.md`; HTP-001), over the fifteen commands
  * in `src-tauri/src/ipc/handoff.rs`. The types mirror
  * `src-tauri/src/ipc/dto.rs` field for field.
  *
@@ -18,9 +18,17 @@
  * with its detail checked, another shell code with its own message, a
  * malformed answer, or an unexpected rejection.
  */
-import { invoke } from '@tauri-apps/api/core'
+import { Channel, invoke } from '@tauri-apps/api/core'
 
-import { isShellError } from './harness'
+import {
+  isShellError,
+  type ApprovalId,
+  type HarnessFrame,
+  type ProcessId,
+  type ShellError,
+  type SwitchOutcome,
+  type Workspace,
+} from './harness'
 
 /** HTP-001-R1's handoff states. */
 export const HANDOFF_STATES = [
@@ -317,6 +325,83 @@ export interface HandoffVector {
   memoryReason: 'no-sync-profile'
 }
 
+/** What a resume's worktree shows (`dto.rs` `resume_condition`). */
+export const HANDOFF_WORKTREE_CONDITIONS = ['unchanged', 'moved', 'changed'] as const
+export type HandoffWorktreeCondition = (typeof HANDOFF_WORKTREE_CONDITIONS)[number]
+
+/** Why a resume is uncertain: the worktree moved off the handoff commit, or changed since the claim. */
+export const HANDOFF_RESUME_REASONS = ['worktree-moved', 'workspace-changed'] as const
+export type HandoffResumeReason = (typeof HANDOFF_RESUME_REASONS)[number]
+
+/** What a switch or a resume came to: the switch's own vocabulary (`dto.rs` `SwitchOutcomeTag`). */
+const SWITCH_OUTCOMES = ['claimed', 'uncertain', 'aborted'] as const
+
+/** The target check's verdict, as the shell's `DefinitionSwitchCheckDto` carries it. */
+const SWITCH_VERDICT_KINDS = ['reaches', 'unreached', 'uncertain'] as const
+
+/** The target check the preview shows: the adapter, its host, and the verdict's one-line text. */
+export interface HandoffResumeCheck {
+  adapter: string
+  host: string | null
+  verdictKind: (typeof SWITCH_VERDICT_KINDS)[number]
+  line: string
+}
+
+/**
+ * {@link handoffResumePrepare}'s payload (S3): what the user approves
+ * before the claimed worktree becomes the active workspace and the target
+ * starts there. `vector.memoryState` is `uncertain`: the memory did not
+ * travel (S2). `brief` is the startup brief the target receives ahead of
+ * the prompt.
+ */
+export interface HandoffResumePrepare {
+  schema: 'omnifrons.handoff-resume-prepare/1'
+  handoffId: string
+  /** The claimed worktree, for display only. */
+  worktreeDisplayPath: string
+  /** Always `true`: approving makes the worktree the active workspace and the current one stops being active. */
+  changesActiveWorkspace: true
+  targetAdapter: string
+  vector: HandoffVector
+  condition: HandoffWorktreeCondition
+  /** Why the resume would be uncertain; empty when it is ready. */
+  reasons: HandoffResumeReason[]
+  switchCheck: HandoffResumeCheck
+  brief: string
+}
+
+/** What {@link handoffResumeStart} did, as a switch restart's result. */
+export type HandoffResumeResult =
+  /** The plan is uncertain and `startAnyway` was false: nothing changed, nothing spawned, nothing recorded. */
+  | { kind: 'needs-review' }
+  /** The target was spawned in the claimed worktree: follow `process` like any run. */
+  | { kind: 'started'; outcome: SwitchOutcome; process: ProcessId }
+  /** The spawn failed with `error`; the resume is recorded `uncertain`. */
+  | { kind: 'spawn-failed'; outcome: SwitchOutcome; error: ShellError }
+
+/**
+ * {@link handoffResumeStart}'s payload. `workspace` is the active
+ * workspace after the step: the claimed worktree once it was activated,
+ * `null` while the plan was held for review.
+ */
+export interface HandoffResumeStart {
+  schema: 'omnifrons.handoff-resume-start/1'
+  handoffId: string
+  /** The startup brief exactly as the target received it. */
+  brief: string
+  reasons: HandoffResumeReason[]
+  condition: HandoffWorktreeCondition
+  workspace: Workspace | null
+  result: HandoffResumeResult
+}
+
+/** {@link handoffResumeCancel}'s payload: the outcome recorded, always `aborted`. */
+export interface HandoffResumeCancel {
+  schema: 'omnifrons.handoff-resume-cancel/1'
+  handoffId: string
+  outcome: 'aborted'
+}
+
 /** {@link handoffClaim}'s payload: the new worktree's path, for display only. */
 export interface HandoffClaim {
   schema: 'omnifrons.handoff-claim/1'
@@ -366,6 +451,10 @@ export const HANDOFF_SHELL_CODES = [
   'worktree-path-taken',
   'handoff-not-previewed',
   'handoff-not-stale',
+  'handoff-not-claimed',
+  'handoff-not-resumable',
+  'handoff-worktree-missing',
+  'handoff-resume-concluded',
   'handoff-record-corrupt',
   'handoff-store-unavailable',
   'git-failed',
@@ -374,7 +463,7 @@ export const HANDOFF_SHELL_CODES = [
 export type HandoffShellCode = (typeof HANDOFF_SHELL_CODES)[number]
 
 /**
- * Every error code the twelve handoff commands answer: the handoff's own
+ * Every error code the fifteen handoff commands answer: the handoff's own
  * ({@link HANDOFF_SHELL_CODES}) and the existing codes they reuse
  * (`run-active`, `workspace-unavailable`, `unknown-adapter`,
  * `invalid-request`, `project-mismatch`, and `outbox-invalid` from the
@@ -449,12 +538,14 @@ export const HANDOFF_GIT_FAILURES = [
 export type HandoffGitFailure = (typeof HANDOFF_GIT_FAILURES)[number]
 
 type StateCode = 'handoff-concluded' | 'handoff-wrong-state'
+type ResumeConcludedCode = 'handoff-resume-concluded'
 type ConsentCode = 'consent-needed' | 'consent-changed'
 type GitCode = 'git-failed' | 'filter-driver-unsupported'
 /** The handoff codes whose catalogue entry carries a detail. */
 export type HandoffDetailCode =
   | HandoffReasonCode
   | StateCode
+  | ResumeConcludedCode
   | ConsentCode
   | GitCode
   | 'handoff-not-approvable'
@@ -470,6 +561,7 @@ export type HandoffShellError =
   | { code: Exclude<HandoffErrorCode, HandoffDetailCode>; message: string; detail?: undefined }
   | { code: HandoffReasonCode; message: string; detail?: { reason: string } }
   | { code: StateCode; message: string; detail?: { state: HandoffState } }
+  | { code: ResumeConcludedCode; message: string; detail?: { outcome: SwitchOutcome } }
   | { code: ConsentCode; message: string; detail?: { consent: HandoffConsent } }
   | {
       code: 'handoff-not-approvable'
@@ -942,6 +1034,159 @@ export async function handoffClaim(managedRef: string, worktree?: string): Promi
   })
 }
 
+function readCondition(r: Reader, value: unknown, field: string): HandoffWorktreeCondition {
+  return r.token(value, field, HANDOFF_WORKTREE_CONDITIONS)
+}
+
+function readReasons(r: Reader, value: unknown, field: string): HandoffResumeReason[] {
+  return r.list(value, field, (reason, path) => r.token(reason, path, HANDOFF_RESUME_REASONS))
+}
+
+function readCheck(r: Reader, value: unknown, field: string): HandoffResumeCheck {
+  const body = r.object(value, field)
+  const verdict = r.object(body.verdict, at(field, 'verdict'))
+  return {
+    adapter: r.text(body.adapter, at(field, 'adapter')),
+    host: body.host === null ? null : r.text(body.host, at(field, 'host')),
+    verdictKind: r.token(verdict.kind, at(field, 'verdict.kind'), SWITCH_VERDICT_KINDS),
+    line: r.text(verdict.line, at(field, 'verdict.line')),
+  }
+}
+
+/** The workspace the step left active, read like `workspacePick`'s answer but strictly. */
+function readWorkspace(r: Reader, value: unknown, field: string): Workspace {
+  const body = r.object(value, field)
+  return {
+    displayPath: r.text(body.displayPath, at(field, 'displayPath')),
+    workArea: r.token(body.workArea, at(field, 'workArea'), ['valid', 'work-area-invalid'] as const),
+  }
+}
+
+function readResult(r: Reader, value: unknown, field: string): HandoffResumeResult {
+  const body = r.object(value, field)
+  const kind = r.token(body.kind, at(field, 'kind'), ['needs-review', 'started', 'spawn-failed'] as const)
+  switch (kind) {
+    case 'needs-review':
+      return { kind }
+    case 'started':
+      return {
+        kind,
+        outcome: r.token(body.outcome, at(field, 'outcome'), SWITCH_OUTCOMES),
+        process: r.count(body.process, at(field, 'process')),
+      }
+    case 'spawn-failed': {
+      const error = body.error
+      if (!isShellError(error)) r.fail(at(field, 'error'))
+      return { kind, outcome: r.token(body.outcome, at(field, 'outcome'), SWITCH_OUTCOMES), error: error as ShellError }
+    }
+  }
+}
+
+/**
+ * Preview resuming the claimed handoff with `targetAdapter` (S3): the
+ * shell validates the handoff again from its received ref, checks the
+ * target over the claimed worktree and renders the startup brief, which
+ * says the memory did not travel (S2). Approving a resume makes the
+ * worktree the active workspace (`changesActiveWorkspace`). `chosenHost`
+ * is the loader-table host for a target bound to none, sent as `null`
+ * when omitted. Nothing is started, recorded or changed. Invokes
+ * `handoff_resume_prepare` with `{ managedRef, targetAdapter, chosenHost }`.
+ *
+ * # Errors
+ * `handoff-not-claimed`, `handoff-not-resumable` (a 1.0 handoff),
+ * `handoff-worktree-missing`, `handoff-resume-concluded` (with the
+ * outcome), `handoff-invalid` (`ref-moved` when the received ref is gone or
+ * elsewhere), `unknown-adapter`, `workspace-unavailable`, and the store's
+ * and Git's codes.
+ */
+export async function handoffResumePrepare(
+  managedRef: string,
+  targetAdapter: string,
+  chosenHost?: string,
+): Promise<HandoffResumePrepare> {
+  return call('handoff_resume_prepare', { managedRef, targetAdapter, chosenHost: chosenHost ?? null }, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-resume-prepare/1')
+    if (body.changesActiveWorkspace !== true) r.fail('changesActiveWorkspace')
+    return {
+      schema: 'omnifrons.handoff-resume-prepare/1' as const,
+      handoffId: r.text(body.handoffId, 'handoffId', isHandoffId),
+      worktreeDisplayPath: r.text(body.worktreeDisplayPath, 'worktreeDisplayPath'),
+      changesActiveWorkspace: true as const,
+      targetAdapter: r.text(body.targetAdapter, 'targetAdapter'),
+      vector: body.vector === null ? r.fail('vector') : readVector(r, body.vector, 'vector'),
+      condition: readCondition(r, body.condition, 'condition'),
+      reasons: readReasons(r, body.reasons, 'reasons'),
+      switchCheck: readCheck(r, body.switchCheck, 'switchCheck'),
+      brief: r.text(body.brief, 'brief'),
+    }
+  })
+}
+
+/**
+ * Resume the claimed handoff with `prompt`, after the user approved it. An
+ * `uncertain` plan (the worktree moved or changed since the claim) spawns
+ * nothing and changes nothing unless `startAnyway` is true. Otherwise the
+ * shell makes the claimed worktree the active workspace through the
+ * existing workspace change, spawns the target there through
+ * `harness_spawn`'s own launch path under `approval`, streams its output
+ * to `onFrame` like any run and records the outcome. Invokes
+ * `handoff_resume_start` with `{ managedRef, targetAdapter, prompt,
+ * approval, startAnyway, onFrame }`.
+ *
+ * # Errors
+ * `run-active` while a run, launch or switch step holds the slot or any
+ * process runs (nothing activated or spawned); the codes of
+ * {@link handoffResumePrepare}, `prompt-too-large`, and the spawn's gate
+ * denials. A spawn that fails is not an error: the payload carries it.
+ */
+export async function handoffResumeStart(
+  managedRef: string,
+  targetAdapter: string,
+  prompt: string,
+  approval: ApprovalId,
+  startAnyway: boolean,
+  onFrame: (frame: HarnessFrame) => void,
+): Promise<HandoffResumeStart> {
+  const channel = new Channel<HarnessFrame>()
+  channel.onmessage = onFrame
+  return call(
+    'handoff_resume_start',
+    { managedRef, targetAdapter, prompt, approval, startAnyway, onFrame: channel },
+    (r, body) => {
+      r.schema(body, 'omnifrons.handoff-resume-start/1')
+      return {
+        schema: 'omnifrons.handoff-resume-start/1' as const,
+        handoffId: r.text(body.handoffId, 'handoffId', isHandoffId),
+        brief: r.text(body.brief, 'brief'),
+        reasons: readReasons(r, body.reasons, 'reasons'),
+        condition: readCondition(r, body.condition, 'condition'),
+        workspace: body.workspace === null ? null : readWorkspace(r, body.workspace, 'workspace'),
+        result: readResult(r, body.result, 'result'),
+      }
+    },
+  )
+}
+
+/**
+ * Cancel a resume before any spawn: the shell records `aborted`. Nothing
+ * is activated or started. Invokes `handoff_resume_cancel` with
+ * `{ managedRef }`.
+ *
+ * # Errors
+ * `handoff-not-claimed`, `handoff-resume-concluded` (the existing outcome
+ * stays), `run-active` while the slot is taken.
+ */
+export async function handoffResumeCancel(managedRef: string): Promise<HandoffResumeCancel> {
+  return call('handoff_resume_cancel', { managedRef }, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-resume-cancel/1')
+    return {
+      schema: 'omnifrons.handoff-resume-cancel/1' as const,
+      handoffId: r.text(body.handoffId, 'handoffId', isHandoffId),
+      outcome: r.token(body.outcome, 'outcome', ['aborted'] as const),
+    }
+  })
+}
+
 /**
  * Delete a stale handoff ref (older than 7 days, S8) from the remote under
  * a lease on `commit`, the one the listing showed. Invokes
@@ -973,6 +1218,8 @@ function readDetail(code: HandoffErrorCode, value: unknown): HandoffShellError['
       case 'handoff-concluded':
       case 'handoff-wrong-state':
         return { state: r.token(body.state, 'state', HANDOFF_STATES) }
+      case 'handoff-resume-concluded':
+        return { outcome: r.token(body.outcome, 'outcome', SWITCH_OUTCOMES) }
       case 'consent-needed':
       case 'consent-changed':
         return { consent: readConsent(r, body.consent, 'consent') }

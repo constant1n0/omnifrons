@@ -1,0 +1,386 @@
+//! S3, S2: resume a claimed handoff. The claim starts nothing; the resume
+//! prepare re-validates the handoff from the kept received ref, refuses
+//! what cannot be resumed with a fixed reason, renders the startup brief
+//! from the vector, and the plan is uncertain when the claimed worktree
+//! moved or changed. The outcome is recorded like the switch's.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use omnifrons_app::WorkspaceRoot;
+use omnifrons_app::contract::definition::{InMemoryDefinitionTree, TreeSnapshotBuilder};
+use omnifrons_app::contract::publication::FakeHasher;
+use omnifrons_app::definition::DefinitionPorts;
+use omnifrons_app::handoff::git_port::StatusFacts;
+use omnifrons_app::handoff::record::ReceivedRecord;
+use omnifrons_app::handoff::store::Role;
+use omnifrons_app::handoff::{
+    ClaimRequest, HandoffError, HandoffStore, HarnessRun, InvalidHandoff, PlanRequest, ResumeEnd,
+    ResumeRefusal, ResumeRequest, ResumeState, approve_with_task, claim, confirm_public_remote,
+    plan_resume, prepare, prepare_resume, publish, receive_preview, record_resume,
+};
+use omnifrons_app::switch::SwitchOutcome;
+use omnifrons_domain::adapter::{AdapterId, AgentPrompt};
+use omnifrons_domain::definition::{FileShape, IdentityFile, IdentityKind};
+use omnifrons_domain::handoff::ids::{HandoffId, ManagedRef};
+use omnifrons_domain::handoff::manifest::ChangeKind;
+use omnifrons_domain::outbox::RunId;
+use omnifrons_domain::scope::ProcessTerminalState;
+use omnifrons_domain::switch_brief::WorktreeCondition;
+
+use crate::support::{Device, FakeGit, World, absolute, agent, consent, oid, path, request, sent};
+
+/// A directory under the system temporary directory, removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("omnifrons-resume-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A sender with a published handoff carrying a vector, a receiving clone
+/// that previewed and claimed it into a real directory.
+struct Pair {
+    receiver: Device,
+    id: HandoffId,
+    worktree: PathBuf,
+    scratch: Scratch,
+}
+
+impl Pair {
+    fn new(task: Option<&str>) -> Self {
+        Self::build(task, false, true)
+    }
+
+    fn build(task: Option<&str>, old: bool, claimed: bool) -> Self {
+        let world = World::new();
+        let git = FakeGit::new(&world, &absolute("/work/sender"), &[("a.txt", b"a\n")]);
+        let receiver = Device::new(FakeGit::clone_of(&git, &absolute("/work/receiver")));
+        let sender = Device::new(git);
+        sender.git.write("a.txt", b"changed\n");
+        let harness = HarnessRun {
+            run: Some(RunId::new("run-1").expect("run id")),
+            terminal: Some(ProcessTerminalState::Exited { code: Some(0) }),
+            adapter: None,
+        };
+        let mut prepared = request(&sender, &[]);
+        prepared.harness = harness.clone();
+        let id = prepare(&sender.ports(), prepared)
+            .expect("prepare")
+            .preview
+            .handoff()
+            .clone();
+        approve_with_task(&sender.ports(), sender.repo(), &id, task, &harness).expect("approve");
+        consent(&sender);
+        confirm_public_remote(&sender.ports(), &id).expect("confirm");
+        if old {
+            let mut record = sent(&sender, &id);
+            record.runtime = None;
+            record.task = None;
+            sender
+                .store
+                .save(Role::Sender, &id, &record.encode())
+                .expect("save the old record");
+        }
+        publish(&sender.ports(), sender.repo(), &id).expect("publish");
+        consent(&receiver);
+        let scratch = Scratch::new();
+        let worktree = scratch.0.join("claimed");
+        std::fs::create_dir_all(&worktree).expect("worktree dir");
+        let pair = Self {
+            receiver,
+            id,
+            worktree,
+            scratch,
+        };
+        receive_preview(
+            &pair.receiver.ports(),
+            pair.receiver.repo(),
+            &pair.managed(),
+        )
+        .expect("preview");
+        if claimed {
+            claim(
+                &pair.receiver.ports(),
+                ClaimRequest {
+                    repo: pair.receiver.repo().to_owned(),
+                    managed_ref: pair.managed(),
+                    worktree: Some(pair.worktree.clone()),
+                },
+            )
+            .expect("claim");
+        }
+        pair
+    }
+
+    fn managed(&self) -> ManagedRef {
+        ManagedRef::new(agent(), self.id.clone())
+    }
+
+    fn received_ref(&self) -> String {
+        format!("refs/omnifrons/received/{}/{}", agent(), self.id)
+    }
+
+    fn record(&self) -> ReceivedRecord {
+        let text = self
+            .receiver
+            .store
+            .load(Role::Receiver, &self.id)
+            .expect("record");
+        ReceivedRecord::decode(&text).expect("decode")
+    }
+
+    fn definition_tree(&self) -> InMemoryDefinitionTree {
+        let root = WorkspaceRoot::new(&self.worktree).expect("worktree root");
+        let agents = IdentityFile {
+            kind: IdentityKind::Agents,
+            bytes: b"# Sample\n".to_vec(),
+            shape: FileShape::Regular,
+        };
+        let snapshot = TreeSnapshotBuilder::new()
+            .directory(".", vec![agents], Vec::new(), Vec::new())
+            .build();
+        InMemoryDefinitionTree::new().with_snapshot(&root, snapshot)
+    }
+
+    fn prepare(&self) -> Result<omnifrons_app::handoff::ResumePreview, HandoffError> {
+        let tree = self.definition_tree();
+        let definition = DefinitionPorts {
+            tree: &tree,
+            hasher: &FakeHasher,
+        };
+        prepare_resume(
+            &self.receiver.ports(),
+            &definition,
+            &ResumeRequest {
+                repo: self.receiver.repo(),
+                managed_ref: &self.managed(),
+                target: &AdapterId::claude_code(),
+                chosen_host: None,
+            },
+        )
+    }
+
+    fn plan(&self, prompt: &str) -> Result<omnifrons_app::handoff::ResumePlan, HandoffError> {
+        plan_resume(
+            &self.receiver.ports(),
+            &PlanRequest {
+                repo: self.receiver.repo(),
+                managed_ref: &self.managed(),
+                target: AdapterId::claude_code(),
+                prompt: AgentPrompt::new(prompt).expect("prompt"),
+            },
+        )
+    }
+
+    fn change_worktree(&self) {
+        let mut status = StatusFacts::default();
+        status.tracked.push((path("a.txt"), ChangeKind::Modified));
+        self.receiver
+            .git
+            .worktree_status
+            .borrow_mut()
+            .insert(self.worktree.clone(), status);
+    }
+}
+
+fn refusal(error: HandoffError) -> ResumeRefusal {
+    match error {
+        HandoffError::Resume(refusal) => refusal,
+        other => panic!("expected a resume refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_claim_starts_nothing_and_records_no_resume() {
+    let pair = Pair::new(Some("fix the parser"));
+    assert_eq!(pair.record().resume, None);
+    assert!(
+        pair.receiver
+            .git
+            .worktrees
+            .borrow()
+            .contains_key(&pair.worktree)
+    );
+    assert!(!pair.receiver.store.records.borrow().is_empty());
+    let _ = &pair.scratch;
+}
+
+#[test]
+fn prepare_refuses_a_1_0_handoff_an_unclaimed_one_and_a_missing_worktree() {
+    let old = Pair::build(Some("fix src/lib.rs"), true, true);
+    assert_eq!(refusal(old.prepare().unwrap_err()), ResumeRefusal::NoVector);
+    assert_eq!(
+        refusal(old.plan("go").unwrap_err()),
+        ResumeRefusal::NoVector
+    );
+
+    let unclaimed = Pair::build(None, false, false);
+    assert_eq!(
+        refusal(unclaimed.prepare().unwrap_err()),
+        ResumeRefusal::NotClaimed
+    );
+
+    let missing = Pair::new(None);
+    missing.receiver.git.worktrees.borrow_mut().clear();
+    assert_eq!(
+        refusal(missing.prepare().unwrap_err()),
+        ResumeRefusal::WorktreeMissing
+    );
+}
+
+#[test]
+fn prepare_revalidates_from_the_received_ref_so_a_tampered_ref_is_refused() {
+    let moved = Pair::new(None);
+    moved
+        .receiver
+        .git
+        .refs
+        .borrow_mut()
+        .insert(moved.received_ref(), oid("commit", b"forged"));
+    for error in [moved.prepare().unwrap_err(), moved.plan("go").unwrap_err()] {
+        assert_eq!(error, HandoffError::Invalid(InvalidHandoff::RefMoved));
+    }
+
+    let gone = Pair::new(None);
+    gone.receiver
+        .git
+        .refs
+        .borrow_mut()
+        .remove(&gone.received_ref());
+    assert_eq!(
+        gone.prepare().unwrap_err(),
+        HandoffError::Invalid(InvalidHandoff::RefMoved)
+    );
+}
+
+#[test]
+fn the_preview_renders_the_brief_from_the_vector_with_no_raw_path() {
+    let pair = Pair::new(Some("fix the parser"));
+    let preview = pair.prepare().expect("prepare");
+    assert_eq!(preview.handoff, pair.id);
+    assert_eq!(preview.condition, WorktreeCondition::Unchanged);
+    assert_eq!(preview.worktree, pair.worktree);
+    let brief = &preview.brief;
+    assert!(
+        brief.contains(&format!("resumed from handoff {}", pair.id)),
+        "{brief}"
+    );
+    assert!(brief.contains("source adapter agent-1"), "{brief}");
+    assert!(brief.contains("its last run exited with code 0"), "{brief}");
+    assert!(brief.contains("> fix the parser"), "{brief}");
+    assert!(
+        brief.contains("the memory did not travel: uncertain (no-sync-profile)"),
+        "{brief}"
+    );
+    assert!(!brief.contains("/work/"), "{brief}");
+    assert!(
+        !brief.contains(&pair.scratch.0.to_string_lossy().into_owned()),
+        "{brief}"
+    );
+}
+
+#[test]
+fn the_plan_is_ready_unchanged_and_uncertain_when_the_worktree_changed_or_moved() {
+    let pair = Pair::new(Some("fix the parser"));
+    let ready = pair.plan("Continue with the tests.").expect("plan");
+    assert_eq!(ready.state(), &ResumeState::Ready);
+    assert_eq!(
+        ready.prompt().as_str(),
+        format!("{}\nContinue with the tests.", ready.brief())
+    );
+    assert_eq!(ready.target(), &AdapterId::claude_code());
+
+    pair.change_worktree();
+    let changed = pair.plan("go").expect("plan");
+    assert_eq!(
+        changed.state(),
+        &ResumeState::Uncertain("workspace-changed")
+    );
+    assert!(changed.brief().contains("Resume state: uncertain"));
+
+    pair.receiver
+        .git
+        .worktrees
+        .borrow_mut()
+        .insert(pair.worktree.clone(), oid("commit", b"elsewhere"));
+    let moved = pair.plan("go").expect("plan");
+    assert_eq!(moved.state(), &ResumeState::Uncertain("worktree-moved"));
+}
+
+#[test]
+fn the_outcome_is_recorded_like_the_switchs_and_is_terminal() {
+    // A ready plan that spawned is claimed; the record keeps it.
+    let pair = Pair::new(None);
+    let plan = pair.plan("go").expect("plan");
+    assert_eq!(
+        record_resume(&pair.receiver.ports(), ResumeEnd::Spawned(&plan)),
+        Ok(SwitchOutcome::Claimed)
+    );
+    assert_eq!(pair.record().resume, Some(SwitchOutcome::Claimed));
+    // The same outcome again is acknowledged; another one is refused.
+    assert_eq!(
+        record_resume(&pair.receiver.ports(), ResumeEnd::Spawned(&plan)),
+        Ok(SwitchOutcome::Claimed)
+    );
+    assert_eq!(
+        record_resume(&pair.receiver.ports(), ResumeEnd::Cancelled(&pair.id)),
+        Err(HandoffError::Resume(ResumeRefusal::Concluded(
+            SwitchOutcome::Claimed
+        )))
+    );
+    // A concluded resume plans nothing a shell could spawn again.
+    assert_eq!(
+        refusal(pair.plan("again").unwrap_err()),
+        ResumeRefusal::Concluded(SwitchOutcome::Claimed)
+    );
+    assert_eq!(
+        refusal(pair.prepare().unwrap_err()),
+        ResumeRefusal::Concluded(SwitchOutcome::Claimed)
+    );
+
+    // An uncertain plan that spawned, and a spawn that failed, are uncertain.
+    let uncertain = Pair::new(None);
+    uncertain.change_worktree();
+    let plan = uncertain.plan("go").expect("plan");
+    assert_eq!(
+        record_resume(&uncertain.receiver.ports(), ResumeEnd::Spawned(&plan)),
+        Ok(SwitchOutcome::Uncertain)
+    );
+    let failed = Pair::new(None);
+    let plan = failed.plan("go").expect("plan");
+    assert_eq!(
+        record_resume(&failed.receiver.ports(), ResumeEnd::SpawnFailed(&plan)),
+        Ok(SwitchOutcome::Uncertain)
+    );
+
+    // A cancel before any spawn is aborted.
+    let cancelled = Pair::new(None);
+    assert_eq!(
+        record_resume(
+            &cancelled.receiver.ports(),
+            ResumeEnd::Cancelled(&cancelled.id)
+        ),
+        Ok(SwitchOutcome::Aborted)
+    );
+    assert_eq!(cancelled.record().resume, Some(SwitchOutcome::Aborted));
+}
+
+#[test]
+fn a_record_from_before_decodes_with_no_resume_and_encodes_none() {
+    let pair = Pair::new(None);
+    let text = pair.record().encode();
+    assert!(!text.contains("\nresume="), "{text}");
+    assert_eq!(ReceivedRecord::decode(&text).expect("decode").resume, None);
+}

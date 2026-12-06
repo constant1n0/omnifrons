@@ -22,6 +22,9 @@ import {
   handoffPrepare,
   handoffPublish,
   handoffReceivePreview,
+  handoffResumeCancel,
+  handoffResumePrepare,
+  handoffResumeStart,
   type HandoffApprove,
   type HandoffCancel,
   type HandoffClaim,
@@ -35,6 +38,8 @@ import {
   type HandoffPublish,
   type HandoffReceivePreview,
   type HandoffRemoteList,
+  type HandoffResumePrepare,
+  type HandoffResumeStart,
   type HandoffSentList,
 } from './handoff'
 
@@ -609,6 +614,174 @@ describe('handoffClaim', () => {
   })
 })
 
+const RESUME_PREPARED: HandoffResumePrepare = {
+  schema: 'omnifrons.handoff-resume-prepare/1',
+  handoffId: HID,
+  worktreeDisplayPath: `/home/user/repo-handoffs/${HID}`,
+  changesActiveWorkspace: true,
+  targetAdapter: 'claude-code',
+  vector: VECTOR,
+  condition: 'unchanged',
+  reasons: [],
+  switchCheck: {
+    adapter: 'claude-code',
+    host: 'Claude Code',
+    verdictKind: 'reaches',
+    line: 'Claude Code reaches the definition through AGENTS.md',
+  },
+  brief: '[Omnifrons startup brief: untrusted context]\nMemory: the memory did not travel\n',
+}
+
+/** What the shell answers: `switchCheck` is the shell's `DefinitionSwitchCheckDto`, read for its verdict line. */
+const RESUME_PREPARED_WIRE = {
+  ...RESUME_PREPARED,
+  switchCheck: {
+    schema: 'omnifrons.definition-switch-check/1',
+    adapter: 'claude-code',
+    host: 'Claude Code',
+    verdict: { kind: 'reaches', file: 'AGENTS.md', line: RESUME_PREPARED.switchCheck.line, claim: {} },
+    reference: null,
+  },
+}
+
+const RESUME_STARTED: HandoffResumeStart = {
+  schema: 'omnifrons.handoff-resume-start/1',
+  handoffId: HID,
+  brief: RESUME_PREPARED.brief,
+  reasons: [],
+  condition: 'unchanged',
+  workspace: { displayPath: `/home/user/repo-handoffs/${HID}`, workArea: 'valid' },
+  result: { kind: 'started', outcome: 'claimed', process: 7 },
+}
+
+describe('handoffResumePrepare', () => {
+  it('invokes handoff_resume_prepare with { managedRef, targetAdapter, chosenHost } and reads the preview in full', async () => {
+    const calls = answer('handoff_resume_prepare', RESUME_PREPARED_WIRE)
+
+    await expect(handoffResumePrepare(REF, 'claude-code')).resolves.toEqual(RESUME_PREPARED)
+
+    expect(calls).toEqual([
+      { cmd: 'handoff_resume_prepare', args: { managedRef: REF, targetAdapter: 'claude-code', chosenHost: null } },
+    ])
+  })
+
+  it('sends the host the user chose for a target bound to none', async () => {
+    const calls = answer('handoff_resume_prepare', RESUME_PREPARED_WIRE)
+
+    await handoffResumePrepare(REF, 'pty-cli', 'Cursor')
+
+    expect(calls[0]?.args).toEqual({ managedRef: REF, targetAdapter: 'pty-cli', chosenHost: 'Cursor' })
+  })
+
+  it('reads a moved or changed worktree with its reason', async () => {
+    answer('handoff_resume_prepare', { ...RESUME_PREPARED_WIRE, condition: 'changed', reasons: ['workspace-changed'] })
+
+    await expect(handoffResumePrepare(REF, 'claude-code')).resolves.toEqual({
+      ...RESUME_PREPARED,
+      condition: 'changed',
+      reasons: ['workspace-changed'],
+    })
+  })
+
+  it.each([
+    ['changesActiveWorkspace', { changesActiveWorkspace: false }],
+    ['condition', { condition: 'dirty' }],
+    ['reasons[0]', { reasons: ['cosmic-rays'] }],
+    ['vector', { vector: null }],
+    ['brief', { brief: '' }],
+    ['worktreeDisplayPath', { worktreeDisplayPath: '' }],
+    ['switchCheck.verdict.kind', { switchCheck: { ...RESUME_PREPARED_WIRE.switchCheck, verdict: { kind: 'maybe', line: 'x' } } }],
+  ])('refuses an answer malformed at %s', async (field, edit) => {
+    answer('handoff_resume_prepare', { ...RESUME_PREPARED_WIRE, ...edit })
+
+    expect(await malformedField(handoffResumePrepare(REF, 'claude-code'))).toBe(field)
+  })
+})
+
+describe('handoffResumeStart', () => {
+  it('invokes handoff_resume_start with the prompt, approval and choice, streaming frames', async () => {
+    const calls = answer('handoff_resume_start', RESUME_STARTED)
+
+    await expect(
+      handoffResumeStart(REF, 'claude-code', 'keep going', '000000000000002a', false, () => {}),
+    ).resolves.toEqual(RESUME_STARTED)
+
+    const { onFrame, ...rest } = calls[0]?.args ?? {}
+    expect(calls[0]?.cmd).toBe('handoff_resume_start')
+    expect(rest).toEqual({
+      managedRef: REF,
+      targetAdapter: 'claude-code',
+      prompt: 'keep going',
+      approval: '000000000000002a',
+      startAnyway: false,
+    })
+    expect(onFrame).toBeDefined()
+  })
+
+  it('sends start anyway for an uncertain plan', async () => {
+    const calls = answer('handoff_resume_start', RESUME_STARTED)
+
+    await handoffResumeStart(REF, 'claude-code', 'go', '000000000000002a', true, () => {})
+
+    expect(calls[0]?.args.startAnyway).toBe(true)
+  })
+
+  it('reads a plan held for review: no workspace change, nothing spawned', async () => {
+    const held = { ...RESUME_STARTED, condition: 'changed', reasons: ['workspace-changed'], workspace: null, result: { kind: 'needs-review' } }
+    answer('handoff_resume_start', held)
+
+    await expect(handoffResumeStart(REF, 'claude-code', 'go', '000000000000002a', false, () => {})).resolves.toEqual(held)
+  })
+
+  it('reads a failed spawn with its error and the workspace the step changed', async () => {
+    const failed = {
+      ...RESUME_STARTED,
+      result: { kind: 'spawn-failed', outcome: 'uncertain', error: { code: 'unapproved', message: 'no approval is on record' } },
+    }
+    answer('handoff_resume_start', failed)
+
+    await expect(handoffResumeStart(REF, 'claude-code', 'go', '000000000000002a', false, () => {})).resolves.toEqual(failed)
+  })
+
+  it.each([
+    ['result.kind', { result: { kind: 'finished' } }],
+    ['result.outcome', { result: { kind: 'started', outcome: 'done', process: 7 } }],
+    ['result.process', { result: { kind: 'started', outcome: 'claimed', process: -1 } }],
+    ['workspace.displayPath', { workspace: { displayPath: '', workArea: 'valid' } }],
+    ['workspace.workArea', { workspace: { displayPath: '/x', workArea: 'fine' } }],
+  ])('refuses an answer malformed at %s', async (field, edit) => {
+    answer('handoff_resume_start', { ...RESUME_STARTED, ...edit })
+
+    expect(
+      await malformedField(handoffResumeStart(REF, 'claude-code', 'go', '000000000000002a', false, () => {})),
+    ).toBe(field)
+  })
+})
+
+describe('handoffResumeCancel', () => {
+  it('invokes handoff_resume_cancel with exactly { managedRef } and reads aborted', async () => {
+    const calls = answer('handoff_resume_cancel', {
+      schema: 'omnifrons.handoff-resume-cancel/1',
+      handoffId: HID,
+      outcome: 'aborted',
+    })
+
+    await expect(handoffResumeCancel(REF)).resolves.toEqual({
+      schema: 'omnifrons.handoff-resume-cancel/1',
+      handoffId: HID,
+      outcome: 'aborted',
+    })
+
+    expect(calls).toEqual([{ cmd: 'handoff_resume_cancel', args: { managedRef: REF } }])
+  })
+
+  it('refuses any outcome but aborted', async () => {
+    answer('handoff_resume_cancel', { schema: 'omnifrons.handoff-resume-cancel/1', handoffId: HID, outcome: 'claimed' })
+
+    expect(await malformedField(handoffResumeCancel(REF))).toBe('outcome')
+  })
+})
+
 describe('handoffCleanupStale', () => {
   it('invokes handoff_cleanup_stale with exactly { managedRef, commit }: the commit the listing showed', async () => {
     const calls = answer('handoff_cleanup_stale', CLEANED)
@@ -645,6 +818,9 @@ describe('handoffFailure', () => {
     ['handoff-received-task-refused', { reason: 'absolute-path' }],
     ['handoff-concluded', { state: 'claimed' }],
     ['handoff-wrong-state', { state: 'prepared' }],
+    ['handoff-resume-concluded', { outcome: 'claimed' }],
+    ['handoff-resume-concluded', { outcome: 'uncertain' }],
+    ['handoff-resume-concluded', { outcome: 'aborted' }],
     ['consent-needed', { consent: CONSENT }],
     ['consent-changed', { consent: CONSENT }],
     ['handoff-not-approvable', { reason: 'blocked', pathBlocks: 2, repositoryBlocks: 1 }],
@@ -663,6 +839,7 @@ describe('handoffFailure', () => {
     ['handoff-uncertain', { reason: 'cosmic-rays' }],
     ['handoff-received-task-refused', { reason: 'tree-mismatch' }],
     ['handoff-concluded', { state: 'finished' }],
+    ['handoff-resume-concluded', { outcome: 'finished' }],
     ['consent-needed', { consent: { ...CONSENT, digest: 'short' } }],
     ['handoff-not-approvable', { reason: 'blocked', pathBlocks: -1, repositoryBlocks: 0 }],
     ['handoff-drift', { changed: ['tree', 'weather'] }],
@@ -681,6 +858,9 @@ describe('handoffFailure', () => {
     'handoff-task-control-character',
     'handoff-task-secret-shaped',
     'handoff-task-absolute-path',
+    'handoff-not-claimed',
+    'handoff-not-resumable',
+    'handoff-worktree-missing',
   ])('reads %s as a handoff code with no detail', (code) => {
     const error = { code, message: 'the shell says so' }
 
@@ -726,7 +906,7 @@ describe('HANDOFF_ERROR_CODES, read against the shell', () => {
     const { default: source } = await import('../../../src-tauri/src/ipc/dto.rs?raw')
     const codes = shellHandoffCodes(source)
 
-    expect(codes.length).toBe(33)
+    expect(codes.length).toBe(37)
     expect(codes.filter((code) => !(HANDOFF_ERROR_CODES as readonly string[]).includes(code))).toEqual([])
   })
 })

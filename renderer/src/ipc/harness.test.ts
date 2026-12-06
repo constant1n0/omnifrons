@@ -1835,6 +1835,10 @@ describe('slice 5b closed sets', () => {
         case 'worktree-path-taken':
         case 'handoff-not-previewed':
         case 'handoff-not-stale':
+        case 'handoff-not-claimed':
+        case 'handoff-not-resumable':
+        case 'handoff-worktree-missing':
+        case 'handoff-resume-concluded':
         case 'handoff-record-corrupt':
         case 'handoff-store-unavailable':
         case 'git-failed':
@@ -1939,12 +1943,16 @@ describe('slice 5b closed sets', () => {
       'worktree-path-taken',
       'handoff-not-previewed',
       'handoff-not-stale',
+      'handoff-not-claimed',
+      'handoff-not-resumable',
+      'handoff-worktree-missing',
+      'handoff-resume-concluded',
       'handoff-record-corrupt',
       'handoff-store-unavailable',
       'git-failed',
       'filter-driver-unsupported',
     ]
-    expect(new Set(codes).size).toBe(95)
+    expect(new Set(codes).size).toBe(99)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -3997,6 +4005,10 @@ const SHELL_ERROR_CODES = [
   'worktree-path-taken',
   'handoff-not-previewed',
   'handoff-not-stale',
+  'handoff-not-claimed',
+  'handoff-not-resumable',
+  'handoff-worktree-missing',
+  'handoff-resume-concluded',
   'handoff-record-corrupt',
   'handoff-store-unavailable',
   'git-failed',

@@ -26,6 +26,8 @@ use std::fmt::Write as _;
 
 use crate::adapter::{AgentPrompt, PromptError};
 use crate::executable::Sha256Digest;
+use crate::handoff::ids::HandoffId;
+use crate::handoff::vector::{RunOutcome, StateVector};
 use crate::redaction::scrub_secrets;
 use crate::scope::ProcessTerminalState;
 use crate::switch_checkpoint::{
@@ -84,6 +86,116 @@ pub fn render_brief(
 /// [`AgentPrompt::MAX_BYTES`].
 pub fn compose_prompt(brief: &str, prompt: &AgentPrompt) -> Result<AgentPrompt, PromptError> {
     AgentPrompt::new(format!("{brief}\n{}", prompt.as_str()))
+}
+
+/// What the claimed worktree shows when a resume is prepared or planned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorktreeCondition {
+    /// At the handoff commit, with no change since the claim.
+    Unchanged,
+    /// Its `HEAD` is not the handoff commit.
+    Moved,
+    /// At the handoff commit, with tracked or untracked changes.
+    Changed,
+}
+
+impl WorktreeCondition {
+    /// The risk token the brief lists, `None` for an unchanged worktree.
+    #[must_use]
+    pub const fn risk(self) -> Option<&'static str> {
+        match self {
+            Self::Unchanged => None,
+            Self::Moved => Some("worktree-moved"),
+            Self::Changed => Some(WORKSPACE_CHANGED),
+        }
+    }
+}
+
+/// The startup brief of a resume from handoff `handoff`, rendered from its
+/// validated state `vector` and the `condition` of the claimed worktree.
+///
+/// It is untrusted input like a switch's, states that the memory did not
+/// travel (HTP-001 pre-alpha exception: `uncertain`, `no-sync-profile`),
+/// quotes the task as the goal, and holds no path (HTP-001-R18). It is
+/// `uncertain` whenever the worktree moved or changed since the claim.
+#[must_use]
+pub fn render_resume_brief(
+    handoff: &HandoffId,
+    vector: &StateVector,
+    condition: WorktreeCondition,
+) -> String {
+    let mut out = String::from(HEADER);
+    let _ = writeln!(
+        out,
+        "Provenance: written by Omnifrons for a resume: resumed from handoff {handoff}."
+    );
+    out.push_str(UNTRUSTED);
+    let _ = writeln!(
+        out,
+        "Resume state: {}",
+        if condition == WorktreeCondition::Unchanged {
+            "ready"
+        } else {
+            "uncertain"
+        }
+    );
+    let task = vector
+        .task
+        .as_ref()
+        .and_then(|task| AgentPrompt::new(task.as_str()).ok());
+    push_goal(&mut out, task.as_ref());
+    let _ = writeln!(
+        out,
+        "Source: source adapter {}; {}.",
+        vector.runtime.adapter.as_str(),
+        run_sentence(vector.runtime.run)
+    );
+    let _ = writeln!(
+        out,
+        "Memory: the memory did not travel: {} ({}), so nothing proves the source's memory reached this device.",
+        vector.memory.state(),
+        vector.memory.reason()
+    );
+    out.push_str(match condition {
+        WorktreeCondition::Unchanged => {
+            "Workspace: the claimed worktree is at the handoff commit with no change since the claim.\n"
+        }
+        WorktreeCondition::Moved => {
+            "Workspace: the claimed worktree is no longer at the handoff commit.\n"
+        }
+        WorktreeCondition::Changed => {
+            "Workspace: the claimed worktree has changes since the claim.\n"
+        }
+    });
+    match condition.risk() {
+        None => out.push_str("Unresolved risks: none.\n"),
+        Some(token) => {
+            let sentence = if condition == WorktreeCondition::Moved {
+                "the worktree's commit is not the handoff's, so its files may not be what the source handed off."
+            } else {
+                "files changed between the claim and the resume; review them before relying on them."
+            };
+            let _ = writeln!(out, "Unresolved risks:\n- {token}: {sentence}");
+        }
+    }
+    out.push_str(FOOTER);
+    let text = scrub_secrets(&out);
+    if text.len() <= BRIEF_MAX_BYTES {
+        text
+    } else {
+        cut_to_bound(&text)
+    }
+}
+
+fn run_sentence(run: RunOutcome) -> String {
+    match run {
+        RunOutcome::NoRun => "no run was recorded".to_string(),
+        RunOutcome::Exited { code: Some(code) } => {
+            format!("its last run exited with code {code}")
+        }
+        RunOutcome::Exited { code: None } => "its last run exited".to_string(),
+        RunOutcome::Killed => "its last run was killed".to_string(),
+    }
 }
 
 /// The brief before the scrub, listing at most `listed` changed paths.

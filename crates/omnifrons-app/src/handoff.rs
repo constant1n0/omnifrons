@@ -40,6 +40,7 @@ pub mod git_port;
 pub mod message;
 mod receiver;
 pub mod record;
+mod resume;
 mod sender;
 pub mod store;
 
@@ -65,6 +66,10 @@ pub use receiver::{
     cleanup_stale, list_remote, receive_preview,
 };
 pub use record::UncertainReason;
+pub use resume::{
+    PlanRequest, ResumeEnd, ResumePlan, ResumePreview, ResumeRefusal, ResumeRequest, ResumeState,
+    plan_resume, prepare_resume, record_resume,
+};
 pub use sender::{
     Cancelled, HarnessRun, PrepareRequest, Prepared, Published, RefCleanup, SentSummary, approve,
     approve_with_task, cancel, check_consent, confirm_public_remote, grant_consent, list_sent,
@@ -239,6 +244,9 @@ pub enum HandoffError {
     /// A stored record is not one this version reads.
     #[error("the handoff record is malformed")]
     RecordCorrupt,
+    /// A resume after a claim was refused.
+    #[error("{0}")]
+    Resume(ResumeRefusal),
     /// The store failed.
     #[error("{0}")]
     Store(HandoffStoreError),

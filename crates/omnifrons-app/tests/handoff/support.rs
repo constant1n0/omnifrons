@@ -207,6 +207,8 @@ pub struct FakeGit {
     /// the second build of one prepare.
     pub swap_on_second_build: RefCell<Vec<(String, Node)>>,
     pub refs: RefCell<BTreeMap<String, GitObjectId>>,
+    /// The status a claimed worktree reports (clean when absent).
+    pub worktree_status: RefCell<BTreeMap<PathBuf, StatusFacts>>,
     pub worktrees: RefCell<BTreeMap<PathBuf, GitObjectId>>,
     /// The repository's other registered worktrees, besides `top_level`
     /// and those `add_worktree` made: the main checkout when this one is
@@ -247,6 +249,7 @@ impl FakeGit {
             swap_on_build: RefCell::new(Vec::new()),
             swap_on_second_build: RefCell::new(Vec::new()),
             refs: RefCell::new(BTreeMap::new()),
+            worktree_status: RefCell::new(BTreeMap::new()),
             worktrees: RefCell::new(BTreeMap::new()),
             registered: RefCell::new(Vec::new()),
             checkouts: RefCell::new(BTreeMap::new()),
@@ -385,8 +388,17 @@ impl HandoffGit for FakeGit {
         })
     }
 
-    fn status(&self, _repo: &Path) -> Result<StatusFacts, GitPortError> {
+    fn status(&self, repo: &Path) -> Result<StatusFacts, GitPortError> {
         self.enter("status")?;
+        // A claimed worktree: clean unless a test set its status.
+        if self.worktrees.borrow().contains_key(repo) {
+            return Ok(self
+                .worktree_status
+                .borrow()
+                .get(repo)
+                .cloned()
+                .unwrap_or_default());
+        }
         let head = self.head.borrow().clone().expect("status needs a head");
         let base = self.world.files(&head).expect("head tree");
         let worktree = self.worktree.borrow();
@@ -598,6 +610,11 @@ impl HandoffGit for FakeGit {
             }
             current => Ok(RefDeleted::NotAtExpected(current.cloned())),
         }
+    }
+
+    fn resolve_ref(&self, _repo: &Path, name: &str) -> Result<Option<GitObjectId>, GitPortError> {
+        self.enter("resolve_ref")?;
+        Ok(self.refs.borrow().get(name).cloned())
     }
 
     fn remote_urls(&self, _repo: &Path, _remote: &str) -> Result<RemoteUrls, GitPortError> {

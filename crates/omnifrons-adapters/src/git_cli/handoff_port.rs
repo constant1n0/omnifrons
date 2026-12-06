@@ -478,6 +478,14 @@ impl HandoffGit for GitCli {
         }
     }
 
+    fn resolve_ref(&self, repo: &Path, name: &str) -> Result<Option<GitObjectId>, GitPortError> {
+        self.resolve_commit(repo, name)
+            .map_err(|error| port(&error))?
+            .as_ref()
+            .map(domain_oid)
+            .transpose()
+    }
+
     fn remote_urls(&self, repo: &Path, remote: &str) -> Result<PortUrls, GitPortError> {
         let urls = GitCli::remote_urls(self, repo, remote).map_err(|error| port(&error))?;
         Ok(PortUrls {
@@ -826,5 +834,43 @@ mod tests {
         assert_eq!(error.kind, GitFailure::UnsupportedFilterDriver);
         assert_eq!(error.kind.as_str(), "unsupported-filter-driver");
         assert!(error.detail.contains("a=b"), "detail: {}", error.detail);
+    }
+
+    /// Resume re-reads the received ref the preview kept: a ref that
+    /// exists resolves to its commit, one that does not to `None`; and the
+    /// status of a claimed linked worktree sees its own changes only.
+    #[test]
+    fn resume_resolves_a_kept_ref_and_reads_a_claimed_worktrees_status() {
+        let scratch = Scratch::new("resume");
+        let repo = scratch.repo();
+        committed(&scratch, &repo);
+        let linked = scratch.root.join("claimed");
+        linked_worktree(&scratch, &repo, &linked);
+        scratch.git(
+            &repo,
+            &["update-ref", "refs/omnifrons/received/a/b", "HEAD"],
+        );
+        let cli = scratch.cli();
+
+        let head = HandoffGit::worktree_head(&cli, &linked)
+            .expect("head")
+            .expect("a commit");
+        assert_eq!(
+            HandoffGit::resolve_ref(&cli, &repo, "refs/omnifrons/received/a/b").expect("resolve"),
+            Some(head)
+        );
+        assert_eq!(
+            HandoffGit::resolve_ref(&cli, &repo, "refs/omnifrons/received/a/none")
+                .expect("resolve"),
+            None
+        );
+        let clean = HandoffGit::status(&cli, &linked).expect("status");
+        assert!(
+            clean.tracked.is_empty() && clean.untracked.is_empty(),
+            "{clean:?}"
+        );
+        std::fs::write(linked.join("new.txt"), "x").expect("write");
+        let changed = HandoffGit::status(&cli, &linked).expect("status");
+        assert_eq!(changed.untracked.len(), 1, "{changed:?}");
     }
 }

@@ -2347,7 +2347,7 @@ pub(crate) fn work_area_state(
 /// registered (HAP-001-R7; spike slice 5b) and the outcome rides the DTO:
 /// the registration itself proceeds -- the operation R7 refuses is the
 /// work area's use, and every publication command re-checks it again.
-fn activate_workspace(
+pub(crate) fn activate_workspace(
     adapter_state: &AdapterState,
     outbox_state: &OutboxState,
     publication_state: &PublicationState,

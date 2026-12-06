@@ -14,7 +14,12 @@
 //! `handoff_publish`, `handoff_cancel`, `handoff_list_sent`. Receiver:
 //! `handoff_list_remote`, `handoff_receive_preview`, `handoff_claim` (an
 //! optional worktree path; by default `<repo>-handoffs/<handoff-id>` beside
-//! the repository), `handoff_cleanup_stale`.
+//! the repository), `handoff_cleanup_stale`. After a claim, the resume
+//! (handoff-resume S3): `handoff_resume_prepare` previews it, validating
+//! the handoff again from its received ref, `handoff_resume_start` makes
+//! the claimed worktree the active workspace and spawns the target there
+//! once the user approved it, and `handoff_resume_cancel` records
+//! `aborted`; the outcome is recorded as the switch's is.
 //!
 //! The preview/apply pair is `handoff_prepare` then `handoff_approve`: the
 //! handoff id is the plan id. Each prepare mints a new id whose record
@@ -60,15 +65,18 @@
 use std::path::{Component, PathBuf};
 
 use omnifrons_app::WorkspaceRoot;
+use omnifrons_app::definition::DefinitionPorts;
 use omnifrons_app::handoff::git_port::GitFailure;
 use omnifrons_app::handoff::message::MessageError;
 use omnifrons_app::handoff::{
     ClaimRequest, GitPortError, HandoffError, HandoffPorts, HarnessRun, InvalidHandoff,
-    PrepareRequest, RemoteRejection, StaleCleanup, approve_with_task, cancel, check_consent, claim,
-    cleanup_stale, confirm_public_remote, grant_consent, list_remote, list_sent, prepare, publish,
-    receive_preview,
+    PlanRequest, PrepareRequest, RemoteRejection, ResumeEnd, ResumePlan, ResumeRefusal,
+    ResumeRequest, ResumeState, StaleCleanup, approve_with_task, cancel, check_consent, claim,
+    cleanup_stale, confirm_public_remote, grant_consent, list_remote, list_sent, plan_resume,
+    prepare, prepare_resume, publish, receive_preview, record_resume,
 };
-use omnifrons_domain::adapter::AdapterId;
+use omnifrons_app::switch::SwitchOutcome;
+use omnifrons_domain::adapter::{AdapterId, AgentPrompt};
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::handoff::candidate::{BindingPart, NotApprovable};
 use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, LogicalAgentId, ManagedRef};
@@ -79,14 +87,17 @@ use omnifrons_domain::outbox::OutboxPath;
 use omnifrons_supervisor::TokioProcessSupervisor;
 use tauri::{AppHandle, Manager as _};
 
-use crate::adapter_state::{AdapterState, RunTracker, SlotRefusal, SwitchTicket};
+use crate::adapter_state::{AdapterState, LaunchOrigin, RunTracker, SlotRefusal, SwitchTicket};
 use crate::handoff_state::HandoffShellState;
 use crate::ipc::commands::{run_blocking, task_panicked};
 use crate::ipc::dto::{
-    HANDOFF_GIT_MESSAGE_MAX_CHARS, HandoffApproveDto, HandoffCancelDto, HandoffClaimDto,
-    HandoffCleanupDto, HandoffConfirmDto, HandoffConsentCheckDto, HandoffConsentDto,
-    HandoffConsentGrantDto, HandoffPrepareDto, HandoffPublishDto, HandoffReceivePreviewDto,
-    HandoffRemoteListDto, HandoffSentListDto, ShellError, ShellErrorCode, ShellErrorDetail,
+    ApprovalIdDto, HANDOFF_GIT_MESSAGE_MAX_CHARS, HandoffApproveDto, HandoffCancelDto,
+    HandoffClaimDto, HandoffCleanupDto, HandoffConfirmDto, HandoffConsentCheckDto,
+    HandoffConsentDto, HandoffConsentGrantDto, HandoffPrepareDto, HandoffPublishDto,
+    HandoffReceivePreviewDto, HandoffRemoteListDto, HandoffResumeCancelDto,
+    HandoffResumePrepareDto, HandoffResumeStartDto, HandoffSentListDto, HarnessFrame,
+    HarnessKindDto, ProcessIdDto, ShellError, ShellErrorCode, ShellErrorDetail, SwitchOutcomeTag,
+    SwitchRestartResultDto, WorkspaceDto,
 };
 use crate::ipc::publication::RunActivity;
 use crate::outbox_state::OutboxState;
@@ -514,11 +525,51 @@ pub(crate) fn handoff_error(error: HandoffError) -> ShellError {
             Code::HandoffRecordCorrupt,
             "the handoff record is malformed",
         ),
+        HandoffError::Resume(refusal) => resume_refusal(refusal),
         HandoffError::Store(_) => ShellError::new(
             Code::HandoffStoreUnavailable,
             "the handoff store could not be read or written",
         ),
         HandoffError::Git(error) => git_failed(&error),
+    }
+}
+
+/// The typed error of a refused resume. No message carries a path; a
+/// concluded resume carries the outcome it already has, which stays.
+fn resume_refusal(refusal: ResumeRefusal) -> ShellError {
+    use ShellErrorCode as Code;
+    match refusal {
+        ResumeRefusal::NotClaimed => ShellError::new(
+            Code::HandoffNotClaimed,
+            "the handoff is not claimed on this device; claim it before resuming",
+        ),
+        ResumeRefusal::NoVector => ShellError::new(
+            Code::HandoffNotResumable,
+            "the handoff carries no state vector (envelope 1.0), so it cannot be resumed",
+        ),
+        ResumeRefusal::WorktreeMissing | ResumeRefusal::WorktreeUnreadable => ShellError::new(
+            Code::HandoffWorktreeMissing,
+            "the claimed worktree is missing or cannot be used as a workspace",
+        ),
+        ResumeRefusal::Concluded(outcome) => ShellError::with_detail(
+            Code::HandoffResumeConcluded,
+            "the resume has already concluded",
+            ShellErrorDetail::CheckpointConcluded {
+                outcome: outcome.into(),
+            },
+        ),
+        ResumeRefusal::Definition(error) => ShellError::from(error),
+        ResumeRefusal::PromptTooLarge => ShellError::new(
+            Code::PromptTooLarge,
+            &format!(
+                "the startup brief and the prompt together exceed the {} KiB prompt cap",
+                AgentPrompt::MAX_BYTES / 1024
+            ),
+        ),
+        ResumeRefusal::PromptContainsNul => ShellError::new(
+            Code::InvalidRequest,
+            "the composed prompt contains a NUL byte",
+        ),
     }
 }
 
@@ -746,6 +797,156 @@ pub(crate) fn cleanup_for(
             StaleCleanup::Deleted => "deleted",
             StaleCleanup::NotAtExpected => "not-at-expected",
         },
+    })
+}
+
+/// The refusal while a supervised process runs: a resume changes the
+/// active workspace and starts the only run there.
+fn resume_process_running() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::RunActive,
+        "a run is still active; stop it before resuming",
+    )
+}
+
+/// Preview a resume of the claimed `managed_ref` with `target`: the
+/// handoff validated again from its received ref, the target checked over
+/// the claimed worktree, and the brief the target would receive.
+pub(crate) fn resume_prepare_for(
+    ports: &HandoffPorts<'_>,
+    definition: &DefinitionPorts<'_>,
+    repo: &WorkspaceRoot,
+    managed_ref: &ManagedRef,
+    target: &AdapterId,
+    chosen_host: Option<&str>,
+) -> Result<HandoffResumePrepareDto, ShellError> {
+    let request = ResumeRequest {
+        repo: repo.path(),
+        managed_ref,
+        target,
+        chosen_host,
+    };
+    prepare_resume(ports, definition, &request)
+        .map(|preview| HandoffResumePrepareDto::from_preview(&preview, target))
+        .map_err(handoff_error)
+}
+
+/// Plan the resume, refusing while a process runs: the claimed handoff
+/// validated again, the worktree re-checked, the prompt composed. Records
+/// nothing, so a resume with no outcome yet can be retried.
+pub(crate) fn resume_plan_for(
+    activity: &(impl RunActivity + ?Sized),
+    ports: &HandoffPorts<'_>,
+    repo: &WorkspaceRoot,
+    managed_ref: &ManagedRef,
+    target: AdapterId,
+    prompt: AgentPrompt,
+) -> Result<ResumePlan, ShellError> {
+    if activity.any_running() {
+        return Err(resume_process_running());
+    }
+    plan_resume(
+        ports,
+        &PlanRequest {
+            repo: repo.path(),
+            managed_ref,
+            target,
+            prompt,
+        },
+    )
+    .map_err(handoff_error)
+}
+
+/// What the shell spawns a resume's target with, read from its plan.
+#[derive(Debug, Clone)]
+pub(crate) struct ResumeLaunch {
+    /// The claimed worktree: the active workspace once activated.
+    pub worktree: WorkspaceRoot,
+    /// The adapter to spawn.
+    pub target: AdapterId,
+    /// The brief, then the user's prompt.
+    pub prompt: AgentPrompt,
+    /// The worktree moved or changed: held for review unless started anyway.
+    pub uncertain: bool,
+}
+
+impl ResumeLaunch {
+    pub(crate) fn from_plan(plan: &ResumePlan) -> Self {
+        Self {
+            worktree: plan.worktree().clone(),
+            target: plan.target().clone(),
+            prompt: plan.prompt().clone(),
+            uncertain: matches!(plan.state(), ResumeState::Uncertain(_)),
+        }
+    }
+}
+
+/// What a concluded resume step answers: the active workspace after it
+/// (`None` when nothing changed) and what became of the spawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResumeConcluded {
+    pub workspace: Option<WorkspaceDto>,
+    pub result: SwitchRestartResultDto,
+}
+
+/// Activate the claimed worktree, spawn the target there, and record what
+/// became of the resume, within the launch slot `slot` holds. An uncertain
+/// plan with `start_anyway` false changes and spawns nothing and records
+/// nothing: the user decides. `activate` makes the worktree the active
+/// workspace through the existing workspace change, with its guards; its
+/// refusal is the step's error with nothing spawned or recorded.
+/// `spawn` is handed the target, the composed prompt and the launch's
+/// origin, which carries `goal` and a share of `slot`, as a switch's
+/// restart does ([`crate::ipc::switch::conclude_restart`]); `record` is
+/// told whether the spawn succeeded. An outcome that cannot be recorded
+/// is reported `uncertain`, never `claimed`.
+///
+/// # Errors
+///
+/// `activate`'s own refusal.
+pub(crate) async fn conclude_resume<Activate, Spawn, SpawnFut, Record, RecordFut>(
+    launch: ResumeLaunch,
+    start_anyway: bool,
+    slot: SwitchTicket,
+    goal: AgentPrompt,
+    activate: Activate,
+    spawn: Spawn,
+    record: Record,
+) -> Result<ResumeConcluded, ShellError>
+where
+    Activate: FnOnce(&WorkspaceRoot) -> Result<WorkspaceDto, ShellError>,
+    Spawn: FnOnce(AdapterId, AgentPrompt, LaunchOrigin) -> SpawnFut,
+    SpawnFut: std::future::Future<Output = Result<ProcessIdDto, ShellError>>,
+    Record: FnOnce(bool) -> RecordFut,
+    RecordFut: std::future::Future<Output = Result<SwitchOutcome, ShellError>>,
+{
+    let slot = std::sync::Arc::new(slot);
+    if launch.uncertain && !start_anyway {
+        return Ok(ResumeConcluded {
+            workspace: None,
+            result: SwitchRestartResultDto::NeedsReview,
+        });
+    }
+    let workspace = activate(&launch.worktree)?;
+    let origin = slot.origin(goal);
+    let spawned = spawn(launch.target, launch.prompt, origin).await;
+    let outcome = match record(spawned.is_ok()).await {
+        Ok(outcome) => SwitchOutcomeTag::from(outcome),
+        Err(error) => {
+            tracing::warn!(
+                code = ?error.code,
+                "a resume outcome could not be recorded; it is reported uncertain"
+            );
+            SwitchOutcomeTag::Uncertain
+        }
+    };
+    let result = match spawned {
+        Ok(process) => SwitchRestartResultDto::Started { outcome, process },
+        Err(error) => SwitchRestartResultDto::SpawnFailed { outcome, error },
+    };
+    Ok(ResumeConcluded {
+        workspace: Some(workspace),
+        result,
     })
 }
 
@@ -1059,6 +1260,199 @@ pub async fn handoff_cleanup_stale(
         move |ports| cleanup_for(ports, &workspace, &managed_ref, &expected),
     )
     .await
+}
+
+/// Preview a resume of the claimed handoff `managed_ref` with
+/// `target_adapter`: the handoff validated again from its received ref,
+/// the target checked over the claimed worktree, and the startup brief,
+/// which says the memory did not travel. Approving the resume makes the
+/// claimed worktree the active workspace (`changesActiveWorkspace`).
+/// Nothing is started, recorded or changed.
+///
+/// # Errors
+///
+/// `invalid-request`, `unknown-adapter`, `workspace-unavailable`,
+/// `git-unavailable`, [`handoff_error`]'s codes (`handoff-not-claimed`,
+/// `handoff-not-resumable`, `handoff-worktree-missing`,
+/// `handoff-invalid` with `ref-moved`, `handoff-resume-concluded`...),
+/// `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_resume_prepare(
+    app: AppHandle,
+    managed_ref: String,
+    target_adapter: String,
+    chosen_host: Option<String>,
+) -> Result<HandoffResumePrepareDto, ShellError> {
+    let managed_ref = parse_managed_ref(&managed_ref)?;
+    let target = parse_target(&target_adapter)?;
+    if chosen_host.as_deref().is_some_and(host_is_malformed) {
+        return Err(invalid_request("the host holds a control character"));
+    }
+    let repo = workspace(&app)?;
+    with_ports(app, "the resume could not be prepared", move |ports| {
+        let tree = omnifrons_adapters::FsDefinitionTree::from_environment();
+        let hasher = omnifrons_adapters::Sha2Hasher::new();
+        let definition = DefinitionPorts {
+            tree: &tree,
+            hasher: &hasher,
+        };
+        resume_prepare_for(
+            ports,
+            &definition,
+            &repo,
+            &managed_ref,
+            &target,
+            chosen_host.as_deref(),
+        )
+    })
+    .await
+}
+
+/// Resume the claimed handoff `managed_ref` with `target_adapter`: plan it
+/// (validated again from the received ref, the worktree re-checked, the
+/// prompt composed with the brief), then, unless the plan is uncertain and
+/// `start_anyway` is false, make the claimed worktree the active workspace
+/// through the existing workspace change and spawn the target there
+/// through `harness_spawn`'s own launch path with `approval`, streaming
+/// over `on_frame` like any run, and record the outcome. Held for review,
+/// nothing changes and nothing is recorded.
+///
+/// # Errors
+///
+/// `invalid-request`, `unknown-adapter`, the prompt's own errors,
+/// `workspace-unavailable`, `run-active` while the slot is taken or a
+/// process runs (nothing activated or spawned), [`handoff_error`]'s codes
+/// with nothing spawned, and `handoff-store-unavailable` when the plan's
+/// task panicked. A spawn that fails is not an error: the payload carries
+/// it, `uncertain`.
+#[tauri::command]
+pub async fn handoff_resume_start(
+    app: AppHandle,
+    managed_ref: String,
+    target_adapter: String,
+    prompt: String,
+    approval: ApprovalIdDto,
+    start_anyway: bool,
+    on_frame: tauri::ipc::Channel<HarnessFrame>,
+) -> Result<HandoffResumeStartDto, ShellError> {
+    let managed_ref = parse_managed_ref(&managed_ref)?;
+    let target = parse_target(&target_adapter)?;
+    let prompt = AgentPrompt::new(prompt)?;
+    // The target's goal: the user's prompt, not the brief composed with it.
+    let goal = prompt.clone();
+    let tracker = app.state::<AdapterState>().runs.clone();
+    let slot = begin_step(&tracker)?;
+    let repo = workspace(&app)?;
+    let plan_app = app.clone();
+    let plan = crate::ipc::commands::with_supervisor(
+        app.clone(),
+        task_panicked(
+            ShellErrorCode::HandoffStoreUnavailable,
+            "the resume could not be planned",
+        ),
+        move |supervisor| {
+            let supervisor: &TokioProcessSupervisor = supervisor;
+            plan_app.state::<HandoffShellState>().step(|ports| {
+                resume_plan_for(supervisor, ports, &repo, &managed_ref, target, prompt)
+            })
+        },
+    )
+    .await??;
+    let launch = ResumeLaunch::from_plan(&plan);
+    let record_plan = plan.clone();
+    let concluded = conclude_resume(
+        launch,
+        start_anyway,
+        slot,
+        goal,
+        |worktree| {
+            Ok(crate::ipc::commands::activate_workspace(
+                &app.state::<AdapterState>(),
+                &app.state::<OutboxState>(),
+                &app.state::<crate::publication_state::PublicationState>(),
+                &app.state::<std::sync::Arc<crate::wrong_root_state::WrongRootState>>(),
+                worktree.clone(),
+            ))
+        },
+        |adapter, prompt, origin| {
+            let kind = HarnessKindDto::Adapter {
+                adapter_id: adapter.as_str().to_string(),
+                approval_id: approval,
+                prompt: prompt.as_str().to_string(),
+            };
+            // `launch_harness` owns `origin` for the whole launch, so a
+            // late launch keeps the slot. The workspace it reads is the
+            // worktree just activated.
+            crate::ipc::commands::spawn_harness(app.clone(), kind, on_frame, origin)
+        },
+        |started| {
+            with_ports(
+                app.clone(),
+                "the resume outcome could not be recorded",
+                move |ports| {
+                    let end = if started {
+                        ResumeEnd::Spawned(&record_plan)
+                    } else {
+                        ResumeEnd::SpawnFailed(&record_plan)
+                    };
+                    record_resume(ports, end).map_err(handoff_error)
+                },
+            )
+        },
+    )
+    .await?;
+    Ok(HandoffResumeStartDto::from_plan(
+        &plan,
+        concluded.workspace,
+        concluded.result,
+    ))
+}
+
+/// Cancel a resume before any spawn: records `aborted`. Nothing is
+/// activated or started.
+///
+/// # Errors
+///
+/// `invalid-request`, `run-active` while the slot is taken,
+/// [`handoff_error`]'s codes (`handoff-not-claimed`,
+/// `handoff-resume-concluded` with the existing outcome, which stays),
+/// `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_resume_cancel(
+    app: AppHandle,
+    managed_ref: String,
+) -> Result<HandoffResumeCancelDto, ShellError> {
+    let managed_ref = parse_managed_ref(&managed_ref)?;
+    let tracker = app.state::<AdapterState>().runs.clone();
+    let _slot = begin_step(&tracker)?;
+    let handoff = managed_ref.handoff().clone();
+    with_ports(app, "the resume could not be cancelled", move |ports| {
+        let outcome =
+            record_resume(ports, ResumeEnd::Cancelled(&handoff)).map_err(handoff_error)?;
+        Ok(HandoffResumeCancelDto {
+            schema: "omnifrons.handoff-resume-cancel/1".to_string(),
+            handoff_id: handoff.as_str().to_string(),
+            outcome: outcome.into(),
+        })
+    })
+    .await
+}
+
+/// A built-in adapter from the wire, or `unknown-adapter`.
+fn parse_target(token: &str) -> Result<AdapterId, ShellError> {
+    AdapterId::parse(token).ok_or_else(|| {
+        ShellError::new(
+            ShellErrorCode::UnknownAdapter,
+            "the requested adapter is not recognized",
+        )
+    })
+}
+
+/// Whether `host` holds a control character or a line or paragraph
+/// separator, as `switch_prepare` refuses it.
+fn host_is_malformed(host: &str) -> bool {
+    host.chars()
+        .any(|ch| ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}')
 }
 
 #[cfg(test)]
@@ -2462,5 +2856,332 @@ mod tests {
                 "state": "aborted",
             })
         );
+    }
+
+    // -- Resume after a claim (handoff-resume S3, S2) --
+
+    mod resume {
+        use std::cell::RefCell;
+
+        use omnifrons_app::WorkspaceRoot;
+        use omnifrons_app::handoff::{HandoffError, ResumeRefusal};
+        use omnifrons_app::switch::SwitchOutcome;
+        use omnifrons_domain::adapter::{AdapterId, AgentPrompt};
+
+        use super::{handoff_error, json_of};
+        use crate::adapter_state::RunTracker;
+        use crate::ipc::dto::{
+            ProcessIdDto, ShellError, ShellErrorCode, SwitchOutcomeTag, SwitchRestartResultDto,
+            WorkAreaStateTag, WorkspaceDto,
+        };
+        use crate::ipc::handoff::{ResumeLaunch, begin_step, conclude_resume};
+
+        fn launch(uncertain: bool) -> ResumeLaunch {
+            ResumeLaunch {
+                worktree: WorkspaceRoot::new(std::env::temp_dir()).expect("workspace"),
+                target: AdapterId::claude_code(),
+                prompt: AgentPrompt::new("BRIEF\nkeep going").expect("prompt"),
+                uncertain,
+            }
+        }
+
+        fn goal() -> AgentPrompt {
+            AgentPrompt::new("keep going").expect("prompt")
+        }
+
+        /// What one start did, in order, over fakes: whether the slot was
+        /// free once it ended.
+        struct Started {
+            result: Result<super::super::ResumeConcluded, ShellError>,
+            events: Vec<String>,
+            slot_free_after: bool,
+        }
+
+        fn start(
+            uncertain: bool,
+            start_anyway: bool,
+            activation: Result<(), ShellError>,
+            spawned: Result<ProcessIdDto, ShellError>,
+            recorded: Result<SwitchOutcome, ShellError>,
+        ) -> Started {
+            let events = RefCell::new(Vec::new());
+            let tracker = RunTracker::default();
+            let slot = begin_step(&tracker).expect("slot");
+            let result = tauri::async_runtime::block_on(conclude_resume(
+                launch(uncertain),
+                start_anyway,
+                slot,
+                goal(),
+                |worktree| {
+                    events.borrow_mut().push("activate".to_string());
+                    activation.map(|()| WorkspaceDto::new(worktree, WorkAreaStateTag::Valid))
+                },
+                |adapter, prompt, origin| {
+                    assert!(
+                        tracker.begin_launch(&origin).is_ok(),
+                        "the step's own launch"
+                    );
+                    events.borrow_mut().push(format!(
+                        "spawn {} {:?}",
+                        adapter.as_str(),
+                        prompt.as_str()
+                    ));
+                    std::future::ready(spawned)
+                },
+                |started| {
+                    events.borrow_mut().push(format!("record {started}"));
+                    std::future::ready(recorded)
+                },
+            ));
+            Started {
+                result,
+                events: events.into_inner(),
+                slot_free_after: tracker.begin_switch().is_ok(),
+            }
+        }
+
+        #[test]
+        fn an_approved_ready_resume_activates_the_worktree_then_spawns_and_records_claimed() {
+            let run = start(
+                false,
+                false,
+                Ok(()),
+                Ok(ProcessIdDto(7)),
+                Ok(SwitchOutcome::Claimed),
+            );
+            let concluded = run.result.expect("started");
+            assert_eq!(
+                run.events,
+                [
+                    "activate".to_string(),
+                    "spawn claude-code \"BRIEF\\nkeep going\"".to_string(),
+                    "record true".to_string(),
+                ]
+            );
+            assert_eq!(
+                concluded.result,
+                SwitchRestartResultDto::Started {
+                    outcome: SwitchOutcomeTag::Claimed,
+                    process: ProcessIdDto(7),
+                }
+            );
+            assert_eq!(
+                concluded
+                    .workspace
+                    .expect("the new active workspace")
+                    .display_path,
+                WorkspaceRoot::new(std::env::temp_dir())
+                    .expect("workspace")
+                    .path()
+                    .to_string_lossy()
+            );
+            assert!(run.slot_free_after);
+        }
+
+        #[test]
+        fn an_uncertain_resume_without_start_anyway_activates_spawns_and_records_nothing() {
+            let run = start(
+                true,
+                false,
+                Ok(()),
+                Ok(ProcessIdDto(7)),
+                Ok(SwitchOutcome::Uncertain),
+            );
+            let concluded = run.result.expect("held for review");
+            assert!(run.events.is_empty(), "{:?}", run.events);
+            assert_eq!(concluded.result, SwitchRestartResultDto::NeedsReview);
+            assert_eq!(concluded.workspace, None);
+            assert!(run.slot_free_after);
+        }
+
+        #[test]
+        fn an_uncertain_resume_started_anyway_spawns_and_is_recorded_uncertain() {
+            let run = start(
+                true,
+                true,
+                Ok(()),
+                Ok(ProcessIdDto(9)),
+                Ok(SwitchOutcome::Uncertain),
+            );
+            assert_eq!(run.events.len(), 3, "{:?}", run.events);
+            assert_eq!(
+                run.result.expect("started").result,
+                SwitchRestartResultDto::Started {
+                    outcome: SwitchOutcomeTag::Uncertain,
+                    process: ProcessIdDto(9),
+                }
+            );
+        }
+
+        #[test]
+        fn a_refused_activation_spawns_and_records_nothing_and_reaches_the_user() {
+            let refusal = ShellError::new(ShellErrorCode::RunActive, "a run is active");
+            let run = start(
+                false,
+                false,
+                Err(refusal.clone()),
+                Ok(ProcessIdDto(7)),
+                Ok(SwitchOutcome::Claimed),
+            );
+            assert_eq!(run.events, ["activate".to_string()]);
+            assert_eq!(run.result.expect_err("refused"), refusal);
+            assert!(run.slot_free_after);
+        }
+
+        #[test]
+        fn a_failed_spawn_is_recorded_uncertain_and_carries_the_error() {
+            let refusal = ShellError::new(ShellErrorCode::Unapproved, "no approval is on record");
+            let run = start(
+                false,
+                false,
+                Ok(()),
+                Err(refusal.clone()),
+                Ok(SwitchOutcome::Uncertain),
+            );
+            assert_eq!(run.events.last().map(String::as_str), Some("record false"));
+            assert_eq!(
+                run.result.expect("concluded").result,
+                SwitchRestartResultDto::SpawnFailed {
+                    outcome: SwitchOutcomeTag::Uncertain,
+                    error: refusal,
+                }
+            );
+        }
+
+        #[test]
+        fn an_outcome_that_cannot_be_recorded_is_reported_uncertain_never_claimed() {
+            let run = start(
+                false,
+                false,
+                Ok(()),
+                Ok(ProcessIdDto(7)),
+                Err(ShellError::new(
+                    ShellErrorCode::HandoffStoreUnavailable,
+                    "unavailable",
+                )),
+            );
+            assert_eq!(
+                run.result.expect("concluded").result,
+                SwitchRestartResultDto::Started {
+                    outcome: SwitchOutcomeTag::Uncertain,
+                    process: ProcessIdDto(7),
+                }
+            );
+        }
+
+        #[test]
+        fn a_running_process_refuses_the_plan_before_anything_is_read() {
+            let scratch = super::Scratch::new("resume-busy");
+            scratch.init(&[("a.txt", "a\n")]);
+            let real = scratch.ports();
+            let managed = omnifrons_domain::handoff::ids::ManagedRef::new(
+                omnifrons_domain::handoff::ids::LogicalAgentId::new("claude-code").expect("agent"),
+                super::handoff_id(),
+            );
+            let refused = super::super::resume_plan_for(
+                &super::Busy,
+                &real.ports(),
+                &scratch.workspace(),
+                &managed,
+                AdapterId::claude_code(),
+                goal(),
+            )
+            .expect_err("a process runs");
+            assert_eq!(json_of(&refused)["code"], "run-active");
+            // Idle, the plan reaches the store and finds no such handoff.
+            let unknown = super::super::resume_plan_for(
+                &super::Idle,
+                &real.ports(),
+                &scratch.workspace(),
+                &managed,
+                AdapterId::claude_code(),
+                goal(),
+            )
+            .expect_err("no such handoff");
+            assert_eq!(json_of(&unknown)["code"], "handoff-unknown");
+        }
+
+        #[test]
+        fn the_resume_payloads_carry_every_field() {
+            use crate::ipc::dto::{HandoffResumeCancelDto, HandoffResumePrepareDto};
+            use omnifrons_app::handoff::ResumePreview;
+            use omnifrons_app::switch_check::SwitchCheck;
+            use omnifrons_domain::handoff::vector::{
+                AdapterToken, HandoffTask, MemoryPlane, RunOutcome, RuntimePlane, StateVector,
+            };
+            use omnifrons_domain::switch_brief::WorktreeCondition;
+            use omnifrons_domain::switch_check::{SwitchVerdict, UncertainReason};
+
+            let preview = ResumePreview {
+                handoff: super::handoff_id(),
+                worktree: std::path::PathBuf::from("/work/receiver-handoffs/x"),
+                vector: StateVector {
+                    task: Some(HandoffTask::new("fix the parser").expect("task")),
+                    runtime: RuntimePlane {
+                        adapter: AdapterToken::new("claude-code").expect("adapter"),
+                        run: RunOutcome::Exited { code: Some(0) },
+                    },
+                    memory: MemoryPlane::NotObserved,
+                },
+                condition: WorktreeCondition::Changed,
+                switch_check: SwitchCheck {
+                    host: None,
+                    verdict: SwitchVerdict::Uncertain {
+                        reason: UncertainReason::UnknownHost {
+                            name: "x".to_string(),
+                        },
+                    },
+                    reference: None,
+                },
+                brief: "BRIEF".to_string(),
+            };
+            let wire = json_of(&HandoffResumePrepareDto::from_preview(
+                &preview,
+                &AdapterId::claude_code(),
+            ));
+            assert_eq!(wire["schema"], "omnifrons.handoff-resume-prepare/1");
+            assert_eq!(wire["handoffId"], super::handoff_id().as_str());
+            assert_eq!(wire["worktreeDisplayPath"], "/work/receiver-handoffs/x");
+            assert_eq!(wire["changesActiveWorkspace"], true);
+            assert_eq!(wire["targetAdapter"], "claude-code");
+            assert_eq!(wire["condition"], "changed");
+            assert_eq!(wire["reasons"], serde_json::json!(["workspace-changed"]));
+            assert_eq!(wire["vector"]["memoryState"], "uncertain");
+            assert_eq!(wire["vector"]["memoryReason"], "no-sync-profile");
+            assert_eq!(wire["brief"], "BRIEF");
+            assert!(wire["switchCheck"].is_object());
+
+            let cancel = HandoffResumeCancelDto {
+                schema: "omnifrons.handoff-resume-cancel/1".to_string(),
+                handoff_id: super::handoff_id().as_str().to_string(),
+                outcome: SwitchOutcomeTag::Aborted,
+            };
+            assert_eq!(json_of(&cancel)["outcome"], "aborted");
+        }
+
+        #[test]
+        fn every_resume_refusal_answers_its_fixed_code() {
+            for (refusal, code) in [
+                (ResumeRefusal::NotClaimed, "handoff-not-claimed"),
+                (ResumeRefusal::NoVector, "handoff-not-resumable"),
+                (ResumeRefusal::WorktreeMissing, "handoff-worktree-missing"),
+                (
+                    ResumeRefusal::WorktreeUnreadable,
+                    "handoff-worktree-missing",
+                ),
+                (ResumeRefusal::PromptTooLarge, "prompt-too-large"),
+                (ResumeRefusal::PromptContainsNul, "invalid-request"),
+            ] {
+                let error = handoff_error(HandoffError::Resume(refusal));
+                assert_eq!(json_of(&error)["code"], code);
+                assert!(error.detail.is_none());
+            }
+            let concluded = handoff_error(HandoffError::Resume(ResumeRefusal::Concluded(
+                SwitchOutcome::Claimed,
+            )));
+            let wire = json_of(&concluded);
+            assert_eq!(wire["code"], "handoff-resume-concluded");
+            assert_eq!(wire["detail"], serde_json::json!({ "outcome": "claimed" }));
+        }
     }
 }

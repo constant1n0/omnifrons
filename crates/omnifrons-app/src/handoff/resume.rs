@@ -1,0 +1,400 @@
+//! Resume after a claim (handoff-resume S2, S3): from a claimed handoff,
+//! re-validate the handoff from the kept received ref, render the startup
+//! brief from its state vector, plan the target's prompt, and record what
+//! became of the resume in the switch's vocabulary.
+//!
+//! Nothing here starts a process: the shell spawns the target in the
+//! claimed worktree once the user approves, and reports back through
+//! [`ResumeEnd`], never naming the outcome itself (HTP-001-R15).
+//!
+//! # Re-validation
+//!
+//! Every step reads the record, requires `claimed`, resolves the local
+//! received ref the preview kept (`refs/omnifrons/received/<agent>/<id>`),
+//! requires it to still be at the claimed commit, and validates that
+//! commit again exactly as a preview does ([`super::receiver::validate`]):
+//! its message, manifest, parentage and project. A 1.0 handoff carries no
+//! vector and is refused [`ResumeRefusal::NoVector`]; the memory plane is
+//! always `uncertain` (pre-alpha exception), so the brief says the memory
+//! did not travel and the plan stays `ready` only for what the worktree
+//! shows.
+
+use std::path::{Path, PathBuf};
+
+use omnifrons_domain::adapter::{AdapterId, AgentPrompt, PromptError};
+use omnifrons_domain::handoff::ids::{HandoffId, ManagedRef};
+use omnifrons_domain::handoff::vector::StateVector;
+use omnifrons_domain::switch_brief::{WorktreeCondition, compose_prompt, render_resume_brief};
+
+use crate::definition::{DefinitionError, DefinitionPorts};
+use crate::harness_adapter::WorkspaceRoot;
+use crate::switch::SwitchOutcome;
+use crate::switch_check::{SwitchCheck, switch_check};
+
+use super::receiver::{received_ref, validate};
+use super::record::ReceivedRecord;
+use super::store::{Role, Terminal};
+use super::{HandoffError, HandoffPorts, InvalidHandoff, project_of, repository};
+
+/// Why a resume was refused. No message carries a path.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ResumeRefusal {
+    /// The handoff is not `claimed` on this device: resume follows a claim.
+    #[error("the handoff is not claimed here")]
+    NotClaimed,
+    /// A 1.0 handoff: it carries no state vector, so it cannot be resumed.
+    #[error("the handoff carries no state vector")]
+    NoVector,
+    /// The claimed worktree is gone.
+    #[error("the claimed worktree is missing")]
+    WorktreeMissing,
+    /// The claimed worktree could not be read as a workspace.
+    #[error("the claimed worktree cannot be used as a workspace")]
+    WorktreeUnreadable,
+    /// The resume already came to this outcome, which is terminal.
+    #[error("the resume already concluded as `{}`", .0.as_str())]
+    Concluded(SwitchOutcome),
+    /// The switch check's definition scan of the worktree failed.
+    #[error("the target check failed: {0}")]
+    Definition(DefinitionError),
+    /// The brief and the user's prompt together exceed the prompt cap.
+    #[error("the startup brief and the prompt together exceed the prompt size cap")]
+    PromptTooLarge,
+    /// The composed prompt holds a NUL byte (not expected).
+    #[error("the composed prompt contains an interior NUL byte")]
+    PromptContainsNul,
+}
+
+impl From<ResumeRefusal> for HandoffError {
+    fn from(refusal: ResumeRefusal) -> Self {
+        Self::Resume(refusal)
+    }
+}
+
+/// What [`prepare_resume`] needs.
+#[derive(Debug, Clone, Copy)]
+pub struct ResumeRequest<'a> {
+    /// The receiving repository's worktree root (where the received ref lives).
+    pub repo: &'a Path,
+    /// The claimed handoff's ref.
+    pub managed_ref: &'a ManagedRef,
+    /// The adapter the user chose to resume with.
+    pub target: &'a AdapterId,
+    /// The host the user chose, for a target bound to none.
+    pub chosen_host: Option<&'a str>,
+}
+
+/// What the panel shows before the user approves a resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumePreview {
+    /// The handoff.
+    pub handoff: HandoffId,
+    /// The claimed worktree the target would run in, for display.
+    pub worktree: PathBuf,
+    /// The validated vector.
+    pub vector: StateVector,
+    /// What the worktree shows now.
+    pub condition: WorktreeCondition,
+    /// The switch check for the target, run over the worktree.
+    pub switch_check: SwitchCheck,
+    /// The startup brief the target would receive ahead of the prompt.
+    pub brief: String,
+}
+
+/// What [`plan_resume`] needs.
+#[derive(Debug, Clone)]
+pub struct PlanRequest<'a> {
+    /// The receiving repository's worktree root.
+    pub repo: &'a Path,
+    /// The claimed handoff's ref.
+    pub managed_ref: &'a ManagedRef,
+    /// The adapter to resume with.
+    pub target: AdapterId,
+    /// The user's prompt for the target.
+    pub prompt: AgentPrompt,
+}
+
+/// Whether the resume may be recorded `claimed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeState {
+    /// The worktree is as the claim left it.
+    Ready,
+    /// The worktree moved or changed; the reason's token.
+    Uncertain(&'static str),
+}
+
+/// What the shell spawns the target with. Only [`plan_resume`] builds one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumePlan {
+    handoff: HandoffId,
+    worktree: WorkspaceRoot,
+    target: AdapterId,
+    prompt: AgentPrompt,
+    brief: String,
+    condition: WorktreeCondition,
+    state: ResumeState,
+}
+
+impl ResumePlan {
+    /// The handoff.
+    #[must_use]
+    pub const fn handoff(&self) -> &HandoffId {
+        &self.handoff
+    }
+
+    /// The claimed worktree, where the target runs.
+    #[must_use]
+    pub const fn worktree(&self) -> &WorkspaceRoot {
+        &self.worktree
+    }
+
+    /// The adapter to spawn.
+    #[must_use]
+    pub const fn target(&self) -> &AdapterId {
+        &self.target
+    }
+
+    /// The target's prompt: the brief, then the user's prompt.
+    #[must_use]
+    pub const fn prompt(&self) -> &AgentPrompt {
+        &self.prompt
+    }
+
+    /// The startup brief, as the shell shows and captures it.
+    #[must_use]
+    pub fn brief(&self) -> &str {
+        &self.brief
+    }
+
+    /// What the worktree showed at the plan.
+    #[must_use]
+    pub const fn condition(&self) -> WorktreeCondition {
+        self.condition
+    }
+
+    /// Whether the resume may be claimed.
+    #[must_use]
+    pub const fn state(&self) -> &ResumeState {
+        &self.state
+    }
+}
+
+/// What the shell did with a resume, which [`record_resume`] turns into
+/// its outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeEnd<'a> {
+    /// The shell spawned the target with the plan's prompt.
+    Spawned(&'a ResumePlan),
+    /// The shell tried to spawn the target, and the spawn failed.
+    SpawnFailed(&'a ResumePlan),
+    /// The user cancelled before any spawn.
+    Cancelled(&'a HandoffId),
+}
+
+impl<'a> ResumeEnd<'a> {
+    const fn handoff(&self) -> &'a HandoffId {
+        match *self {
+            Self::Spawned(plan) | Self::SpawnFailed(plan) => &plan.handoff,
+            Self::Cancelled(handoff) => handoff,
+        }
+    }
+
+    /// `claimed` for a ready plan that spawned, `aborted` for a cancel,
+    /// `uncertain` for anything else (HTP-001-R15).
+    #[must_use]
+    pub fn outcome(&self) -> SwitchOutcome {
+        match self {
+            Self::Spawned(plan) if plan.state == ResumeState::Ready => SwitchOutcome::Claimed,
+            Self::Spawned(_) | Self::SpawnFailed(_) => SwitchOutcome::Uncertain,
+            Self::Cancelled(_) => SwitchOutcome::Aborted,
+        }
+    }
+}
+
+/// A claimed handoff, validated again from its received ref.
+struct Resumable {
+    record: ReceivedRecord,
+    worktree: PathBuf,
+    vector: StateVector,
+    condition: WorktreeCondition,
+}
+
+/// The claimed handoff's record.
+fn load(
+    ports: &HandoffPorts<'_>,
+    managed_ref: &ManagedRef,
+) -> Result<ReceivedRecord, HandoffError> {
+    let handoff = managed_ref.handoff();
+    let record = ReceivedRecord::decode(&ports.store.load(Role::Receiver, handoff)?)?;
+    if &record.agent != managed_ref.agent() {
+        return Err(HandoffError::NotPreviewed);
+    }
+    match ports.store.terminal(Role::Receiver, handoff)? {
+        Some(Terminal::Claimed) => {}
+        _ => return Err(ResumeRefusal::NotClaimed.into()),
+    }
+    Ok(record)
+}
+
+fn resumable(
+    ports: &HandoffPorts<'_>,
+    repo: &Path,
+    managed_ref: &ManagedRef,
+) -> Result<Resumable, HandoffError> {
+    let record = load(ports, managed_ref)?;
+    // The received ref the preview kept: it must still be at the claimed
+    // commit, and that commit is validated again, as a preview does.
+    let local = received_ref(managed_ref);
+    if ports.git.resolve_ref(repo, &local)?.as_ref() != Some(&record.commit) {
+        return Err(HandoffError::Invalid(InvalidHandoff::RefMoved));
+    }
+    let decoded = validate(ports, repo, managed_ref, &record.commit)?;
+    let facts = repository(ports, repo)?;
+    if project_of(&facts.root_commits).as_ref() != Some(&decoded.envelope.fields().project) {
+        return Err(HandoffError::ProjectMismatch);
+    }
+    let vector = decoded
+        .envelope
+        .fields()
+        .vector
+        .clone()
+        .ok_or(ResumeRefusal::NoVector)?;
+    if let Some(outcome) = record.resume {
+        return Err(ResumeRefusal::Concluded(outcome).into());
+    }
+    let worktree = record.worktree.clone().ok_or(HandoffError::RecordCorrupt)?;
+    let head = ports
+        .git
+        .worktree_head(&worktree)?
+        .ok_or(ResumeRefusal::WorktreeMissing)?;
+    let condition = if head != record.commit {
+        WorktreeCondition::Moved
+    } else if clean(ports, &worktree)? {
+        WorktreeCondition::Unchanged
+    } else {
+        WorktreeCondition::Changed
+    };
+    Ok(Resumable {
+        record,
+        worktree,
+        vector,
+        condition,
+    })
+}
+
+/// Whether the worktree has no tracked, untracked, submodule or nested
+/// change since the claim (ignored paths do not count).
+fn clean(ports: &HandoffPorts<'_>, worktree: &Path) -> Result<bool, HandoffError> {
+    let status = ports.git.status(worktree)?;
+    Ok(status.tracked.is_empty()
+        && status.untracked.is_empty()
+        && status.submodules.is_empty()
+        && status.nested_repositories.is_empty()
+        && status.unrepresentable == 0)
+}
+
+/// Preview a resume of the claimed handoff with `request.target`: the
+/// handoff validated again from its received ref, the target checked over
+/// the claimed worktree, and the brief rendered from the vector.
+/// Nothing is recorded and nothing is started.
+///
+/// # Errors
+/// [`HandoffError::Resume`] ([`ResumeRefusal`]) when the handoff is not
+/// claimed, carries no vector, has concluded a resume, has lost its
+/// worktree or fails the target check; [`HandoffError::Invalid`] (`ref-moved`
+/// when the received ref is gone or elsewhere); and the store's and Git's
+/// failures.
+pub fn prepare_resume(
+    ports: &HandoffPorts<'_>,
+    definition: &DefinitionPorts<'_>,
+    request: &ResumeRequest<'_>,
+) -> Result<ResumePreview, HandoffError> {
+    let resumable = resumable(ports, request.repo, request.managed_ref)?;
+    let workspace =
+        WorkspaceRoot::new(&resumable.worktree).map_err(|_| ResumeRefusal::WorktreeUnreadable)?;
+    let check = switch_check(definition, &workspace, request.target, request.chosen_host)
+        .map_err(ResumeRefusal::Definition)?;
+    let brief = render_resume_brief(
+        &resumable.record.handoff,
+        &resumable.vector,
+        resumable.condition,
+    );
+    Ok(ResumePreview {
+        handoff: resumable.record.handoff,
+        worktree: resumable.worktree,
+        vector: resumable.vector,
+        condition: resumable.condition,
+        switch_check: check,
+        brief,
+    })
+}
+
+/// Plan the resume: validate again, re-check the worktree, and compose
+/// the target's prompt from the brief and the user's prompt. Spawns and
+/// records nothing; `uncertain` when the worktree moved or changed since
+/// the claim.
+///
+/// # Errors
+/// As [`prepare_resume`], and [`ResumeRefusal::PromptTooLarge`] or
+/// [`ResumeRefusal::PromptContainsNul`] for a composed prompt that does
+/// not fit.
+pub fn plan_resume(
+    ports: &HandoffPorts<'_>,
+    request: &PlanRequest<'_>,
+) -> Result<ResumePlan, HandoffError> {
+    let resumable = resumable(ports, request.repo, request.managed_ref)?;
+    let worktree =
+        WorkspaceRoot::new(&resumable.worktree).map_err(|_| ResumeRefusal::WorktreeUnreadable)?;
+    let brief = render_resume_brief(
+        &resumable.record.handoff,
+        &resumable.vector,
+        resumable.condition,
+    );
+    let prompt = compose_prompt(&brief, &request.prompt).map_err(|error| match error {
+        PromptError::TooLarge => ResumeRefusal::PromptTooLarge,
+        PromptError::ContainsNul => ResumeRefusal::PromptContainsNul,
+    })?;
+    let state = resumable
+        .condition
+        .risk()
+        .map_or(ResumeState::Ready, ResumeState::Uncertain);
+    Ok(ResumePlan {
+        handoff: resumable.record.handoff,
+        worktree,
+        target: request.target.clone(),
+        prompt,
+        brief,
+        condition: resumable.condition,
+        state,
+    })
+}
+
+/// Record what became of a resume, derived from what the shell did
+/// ([`ResumeEnd::outcome`]), and return it. The first outcome is final:
+/// the same one again is acknowledged, another is refused.
+///
+/// # Errors
+/// [`ResumeRefusal::NotClaimed`] for a handoff not claimed here,
+/// [`ResumeRefusal::Concluded`] with the outcome already recorded when it
+/// is another one, and the store's failures.
+pub fn record_resume(
+    ports: &HandoffPorts<'_>,
+    end: ResumeEnd<'_>,
+) -> Result<SwitchOutcome, HandoffError> {
+    let handoff = end.handoff();
+    let mut record = ReceivedRecord::decode(&ports.store.load(Role::Receiver, handoff)?)?;
+    if ports.store.terminal(Role::Receiver, handoff)? != Some(Terminal::Claimed) {
+        return Err(ResumeRefusal::NotClaimed.into());
+    }
+    let outcome = end.outcome();
+    match record.resume {
+        Some(existing) if existing == outcome => return Ok(outcome),
+        Some(existing) => return Err(ResumeRefusal::Concluded(existing).into()),
+        None => {}
+    }
+    record.resume = Some(outcome);
+    ports
+        .store
+        .save(Role::Receiver, handoff, &record.encode())?;
+    Ok(outcome)
+}

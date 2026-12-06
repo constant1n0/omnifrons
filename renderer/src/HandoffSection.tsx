@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 
 import { stripControlCharacters } from './controlCharacters'
 import { PlainTextLine } from './PlainTextLine'
+import { PROMPT_MAX_BYTES, promptByteLength } from './promptLimits'
 import {
   HANDOFF_OPT_IN_CLASSES,
   handoffApprove,
@@ -17,6 +18,8 @@ import {
   handoffPrepare,
   handoffPublish,
   handoffReceivePreview,
+  handoffResumeCancel,
+  handoffResumePrepare,
   type HandoffApprove,
   type HandoffBlockReason,
   type HandoffCancel,
@@ -34,6 +37,9 @@ import {
   type HandoffReceivePreview,
   type HandoffRemoteList,
   type HandoffRepositoryBlock,
+  type HandoffResumeCancel,
+  type HandoffResumePrepare,
+  type HandoffResumeStart,
   type HandoffSecretRule,
   type HandoffSentList,
   type HandoffShellError,
@@ -41,6 +47,7 @@ import {
   type HandoffUncertainReason,
   type HandoffVector,
 } from './ipc/handoff'
+import type { ApprovalId } from './ipc/harness'
 
 /** The fixed sentence for each handoff code: the shell's own message is never shown for these. */
 const ERROR_SENTENCES: Record<HandoffErrorCode, string> = {
@@ -82,6 +89,10 @@ const ERROR_SENTENCES: Record<HandoffErrorCode, string> = {
   'worktree-path-taken': 'Another checkout is already at that worktree path.',
   'handoff-not-previewed': 'Preview the handoff before claiming it.',
   'handoff-not-stale': 'The handoff is not old enough to clean up.',
+  'handoff-not-claimed': 'This handoff is not claimed on this device. Claim it before resuming.',
+  'handoff-not-resumable': 'This handoff carries no state vector, so it cannot be resumed.',
+  'handoff-worktree-missing': 'The claimed worktree is missing or cannot be used as a workspace.',
+  'handoff-resume-concluded': 'This resume has already concluded.',
   'handoff-record-corrupt': 'The handoff record cannot be read by this version.',
   'handoff-store-unavailable': 'The handoff store could not be read or written. Try again: completed steps are resumed.',
   'git-failed': 'A Git call failed.',
@@ -90,6 +101,17 @@ const ERROR_SENTENCES: Record<HandoffErrorCode, string> = {
 
 /** After these, the open preview no longer stands for the worktree: Approve needs a new preparation. */
 const STALE_CODES: ReadonlySet<HandoffErrorCode> = new Set(['handoff-drift', 'worktree-changed', 'handoff-not-approvable'])
+
+/** After these, the open resume preview can no longer be started from: the resume ended or cannot be validated. */
+const RESUME_CLOSING_CODES: ReadonlySet<HandoffErrorCode> = new Set([
+  'handoff-not-claimed',
+  'handoff-not-resumable',
+  'handoff-worktree-missing',
+  'handoff-resume-concluded',
+  'handoff-invalid',
+  'handoff-record-corrupt',
+  'handoff-unknown',
+])
 
 const EXCLUSION_SENTENCES: Record<HandoffExclusionClass, string> = {
   ignored: 'ignored by Git; it cannot be opted in',
@@ -234,6 +256,8 @@ function ErrorDetail({ error }: { error: HandoffShellError }): ReactNode {
     case 'handoff-concluded':
     case 'handoff-wrong-state':
       return ` (state: ${error.detail.state})`
+    case 'handoff-resume-concluded':
+      return ` (outcome: ${error.detail.outcome})`
     case 'consent-needed':
     case 'consent-changed':
       return (
@@ -536,14 +560,57 @@ type Step =
   | 'listing remote handoffs'
   | 'previewing'
   | 'claiming'
+  | 'previewing resume'
+  | 'resuming'
+  | 'cancelling resume'
   | 'cleaning up'
 
+/** One resume of a claimed handoff, as the panel's launch steps run it. */
+export interface HandoffResumeRequest {
+  managedRef: string
+  /** The adapter picked on the panel: the run's adapter once it starts. */
+  targetAdapter: string
+  /** The prompt to resume with; the shell puts the startup brief ahead of it. */
+  prompt: string
+  approval: ApprovalId
+  /** Start an `uncertain` plan anyway; the outcome is then never `claimed`. */
+  startAnyway: boolean
+}
+
+/** What a resume settled to: the shell's answer, or the call's rejection. */
+export type HandoffResumeAnswer =
+  | { settled: 'answered'; value: HandoffResumeStart }
+  | { settled: 'rejected'; error: unknown }
+
 interface HandoffSectionProps {
-  /** The adapter picked on the panel: the handoff's logical agent. */
+  /** The adapter picked on the panel: the handoff's logical agent, and a resume's target. */
   adapterId: string | null
   /** A run is live or launching on the panel: the sender's actions wait for it to end (stop-first). */
   runActive: boolean
+  /** The approval picker's launchable selection, the one Start would use; a resume needs it. */
+  approvalId: ApprovalId | null
+  /** The host picked in the switch-check line for a target bound to none, or `null`. */
+  chosenHost: string | null
+  /**
+   * Runs `handoffResumeStart` through the panel's own launch steps, so the
+   * target the shell starts is the panel's run like any Start's, and the
+   * panel follows the workspace the step activated. It never rejects.
+   */
+  resume: (request: HandoffResumeRequest) => Promise<HandoffResumeAnswer>
 }
+
+/** The claimed handoff's resume preview, while it can still be started or cancelled. */
+interface OpenResume {
+  preview: HandoffResumePrepare
+  target: string
+  /** The last start answer that held an uncertain plan for review: nothing spawned. */
+  review: HandoffResumeStart | null
+  /** The resume ended or cannot be validated: nothing may start from this preview. */
+  closed: boolean
+}
+
+/** How the last resume ended. */
+type ResumeOutcome = { kind: 'started'; start: HandoffResumeStart } | { kind: 'cancelled'; cancel: HandoffResumeCancel }
 
 /**
  * The portable-work handoff (S2-S9): the sender prepares a candidate from
@@ -553,7 +620,7 @@ interface HandoffSectionProps {
  * the remote's handoffs, previews one, claims it into a new worktree, and
  * cleans up stale ones. Nothing runs on mount: every step is a click.
  */
-export function HandoffSection({ adapterId, runActive }: HandoffSectionProps) {
+export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, resume: startResume }: HandoffSectionProps) {
   const [step, setStep] = useState<Step>('idle')
   const [failure, setFailure] = useState<HandoffFailure | null>(null)
   const [open, setOpen] = useState<OpenHandoff | null>(null)
@@ -567,6 +634,9 @@ export function HandoffSection({ adapterId, runActive }: HandoffSectionProps) {
   const [received, setReceived] = useState<HandoffReceivePreview | null>(null)
   const [worktree, setWorktree] = useState('')
   const [claimed, setClaimed] = useState<HandoffClaim | null>(null)
+  const [resume, setResume] = useState<OpenResume | null>(null)
+  const [resumePrompt, setResumePrompt] = useState('')
+  const [resumeOutcome, setResumeOutcome] = useState<ResumeOutcome | null>(null)
 
   /** One step at a time, readable in the tick a second click lands in. */
   const busyRef = useRef(false)
@@ -764,6 +834,8 @@ export function HandoffSection({ adapterId, runActive }: HandoffSectionProps) {
         setReceived(preview)
         setClaimed(null)
         setWorktree('')
+        setResume(null)
+        setResumeOutcome(null)
       },
       () => setReceived(null),
     )
@@ -776,7 +848,86 @@ export function HandoffSection({ adapterId, runActive }: HandoffSectionProps) {
     void run('claiming', () => handoffClaim(managedRef, path === '' ? undefined : path), setClaimed)
   }
 
+  function handleResumePreview() {
+    if (received === null || adapterId === null) return
+    const managedRef = received.managedRef
+    const target = adapterId
+    setResumeOutcome(null)
+    void run(
+      'previewing resume',
+      () => handoffResumePrepare(managedRef, target, chosenHost ?? undefined),
+      (preview) => setResume({ preview, target, review: null, closed: false }),
+    )
+  }
+
+  function handleResumeStart(startAnyway: boolean) {
+    if (received === null || resume === null || resume.closed || approvalId === null) return
+    const current = resume
+    const request: HandoffResumeRequest = {
+      managedRef: received.managedRef,
+      targetAdapter: current.target,
+      prompt: resumePrompt,
+      approval: approvalId,
+      startAnyway,
+    }
+    void run(
+      'resuming',
+      () => startResume(request),
+      (answer) => {
+        if (answer.settled === 'rejected') {
+          const read = handoffFailure(answer.error)
+          setFailure(read)
+          if (read.kind === 'handoff' && RESUME_CLOSING_CODES.has(read.error.code)) setResume({ ...current, closed: true })
+          return
+        }
+        if (answer.value.result.kind === 'needs-review') {
+          // Nothing changed, spawned or recorded: the user decides.
+          setResume({ ...current, review: answer.value })
+        } else {
+          setResume(null)
+          setResumeOutcome({ kind: 'started', start: answer.value })
+        }
+      },
+    )
+  }
+
+  function handleResumeCancel() {
+    if (received === null || resume === null) return
+    const managedRef = received.managedRef
+    void run(
+      'cancelling resume',
+      () => handoffResumeCancel(managedRef),
+      (cancel) => {
+        setResume(null)
+        setResumeOutcome({ kind: 'cancelled', cancel })
+      },
+      (read) => {
+        if (read.kind === 'handoff' && RESUME_CLOSING_CODES.has(read.error.code)) setResume({ ...resume, closed: true })
+      },
+    )
+  }
+
   const busy = step !== 'idle'
+  const resumeOffered = received !== null && (claimed !== null || received.state === 'claimed')
+  const resumePromptBytes = promptByteLength(resumePrompt)
+  const resumeNeeds = [...(adapterId === null ? ['an adapter'] : []), ...(runActive ? ['the run to end'] : [])]
+  const planUncertain = resume !== null && (resume.preview.condition !== 'unchanged' || resume.review !== null)
+  /** What any start from the open preview needs, "Approve and start" and "Start anyway" alike. */
+  const startNeeds =
+    resume === null
+      ? []
+      : resume.closed
+        ? ['a new preview']
+        : [
+            ...(approvalId === null ? ['an approval'] : []),
+            ...(resumePrompt.trim() === '' ? ['a prompt to resume with'] : []),
+            ...(resumePromptBytes > PROMPT_MAX_BYTES ? ['a prompt of 16 KiB or less'] : []),
+            // The run takes the picker's adapter for its transport display, so the two must agree.
+            ...(adapterId !== resume.target ? [`the adapter set to ${stripControlCharacters(resume.target)}`] : []),
+            ...(runActive ? ['the run to end'] : []),
+          ]
+  const resumeApproveNeeds =
+    resume === null || resume.closed ? startNeeds : [...(planUncertain ? ['a worktree with every condition proven'] : []), ...startNeeds]
   const prepareNeeds = [...(adapterId === null ? ['an adapter'] : []), ...(runActive ? ['the run to end'] : [])]
   const remote = open?.prepared.remote
   const shownRemote = remote === undefined ? 'the remote' : stripControlCharacters(remote)
@@ -1008,8 +1159,196 @@ export function HandoffSection({ adapterId, runActive }: HandoffSectionProps) {
               {`Claimed: work continues in the new worktree at ${stripControlCharacters(claimed.worktreeDisplayPath)}; state ${claimed.state}.`}
             </p>
           )}
+          {resumeOffered && (
+            <ResumeBlock
+              resumable={received.vector !== null}
+              adapterId={adapterId}
+              busy={busy}
+              resumeNeeds={resumeNeeds}
+              resume={resume}
+              prompt={resumePrompt}
+              promptBytes={resumePromptBytes}
+              approveNeeds={resumeApproveNeeds}
+              startNeeds={startNeeds}
+              planUncertain={planUncertain}
+              onPreview={handleResumePreview}
+              onPrompt={setResumePrompt}
+              onStart={handleResumeStart}
+              onCancel={handleResumeCancel}
+            />
+          )}
         </section>
       )}
+      {resumeOutcome !== null && <ResumeOutcomeBlock outcome={resumeOutcome} />}
+    </section>
+  )
+}
+
+/** The startup brief the target receives, as plain text one line at a time: collapsed, never read as markup. */
+function BriefLines({ brief }: { brief: string }) {
+  return (
+    <details>
+      <summary>Startup brief</summary>
+      {brief.split('\n').map((line, index) => (
+        <p key={index}>
+          <PlainTextLine text={line} />
+        </p>
+      ))}
+    </details>
+  )
+}
+
+const CONDITION_SENTENCES: Record<HandoffResumePrepare['condition'], string> = {
+  unchanged: 'unchanged since the claim; the resume is ready.',
+  moved: 'no longer at the handoff commit; the resume is uncertain.',
+  changed: 'changed since the claim; the resume is uncertain.',
+}
+
+interface ResumeBlockProps {
+  /** The received handoff carries a state vector (envelope 1.1). */
+  resumable: boolean
+  adapterId: string | null
+  busy: boolean
+  resumeNeeds: string[]
+  resume: OpenResume | null
+  prompt: string
+  promptBytes: number
+  approveNeeds: string[]
+  startNeeds: string[]
+  planUncertain: boolean
+  onPreview: () => void
+  onPrompt: (prompt: string) => void
+  onStart: (startAnyway: boolean) => void
+  onCancel: () => void
+}
+
+/**
+ * Resuming a claimed handoff (S3): the user picks the adapter above, reads
+ * the startup brief (which says the memory did not travel, S2) and the
+ * warning that approving makes the claimed worktree the active workspace,
+ * writes the prompt and approves. Nothing starts before that click; an
+ * uncertain plan starts only with "Start anyway (uncertain)".
+ */
+function ResumeBlock({
+  resumable,
+  adapterId,
+  busy,
+  resumeNeeds,
+  resume,
+  prompt,
+  promptBytes,
+  approveNeeds,
+  startNeeds,
+  planUncertain,
+  onPreview,
+  onPrompt,
+  onStart,
+  onCancel,
+}: ResumeBlockProps) {
+  if (!resumable) {
+    return <p aria-label="Resume unavailable">This handoff cannot be resumed: it carries no state vector.</p>
+  }
+  const tooLarge = promptBytes > PROMPT_MAX_BYTES
+  return (
+    <>
+      <h4>Resume</h4>
+      <button type="button" onClick={onPreview} disabled={busy || resumeNeeds.length > 0}>
+        {adapterId === null ? 'Resume with an adapter' : `Resume with ${stripControlCharacters(adapterId)}`}
+      </button>
+      {!busy && resumeNeeds.length > 0 && <p>{`Resume needs: ${resumeNeeds.join(', ')}.`}</p>}
+      {resume !== null && (
+        <section aria-label="Resume preview">
+          <p>
+            {`Resume ${resume.preview.handoffId} with `}
+            <PlainTextLine text={resume.target} />
+            {': the target starts in the claimed worktree.'}
+          </p>
+          <p aria-label="Workspace change">
+            {'Approving makes the claimed worktree the active workspace: '}
+            <PlainTextLine text={resume.preview.worktreeDisplayPath} />
+            {'. The current workspace stops being active.'}
+          </p>
+          <p aria-label="Resume memory">The memory did not travel: there is no sync profile, so it stays uncertain.</p>
+          <p aria-label="Resume target check">
+            {'Target check: '}
+            <PlainTextLine text={resume.preview.switchCheck.line} />
+          </p>
+          <p aria-label="Resume state">{`Worktree: ${CONDITION_SENTENCES[resume.preview.condition]}`}</p>
+          <BriefLines brief={resume.preview.brief} />
+          {resume.review !== null && (
+            <section aria-label="Resume review">
+              <p>
+                {`Not started: the claimed worktree ${resume.review.condition === 'moved' ? 'moved off the handoff commit' : 'changed since the claim'}, so the resume is uncertain.`}
+              </p>
+            </section>
+          )}
+          <label htmlFor="handoff-resume-prompt">Prompt to resume with</label>
+          <textarea
+            id="handoff-resume-prompt"
+            value={prompt}
+            onChange={(event) => onPrompt(event.target.value)}
+            aria-invalid={tooLarge}
+          />
+          {tooLarge && <p>{`Prompt exceeds the 16 KiB size limit (${promptBytes} bytes); shorten it.`}</p>}
+          <button type="button" onClick={() => onStart(false)} disabled={busy || approveNeeds.length > 0}>
+            Approve and start
+          </button>
+          {planUncertain && !resume.closed && (
+            <button type="button" onClick={() => onStart(true)} disabled={busy || startNeeds.length > 0}>
+              Start anyway (uncertain)
+            </button>
+          )}
+          <button type="button" onClick={onCancel} disabled={busy}>
+            Cancel resume
+          </button>
+          {!busy && approveNeeds.length > 0 && <p>{`Approve needs: ${approveNeeds.join(', ')}.`}</p>}
+          {planUncertain && !busy && startNeeds.length > 0 && !resume.closed && (
+            <p>{`Start anyway needs: ${startNeeds.join(', ')}.`}</p>
+          )}
+        </section>
+      )}
+    </>
+  )
+}
+
+/** How the last resume ended: its outcome token, never read as resumed unless it is `claimed` (S3). */
+function ResumeOutcomeBlock({ outcome }: { outcome: ResumeOutcome }) {
+  if (outcome.kind === 'cancelled') {
+    return (
+      <section aria-label="Resume outcome">
+        <p aria-label="Outcome">
+          Outcome: <strong>{outcome.cancel.outcome}</strong> — the resume was cancelled; nothing was started.
+        </p>
+      </section>
+    )
+  }
+  const { start } = outcome
+  const { result } = start
+  if (result.kind === 'needs-review') return null
+  const sentence =
+    result.kind === 'spawn-failed'
+      ? 'the target did not start: it needs review.'
+      : result.outcome === 'claimed'
+        ? 'the target started in the claimed worktree, which is now the active workspace.'
+        : 'the target started, but not every condition was proven: it needs review.'
+  return (
+    <section aria-label="Resume outcome">
+      <p aria-label="Outcome">
+        Outcome: <strong>{result.outcome}</strong> — {sentence}
+      </p>
+      {result.kind === 'spawn-failed' && (
+        <p role="alert">
+          <HandoffErrorLine failure={handoffFailure(result.error)} />
+        </p>
+      )}
+      {start.workspace !== null && (
+        <p aria-label="Active workspace">
+          {'Active workspace: '}
+          <PlainTextLine text={start.workspace.displayPath} />
+        </p>
+      )}
+      <p aria-label="Resume memory">The memory did not travel: there is no sync profile, so it stays uncertain.</p>
+      <BriefLines brief={start.brief} />
     </section>
   )
 }
