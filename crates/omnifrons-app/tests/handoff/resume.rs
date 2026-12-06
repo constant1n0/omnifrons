@@ -12,13 +12,14 @@ use omnifrons_app::contract::definition::{InMemoryDefinitionTree, TreeSnapshotBu
 use omnifrons_app::contract::publication::FakeHasher;
 use omnifrons_app::definition::DefinitionPorts;
 use omnifrons_app::handoff::git_port::StatusFacts;
-use omnifrons_app::handoff::record::ReceivedRecord;
+use omnifrons_app::handoff::record::{ReceivedRecord, ResumeMark};
 use omnifrons_app::handoff::store::Role;
 use omnifrons_app::handoff::{
     ClaimRequest, HandoffError, HandoffStore, HarnessRun, InvalidHandoff, PlanRequest, ResumeEnd,
     ResumeRefusal, ResumeRequest, ResumeState, approve_with_task, claim, confirm_public_remote,
     plan_resume, prepare, prepare_resume, publish, receive_preview, record_resume,
 };
+use omnifrons_app::handoff::{abandon_resume, begin_resume};
 use omnifrons_app::switch::SwitchOutcome;
 use omnifrons_domain::adapter::{AdapterId, AgentPrompt};
 use omnifrons_domain::definition::{FileShape, IdentityFile, IdentityKind};
@@ -325,17 +326,32 @@ fn the_outcome_is_recorded_like_the_switchs_and_is_terminal() {
     let pair = Pair::new(None);
     let plan = pair.plan("go").expect("plan");
     assert_eq!(
-        record_resume(&pair.receiver.ports(), ResumeEnd::Spawned(&plan)),
+        record_resume(
+            &pair.receiver.ports(),
+            &pair.managed(),
+            ResumeEnd::Spawned(&plan)
+        ),
         Ok(SwitchOutcome::Claimed)
     );
-    assert_eq!(pair.record().resume, Some(SwitchOutcome::Claimed));
+    assert_eq!(
+        pair.record().resume,
+        Some(ResumeMark::Outcome(SwitchOutcome::Claimed))
+    );
     // The same outcome again is acknowledged; another one is refused.
     assert_eq!(
-        record_resume(&pair.receiver.ports(), ResumeEnd::Spawned(&plan)),
+        record_resume(
+            &pair.receiver.ports(),
+            &pair.managed(),
+            ResumeEnd::Spawned(&plan)
+        ),
         Ok(SwitchOutcome::Claimed)
     );
     assert_eq!(
-        record_resume(&pair.receiver.ports(), ResumeEnd::Cancelled(&pair.id)),
+        record_resume(
+            &pair.receiver.ports(),
+            &pair.managed(),
+            ResumeEnd::Cancelled(&pair.id)
+        ),
         Err(HandoffError::Resume(ResumeRefusal::Concluded(
             SwitchOutcome::Claimed
         )))
@@ -355,13 +371,21 @@ fn the_outcome_is_recorded_like_the_switchs_and_is_terminal() {
     uncertain.change_worktree();
     let plan = uncertain.plan("go").expect("plan");
     assert_eq!(
-        record_resume(&uncertain.receiver.ports(), ResumeEnd::Spawned(&plan)),
+        record_resume(
+            &uncertain.receiver.ports(),
+            &uncertain.managed(),
+            ResumeEnd::Spawned(&plan)
+        ),
         Ok(SwitchOutcome::Uncertain)
     );
     let failed = Pair::new(None);
     let plan = failed.plan("go").expect("plan");
     assert_eq!(
-        record_resume(&failed.receiver.ports(), ResumeEnd::SpawnFailed(&plan)),
+        record_resume(
+            &failed.receiver.ports(),
+            &failed.managed(),
+            ResumeEnd::SpawnFailed(&plan)
+        ),
         Ok(SwitchOutcome::Uncertain)
     );
 
@@ -370,11 +394,15 @@ fn the_outcome_is_recorded_like_the_switchs_and_is_terminal() {
     assert_eq!(
         record_resume(
             &cancelled.receiver.ports(),
+            &cancelled.managed(),
             ResumeEnd::Cancelled(&cancelled.id)
         ),
         Ok(SwitchOutcome::Aborted)
     );
-    assert_eq!(cancelled.record().resume, Some(SwitchOutcome::Aborted));
+    assert_eq!(
+        cancelled.record().resume,
+        Some(ResumeMark::Outcome(SwitchOutcome::Aborted))
+    );
 }
 
 #[test]
@@ -383,4 +411,175 @@ fn a_record_from_before_decodes_with_no_resume_and_encodes_none() {
     let text = pair.record().encode();
     assert!(!text.contains("\nresume="), "{text}");
     assert_eq!(ReceivedRecord::decode(&text).expect("decode").resume, None);
+}
+
+fn concluded(error: HandoffError) -> SwitchOutcome {
+    match refusal(error) {
+        ResumeRefusal::Concluded(outcome) => outcome,
+        other => panic!("expected a concluded resume, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_write_ahead_marker_refuses_a_second_resume_until_it_is_cleared() {
+    let pair = Pair::new(Some("fix the parser"));
+    let plan = pair.plan("go").expect("plan");
+
+    begin_resume(&pair.receiver.ports(), &pair.managed(), &plan).expect("begin");
+
+    assert_eq!(pair.record().resume, Some(ResumeMark::Starting));
+    // The marker reads as an uncertain resume: prepare, plan, a second
+    // begin and a cancel are all refused with it.
+    assert_eq!(
+        concluded(pair.prepare().unwrap_err()),
+        SwitchOutcome::Uncertain
+    );
+    assert_eq!(
+        concluded(pair.plan("again").unwrap_err()),
+        SwitchOutcome::Uncertain
+    );
+    assert_eq!(
+        concluded(begin_resume(&pair.receiver.ports(), &pair.managed(), &plan).unwrap_err()),
+        SwitchOutcome::Uncertain
+    );
+    assert_eq!(
+        concluded(
+            record_resume(
+                &pair.receiver.ports(),
+                &pair.managed(),
+                ResumeEnd::Cancelled(&pair.id)
+            )
+            .unwrap_err()
+        ),
+        SwitchOutcome::Uncertain
+    );
+    // The spawn's outcome then replaces the marker.
+    assert_eq!(
+        record_resume(
+            &pair.receiver.ports(),
+            &pair.managed(),
+            ResumeEnd::Spawned(&plan)
+        ),
+        Ok(SwitchOutcome::Claimed)
+    );
+    assert_eq!(
+        pair.record().resume,
+        Some(ResumeMark::Outcome(SwitchOutcome::Claimed))
+    );
+}
+
+#[test]
+fn a_failure_before_any_process_clears_the_marker_and_records_no_outcome() {
+    let pair = Pair::new(None);
+    let plan = pair.plan("go").expect("plan");
+    begin_resume(&pair.receiver.ports(), &pair.managed(), &plan).expect("begin");
+
+    abandon_resume(&pair.receiver.ports(), &pair.managed(), &plan).expect("abandon");
+
+    assert_eq!(pair.record().resume, None);
+    // Nothing was concluded: prepare and plan work, and so does a retry.
+    pair.prepare().expect("prepare again");
+    let again = pair.plan("go again").expect("plan again");
+    begin_resume(&pair.receiver.ports(), &pair.managed(), &again).expect("begin again");
+    // Clearing a cleared marker is acknowledged; a recorded outcome stays.
+    abandon_resume(&pair.receiver.ports(), &pair.managed(), &again).expect("abandon");
+    abandon_resume(&pair.receiver.ports(), &pair.managed(), &again).expect("abandon twice");
+    begin_resume(&pair.receiver.ports(), &pair.managed(), &again).expect("begin");
+    record_resume(
+        &pair.receiver.ports(),
+        &pair.managed(),
+        ResumeEnd::Spawned(&again),
+    )
+    .expect("record");
+    assert_eq!(
+        concluded(abandon_resume(&pair.receiver.ports(), &pair.managed(), &again).unwrap_err()),
+        SwitchOutcome::Claimed
+    );
+}
+
+#[test]
+fn a_record_write_lost_after_the_spawn_leaves_the_handoff_refused_for_a_second_resume() {
+    let pair = Pair::new(None);
+    let plan = pair.plan("go").expect("plan");
+    begin_resume(&pair.receiver.ports(), &pair.managed(), &plan).expect("begin");
+    // The spawn succeeded; the next write, the outcome's, is lost.
+    let saves = pair.receiver.store.saves.get();
+    pair.receiver.store.fail_save_at.set(Some(saves + 1));
+
+    let lost = record_resume(
+        &pair.receiver.ports(),
+        &pair.managed(),
+        ResumeEnd::Spawned(&plan),
+    );
+
+    assert!(matches!(lost, Err(HandoffError::Store(_))), "{lost:?}");
+    assert_eq!(pair.record().resume, Some(ResumeMark::Starting));
+    assert_eq!(
+        concluded(pair.plan("again").unwrap_err()),
+        SwitchOutcome::Uncertain
+    );
+    assert_eq!(
+        concluded(pair.prepare().unwrap_err()),
+        SwitchOutcome::Uncertain
+    );
+}
+
+#[test]
+fn a_clear_that_fails_leaves_the_marker_and_the_handoff_reads_uncertain() {
+    let pair = Pair::new(None);
+    let plan = pair.plan("go").expect("plan");
+    begin_resume(&pair.receiver.ports(), &pair.managed(), &plan).expect("begin");
+    let saves = pair.receiver.store.saves.get();
+    pair.receiver.store.fail_save_at.set(Some(saves + 1));
+
+    let lost = abandon_resume(&pair.receiver.ports(), &pair.managed(), &plan);
+
+    assert!(matches!(lost, Err(HandoffError::Store(_))), "{lost:?}");
+    assert_eq!(pair.record().resume, Some(ResumeMark::Starting));
+    assert_eq!(
+        concluded(pair.plan("again").unwrap_err()),
+        SwitchOutcome::Uncertain
+    );
+}
+
+#[test]
+fn begin_abandon_and_record_check_the_agent_of_the_ref_as_the_loader_does() {
+    let pair = Pair::new(None);
+    let plan = pair.plan("go").expect("plan");
+    let other = ManagedRef::new(
+        omnifrons_domain::handoff::ids::LogicalAgentId::new("other-agent").expect("agent"),
+        pair.id.clone(),
+    );
+    let ports = pair.receiver.ports();
+
+    assert_eq!(
+        begin_resume(&ports, &other, &plan),
+        Err(HandoffError::NotPreviewed)
+    );
+    assert_eq!(
+        abandon_resume(&ports, &other, &plan),
+        Err(HandoffError::NotPreviewed)
+    );
+    for end in [
+        ResumeEnd::Spawned(&plan),
+        ResumeEnd::SpawnFailed(&plan),
+        ResumeEnd::Cancelled(&pair.id),
+    ] {
+        assert_eq!(
+            record_resume(&ports, &other, end),
+            Err(HandoffError::NotPreviewed)
+        );
+    }
+    assert_eq!(pair.record().resume, None, "nothing was recorded");
+}
+
+#[test]
+fn the_starting_token_round_trips_and_an_unknown_one_is_refused() {
+    let pair = Pair::new(None);
+    let mut record = pair.record();
+    record.resume = Some(ResumeMark::Starting);
+    let text = record.encode();
+    assert!(text.contains("resume=8:starting\n"), "{text}");
+    assert_eq!(ReceivedRecord::decode(&text), Ok(record));
+    assert!(ReceivedRecord::decode(&text.replace("starting", "started!")).is_err());
 }

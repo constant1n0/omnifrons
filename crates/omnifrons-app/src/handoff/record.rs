@@ -74,6 +74,54 @@ impl UncertainReason {
 #[error("the handoff record is malformed")]
 pub struct RecordError;
 
+/// What a claimed handoff's resume has come to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResumeMark {
+    /// The target is being started: written before the spawn. Read as an
+    /// `uncertain` resume unless the start is known to have made no process
+    /// and cleared it.
+    Starting,
+    /// The resume ended with this outcome, which is final.
+    Outcome(SwitchOutcome),
+}
+
+impl ResumeMark {
+    /// The stored token: `starting`, or the outcome's.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Outcome(outcome) => outcome.as_str(),
+        }
+    }
+
+    /// The mark `token` names, or `None`.
+    #[must_use]
+    pub fn parse(token: &str) -> Option<Self> {
+        if token == "starting" {
+            return Some(Self::Starting);
+        }
+        [
+            SwitchOutcome::Claimed,
+            SwitchOutcome::Uncertain,
+            SwitchOutcome::Aborted,
+        ]
+        .into_iter()
+        .find(|outcome| outcome.as_str() == token)
+        .map(Self::Outcome)
+    }
+
+    /// The outcome a resume refused for this mark reports: the recorded
+    /// one, or `uncertain` for an unfinished start.
+    #[must_use]
+    pub const fn outcome(self) -> SwitchOutcome {
+        match self {
+            Self::Starting => SwitchOutcome::Uncertain,
+            Self::Outcome(outcome) => outcome,
+        }
+    }
+}
+
 /// A handoff this device prepared: its approval binding and the publish
 /// journal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,10 +190,12 @@ pub struct ReceivedRecord {
     pub worktree: Option<PathBuf>,
     /// Journal: the claim deleted the remote ref.
     pub remote_deleted: bool,
-    /// What became of the resume after the claim, the first outcome
+    /// What the resume after the claim has come to: `starting` while the
+    /// target is being started (written ahead of the spawn, so a lost
+    /// outcome still refuses a second resume), then the first outcome
     /// recorded (the switch's vocabulary); `None` before any. A record
     /// written before resume holds none.
-    pub resume: Option<SwitchOutcome>,
+    pub resume: Option<ResumeMark>,
 }
 
 const SENT_SCHEMA: &str = "omnifrons.handoff-sent/1.0";
@@ -296,7 +346,7 @@ impl ReceivedRecord {
             remote_deleted: read_flag(fields.one("remote-deleted")?)?,
             resume: fields
                 .optional("resume")
-                .map(|token| outcome(token).ok_or(RecordError))
+                .map(|token| ResumeMark::parse(token).ok_or(RecordError))
                 .transpose()?,
         })
     }
@@ -391,16 +441,6 @@ fn read_flag(text: &str) -> Result<bool, RecordError> {
         "false" => Ok(false),
         _ => Err(RecordError),
     }
-}
-
-fn outcome(text: &str) -> Option<SwitchOutcome> {
-    [
-        SwitchOutcome::Claimed,
-        SwitchOutcome::Uncertain,
-        SwitchOutcome::Aborted,
-    ]
-    .into_iter()
-    .find(|outcome| outcome.as_str() == text)
 }
 
 fn object(text: &str) -> Result<GitObjectId, RecordError> {

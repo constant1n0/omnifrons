@@ -182,6 +182,11 @@ fn a_task_with_relative_paths_urls_and_slashes_is_portable() {
         "C:foo is a drive-relative name",
         "keep %USERPROFILE%\\x",
         "add a //TODO here",
+        // A doubled slash with one segment is accepted on purpose: it is
+        // indistinguishable from a `//name` comment marker (`//TODO`), and
+        // refusing it would refuse those. `//etc/passwd` has a second
+        // segment and is refused above.
+        "edit //tmp",
         "a //comment",
         "see https://host/a//b",
     ] {

@@ -32,7 +32,7 @@ use crate::switch::SwitchOutcome;
 use crate::switch_check::{SwitchCheck, switch_check};
 
 use super::receiver::{received_ref, validate};
-use super::record::ReceivedRecord;
+use super::record::{ReceivedRecord, ResumeMark};
 use super::store::{Role, Terminal};
 use super::{HandoffError, HandoffPorts, InvalidHandoff, project_of, repository};
 
@@ -259,8 +259,10 @@ fn resumable(
         .vector
         .clone()
         .ok_or(ResumeRefusal::NoVector)?;
-    if let Some(outcome) = record.resume {
-        return Err(ResumeRefusal::Concluded(outcome).into());
+    if let Some(mark) = record.resume {
+        // An unfinished start reads as uncertain: a second resume could
+        // start a second target.
+        return Err(ResumeRefusal::Concluded(mark.outcome()).into());
     }
     let worktree = record.worktree.clone().ok_or(HandoffError::RecordCorrupt)?;
     let head = ports
@@ -369,30 +371,108 @@ pub fn plan_resume(
     })
 }
 
-/// Record what became of a resume, derived from what the shell did
-/// ([`ResumeEnd::outcome`]), and return it. The first outcome is final:
-/// the same one again is acknowledged, another is refused.
+/// The claimed handoff's record for `managed_ref`, whose agent it must
+/// carry, and the handoff `end` names it for.
+fn claimed_record(
+    ports: &HandoffPorts<'_>,
+    managed_ref: &ManagedRef,
+    handoff: &HandoffId,
+) -> Result<ReceivedRecord, HandoffError> {
+    if managed_ref.handoff() != handoff {
+        return Err(HandoffError::NotPreviewed);
+    }
+    load(ports, managed_ref)
+}
+
+/// Write the start ahead of the spawn: `starting` goes into the record
+/// before the shell starts the target, so an outcome that is lost after a
+/// successful spawn still refuses a second resume ([`prepare_resume`] and
+/// [`plan_resume`] read it as `uncertain`). Only a resume with nothing
+/// recorded may begin.
 ///
 /// # Errors
+/// [`HandoffError::NotPreviewed`] for another agent's ref,
+/// [`ResumeRefusal::NotClaimed`], [`ResumeRefusal::Concluded`] when a start
+/// or an outcome is already recorded, and the store's failures.
+pub fn begin_resume(
+    ports: &HandoffPorts<'_>,
+    managed_ref: &ManagedRef,
+    plan: &ResumePlan,
+) -> Result<(), HandoffError> {
+    let mut record = claimed_record(ports, managed_ref, &plan.handoff)?;
+    if let Some(mark) = record.resume {
+        return Err(ResumeRefusal::Concluded(mark.outcome()).into());
+    }
+    record.resume = Some(ResumeMark::Starting);
+    ports
+        .store
+        .save(Role::Receiver, &plan.handoff, &record.encode())?;
+    Ok(())
+}
+
+/// Clear the marker [`begin_resume`] wrote, once the start is known to have
+/// made no process (a refused approval, an adapter that could not launch):
+/// the resume is open again and no outcome is recorded. A cleared marker is
+/// acknowledged. If this write fails the marker stays and the handoff reads
+/// `uncertain`.
+///
+/// # Errors
+/// [`HandoffError::NotPreviewed`] for another agent's ref,
+/// [`ResumeRefusal::Concluded`] with the outcome already recorded, and the
+/// store's failures.
+pub fn abandon_resume(
+    ports: &HandoffPorts<'_>,
+    managed_ref: &ManagedRef,
+    plan: &ResumePlan,
+) -> Result<(), HandoffError> {
+    let mut record = claimed_record(ports, managed_ref, &plan.handoff)?;
+    match record.resume {
+        None => return Ok(()),
+        Some(ResumeMark::Outcome(outcome)) => {
+            return Err(ResumeRefusal::Concluded(outcome).into());
+        }
+        Some(ResumeMark::Starting) => {}
+    }
+    record.resume = None;
+    ports
+        .store
+        .save(Role::Receiver, &plan.handoff, &record.encode())?;
+    Ok(())
+}
+
+/// Record what became of a resume, derived from what the shell did
+/// ([`ResumeEnd::outcome`]), and return it. The first outcome is final:
+/// the same one again is acknowledged, another is refused. A `starting`
+/// marker from [`begin_resume`] is replaced by a spawn's outcome; a cancel
+/// is refused over it, as the start may already have made a process.
+///
+/// # Errors
+/// [`HandoffError::NotPreviewed`] for another agent's ref,
 /// [`ResumeRefusal::NotClaimed`] for a handoff not claimed here,
 /// [`ResumeRefusal::Concluded`] with the outcome already recorded when it
 /// is another one, and the store's failures.
 pub fn record_resume(
     ports: &HandoffPorts<'_>,
+    managed_ref: &ManagedRef,
     end: ResumeEnd<'_>,
 ) -> Result<SwitchOutcome, HandoffError> {
     let handoff = end.handoff();
-    let mut record = ReceivedRecord::decode(&ports.store.load(Role::Receiver, handoff)?)?;
+    let mut record = claimed_record(ports, managed_ref, handoff)?;
     if ports.store.terminal(Role::Receiver, handoff)? != Some(Terminal::Claimed) {
         return Err(ResumeRefusal::NotClaimed.into());
     }
     let outcome = end.outcome();
-    match record.resume {
-        Some(existing) if existing == outcome => return Ok(outcome),
-        Some(existing) => return Err(ResumeRefusal::Concluded(existing).into()),
-        None => {}
+    match (record.resume, end) {
+        (Some(ResumeMark::Outcome(existing)), _) if existing == outcome => return Ok(outcome),
+        (Some(ResumeMark::Outcome(existing)), _) => {
+            return Err(ResumeRefusal::Concluded(existing).into());
+        }
+        (Some(ResumeMark::Starting), ResumeEnd::Cancelled(_)) => {
+            return Err(ResumeRefusal::Concluded(SwitchOutcome::Uncertain).into());
+        }
+        (Some(ResumeMark::Starting) | None, _) => {}
     }
-    record.resume = Some(outcome);
+    record.resume = Some(ResumeMark::Outcome(outcome));
     ports
         .store
         .save(Role::Receiver, handoff, &record.encode())?;

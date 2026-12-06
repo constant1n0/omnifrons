@@ -4580,6 +4580,35 @@ const fn resume_condition(
     }
 }
 
+/// What `handoff_resume_start` did with the spawn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum HandoffResumeResultDto {
+    /// The plan is uncertain and `startAnyway` was false: nothing changed,
+    /// nothing was spawned, nothing was recorded.
+    NeedsReview,
+    /// The target was spawned in the claimed worktree; follow `process`.
+    Started {
+        outcome: SwitchOutcomeTag,
+        process: ProcessIdDto,
+    },
+    /// The spawn failed after a process may have existed; the resume is
+    /// recorded `uncertain`.
+    SpawnFailed {
+        outcome: SwitchOutcomeTag,
+        error: ShellError,
+    },
+    /// The spawn failed before any process existed (a stale approval, an
+    /// unavailable adapter): nothing was recorded and the resume is open.
+    /// The claimed worktree stays the active workspace, so a retry works
+    /// from it.
+    NotStarted { error: ShellError },
+}
+
 /// `handoff_resume_start`'s payload. `workspace` is the active workspace
 /// after the step: the claimed worktree, once it was activated (`null`
 /// when the plan was held for review and nothing changed). `result` is the
@@ -4595,7 +4624,7 @@ pub struct HandoffResumeStartDto {
     pub reasons: Vec<&'static str>,
     pub condition: &'static str,
     pub workspace: Option<WorkspaceDto>,
-    pub result: SwitchRestartResultDto,
+    pub result: HandoffResumeResultDto,
 }
 
 impl HandoffResumeStartDto {
@@ -4604,7 +4633,7 @@ impl HandoffResumeStartDto {
     pub fn from_plan(
         plan: &omnifrons_app::handoff::ResumePlan,
         workspace: Option<WorkspaceDto>,
-        result: SwitchRestartResultDto,
+        result: HandoffResumeResultDto,
     ) -> Self {
         Self {
             schema: "omnifrons.handoff-resume-start/1".to_string(),

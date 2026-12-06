@@ -2043,7 +2043,11 @@ pub async fn candidates_list(
 /// panicked ([`run_blocking`]). A gate whose lock a prior panic poisoned is
 /// taken all the same ([`ExecutableState::gate`]), so one panicking call
 /// never fails every later one.
-async fn with_gate<T, E, F, Panicked>(app: AppHandle, panicked: Panicked, f: F) -> Result<T, E>
+pub(crate) async fn with_gate<T, E, F, Panicked>(
+    app: AppHandle,
+    panicked: Panicked,
+    f: F,
+) -> Result<T, E>
 where
     F: FnOnce(&mut ShellLaunchGate) -> T + Send + 'static,
     T: Send + 'static,

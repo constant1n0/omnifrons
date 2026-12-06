@@ -743,6 +743,24 @@ describe('handoffResumeStart', () => {
     await expect(handoffResumeStart(REF, 'claude-code', 'go', '000000000000002a', false, () => {})).resolves.toEqual(failed)
   })
 
+  it('reads a start that failed before any process: the error, and the workspace the step changed', async () => {
+    const refused = {
+      ...RESUME_STARTED,
+      result: { kind: 'not-started', error: { code: 'unapproved', message: 'no approval is on record' } },
+    }
+    answer('handoff_resume_start', refused)
+
+    await expect(handoffResumeStart(REF, 'claude-code', 'go', '000000000000002a', false, () => {})).resolves.toEqual(refused)
+  })
+
+  it('refuses a not-started result without an error', async () => {
+    answer('handoff_resume_start', { ...RESUME_STARTED, result: { kind: 'not-started' } })
+
+    expect(
+      await malformedField(handoffResumeStart(REF, 'claude-code', 'go', '000000000000002a', false, () => {})),
+    ).toBe('result.error')
+  })
+
   it.each([
     ['result.kind', { result: { kind: 'finished' } }],
     ['result.outcome', { result: { kind: 'started', outcome: 'done', process: 7 } }],

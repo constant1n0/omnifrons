@@ -75,6 +75,8 @@ use omnifrons_app::handoff::{
     cleanup_stale, confirm_public_remote, grant_consent, list_remote, list_sent, plan_resume,
     prepare, prepare_resume, publish, receive_preview, record_resume,
 };
+use omnifrons_app::handoff::{abandon_resume, begin_resume};
+use omnifrons_app::launch_gate::GateDecision;
 use omnifrons_app::switch::SwitchOutcome;
 use omnifrons_domain::adapter::{AdapterId, AgentPrompt};
 use omnifrons_domain::executable::Sha256Digest;
@@ -89,15 +91,15 @@ use tauri::{AppHandle, Manager as _};
 
 use crate::adapter_state::{AdapterState, LaunchOrigin, RunTracker, SlotRefusal, SwitchTicket};
 use crate::handoff_state::HandoffShellState;
-use crate::ipc::commands::{run_blocking, task_panicked};
+use crate::ipc::commands::{run_blocking, task_panicked, with_gate};
 use crate::ipc::dto::{
     ApprovalIdDto, HANDOFF_GIT_MESSAGE_MAX_CHARS, HandoffApproveDto, HandoffCancelDto,
     HandoffClaimDto, HandoffCleanupDto, HandoffConfirmDto, HandoffConsentCheckDto,
     HandoffConsentDto, HandoffConsentGrantDto, HandoffPrepareDto, HandoffPublishDto,
     HandoffReceivePreviewDto, HandoffRemoteListDto, HandoffResumeCancelDto,
-    HandoffResumePrepareDto, HandoffResumeStartDto, HandoffSentListDto, HarnessFrame,
-    HarnessKindDto, ProcessIdDto, ShellError, ShellErrorCode, ShellErrorDetail, SwitchOutcomeTag,
-    SwitchRestartResultDto, WorkspaceDto,
+    HandoffResumePrepareDto, HandoffResumeResultDto, HandoffResumeStartDto, HandoffSentListDto,
+    HarnessFrame, HarnessKindDto, ProcessIdDto, ShellError, ShellErrorCode, ShellErrorDetail,
+    SwitchOutcomeTag, WorkspaceDto,
 };
 use crate::ipc::publication::RunActivity;
 use crate::outbox_state::OutboxState;
@@ -886,68 +888,155 @@ impl ResumeLaunch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResumeConcluded {
     pub workspace: Option<WorkspaceDto>,
-    pub result: SwitchRestartResultDto,
+    pub result: HandoffResumeResultDto,
 }
 
-/// Activate the claimed worktree, spawn the target there, and record what
-/// became of the resume, within the launch slot `slot` holds. An uncertain
-/// plan with `start_anyway` false changes and spawns nothing and records
-/// nothing: the user decides. `activate` makes the worktree the active
-/// workspace through the existing workspace change, with its guards; its
-/// refusal is the step's error with nothing spawned or recorded.
+/// A step of a resume that touches the store or the gate, boxed so the
+/// start's generics stay readable. It is `Send`, as the command's future is.
+pub(crate) type StepFuture<T = ()> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, ShellError>> + Send>>;
+
+/// The steps one start runs, in the order [`conclude_resume`] runs them.
+pub(crate) struct ResumeSteps<Preflight, Begin, Activate, Spawn, Record, Clear> {
+    /// The launch gate's non-mutating checks (the approval), before anything
+    /// changes: a predictable refusal changes nothing.
+    pub preflight: Preflight,
+    /// Writes the `starting` marker ahead of the spawn.
+    pub begin: Begin,
+    /// Makes the claimed worktree the active workspace.
+    pub activate: Activate,
+    /// Spawns the target.
+    pub spawn: Spawn,
+    /// Records the spawn's outcome, told whether a process started.
+    pub record: Record,
+    /// Clears the marker when no process was made.
+    pub clear: Clear,
+}
+
+/// Whether a spawn that failed with `code` may have made a process: a
+/// launch that timed out or panicked, or a subscription that failed after
+/// the child existed. Every other refusal (the gate's denials, an unknown
+/// or unlaunchable adapter, a failed exec, an outbox that could not be
+/// prepared) comes before any process exists.
+const fn process_may_exist(code: ShellErrorCode) -> bool {
+    matches!(
+        code,
+        ShellErrorCode::LaunchTimedOut
+            | ShellErrorCode::LaunchPanicked
+            | ShellErrorCode::UnknownProcess
+            | ShellErrorCode::AlreadySubscribed
+    )
+}
+
+/// Check, mark, activate the claimed worktree, spawn the target there, and
+/// record what became of the resume, within the launch slot `slot` holds.
+///
+/// The order is the resume's safety. An uncertain plan with
+/// `start_anyway` false changes and spawns nothing and records nothing:
+/// the user decides. Otherwise `preflight` runs the gate's non-mutating
+/// checks first, so a predictable refusal changes nothing; `begin` writes
+/// the `starting` marker ahead of the spawn, so an outcome lost after a
+/// successful spawn still refuses a second resume; `activate` makes the
+/// worktree the active workspace through the existing workspace change,
+/// with its guards (a refusal clears the marker and is the step's error);
 /// `spawn` is handed the target, the composed prompt and the launch's
 /// origin, which carries `goal` and a share of `slot`, as a switch's
-/// restart does ([`crate::ipc::switch::conclude_restart`]); `record` is
-/// told whether the spawn succeeded. An outcome that cannot be recorded
-/// is reported `uncertain`, never `claimed`.
+/// restart does ([`crate::ipc::switch::conclude_restart`]).
+///
+/// A spawn that fails before any process exists ([`process_may_exist`]) is
+/// not a terminal outcome: `clear` puts the marker back to none, nothing is
+/// recorded, and the refusal is reported as
+/// [`HandoffResumeResultDto::NotStarted`] with the workspace, which stays
+/// the worktree, so the user can try again. If `clear` fails the marker
+/// stays and the handoff reads `uncertain`. Any other failure, and a
+/// success, go through `record`; an outcome that cannot be recorded is
+/// reported `uncertain`, never `claimed`.
 ///
 /// # Errors
 ///
-/// `activate`'s own refusal.
-pub(crate) async fn conclude_resume<Activate, Spawn, SpawnFut, Record, RecordFut>(
+/// `preflight`'s, `begin`'s and `activate`'s refusals, with nothing spawned.
+pub(crate) async fn conclude_resume<Preflight, Begin, Activate, Spawn, SpawnFut, Record, Clear>(
     launch: ResumeLaunch,
     start_anyway: bool,
     slot: SwitchTicket,
     goal: AgentPrompt,
-    activate: Activate,
-    spawn: Spawn,
-    record: Record,
+    steps: ResumeSteps<Preflight, Begin, Activate, Spawn, Record, Clear>,
 ) -> Result<ResumeConcluded, ShellError>
 where
+    Preflight: FnOnce() -> StepFuture,
+    Begin: FnOnce() -> StepFuture,
     Activate: FnOnce(&WorkspaceRoot) -> Result<WorkspaceDto, ShellError>,
     Spawn: FnOnce(AdapterId, AgentPrompt, LaunchOrigin) -> SpawnFut,
     SpawnFut: std::future::Future<Output = Result<ProcessIdDto, ShellError>>,
-    Record: FnOnce(bool) -> RecordFut,
-    RecordFut: std::future::Future<Output = Result<SwitchOutcome, ShellError>>,
+    Record: FnOnce(bool) -> StepFuture<SwitchOutcome>,
+    Clear: FnOnce() -> StepFuture,
 {
     let slot = std::sync::Arc::new(slot);
     if launch.uncertain && !start_anyway {
         return Ok(ResumeConcluded {
             workspace: None,
-            result: SwitchRestartResultDto::NeedsReview,
+            result: HandoffResumeResultDto::NeedsReview,
         });
     }
-    let workspace = activate(&launch.worktree)?;
-    let origin = slot.origin(goal);
-    let spawned = spawn(launch.target, launch.prompt, origin).await;
-    let outcome = match record(spawned.is_ok()).await {
-        Ok(outcome) => SwitchOutcomeTag::from(outcome),
+    let ResumeSteps {
+        preflight,
+        begin,
+        activate,
+        spawn,
+        record,
+        clear,
+    } = steps;
+    preflight().await?;
+    begin().await?;
+    let workspace = match activate(&launch.worktree) {
+        Ok(workspace) => workspace,
         Err(error) => {
-            tracing::warn!(
-                code = ?error.code,
-                "a resume outcome could not be recorded; it is reported uncertain"
-            );
-            SwitchOutcomeTag::Uncertain
+            clear_marker(clear).await;
+            return Err(error);
         }
     };
+    let origin = slot.origin(goal);
+    let spawned = spawn(launch.target, launch.prompt, origin).await;
     let result = match spawned {
-        Ok(process) => SwitchRestartResultDto::Started { outcome, process },
-        Err(error) => SwitchRestartResultDto::SpawnFailed { outcome, error },
+        Err(error) if !process_may_exist(error.code) => {
+            clear_marker(clear).await;
+            HandoffResumeResultDto::NotStarted { error }
+        }
+        spawned => {
+            let outcome = match record(spawned.is_ok()).await {
+                Ok(outcome) => SwitchOutcomeTag::from(outcome),
+                Err(error) => {
+                    tracing::warn!(
+                        code = ?error.code,
+                        "a resume outcome could not be recorded; it is reported uncertain"
+                    );
+                    SwitchOutcomeTag::Uncertain
+                }
+            };
+            match spawned {
+                Ok(process) => HandoffResumeResultDto::Started { outcome, process },
+                Err(error) => HandoffResumeResultDto::SpawnFailed { outcome, error },
+            }
+        }
     };
     Ok(ResumeConcluded {
         workspace: Some(workspace),
         result,
     })
+}
+
+/// Put the `starting` marker back to none; a failure leaves it, which the
+/// next resume reads as `uncertain`.
+async fn clear_marker<Clear>(clear: Clear)
+where
+    Clear: FnOnce() -> StepFuture,
+{
+    if let Err(error) = clear().await {
+        tracing::warn!(
+            code = ?error.code,
+            "the resume marker could not be cleared; the handoff reads uncertain"
+        );
+    }
 }
 
 /// The active workspace of `app`'s shell state.
@@ -1321,10 +1410,12 @@ pub async fn handoff_resume_prepare(
 ///
 /// `invalid-request`, `unknown-adapter`, the prompt's own errors,
 /// `workspace-unavailable`, `run-active` while the slot is taken or a
-/// process runs (nothing activated or spawned), [`handoff_error`]'s codes
-/// with nothing spawned, and `handoff-store-unavailable` when the plan's
-/// task panicked. A spawn that fails is not an error: the payload carries
-/// it, `uncertain`.
+/// process runs (nothing activated or spawned), the launch gate's denials
+/// before anything changes, [`handoff_error`]'s codes with nothing
+/// spawned, and `handoff-store-unavailable` when the plan's task panicked.
+/// A spawn that fails is not an error: the payload carries it, `uncertain`
+/// when a process may have existed, or `not-started` (nothing recorded, the
+/// resume open, the worktree still active) when none did.
 #[tauri::command]
 pub async fn handoff_resume_start(
     app: AppHandle,
@@ -1344,6 +1435,7 @@ pub async fn handoff_resume_start(
     let slot = begin_step(&tracker)?;
     let repo = workspace(&app)?;
     let plan_app = app.clone();
+    let plan_ref = managed_ref.clone();
     let plan = crate::ipc::commands::with_supervisor(
         app.clone(),
         task_panicked(
@@ -1352,20 +1444,41 @@ pub async fn handoff_resume_start(
         ),
         move |supervisor| {
             let supervisor: &TokioProcessSupervisor = supervisor;
-            plan_app.state::<HandoffShellState>().step(|ports| {
-                resume_plan_for(supervisor, ports, &repo, &managed_ref, target, prompt)
-            })
+            plan_app
+                .state::<HandoffShellState>()
+                .step(|ports| resume_plan_for(supervisor, ports, &repo, &plan_ref, target, prompt))
         },
     )
     .await??;
     let launch = ResumeLaunch::from_plan(&plan);
-    let record_plan = plan.clone();
-    let concluded = conclude_resume(
-        launch,
-        start_anyway,
-        slot,
-        goal,
-        |worktree| {
+    let steps = ResumeSteps {
+        preflight: || -> StepFuture {
+            let app = app.clone();
+            Box::pin(async move {
+                let decision = with_gate(
+                    app,
+                    task_panicked(
+                        ShellErrorCode::ApprovalStoreUnavailable,
+                        "the approval could not be checked",
+                    ),
+                    move |gate| gate.decide(approval.into()),
+                )
+                .await?;
+                match decision {
+                    GateDecision::Allowed { .. } => Ok(()),
+                    GateDecision::Denied(reason) => Err(ShellError::from(reason)),
+                }
+            })
+        },
+        begin: || -> StepFuture {
+            let (plan, managed_ref) = (plan.clone(), managed_ref.clone());
+            Box::pin(with_ports(
+                app.clone(),
+                "the resume could not be marked as starting",
+                move |ports| begin_resume(ports, &managed_ref, &plan).map_err(handoff_error),
+            ))
+        },
+        activate: |worktree: &WorkspaceRoot| {
             Ok(crate::ipc::commands::activate_workspace(
                 &app.state::<AdapterState>(),
                 &app.state::<OutboxState>(),
@@ -1374,7 +1487,7 @@ pub async fn handoff_resume_start(
                 worktree.clone(),
             ))
         },
-        |adapter, prompt, origin| {
+        spawn: |adapter: AdapterId, prompt: AgentPrompt, origin| {
             let kind = HarnessKindDto::Adapter {
                 adapter_id: adapter.as_str().to_string(),
                 approval_id: approval,
@@ -1385,22 +1498,31 @@ pub async fn handoff_resume_start(
             // worktree just activated.
             crate::ipc::commands::spawn_harness(app.clone(), kind, on_frame, origin)
         },
-        |started| {
-            with_ports(
+        record: |started| -> StepFuture<SwitchOutcome> {
+            let (plan, managed_ref) = (plan.clone(), managed_ref.clone());
+            Box::pin(with_ports(
                 app.clone(),
                 "the resume outcome could not be recorded",
                 move |ports| {
                     let end = if started {
-                        ResumeEnd::Spawned(&record_plan)
+                        ResumeEnd::Spawned(&plan)
                     } else {
-                        ResumeEnd::SpawnFailed(&record_plan)
+                        ResumeEnd::SpawnFailed(&plan)
                     };
-                    record_resume(ports, end).map_err(handoff_error)
+                    record_resume(ports, &managed_ref, end).map_err(handoff_error)
                 },
-            )
+            ))
         },
-    )
-    .await?;
+        clear: || -> StepFuture {
+            let (plan, managed_ref) = (plan.clone(), managed_ref.clone());
+            Box::pin(with_ports(
+                app.clone(),
+                "the resume marker could not be cleared",
+                move |ports| abandon_resume(ports, &managed_ref, &plan).map_err(handoff_error),
+            ))
+        },
+    };
+    let concluded = conclude_resume(launch, start_anyway, slot, goal, steps).await?;
     Ok(HandoffResumeStartDto::from_plan(
         &plan,
         concluded.workspace,
@@ -1427,8 +1549,8 @@ pub async fn handoff_resume_cancel(
     let _slot = begin_step(&tracker)?;
     let handoff = managed_ref.handoff().clone();
     with_ports(app, "the resume could not be cancelled", move |ports| {
-        let outcome =
-            record_resume(ports, ResumeEnd::Cancelled(&handoff)).map_err(handoff_error)?;
+        let outcome = record_resume(ports, &managed_ref, ResumeEnd::Cancelled(&handoff))
+            .map_err(handoff_error)?;
         Ok(HandoffResumeCancelDto {
             schema: "omnifrons.handoff-resume-cancel/1".to_string(),
             handoff_id: handoff.as_str().to_string(),
@@ -2871,10 +2993,12 @@ mod tests {
         use super::{handoff_error, json_of};
         use crate::adapter_state::RunTracker;
         use crate::ipc::dto::{
-            ProcessIdDto, ShellError, ShellErrorCode, SwitchOutcomeTag, SwitchRestartResultDto,
+            HandoffResumeResultDto, ProcessIdDto, ShellError, ShellErrorCode, SwitchOutcomeTag,
             WorkAreaStateTag, WorkspaceDto,
         };
-        use crate::ipc::handoff::{ResumeLaunch, begin_step, conclude_resume};
+        use crate::ipc::handoff::{
+            ResumeLaunch, ResumeSteps, StepFuture, begin_step, conclude_resume,
+        };
 
         fn launch(uncertain: bool) -> ResumeLaunch {
             ResumeLaunch {
@@ -2889,6 +3013,29 @@ mod tests {
             AgentPrompt::new("keep going").expect("prompt")
         }
 
+        /// What each step of one start answers.
+        struct Script {
+            preflight: Result<(), ShellError>,
+            begin: Result<(), ShellError>,
+            activation: Result<(), ShellError>,
+            spawned: Result<ProcessIdDto, ShellError>,
+            recorded: Result<SwitchOutcome, ShellError>,
+            cleared: Result<(), ShellError>,
+        }
+
+        impl Default for Script {
+            fn default() -> Self {
+                Self {
+                    preflight: Ok(()),
+                    begin: Ok(()),
+                    activation: Ok(()),
+                    spawned: Ok(ProcessIdDto(7)),
+                    recorded: Ok(SwitchOutcome::Claimed),
+                    cleared: Ok(()),
+                }
+            }
+        }
+
         /// What one start did, in order, over fakes: whether the slot was
         /// free once it ended.
         struct Started {
@@ -2897,14 +3044,9 @@ mod tests {
             slot_free_after: bool,
         }
 
-        fn start(
-            uncertain: bool,
-            start_anyway: bool,
-            activation: Result<(), ShellError>,
-            spawned: Result<ProcessIdDto, ShellError>,
-            recorded: Result<SwitchOutcome, ShellError>,
-        ) -> Started {
+        fn start(uncertain: bool, start_anyway: bool, script: Script) -> Started {
             let events = RefCell::new(Vec::new());
+            let log = |event: String| events.borrow_mut().push(event);
             let tracker = RunTracker::default();
             let slot = begin_step(&tracker).expect("slot");
             let result = tauri::async_runtime::block_on(conclude_resume(
@@ -2912,25 +3054,37 @@ mod tests {
                 start_anyway,
                 slot,
                 goal(),
-                |worktree| {
-                    events.borrow_mut().push("activate".to_string());
-                    activation.map(|()| WorkspaceDto::new(worktree, WorkAreaStateTag::Valid))
-                },
-                |adapter, prompt, origin| {
-                    assert!(
-                        tracker.begin_launch(&origin).is_ok(),
-                        "the step's own launch"
-                    );
-                    events.borrow_mut().push(format!(
-                        "spawn {} {:?}",
-                        adapter.as_str(),
-                        prompt.as_str()
-                    ));
-                    std::future::ready(spawned)
-                },
-                |started| {
-                    events.borrow_mut().push(format!("record {started}"));
-                    std::future::ready(recorded)
+                ResumeSteps {
+                    preflight: || -> StepFuture {
+                        log("preflight".to_string());
+                        Box::pin(std::future::ready(script.preflight))
+                    },
+                    begin: || -> StepFuture {
+                        log("begin".to_string());
+                        Box::pin(std::future::ready(script.begin))
+                    },
+                    activate: |worktree: &WorkspaceRoot| {
+                        log("activate".to_string());
+                        script
+                            .activation
+                            .map(|()| WorkspaceDto::new(worktree, WorkAreaStateTag::Valid))
+                    },
+                    spawn: |adapter: AdapterId, prompt: AgentPrompt, origin| {
+                        assert!(
+                            tracker.begin_launch(&origin).is_ok(),
+                            "the step's own launch"
+                        );
+                        log(format!("spawn {} {:?}", adapter.as_str(), prompt.as_str()));
+                        std::future::ready(script.spawned)
+                    },
+                    record: |started| -> StepFuture<SwitchOutcome> {
+                        log(format!("record {started}"));
+                        Box::pin(std::future::ready(script.recorded))
+                    },
+                    clear: || -> StepFuture {
+                        log("clear".to_string());
+                        Box::pin(std::future::ready(script.cleared))
+                    },
                 },
             ));
             Started {
@@ -2940,19 +3094,19 @@ mod tests {
             }
         }
 
+        fn store_unavailable() -> ShellError {
+            ShellError::new(ShellErrorCode::HandoffStoreUnavailable, "unavailable")
+        }
+
         #[test]
-        fn an_approved_ready_resume_activates_the_worktree_then_spawns_and_records_claimed() {
-            let run = start(
-                false,
-                false,
-                Ok(()),
-                Ok(ProcessIdDto(7)),
-                Ok(SwitchOutcome::Claimed),
-            );
+        fn an_approved_ready_resume_checks_marks_activates_spawns_then_records_claimed() {
+            let run = start(false, false, Script::default());
             let concluded = run.result.expect("started");
             assert_eq!(
                 run.events,
                 [
+                    "preflight".to_string(),
+                    "begin".to_string(),
                     "activate".to_string(),
                     "spawn claude-code \"BRIEF\\nkeep going\"".to_string(),
                     "record true".to_string(),
@@ -2960,7 +3114,7 @@ mod tests {
             );
             assert_eq!(
                 concluded.result,
-                SwitchRestartResultDto::Started {
+                HandoffResumeResultDto::Started {
                     outcome: SwitchOutcomeTag::Claimed,
                     process: ProcessIdDto(7),
                 }
@@ -2979,17 +3133,11 @@ mod tests {
         }
 
         #[test]
-        fn an_uncertain_resume_without_start_anyway_activates_spawns_and_records_nothing() {
-            let run = start(
-                true,
-                false,
-                Ok(()),
-                Ok(ProcessIdDto(7)),
-                Ok(SwitchOutcome::Uncertain),
-            );
+        fn an_uncertain_resume_without_start_anyway_checks_marks_activates_and_spawns_nothing() {
+            let run = start(true, false, Script::default());
             let concluded = run.result.expect("held for review");
             assert!(run.events.is_empty(), "{:?}", run.events);
-            assert_eq!(concluded.result, SwitchRestartResultDto::NeedsReview);
+            assert_eq!(concluded.result, HandoffResumeResultDto::NeedsReview);
             assert_eq!(concluded.workspace, None);
             assert!(run.slot_free_after);
         }
@@ -2999,14 +3147,16 @@ mod tests {
             let run = start(
                 true,
                 true,
-                Ok(()),
-                Ok(ProcessIdDto(9)),
-                Ok(SwitchOutcome::Uncertain),
+                Script {
+                    spawned: Ok(ProcessIdDto(9)),
+                    recorded: Ok(SwitchOutcome::Uncertain),
+                    ..Script::default()
+                },
             );
-            assert_eq!(run.events.len(), 3, "{:?}", run.events);
+            assert_eq!(run.events.len(), 5, "{:?}", run.events);
             assert_eq!(
                 run.result.expect("started").result,
-                SwitchRestartResultDto::Started {
+                HandoffResumeResultDto::Started {
                     outcome: SwitchOutcomeTag::Uncertain,
                     process: ProcessIdDto(9),
                 }
@@ -3014,38 +3164,128 @@ mod tests {
         }
 
         #[test]
-        fn a_refused_activation_spawns_and_records_nothing_and_reaches_the_user() {
-            let refusal = ShellError::new(ShellErrorCode::RunActive, "a run is active");
+        fn a_refused_preflight_changes_nothing_and_marks_nothing() {
+            let refusal = ShellError::new(ShellErrorCode::Unapproved, "no approval is on record");
             let run = start(
                 false,
                 false,
-                Err(refusal.clone()),
-                Ok(ProcessIdDto(7)),
-                Ok(SwitchOutcome::Claimed),
+                Script {
+                    preflight: Err(refusal.clone()),
+                    ..Script::default()
+                },
             );
-            assert_eq!(run.events, ["activate".to_string()]);
+            assert_eq!(run.events, ["preflight".to_string()]);
             assert_eq!(run.result.expect_err("refused"), refusal);
             assert!(run.slot_free_after);
         }
 
         #[test]
-        fn a_failed_spawn_is_recorded_uncertain_and_carries_the_error() {
+        fn a_marker_that_cannot_be_written_stops_before_the_workspace_changes() {
+            let run = start(
+                false,
+                false,
+                Script {
+                    begin: Err(store_unavailable()),
+                    ..Script::default()
+                },
+            );
+            assert_eq!(run.events, ["preflight".to_string(), "begin".to_string()]);
+            assert_eq!(run.result.expect_err("refused"), store_unavailable());
+        }
+
+        #[test]
+        fn a_refused_activation_clears_the_marker_spawns_nothing_and_reaches_the_user() {
+            let refusal = ShellError::new(ShellErrorCode::RunActive, "a run is active");
+            let run = start(
+                false,
+                false,
+                Script {
+                    activation: Err(refusal.clone()),
+                    ..Script::default()
+                },
+            );
+            assert_eq!(
+                run.events,
+                ["preflight", "begin", "activate", "clear"].map(String::from)
+            );
+            assert_eq!(run.result.expect_err("refused"), refusal);
+            assert!(run.slot_free_after);
+        }
+
+        #[test]
+        fn a_failure_before_any_process_clears_the_marker_records_no_outcome_and_stays_open() {
             let refusal = ShellError::new(ShellErrorCode::Unapproved, "no approval is on record");
             let run = start(
                 false,
                 false,
-                Ok(()),
-                Err(refusal.clone()),
-                Ok(SwitchOutcome::Uncertain),
+                Script {
+                    spawned: Err(refusal.clone()),
+                    ..Script::default()
+                },
             );
-            assert_eq!(run.events.last().map(String::as_str), Some("record false"));
+            let events: Vec<&str> = run.events.iter().map(String::as_str).collect();
+            assert_eq!(&events[..3], ["preflight", "begin", "activate"]);
+            assert_eq!(events.last(), Some(&"clear"));
+            assert!(
+                !events.iter().any(|event| event.starts_with("record")),
+                "{events:?}"
+            );
+            let concluded = run.result.expect("reported, not an error");
             assert_eq!(
-                run.result.expect("concluded").result,
-                SwitchRestartResultDto::SpawnFailed {
-                    outcome: SwitchOutcomeTag::Uncertain,
-                    error: refusal,
-                }
+                concluded.result,
+                HandoffResumeResultDto::NotStarted { error: refusal }
             );
+            assert!(
+                concluded.workspace.is_some(),
+                "the worktree stays active, so the panel follows it"
+            );
+        }
+
+        #[test]
+        fn a_clear_that_fails_still_reports_the_refusal() {
+            let refusal = ShellError::new(ShellErrorCode::SpawnFailed, "could not start");
+            let run = start(
+                false,
+                false,
+                Script {
+                    spawned: Err(refusal.clone()),
+                    cleared: Err(store_unavailable()),
+                    ..Script::default()
+                },
+            );
+            assert_eq!(
+                run.result.expect("reported").result,
+                HandoffResumeResultDto::NotStarted { error: refusal }
+            );
+        }
+
+        #[test]
+        fn a_failure_after_a_process_may_exist_is_recorded_uncertain_and_keeps_the_marker_path() {
+            for code in [
+                ShellErrorCode::LaunchTimedOut,
+                ShellErrorCode::LaunchPanicked,
+                ShellErrorCode::UnknownProcess,
+                ShellErrorCode::AlreadySubscribed,
+            ] {
+                let error = ShellError::new(code, "after the spawn");
+                let run = start(
+                    false,
+                    false,
+                    Script {
+                        spawned: Err(error.clone()),
+                        recorded: Ok(SwitchOutcome::Uncertain),
+                        ..Script::default()
+                    },
+                );
+                assert_eq!(run.events.last().map(String::as_str), Some("record false"));
+                assert_eq!(
+                    run.result.expect("concluded").result,
+                    HandoffResumeResultDto::SpawnFailed {
+                        outcome: SwitchOutcomeTag::Uncertain,
+                        error,
+                    }
+                );
+            }
         }
 
         #[test]
@@ -3053,16 +3293,14 @@ mod tests {
             let run = start(
                 false,
                 false,
-                Ok(()),
-                Ok(ProcessIdDto(7)),
-                Err(ShellError::new(
-                    ShellErrorCode::HandoffStoreUnavailable,
-                    "unavailable",
-                )),
+                Script {
+                    recorded: Err(store_unavailable()),
+                    ..Script::default()
+                },
             );
             assert_eq!(
                 run.result.expect("concluded").result,
-                SwitchRestartResultDto::Started {
+                HandoffResumeResultDto::Started {
                     outcome: SwitchOutcomeTag::Uncertain,
                     process: ProcessIdDto(7),
                 }

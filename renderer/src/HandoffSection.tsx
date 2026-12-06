@@ -637,6 +637,8 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
   const [resume, setResume] = useState<OpenResume | null>(null)
   const [resumePrompt, setResumePrompt] = useState('')
   const [resumeOutcome, setResumeOutcome] = useState<ResumeOutcome | null>(null)
+  /** The workspace a start that made no process left active: the resume is still open, and a retry works from it. */
+  const [notStarted, setNotStarted] = useState<string | null>(null)
 
   /** One step at a time, readable in the tick a second click lands in. */
   const busyRef = useRef(false)
@@ -836,6 +838,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
         setWorktree('')
         setResume(null)
         setResumeOutcome(null)
+        setNotStarted(null)
       },
       () => setReceived(null),
     )
@@ -853,6 +856,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
     const managedRef = received.managedRef
     const target = adapterId
     setResumeOutcome(null)
+    setNotStarted(null)
     void run(
       'previewing resume',
       () => handoffResumePrepare(managedRef, target, chosenHost ?? undefined),
@@ -863,6 +867,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
   function handleResumeStart(startAnyway: boolean) {
     if (received === null || resume === null || resume.closed || approvalId === null) return
     const current = resume
+    setNotStarted(null)
     const request: HandoffResumeRequest = {
       managedRef: received.managedRef,
       targetAdapter: current.target,
@@ -883,6 +888,10 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
         if (answer.value.result.kind === 'needs-review') {
           // Nothing changed, spawned or recorded: the user decides.
           setResume({ ...current, review: answer.value })
+        } else if (answer.value.result.kind === 'not-started') {
+          // No process was made and nothing was recorded: the resume stays open.
+          setFailure(handoffFailure(answer.value.result.error))
+          setNotStarted(answer.value.workspace?.displayPath ?? current.preview.worktreeDisplayPath)
         } else {
           setResume(null)
           setResumeOutcome({ kind: 'started', start: answer.value })
@@ -1166,6 +1175,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
               busy={busy}
               resumeNeeds={resumeNeeds}
               resume={resume}
+              notStarted={notStarted}
               prompt={resumePrompt}
               promptBytes={resumePromptBytes}
               approveNeeds={resumeApproveNeeds}
@@ -1211,6 +1221,7 @@ interface ResumeBlockProps {
   busy: boolean
   resumeNeeds: string[]
   resume: OpenResume | null
+  notStarted: string | null
   prompt: string
   promptBytes: number
   approveNeeds: string[]
@@ -1235,6 +1246,7 @@ function ResumeBlock({
   busy,
   resumeNeeds,
   resume,
+  notStarted,
   prompt,
   promptBytes,
   approveNeeds,
@@ -1282,6 +1294,13 @@ function ResumeBlock({
               </p>
             </section>
           )}
+          {notStarted !== null && (
+            <p aria-label="Resume not started">
+              {'Not started: no process was made and nothing was recorded. The claimed worktree is now the active workspace ('}
+              <PlainTextLine text={notStarted} />
+              {'); try again.'}
+            </p>
+          )}
           <label htmlFor="handoff-resume-prompt">Prompt to resume with</label>
           <textarea
             id="handoff-resume-prompt"
@@ -1324,7 +1343,7 @@ function ResumeOutcomeBlock({ outcome }: { outcome: ResumeOutcome }) {
   }
   const { start } = outcome
   const { result } = start
-  if (result.kind === 'needs-review') return null
+  if (result.kind === 'needs-review' || result.kind === 'not-started') return null
   const sentence =
     result.kind === 'spawn-failed'
       ? 'the target did not start: it needs review.'

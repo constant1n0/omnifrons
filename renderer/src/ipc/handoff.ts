@@ -378,6 +378,12 @@ export type HandoffResumeResult =
   | { kind: 'started'; outcome: SwitchOutcome; process: ProcessId }
   /** The spawn failed with `error`; the resume is recorded `uncertain`. */
   | { kind: 'spawn-failed'; outcome: SwitchOutcome; error: ShellError }
+  /**
+   * The spawn failed before any process existed (a stale approval, an
+   * unavailable adapter): nothing was recorded and the resume is still
+   * open. The claimed worktree stays the active workspace; try again.
+   */
+  | { kind: 'not-started'; error: ShellError }
 
 /**
  * {@link handoffResumeStart}'s payload. `workspace` is the active
@@ -1064,7 +1070,7 @@ function readWorkspace(r: Reader, value: unknown, field: string): Workspace {
 
 function readResult(r: Reader, value: unknown, field: string): HandoffResumeResult {
   const body = r.object(value, field)
-  const kind = r.token(body.kind, at(field, 'kind'), ['needs-review', 'started', 'spawn-failed'] as const)
+  const kind = r.token(body.kind, at(field, 'kind'), ['needs-review', 'started', 'spawn-failed', 'not-started'] as const)
   switch (kind) {
     case 'needs-review':
       return { kind }
@@ -1078,6 +1084,11 @@ function readResult(r: Reader, value: unknown, field: string): HandoffResumeResu
       const error = body.error
       if (!isShellError(error)) r.fail(at(field, 'error'))
       return { kind, outcome: r.token(body.outcome, at(field, 'outcome'), SWITCH_OUTCOMES), error: error as ShellError }
+    }
+    case 'not-started': {
+      const error = body.error
+      if (!isShellError(error)) r.fail(at(field, 'error'))
+      return { kind, error: error as ShellError }
     }
   }
 }
@@ -1135,7 +1146,10 @@ export async function handoffResumePrepare(
  *
  * # Errors
  * `run-active` while a run, launch or switch step holds the slot or any
- * process runs (nothing activated or spawned); the codes of
+ * process runs (nothing activated or spawned); the launch gate's refusals
+ * (`unapproved`, `changed-since-approval`...) before anything changes;
+ * `handoff-resume-concluded` for a resume that already ended or whose start
+ * could not be proven not to have made a process; the codes of
  * {@link handoffResumePrepare}, `prompt-too-large`, and the spawn's gate
  * denials. A spawn that fails is not an error: the payload carries it.
  */

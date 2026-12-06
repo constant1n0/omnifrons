@@ -1194,6 +1194,37 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
     expect(within(outcome).getByRole('alert').textContent).toBe('unapproved: no approval is on record')
   })
 
+  it('keeps the resume open after a start that failed before any process, says the worktree stays active, and lets the user try again', async () => {
+    const refused: HandoffResumeStart = {
+      ...STARTED,
+      result: { kind: 'not-started', error: { code: 'unapproved', message: 'no approval is on record' } },
+    }
+    const answersSeen: HandoffResumeAnswer[] = [answered(refused), answered(STARTED)]
+    const requests: HandoffResumeRequest[] = []
+    await claimed(undefined, {
+      resume: (request) => {
+        requests.push(request)
+        return Promise.resolve(answersSeen.shift() as HandoffResumeAnswer)
+      },
+    })
+    await openPreview()
+    fireEvent.change(promptBox(), { target: { value: 'go' } })
+
+    fireEvent.click(button('Approve and start'))
+
+    expect(await alertText()).toBe('unapproved: no approval is on record')
+    expect(screen.getByLabelText('Resume not started').textContent).toBe(
+      `Not started: no process was made and nothing was recorded. The claimed worktree is now the active workspace (/home/u/repo-handoffs/${HID}); try again.`,
+    )
+    expect(screen.queryByRole('region', { name: 'Resume outcome' })).toBeNull()
+    expect(button('Approve and start').disabled).toBe(false)
+
+    fireEvent.click(button('Approve and start'))
+    await screen.findByRole('region', { name: 'Resume outcome' })
+    expect(requests).toHaveLength(2)
+    expect(screen.queryByLabelText('Resume not started')).toBeNull()
+  })
+
   it('shows a refused start with its fixed sentence, and closes the preview after a code that ends the resume', async () => {
     await claimed(undefined, {
       resume: () =>
