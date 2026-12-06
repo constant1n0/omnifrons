@@ -898,15 +898,14 @@ pub(crate) fn resume_release_preview_for(
 }
 
 /// Release the resume of `managed_ref` the user confirmed after the
-/// preview that showed `head` and `changed`. Refused while a process runs,
-/// then unless `confirmed`, before the store is read; refused again when
-/// the worktree no longer matches the preview.
+/// preview that showed the worktree with digest `worktree_digest`. Refused
+/// while a process runs, then unless `confirmed`, before the store is
+/// read; refused again when the worktree no longer matches the preview.
 pub(crate) fn resume_release_for(
     activity: &(impl RunActivity + ?Sized),
     ports: &HandoffPorts<'_>,
     managed_ref: &ManagedRef,
-    head: &str,
-    changed: bool,
+    worktree_digest: &str,
     confirmed: bool,
 ) -> Result<HandoffResumeReleaseDto, ShellError> {
     if activity.any_running() {
@@ -918,9 +917,10 @@ pub(crate) fn resume_release_for(
             "releasing a resume needs your explicit confirmation",
         ));
     }
-    let head = GitObjectId::parse(head)
-        .map_err(|_| invalid_request("the previewed commit is not a Git object id"))?;
-    release_resume(ports, managed_ref, &head, changed)
+    let state = Sha256Digest::from_hex(worktree_digest)
+        .filter(|digest| digest.to_hex() == worktree_digest)
+        .ok_or_else(|| invalid_request("the previewed worktree digest is not a SHA-256 digest"))?;
+    release_resume(ports, managed_ref, &state)
         .map(|released| HandoffResumeReleaseDto::from_release(managed_ref.handoff(), released))
         .map_err(handoff_error)
 }
@@ -1692,8 +1692,8 @@ pub async fn handoff_resume_release_preview(
 /// Release the `uncertain` (or unfinished) resume of `managed_ref` after
 /// the user confirmed it: the mark is cleared so the handoff can be
 /// resumed again with its normal approval, and the release is recorded
-/// with the mark it cleared. `head` and `changed` are the preview's; a
-/// worktree that differs is refused.
+/// with the mark it cleared. `worktree_digest` is the preview's; a
+/// worktree whose commit or changes differ from it is refused.
 ///
 /// # Errors
 ///
@@ -1705,8 +1705,7 @@ pub async fn handoff_resume_release_preview(
 pub async fn handoff_resume_release(
     app: AppHandle,
     managed_ref: String,
-    head: String,
-    changed: bool,
+    worktree_digest: String,
     confirmed: bool,
 ) -> Result<HandoffResumeReleaseDto, ShellError> {
     let managed_ref = parse_managed_ref(&managed_ref)?;
@@ -1723,7 +1722,7 @@ pub async fn handoff_resume_release(
         move |supervisor| {
             let supervisor: &TokioProcessSupervisor = supervisor;
             step_app.state::<HandoffShellState>().step(|ports| {
-                resume_release_for(supervisor, ports, &managed_ref, &head, changed, confirmed)
+                resume_release_for(supervisor, ports, &managed_ref, &worktree_digest, confirmed)
             })
         },
     )
@@ -3004,15 +3003,17 @@ mod tests {
     /// `null` when never resumed, and flags a worktree that is gone.
     #[test]
     fn the_claimed_listing_carries_the_resume_mark_and_the_worktree_presence() {
-        use omnifrons_app::handoff::ClaimedSummary;
         use omnifrons_app::handoff::record::{ReleasedMark, ResumeMark, ResumeRelease};
+        use omnifrons_app::handoff::{
+            ClaimedItem, ClaimedSummary, UnreadableClaim, UnreadableReason,
+        };
         use omnifrons_app::switch::SwitchOutcome;
         use omnifrons_domain::handoff::ids::LogicalAgentId;
 
         use crate::ipc::dto::HandoffClaimedListDto;
 
         let agent = LogicalAgentId::new("claude-code").expect("agent");
-        let entry = |resume: Option<ResumeMark>, present: bool| ClaimedSummary {
+        let summary = |resume: Option<ResumeMark>, present: bool| ClaimedSummary {
             handoff: handoff_id(),
             agent: agent.clone(),
             worktree: std::path::PathBuf::from("/work/claimed"),
@@ -3021,6 +3022,7 @@ mod tests {
             released: None,
             created_unix_seconds: 1_790_000_000,
         };
+        let entry = |resume, present| ClaimedItem::Ready(summary(resume, present));
         let ref_name = format!("refs/omnifrons/handoffs/claude-code/{}", handoff_id());
         let claimed = [
             entry(None, true),
@@ -3034,6 +3036,7 @@ mod tests {
         assert_eq!(
             wire["handoffs"][0],
             json!({
+                "kind": "claimed",
                 "handoffId": handoff_id().as_str(),
                 "agent": "claude-code",
                 "managedRef": ref_name,
@@ -3062,13 +3065,14 @@ mod tests {
             ]
         );
         assert_eq!(wire["handoffs"][3]["worktreePresent"], json!(false));
-        let released = [ClaimedSummary {
+        let released_summary = ClaimedSummary {
             released: Some(ResumeRelease {
                 previous: ReleasedMark::Uncertain,
                 count: 2,
             }),
-            ..entry(None, true)
-        }];
+            ..summary(None, true)
+        };
+        let released = [ClaimedItem::Ready(released_summary.clone())];
         let wire_after = json_of(&HandoffClaimedListDto::from_claimed(&released));
         assert_eq!(wire_after["handoffs"][0]["resume"], json!("released"));
         assert_eq!(wire_after["handoffs"][0]["releases"], json!(2));
@@ -3077,13 +3081,32 @@ mod tests {
             json!("uncertain")
         );
         // A start after a release shows its own mark; the history stays.
-        let again = [ClaimedSummary {
+        let again = [ClaimedItem::Ready(ClaimedSummary {
             resume: Some(ResumeMark::Starting),
-            ..released[0].clone()
-        }];
+            ..released_summary
+        })];
         let wire_after = json_of(&HandoffClaimedListDto::from_claimed(&again));
         assert_eq!(wire_after["handoffs"][0]["resume"], json!("starting"));
         assert_eq!(wire_after["handoffs"][0]["releases"], json!(2));
+        // A record that cannot be used is a row of its own, with its reason.
+        let unreadable = [
+            ClaimedItem::Unreadable(UnreadableClaim {
+                handoff: handoff_id(),
+                reason: UnreadableReason::RecordUnreadable,
+            }),
+            ClaimedItem::Unreadable(UnreadableClaim {
+                handoff: handoff_id(),
+                reason: UnreadableReason::WorktreeNotRecorded,
+            }),
+        ];
+        let wire_after = json_of(&HandoffClaimedListDto::from_claimed(&unreadable));
+        assert_eq!(
+            wire_after["handoffs"],
+            json!([
+                { "kind": "unreadable", "handoffId": handoff_id().as_str(), "reason": "record-unreadable" },
+                { "kind": "unreadable", "handoffId": handoff_id().as_str(), "reason": "worktree-not-recorded" },
+            ])
+        );
     }
 
     /// The receiver's preview and the listings carry every field the
@@ -3770,6 +3793,7 @@ mod tests {
                 worktree: std::path::PathBuf::from("/work/receiver-handoffs/x"),
                 head: super::oid('c'),
                 changed: true,
+                state: super::digest(0xab),
                 mark: ReleasedMark::Starting,
                 releases: 1,
             };
@@ -3781,6 +3805,7 @@ mod tests {
                     "worktreeDisplayPath": "/work/receiver-handoffs/x",
                     "head": "c".repeat(40),
                     "changed": true,
+                    "worktreeDigest": "ab".repeat(32),
                     "previous": "starting",
                     "releases": 1,
                 })
@@ -3812,7 +3837,7 @@ mod tests {
                 omnifrons_domain::handoff::ids::LogicalAgentId::new("claude-code").expect("agent"),
                 super::handoff_id(),
             );
-            let head = "c".repeat(40);
+            let state = "ab".repeat(32);
             let code = |result: Result<_, crate::ipc::dto::ShellError>| {
                 json_of(&result.map(|_: serde_json::Value| ()).expect_err("refused"))["code"]
                     .clone()
@@ -3831,8 +3856,7 @@ mod tests {
                         &super::Busy,
                         &real.ports(),
                         &managed,
-                        &head,
-                        false,
+                        &state,
                         true
                     )
                     .map(|dto| json_of(&dto))
@@ -3846,8 +3870,7 @@ mod tests {
                         &super::Idle,
                         &real.ports(),
                         &managed,
-                        &head,
-                        false,
+                        &state,
                         false
                     )
                     .map(|dto| json_of(&dto))
@@ -3860,8 +3883,7 @@ mod tests {
                         &super::Idle,
                         &real.ports(),
                         &managed,
-                        "not-a-commit",
-                        false,
+                        "not-a-digest",
                         true
                     )
                     .map(|dto| json_of(&dto))
@@ -3875,8 +3897,7 @@ mod tests {
                         &super::Idle,
                         &real.ports(),
                         &managed,
-                        &head,
-                        false,
+                        &state,
                         true
                     )
                     .map(|dto| json_of(&dto))

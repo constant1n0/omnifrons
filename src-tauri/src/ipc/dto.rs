@@ -4531,28 +4531,40 @@ pub struct HandoffClaimDto {
     pub state: &'static str,
 }
 
-/// One handoff this device claimed: its managed ref, the worktree the
+/// One handoff this device claimed, or a claimed record this version
+/// cannot use. A `claimed` row holds its managed ref, the worktree the
 /// claim created (`worktree_display_path`, for display only, like the
-/// claim's), whether that worktree is still there, and what its resume
-/// has come to. `resume` is `starting`, `claimed`, `uncertain` or
-/// `aborted`, and an explicit `null` for a handoff never resumed.
-/// `created_unix_seconds` is when it was prepared, from its id.
+/// claim's), whether that worktree is still there, and what its resume has
+/// come to. `resume` is `starting`, `claimed`, `uncertain` or `aborted`;
+/// `released` while a released resume has not been started again; and an
+/// explicit `null` for a handoff never resumed. `created_unix_seconds` is
+/// when it was prepared, from its id. An `unreadable` row holds the
+/// handoff id and the `reason` (`record-unreadable` or
+/// `worktree-not-recorded`); nothing can be done with it here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HandoffClaimedDto {
-    pub handoff_id: String,
-    pub agent: String,
-    pub managed_ref: String,
-    pub worktree_display_path: String,
-    pub worktree_present: bool,
-    /// `starting`, `claimed`, `uncertain` or `aborted`; `released` while a
-    /// released resume has not been started again; `null` when never resumed.
-    pub resume: Option<&'static str>,
-    /// How many times an `uncertain` resume was released.
-    pub releases: u32,
-    /// What the last release cleared (`starting` or `uncertain`), or `null`.
-    pub previous_resume: Option<&'static str>,
-    pub created_unix_seconds: u64,
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum HandoffClaimedDto {
+    Claimed {
+        handoff_id: String,
+        agent: String,
+        managed_ref: String,
+        worktree_display_path: String,
+        worktree_present: bool,
+        resume: Option<&'static str>,
+        /// How many times an `uncertain` resume was released.
+        releases: u32,
+        /// What the last release cleared (`starting` or `uncertain`), or `null`.
+        previous_resume: Option<&'static str>,
+        created_unix_seconds: u64,
+    },
+    Unreadable {
+        handoff_id: String,
+        reason: &'static str,
+    },
 }
 
 /// `handoff_list_claimed`'s payload: this project's claimed handoffs,
@@ -4567,26 +4579,38 @@ pub struct HandoffClaimedListDto {
 impl HandoffClaimedListDto {
     /// The wire form of `claimed`.
     #[must_use]
-    pub fn from_claimed(claimed: &[omnifrons_app::handoff::ClaimedSummary]) -> Self {
+    pub fn from_claimed(claimed: &[omnifrons_app::handoff::ClaimedItem]) -> Self {
+        use omnifrons_app::handoff::ClaimedItem;
         use omnifrons_domain::handoff::ids::ManagedRef;
         Self {
             schema: "omnifrons.handoff-claimed/1".to_string(),
             handoffs: claimed
                 .iter()
-                .map(|summary| HandoffClaimedDto {
-                    handoff_id: summary.handoff.as_str().to_string(),
-                    agent: summary.agent.as_str().to_string(),
-                    managed_ref: ManagedRef::new(summary.agent.clone(), summary.handoff.clone())
+                .map(|item| match item {
+                    ClaimedItem::Ready(summary) => HandoffClaimedDto::Claimed {
+                        handoff_id: summary.handoff.as_str().to_string(),
+                        agent: summary.agent.as_str().to_string(),
+                        managed_ref: ManagedRef::new(
+                            summary.agent.clone(),
+                            summary.handoff.clone(),
+                        )
                         .to_string(),
-                    worktree_display_path: summary.worktree.to_string_lossy().into_owned(),
-                    worktree_present: summary.worktree_present,
-                    resume: summary
-                        .resume
-                        .map(omnifrons_app::handoff::record::ResumeMark::as_str)
-                        .or(summary.released.map(|_| "released")),
-                    releases: summary.released.map_or(0, |released| released.count),
-                    previous_resume: summary.released.map(|released| released.previous.as_str()),
-                    created_unix_seconds: summary.created_unix_seconds,
+                        worktree_display_path: summary.worktree.to_string_lossy().into_owned(),
+                        worktree_present: summary.worktree_present,
+                        resume: summary
+                            .resume
+                            .map(omnifrons_app::handoff::record::ResumeMark::as_str)
+                            .or(summary.released.map(|_| "released")),
+                        releases: summary.released.map_or(0, |released| released.count),
+                        previous_resume: summary
+                            .released
+                            .map(|released| released.previous.as_str()),
+                        created_unix_seconds: summary.created_unix_seconds,
+                    },
+                    ClaimedItem::Unreadable(entry) => HandoffClaimedDto::Unreadable {
+                        handoff_id: entry.handoff.as_str().to_string(),
+                        reason: entry.reason.as_str(),
+                    },
                 })
                 .collect(),
         }
@@ -4596,7 +4620,7 @@ impl HandoffClaimedListDto {
 /// `handoff_resume_release_preview`'s payload: what releasing an
 /// `uncertain` resume would clear and the worktree as it is now. `head` and
 /// `changed` go back with the release, which refuses a worktree that
-/// differs. `worktree_display_path` is for display only.
+/// differs (`worktree_digest`). `worktree_display_path` is for display only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandoffResumeReleasePreviewDto {
@@ -4604,7 +4628,11 @@ pub struct HandoffResumeReleasePreviewDto {
     pub handoff_id: String,
     pub worktree_display_path: String,
     pub head: String,
+    /// Whether the worktree holds changes, for display.
     pub changed: bool,
+    /// A digest of the worktree's commit and status entries; goes back
+    /// with the release, which refuses a worktree whose digest differs.
+    pub worktree_digest: String,
     /// `starting` or `uncertain`: the mark the release would clear.
     pub previous: &'static str,
     /// How many releases already happened.
@@ -4621,6 +4649,7 @@ impl HandoffResumeReleasePreviewDto {
             worktree_display_path: view.worktree.to_string_lossy().into_owned(),
             head: view.head.as_str().to_string(),
             changed: view.changed,
+            worktree_digest: view.state.to_hex(),
             previous: view.mark.as_str(),
             releases: view.releases,
         }

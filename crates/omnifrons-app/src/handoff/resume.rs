@@ -22,6 +22,7 @@
 use std::path::{Path, PathBuf};
 
 use omnifrons_domain::adapter::{AdapterId, AgentPrompt, PromptError};
+use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, LogicalAgentId, ManagedRef};
 use omnifrons_domain::handoff::vector::StateVector;
 use omnifrons_domain::switch_brief::{WorktreeCondition, compose_prompt, render_resume_brief};
@@ -31,6 +32,7 @@ use crate::harness_adapter::WorkspaceRoot;
 use crate::switch::SwitchOutcome;
 use crate::switch_check::{SwitchCheck, switch_check};
 
+use super::git_port::StatusFacts;
 use super::receiver::{received_ref, validate};
 use super::record::{ReceivedRecord, ReleasedMark, ResumeMark, ResumeRelease};
 use super::store::{Role, Terminal};
@@ -240,33 +242,104 @@ pub struct ClaimedSummary {
     pub created_unix_seconds: u64,
 }
 
+/// Why a claimed handoff's row cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadableReason {
+    /// The record, or its terminal state, cannot be read by this version.
+    RecordUnreadable,
+    /// The claimed record names no worktree.
+    WorktreeNotRecorded,
+}
+
+impl UnreadableReason {
+    /// The reason's stable token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RecordUnreadable => "record-unreadable",
+            Self::WorktreeNotRecorded => "worktree-not-recorded",
+        }
+    }
+}
+
+/// A claimed handoff whose record cannot be used: it is shown, with its
+/// id, and nothing can be done with it here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableClaim {
+    /// The handoff, from the record's file name.
+    pub handoff: HandoffId,
+    /// Why it cannot be used.
+    pub reason: UnreadableReason,
+}
+
+/// One row of [`list_claimed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimedItem {
+    /// A claimed handoff of this project.
+    Ready(ClaimedSummary),
+    /// A claimed record that cannot be used.
+    Unreadable(UnreadableClaim),
+}
+
 /// Every handoff this device claimed in `repo`'s project, ascending, with
 /// its resume mark and whether its worktree is still there. Records that
-/// are not claimed (previewed, aborted) are not listed.
+/// are not claimed (previewed, aborted) are not listed, and another
+/// project's record is skipped from what its text says of its project,
+/// readable or not beyond that. A claimed record that cannot be read or
+/// used is a row of its own ([`ClaimedItem::Unreadable`]) and the others
+/// are still listed; only a record that names no readable project and
+/// whose terminal state is `claimed` cannot be told from this project's.
 ///
 /// # Errors
-/// [`HandoffError::NotRepositoryRoot`], [`HandoffError::RecordCorrupt`] for
-/// a claimed record without a worktree, or a Git or store failure.
+/// [`HandoffError::NotRepositoryRoot`], or a Git failure or a store that
+/// cannot list.
 pub fn list_claimed(
     ports: &HandoffPorts<'_>,
     repo: &Path,
-) -> Result<Vec<ClaimedSummary>, HandoffError> {
+) -> Result<Vec<ClaimedItem>, HandoffError> {
     let facts = repository(ports, repo)?;
     let Some(project) = project_of(&facts.root_commits) else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for handoff in ports.store.list(Role::Receiver)? {
-        let record = ReceivedRecord::decode(&ports.store.load(Role::Receiver, &handoff)?)?;
+        let text = match ports.store.load(Role::Receiver, &handoff) {
+            Ok(text) => Some(text),
+            Err(super::HandoffStoreError::NotFound) => continue,
+            Err(_) => None,
+        };
+        if let Some(other) = text.as_deref().and_then(ReceivedRecord::peek_project)
+            && other != project
+        {
+            continue;
+        }
+        let unreadable = |reason| {
+            ClaimedItem::Unreadable(UnreadableClaim {
+                handoff: handoff.clone(),
+                reason,
+            })
+        };
+        match ports.store.terminal(Role::Receiver, &handoff) {
+            Ok(Some(Terminal::Claimed)) => {}
+            Ok(_) | Err(super::HandoffStoreError::NotFound) => continue,
+            Err(_) => {
+                out.push(unreadable(UnreadableReason::RecordUnreadable));
+                continue;
+            }
+        }
+        let Some(Ok(record)) = text.as_deref().map(ReceivedRecord::decode) else {
+            out.push(unreadable(UnreadableReason::RecordUnreadable));
+            continue;
+        };
         if record.project != project {
             continue;
         }
-        if ports.store.terminal(Role::Receiver, &handoff)? != Some(Terminal::Claimed) {
+        let Some(worktree) = record.worktree else {
+            out.push(unreadable(UnreadableReason::WorktreeNotRecorded));
             continue;
-        }
-        let worktree = record.worktree.ok_or(HandoffError::RecordCorrupt)?;
+        };
         let worktree_present = matches!(ports.git.worktree_head(&worktree), Ok(Some(_)));
-        out.push(ClaimedSummary {
+        out.push(ClaimedItem::Ready(ClaimedSummary {
             created_unix_seconds: handoff.unix_seconds(),
             handoff,
             agent: record.agent,
@@ -274,7 +347,7 @@ pub fn list_claimed(
             worktree_present,
             resume: record.resume,
             released: record.released,
-        });
+        }));
     }
     Ok(out)
 }
@@ -289,8 +362,12 @@ pub struct ReleaseView {
     /// The commit the worktree is at now.
     pub head: GitObjectId,
     /// Whether the worktree holds tracked, untracked, submodule or nested
-    /// changes now.
+    /// changes now, for display.
     pub changed: bool,
+    /// A digest of the worktree's `HEAD` and status entries now: the
+    /// release refuses a worktree whose digest differs, so a worktree
+    /// already dirty at the preview whose changes then differ is refused too.
+    pub state: Sha256Digest,
     /// What the release would clear.
     pub mark: ReleasedMark,
     /// How many releases already happened.
@@ -326,12 +403,15 @@ pub fn inspect_release(
         .git
         .worktree_head(&worktree)?
         .ok_or(ResumeRefusal::WorktreeMissing)?;
-    let changed = !clean(ports, &worktree)?;
+    let status = ports.git.status(&worktree)?;
+    let changed = !status_is_clean(&status);
+    let state = worktree_digest(ports, &head, &status);
     Ok(ReleaseView {
         handoff: record.handoff,
         worktree,
         head,
         changed,
+        state,
         mark,
         releases: record.released.map_or(0, |released| released.count),
     })
@@ -349,11 +429,10 @@ pub fn inspect_release(
 pub fn release_resume(
     ports: &HandoffPorts<'_>,
     managed_ref: &ManagedRef,
-    head: &GitObjectId,
-    changed: bool,
+    state: &Sha256Digest,
 ) -> Result<ResumeRelease, HandoffError> {
     let view = inspect_release(ports, managed_ref)?;
-    if &view.head != head || view.changed != changed {
+    if &view.state != state {
         return Err(ResumeRefusal::ReleaseDrifted.into());
     }
     let mut record = load(ports, managed_ref)?;
@@ -445,12 +524,53 @@ fn resumable(
 /// Whether the worktree has no tracked, untracked, submodule or nested
 /// change since the claim (ignored paths do not count).
 fn clean(ports: &HandoffPorts<'_>, worktree: &Path) -> Result<bool, HandoffError> {
-    let status = ports.git.status(worktree)?;
-    Ok(status.tracked.is_empty()
+    Ok(status_is_clean(&ports.git.status(worktree)?))
+}
+
+fn status_is_clean(status: &StatusFacts) -> bool {
+    status.tracked.is_empty()
         && status.untracked.is_empty()
         && status.submodules.is_empty()
         && status.nested_repositories.is_empty()
-        && status.unrepresentable == 0)
+        && status.unrepresentable == 0
+}
+
+/// A digest of the worktree's `HEAD` and every status entry that counts
+/// as a change (not the ignored ones), in a fixed order: two worktrees
+/// share it only with the same commit and the same changed paths.
+fn worktree_digest(
+    ports: &HandoffPorts<'_>,
+    head: &GitObjectId,
+    status: &StatusFacts,
+) -> Sha256Digest {
+    let mut lines = vec![format!("head {}", head.as_str())];
+    lines.extend(
+        status
+            .tracked
+            .iter()
+            .map(|(path, kind)| format!("tracked {} {}", kind.as_str(), path.as_str())),
+    );
+    lines.extend(
+        status
+            .submodules
+            .iter()
+            .map(|sub| format!("submodule {} {}", sub.dirty, sub.path.as_str())),
+    );
+    lines.extend(
+        status
+            .untracked
+            .iter()
+            .map(|path| format!("untracked {}", path.as_str())),
+    );
+    lines.extend(
+        status
+            .nested_repositories
+            .iter()
+            .map(|path| format!("nested {}", path.as_str())),
+    );
+    lines.push(format!("unrepresentable {}", status.unrepresentable));
+    lines[1..].sort();
+    ports.hasher.sha256(lines.join("\n").as_bytes())
 }
 
 /// Preview a resume of the claimed handoff with `request.target`: the

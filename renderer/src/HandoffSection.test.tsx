@@ -1292,6 +1292,7 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
 
   describe('claimed handoffs after a restart', () => {
     const entry = (id: string, resume: HandoffClaimedEntry['resume'], present = true): HandoffClaimedEntry => ({
+      kind: 'claimed',
       handoffId: id,
       agent: 'claude-code',
       managedRef: `refs/omnifrons/handoffs/claude-code/${id}`,
@@ -1332,6 +1333,32 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
       expect(rows[4]).toContain('resume cancelled')
       expect(rows[5]).toContain('the worktree is gone (handoff-worktree-missing)')
       expect(calls.map((call) => call.cmd)).toEqual(['handoff_list_claimed'])
+    })
+
+    it('shows an unreadable claimed record as a row with its reason, offers nothing on it, and the other rows work', async () => {
+      const BAD = '20261201T130000Z-00000000000000aa'
+      const NO_TREE = '20261201T130000Z-00000000000000bb'
+      mount(
+        answers({
+          handoff_list_claimed: {
+            ...LISTED,
+            handoffs: [
+              { kind: 'unreadable', handoffId: BAD, reason: 'record-unreadable' },
+              entry(HID, null),
+              { kind: 'unreadable', handoffId: NO_TREE, reason: 'worktree-not-recorded' },
+            ],
+          },
+        }),
+      )
+      await screen.findByRole('region', { name: 'Claimed handoffs' })
+
+      const rows = items('Claimed handoff list')
+      expect(rows).toHaveLength(3)
+      expect(rows[0]).toBe(`${BAD}: this record cannot be read by this version, so nothing can be done with it here.`)
+      expect(rows[2]).toBe(`${NO_TREE}: this record names no worktree, so nothing can be done with it here.`)
+      expect(rows[1]).toContain('not resumed')
+      expect(screen.getAllByRole('button', { name: /with claude-code$/ })).toHaveLength(1)
+      expect(screen.queryByLabelText('Claimed handoffs unavailable')).toBeNull()
     })
 
     it('offers resume only on a handoff not resumed whose worktree is present', async () => {
@@ -1422,6 +1449,7 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
         worktreeDisplayPath: `/home/u/repo-handoffs/${ID_UNCERTAIN}`,
         head: COMMIT,
         changed: true,
+        worktreeDigest: DIGEST,
         previous: 'uncertain',
         releases: 0,
       }
@@ -1487,19 +1515,51 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
         fireEvent.click(screen.getByRole('button', { name: `Release resume ${ID_UNCERTAIN}` }))
         await screen.findByRole('region', { name: 'Release resume preview' })
 
-        fireEvent.click(button('Confirm release'))
+        fireEvent.click(button(`Confirm release of ${ID_UNCERTAIN}`))
 
         expect((await screen.findByLabelText('Released')).textContent).toBe(
           `Released ${ID_UNCERTAIN}: the earlier uncertain result stays in the record, and the resume can be started again with its normal approval.`,
         )
         expect(argsOf(calls, 'handoff_resume_release')).toEqual([
-          { managedRef: UNCERTAIN_REF, head: COMMIT, changed: true, confirmed: true },
+          { managedRef: UNCERTAIN_REF, worktreeDigest: DIGEST, confirmed: true },
         ])
         expect(screen.queryByRole('region', { name: 'Release resume preview' })).toBeNull()
         await waitFor(() => expect(items('Claimed handoff list')).toHaveLength(1))
         expect(items('Claimed handoff list')[0]).toContain('released after an uncertain resume (1 release)')
         expect(screen.getByRole('button', { name: `Resume ${ID_UNCERTAIN} with claude-code` })).toBeTruthy()
         expect(screen.queryByRole('button', { name: /^Release resume / })).toBeNull()
+      })
+
+      it('closes the open release preview when another row previews, and a failed preview leaves none open', async () => {
+        const calls = mount(
+          answers({
+            handoff_list_claimed: LISTED,
+            handoff_resume_release_preview: (args: Record<string, unknown>) => {
+              if (args.managedRef === UNCERTAIN_REF) return RELEASE_PREVIEW
+              throw { code: 'handoff-worktree-missing', message: 'x' }
+            },
+            handoff_resume_release: RELEASED_WIRE,
+          }),
+        )
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+        fireEvent.click(screen.getByRole('button', { name: `Release resume ${ID_UNCERTAIN}` }))
+        await screen.findByRole('region', { name: 'Release resume preview' })
+
+        fireEvent.click(screen.getByRole('button', { name: `Release resume ${ID_STARTING}` }))
+
+        expect(await alertText()).toContain('handoff-worktree-missing')
+        expect(screen.queryByRole('region', { name: 'Release resume preview' })).toBeNull()
+        expect(screen.queryByRole('button', { name: /^Confirm release/ })).toBeNull()
+        expect(argsOf(calls, 'handoff_resume_release')).toEqual([])
+      })
+
+      it('names the handoff the confirm button releases', async () => {
+        mount(answers({ handoff_list_claimed: LISTED, handoff_resume_release_preview: RELEASE_PREVIEW }))
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+        fireEvent.click(screen.getByRole('button', { name: `Release resume ${ID_UNCERTAIN}` }))
+        await screen.findByRole('region', { name: 'Release resume preview' })
+
+        expect(screen.getByRole('button', { name: `Confirm release of ${ID_UNCERTAIN}` })).toBeTruthy()
       })
 
       it('keeps the resume uncertain when the preview is dismissed', async () => {
@@ -1536,7 +1596,7 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
         fireEvent.click(screen.getByRole('button', { name: `Release resume ${ID_UNCERTAIN}` }))
         await screen.findByRole('region', { name: 'Release resume preview' })
 
-        fireEvent.click(button('Confirm release'))
+        fireEvent.click(button(`Confirm release of ${ID_UNCERTAIN}`))
 
         expect(await alertText()).toBe('handoff-release-drifted: The worktree changed since the release preview; preview it again.')
         expect(screen.queryByRole('region', { name: 'Release resume preview' })).toBeNull()

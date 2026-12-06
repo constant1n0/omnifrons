@@ -157,6 +157,7 @@ const CLAIMED_LIST: HandoffClaimedList = {
   schema: 'omnifrons.handoff-claimed/1',
   handoffs: [
     {
+      kind: 'claimed',
       handoffId: HID,
       agent: 'claude-code',
       managedRef: REF,
@@ -168,6 +169,7 @@ const CLAIMED_LIST: HandoffClaimedList = {
       createdUnixSeconds: 1_796_126_400,
     },
     {
+      kind: 'claimed',
       handoffId: OLD_HID,
       agent: 'claude-code',
       managedRef: OLD_REF,
@@ -178,6 +180,8 @@ const CLAIMED_LIST: HandoffClaimedList = {
       previousResume: 'starting',
       createdUnixSeconds: 1_795_165_200,
     },
+    { kind: 'unreadable', handoffId: '20261201T130000Z-0000000000000001', reason: 'record-unreadable' },
+    { kind: 'unreadable', handoffId: '20261201T130000Z-0000000000000002', reason: 'worktree-not-recorded' },
   ],
 }
 
@@ -564,6 +568,9 @@ describe('handoffListClaimed', () => {
     ['handoffs[1].worktreePresent', broken(CLAIMED_LIST, (copy) => ((copy.handoffs as Record<string, unknown>[])[1]!.worktreePresent = 'no'))],
     ['handoffs[1].worktreeDisplayPath', broken(CLAIMED_LIST, (copy) => delete (copy.handoffs as Record<string, unknown>[])[1]!.worktreeDisplayPath)],
     ['handoffs[0].managedRef', broken(CLAIMED_LIST, (copy) => ((copy.handoffs as Record<string, unknown>[])[0]!.managedRef = 'refs/heads/main'))],
+    ['handoffs[2].reason', broken(CLAIMED_LIST, (copy) => ((copy.handoffs as Record<string, unknown>[])[2]!.reason = 'bad'))],
+    ['handoffs[3].handoffId', broken(CLAIMED_LIST, (copy) => ((copy.handoffs as Record<string, unknown>[])[3]!.handoffId = 'x'))],
+    ['handoffs[0].kind', broken(CLAIMED_LIST, (copy) => ((copy.handoffs as Record<string, unknown>[])[0]!.kind = 'other'))],
     ['handoffs', broken(CLAIMED_LIST, (copy) => (copy.handoffs = {}))],
   ])('refuses an answer malformed at %s', async (field, value) => {
     answer('handoff_list_claimed', value)
@@ -846,6 +853,7 @@ const RELEASE_PREVIEW: HandoffResumeReleasePreview = {
   worktreeDisplayPath: '/home/u/repo-handoffs/claimed',
   head: COMMIT,
   changed: true,
+  worktreeDigest: DIGEST,
   previous: 'uncertain',
   releases: 0,
 }
@@ -869,6 +877,7 @@ describe('handoffResumeReleasePreview', () => {
   it.each([
     ['head', { ...RELEASE_PREVIEW, head: 'main' }],
     ['changed', { ...RELEASE_PREVIEW, changed: 'yes' }],
+    ['worktreeDigest', { ...RELEASE_PREVIEW, worktreeDigest: 'abc' }],
     ['previous', { ...RELEASE_PREVIEW, previous: 'claimed' }],
     ['releases', { ...RELEASE_PREVIEW, releases: -1 }],
     ['worktreeDisplayPath', { ...RELEASE_PREVIEW, worktreeDisplayPath: undefined }],
@@ -880,20 +889,20 @@ describe('handoffResumeReleasePreview', () => {
 })
 
 describe('handoffResumeRelease', () => {
-  it('invokes handoff_resume_release with the ref, the previewed head and changes, and the confirmation', async () => {
+  it('invokes handoff_resume_release with the ref, the previewed worktree digest and the confirmation', async () => {
     const calls = answer('handoff_resume_release', RELEASED)
 
-    await expect(handoffResumeRelease(REF, COMMIT, true, true)).resolves.toEqual(RELEASED)
+    await expect(handoffResumeRelease(REF, DIGEST, true)).resolves.toEqual(RELEASED)
 
     expect(calls).toEqual([
-      { cmd: 'handoff_resume_release', args: { managedRef: REF, head: COMMIT, changed: true, confirmed: true } },
+      { cmd: 'handoff_resume_release', args: { managedRef: REF, worktreeDigest: DIGEST, confirmed: true } },
     ])
   })
 
   it('refuses an answer for another schema or a bad mark', async () => {
     answer('handoff_resume_release', { ...RELEASED, previous: 'aborted' })
 
-    expect(await malformedField(handoffResumeRelease(REF, COMMIT, false, true))).toBe('previous')
+    expect(await malformedField(handoffResumeRelease(REF, DIGEST, true))).toBe('previous')
   })
 })
 

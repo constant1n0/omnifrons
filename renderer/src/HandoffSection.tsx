@@ -44,6 +44,7 @@ import {
   type HandoffRepositoryBlock,
   type HandoffResumeCancel,
   type HandoffResumeMark,
+  type HandoffUnreadableReason,
   type HandoffResumePrepare,
   type HandoffResumeRelease,
   type HandoffResumeReleasePreview,
@@ -220,6 +221,15 @@ const RESUME_SENTENCES: Record<HandoffResumeMark, string> = {
   released: 'released: it can be resumed again',
 }
 
+/** One row of the claimed list: a claimed handoff, or a record that cannot be used. */
+type ClaimedRow = HandoffClaimedList['handoffs'][number]
+
+/** Why a claimed record cannot be used, in a sentence. */
+const UNREADABLE_SENTENCES: Record<HandoffUnreadableReason, string> = {
+  'record-unreadable': 'this record cannot be read by this version',
+  'worktree-not-recorded': 'this record names no worktree',
+}
+
 /** What a claimed handoff's row says about its resume. */
 function claimedSentence(entry: HandoffClaimedEntry): string {
   if (entry.resume === 'released' && entry.previousResume !== null) {
@@ -233,13 +243,13 @@ function claimedSentence(entry: HandoffClaimedEntry): string {
 }
 
 /** A claimed handoff is resumed from its row only while it was never resumed and its worktree is still there. */
-function canResumeClaimed(entry: HandoffClaimedEntry): boolean {
-  return (entry.resume === null || entry.resume === 'released') && entry.worktreePresent
+function canResumeClaimed(entry: ClaimedRow): boolean {
+  return entry.kind === 'claimed' && (entry.resume === null || entry.resume === 'released') && entry.worktreePresent
 }
 
 /** A resume is released from its row only while it is `uncertain` or an unfinished start, and its worktree is still there. */
-function canReleaseClaimed(entry: HandoffClaimedEntry): boolean {
-  return (entry.resume === 'uncertain' || entry.resume === 'starting') && entry.worktreePresent
+function canReleaseClaimed(entry: ClaimedRow): boolean {
+  return entry.kind === 'claimed' && (entry.resume === 'uncertain' || entry.resume === 'starting') && entry.worktreePresent
 }
 
 /** `seconds` as a UTC timestamp to the second. */
@@ -1025,6 +1035,8 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
   }
 
   function handleReleasePreview(managedRef: string) {
+    // Any open preview closes first: a failed one leaves none, so a confirm can only name what was just shown.
+    setRelease(null)
     setReleased(null)
     void run(
       'previewing release',
@@ -1041,7 +1053,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
     const { managedRef, preview } = release
     void run(
       'releasing',
-      () => handoffResumeRelease(managedRef, preview.head, preview.changed, true),
+      () => handoffResumeRelease(managedRef, preview.worktreeDigest, true),
       (result) => {
         setRelease(null)
         setReleased(result)
@@ -1298,33 +1310,39 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
         )}
         {claimedList !== null && (
           <FactList label="Claimed handoff list">
-            {claimedList.handoffs.map((entry) => (
-              <li key={entry.handoffId}>
-                {`${entry.handoffId} (${entry.agent}, ${formatInstant(entry.createdUnixSeconds)}, worktree `}
-                <PlainTextLine text={entry.worktreeDisplayPath} />
-                {`): ${claimedSentence(entry)}`}
-                {canResumeClaimed(entry) && (
-                  <button
-                    type="button"
-                    aria-label={`Resume ${entry.handoffId} with ${adapterId === null ? 'an adapter' : stripControlCharacters(adapterId)}`}
-                    onClick={() => handleResumePreview(entry.managedRef, true)}
-                    disabled={busy || resumeNeeds.length > 0}
-                  >
-                    {adapterId === null ? 'Resume with an adapter' : `Resume with ${stripControlCharacters(adapterId)}`}
-                  </button>
-                )}
-                {canReleaseClaimed(entry) && (
-                  <button
-                    type="button"
-                    aria-label={`Release resume ${entry.handoffId}`}
-                    onClick={() => handleReleasePreview(entry.managedRef)}
-                    disabled={busy || runActive}
-                  >
-                    Release resume
-                  </button>
-                )}
-              </li>
-            ))}
+            {claimedList.handoffs.map((entry) =>
+              entry.kind === 'unreadable' ? (
+                <li key={entry.handoffId}>
+                  {`${entry.handoffId}: ${UNREADABLE_SENTENCES[entry.reason]}, so nothing can be done with it here.`}
+                </li>
+              ) : (
+                <li key={entry.handoffId}>
+                  {`${entry.handoffId} (${entry.agent}, ${formatInstant(entry.createdUnixSeconds)}, worktree `}
+                  <PlainTextLine text={entry.worktreeDisplayPath} />
+                  {`): ${claimedSentence(entry)}`}
+                  {canResumeClaimed(entry) && (
+                    <button
+                      type="button"
+                      aria-label={`Resume ${entry.handoffId} with ${adapterId === null ? 'an adapter' : stripControlCharacters(adapterId)}`}
+                      onClick={() => handleResumePreview(entry.managedRef, true)}
+                      disabled={busy || resumeNeeds.length > 0}
+                    >
+                      {adapterId === null ? 'Resume with an adapter' : `Resume with ${stripControlCharacters(adapterId)}`}
+                    </button>
+                  )}
+                  {canReleaseClaimed(entry) && (
+                    <button
+                      type="button"
+                      aria-label={`Release resume ${entry.handoffId}`}
+                      onClick={() => handleReleasePreview(entry.managedRef)}
+                      disabled={busy || runActive}
+                    >
+                      Release resume
+                    </button>
+                  )}
+                </li>
+              ),
+            )}
           </FactList>
         )}
         {!busy && resumeNeeds.length > 0 && claimedList !== null && claimedList.handoffs.some(canResumeClaimed) && (
@@ -1351,7 +1369,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
               normal approval.
             </p>
             <button type="button" onClick={handleRelease} disabled={busy || runActive}>
-              Confirm release
+              {`Confirm release of ${release.preview.handoffId}`}
             </button>
             <button type="button" onClick={() => setRelease(null)} disabled={busy}>
               Keep it uncertain

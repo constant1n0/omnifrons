@@ -15,10 +15,10 @@ use omnifrons_app::handoff::git_port::StatusFacts;
 use omnifrons_app::handoff::record::{ReceivedRecord, ReleasedMark, ResumeMark, ResumeRelease};
 use omnifrons_app::handoff::store::Role;
 use omnifrons_app::handoff::{
-    ClaimRequest, HandoffError, HandoffStore, HarnessRun, InvalidHandoff, PlanRequest, ResumeEnd,
-    ResumeRefusal, ResumeRequest, ResumeState, approve_with_task, claim, confirm_public_remote,
-    inspect_release, list_claimed, plan_resume, prepare, prepare_resume, publish, receive_preview,
-    record_resume, release_resume,
+    ClaimRequest, ClaimedItem, HandoffError, HandoffStore, HarnessRun, InvalidHandoff, PlanRequest,
+    ResumeEnd, ResumeRefusal, ResumeRequest, ResumeState, UnreadableReason, approve_with_task,
+    claim, confirm_public_remote, inspect_release, list_claimed, plan_resume, prepare,
+    prepare_resume, publish, receive_preview, record_resume, release_resume,
 };
 use omnifrons_app::handoff::{abandon_resume, begin_resume};
 use omnifrons_app::switch::SwitchOutcome;
@@ -591,7 +591,7 @@ fn the_starting_token_round_trips_and_an_unknown_one_is_refused() {
 fn the_receiver_lists_its_claimed_handoffs_with_their_resume_marks() {
     let pair = Pair::new(None);
     let ports = pair.receiver.ports();
-    let listed = list_claimed(&ports, pair.receiver.repo()).expect("list");
+    let listed = ready(list_claimed(&ports, pair.receiver.repo()).expect("list"));
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].handoff, pair.id);
     assert_eq!(listed[0].agent, agent());
@@ -602,10 +602,10 @@ fn the_receiver_lists_its_claimed_handoffs_with_their_resume_marks() {
 
     let plan = pair.plan("go").expect("plan");
     begin_resume(&ports, &pair.managed(), &plan).expect("begin");
-    let listed = list_claimed(&ports, pair.receiver.repo()).expect("list");
+    let listed = ready(list_claimed(&ports, pair.receiver.repo()).expect("list"));
     assert_eq!(listed[0].resume, Some(ResumeMark::Starting));
     record_resume(&ports, &pair.managed(), ResumeEnd::SpawnFailed(&plan)).expect("record");
-    let listed = list_claimed(&ports, pair.receiver.repo()).expect("list");
+    let listed = ready(list_claimed(&ports, pair.receiver.repo()).expect("list"));
     assert_eq!(
         listed[0].resume,
         Some(ResumeMark::Outcome(SwitchOutcome::Uncertain))
@@ -636,7 +636,7 @@ fn a_sent_handoff_is_not_listed_as_claimed() {
 fn a_claimed_handoff_whose_worktree_is_gone_is_flagged_not_present() {
     let pair = Pair::new(None);
     pair.receiver.git.worktrees.borrow_mut().clear();
-    let listed = list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list");
+    let listed = ready(list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list"));
     assert_eq!(listed.len(), 1);
     assert!(!listed[0].worktree_present);
     assert_eq!(listed[0].worktree, pair.worktree);
@@ -661,12 +661,18 @@ fn make_starting(pair: &Pair) {
 
 fn release(pair: &Pair) -> Result<ResumeRelease, HandoffError> {
     let view = inspect_release(&pair.receiver.ports(), &pair.managed())?;
-    release_resume(
-        &pair.receiver.ports(),
-        &pair.managed(),
-        &view.head,
-        view.changed,
-    )
+    release_resume(&pair.receiver.ports(), &pair.managed(), &view.state)
+}
+
+/// The listing's readable entries; any unreadable one fails the test.
+fn ready(items: Vec<ClaimedItem>) -> Vec<omnifrons_app::handoff::ClaimedSummary> {
+    items
+        .into_iter()
+        .map(|item| match item {
+            ClaimedItem::Ready(summary) => summary,
+            ClaimedItem::Unreadable(entry) => panic!("unexpected unreadable entry {entry:?}"),
+        })
+        .collect()
 }
 
 #[test]
@@ -751,7 +757,14 @@ fn a_release_checks_the_agent_of_the_ref_like_the_other_steps() {
         HandoffError::NotPreviewed
     );
     assert_eq!(
-        release_resume(&ports, &other, &pair.record().commit, false).unwrap_err(),
+        release_resume(
+            &ports,
+            &other,
+            &inspect_release(&ports, &pair.managed())
+                .expect("inspect")
+                .state
+        )
+        .unwrap_err(),
         HandoffError::NotPreviewed
     );
 }
@@ -817,13 +830,7 @@ fn a_release_refuses_a_worktree_that_changed_since_the_preview() {
     changed.change_worktree();
     assert_eq!(
         refusal(
-            release_resume(
-                &changed.receiver.ports(),
-                &changed.managed(),
-                &view.head,
-                view.changed
-            )
-            .unwrap_err()
+            release_resume(&changed.receiver.ports(), &changed.managed(), &view.state).unwrap_err()
         ),
         ResumeRefusal::ReleaseDrifted
     );
@@ -844,13 +851,7 @@ fn a_release_refuses_a_worktree_that_changed_since_the_preview() {
         .insert(moved.worktree.clone(), oid("commit", b"elsewhere"));
     assert_eq!(
         refusal(
-            release_resume(
-                &moved.receiver.ports(),
-                &moved.managed(),
-                &view.head,
-                view.changed
-            )
-            .unwrap_err()
+            release_resume(&moved.receiver.ports(), &moved.managed(), &view.state).unwrap_err()
         ),
         ResumeRefusal::ReleaseDrifted
     );
@@ -885,7 +886,7 @@ fn the_claimed_listing_carries_the_release() {
     let pair = Pair::new(None);
     make_uncertain(&pair);
     release(&pair).expect("release");
-    let listed = list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list");
+    let listed = ready(list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list"));
     assert_eq!(listed[0].resume, None);
     assert_eq!(
         listed[0].released,
@@ -894,4 +895,122 @@ fn the_claimed_listing_carries_the_release() {
             count: 1
         })
     );
+}
+
+/// Another file changed in an already dirty worktree.
+fn change_another_file(pair: &Pair) {
+    let mut status = StatusFacts::default();
+    status.tracked.push((path("b.txt"), ChangeKind::Modified));
+    pair.receiver
+        .git
+        .worktree_status
+        .borrow_mut()
+        .insert(pair.worktree.clone(), status);
+}
+
+#[test]
+fn a_worktree_dirty_at_the_preview_whose_changes_then_differ_is_refused() {
+    let pair = Pair::new(None);
+    make_uncertain(&pair);
+    pair.change_worktree();
+    let view = inspect_release(&pair.receiver.ports(), &pair.managed()).expect("inspect");
+    assert!(view.changed);
+    change_another_file(&pair);
+    assert_eq!(
+        refusal(release_resume(&pair.receiver.ports(), &pair.managed(), &view.state).unwrap_err()),
+        ResumeRefusal::ReleaseDrifted,
+        "still dirty, but not with the changes the preview showed"
+    );
+    assert_eq!(pair.record().released, None);
+    // The same changes release; a preview taken again sees the new ones.
+    let again = inspect_release(&pair.receiver.ports(), &pair.managed()).expect("inspect");
+    assert_ne!(again.state, view.state);
+    assert!(release_resume(&pair.receiver.ports(), &pair.managed(), &again.state).is_ok());
+}
+
+fn corrupt_record(pair: &Pair, id: &str, edit: impl Fn(String) -> String) -> HandoffId {
+    let other = HandoffId::parse(id).expect("id");
+    let text = edit(pair.record().encode());
+    pair.receiver
+        .store
+        .save(Role::Receiver, &other, &text)
+        .expect("save");
+    pair.receiver
+        .store
+        .record_terminal(
+            Role::Receiver,
+            &other,
+            omnifrons_app::handoff::Terminal::Claimed,
+        )
+        .expect("terminal");
+    other
+}
+
+#[test]
+fn one_unreadable_claimed_record_is_a_row_and_the_others_are_still_listed() {
+    let pair = Pair::new(None);
+    let bad = corrupt_record(&pair, "20261201T130000Z-0000000000000001", |_| {
+        "not a record".to_owned()
+    });
+    let newer = corrupt_record(&pair, "20261201T130000Z-0000000000000002", |text| {
+        text.replace("remote-deleted=4:true", "remote-deleted=7:unknown")
+    });
+    let listed = list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list");
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    let unreadable: Vec<_> = listed
+        .iter()
+        .filter_map(|item| match item {
+            ClaimedItem::Unreadable(entry) => Some((entry.handoff.clone(), entry.reason)),
+            ClaimedItem::Ready(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        unreadable,
+        vec![
+            (bad, UnreadableReason::RecordUnreadable),
+            (newer, UnreadableReason::RecordUnreadable)
+        ]
+    );
+    assert!(
+        listed
+            .iter()
+            .any(|item| matches!(item, ClaimedItem::Ready(s) if s.handoff == pair.id))
+    );
+}
+
+#[test]
+fn another_projects_corrupt_record_never_affects_this_projects_list() {
+    let pair = Pair::new(None);
+    let other_project = omnifrons_domain::handoff::ids::ProjectIdentity::from_roots([oid(
+        "commit",
+        b"another project's root",
+    )])
+    .expect("project");
+    // Readable project line, then a record this version cannot decode.
+    corrupt_record(&pair, "20261201T130000Z-0000000000000003", |text| {
+        let mut record = ReceivedRecord::decode(&text).expect("decode");
+        record.project = other_project.clone();
+        record
+            .encode()
+            .replace("remote-deleted=4:true", "remote-deleted=7:unknown")
+    });
+    let listed = list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list");
+    assert_eq!(ready(listed).len(), 1);
+}
+
+#[test]
+fn a_claimed_record_without_a_worktree_is_a_row_not_an_error() {
+    let pair = Pair::new(None);
+    let id = corrupt_record(&pair, "20261201T130000Z-0000000000000004", |text| {
+        let mut record = ReceivedRecord::decode(&text).expect("decode");
+        record.worktree = None;
+        record.encode()
+    });
+    let listed = list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list");
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().any(|item| matches!(
+        item,
+        ClaimedItem::Unreadable(entry)
+            if entry.handoff == id && entry.reason == UnreadableReason::WorktreeNotRecorded
+    )));
 }

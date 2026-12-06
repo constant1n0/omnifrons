@@ -389,6 +389,16 @@ impl ReceivedRecord {
         out
     }
 
+    /// The project a received record's text names, read without decoding
+    /// the rest: a record another version wrote, or one damaged elsewhere,
+    /// still says which project it belongs to. `None` when the text is not
+    /// a received record of this schema or names no readable project.
+    #[must_use]
+    pub fn peek_project(text: &str) -> Option<ProjectIdentity> {
+        let fields = Fields::parse(text, RECEIVED_SCHEMA).ok()?;
+        ProjectIdentity::parse(fields.one("project").ok()?).ok()
+    }
+
     /// Read a record [`Self::encode`] wrote.
     ///
     /// # Errors

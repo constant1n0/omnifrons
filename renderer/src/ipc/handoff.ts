@@ -283,8 +283,13 @@ export type HandoffResumeMark = (typeof HANDOFF_RESUME_MARKS)[number]
 export const HANDOFF_RELEASED_MARKS = ['starting', 'uncertain'] as const
 export type HandoffReleasedMark = (typeof HANDOFF_RELEASED_MARKS)[number]
 
+/** Why a claimed record cannot be used. */
+export const HANDOFF_UNREADABLE_REASONS = ['record-unreadable', 'worktree-not-recorded'] as const
+export type HandoffUnreadableReason = (typeof HANDOFF_UNREADABLE_REASONS)[number]
+
 /** One handoff this device claimed; `resume` is `null` while it was never resumed. */
 export interface HandoffClaimedEntry {
+  kind: 'claimed'
   handoffId: string
   agent: string
   managedRef: string
@@ -301,9 +306,16 @@ export interface HandoffClaimedEntry {
   createdUnixSeconds: number
 }
 
+/** A claimed record this version cannot use: nothing can be done with it here. */
+export interface HandoffUnreadableEntry {
+  kind: 'unreadable'
+  handoffId: string
+  reason: HandoffUnreadableReason
+}
+
 export interface HandoffClaimedList {
   schema: 'omnifrons.handoff-claimed/1'
-  handoffs: HandoffClaimedEntry[]
+  handoffs: (HandoffClaimedEntry | HandoffUnreadableEntry)[]
 }
 
 /** One handoff ref the upstream remote advertises; `stale` past the 7-day cleanup age (S8). */
@@ -450,8 +462,10 @@ export interface HandoffResumeReleasePreview {
   worktreeDisplayPath: string
   /** The commit the worktree is at; goes back with the release. */
   head: string
-  /** The worktree holds changes; goes back with the release. */
+  /** The worktree holds changes, for display. */
   changed: boolean
+  /** A digest of the worktree's commit and status entries; goes back with the release. */
+  worktreeDigest: string
   previous: HandoffReleasedMark
   /** Releases that already happened. */
   releases: number
@@ -1032,7 +1046,16 @@ export async function handoffListClaimed(): Promise<HandoffClaimedList> {
       schema: 'omnifrons.handoff-claimed/1' as const,
       handoffs: r.list(body.handoffs, 'handoffs', (value, field) => {
         const claimed = r.object(value, field)
+        const kind = r.token(claimed.kind, at(field, 'kind'), ['claimed', 'unreadable'] as const)
+        if (kind === 'unreadable') {
+          return {
+            kind,
+            handoffId: r.text(claimed.handoffId, at(field, 'handoffId'), isHandoffId),
+            reason: r.token(claimed.reason, at(field, 'reason'), HANDOFF_UNREADABLE_REASONS),
+          }
+        }
         return {
+          kind,
           handoffId: r.text(claimed.handoffId, at(field, 'handoffId'), isHandoffId),
           agent: r.text(claimed.agent, at(field, 'agent'), isAgent),
           managedRef: r.text(claimed.managedRef, at(field, 'managedRef'), isManagedRef),
@@ -1310,6 +1333,7 @@ export async function handoffResumeReleasePreview(managedRef: string): Promise<H
       worktreeDisplayPath: r.text(body.worktreeDisplayPath, 'worktreeDisplayPath'),
       head: r.text(body.head, 'head', isObjectId),
       changed: r.flag(body.changed, 'changed'),
+      worktreeDigest: r.text(body.worktreeDigest, 'worktreeDigest', (hex) => DIGEST.test(hex)),
       previous: r.token(body.previous, 'previous', HANDOFF_RELEASED_MARKS),
       releases: r.count(body.releases, 'releases'),
     }
@@ -1319,9 +1343,9 @@ export async function handoffResumeReleasePreview(managedRef: string): Promise<H
 /**
  * Release the resume after the user confirmed it: it can be resumed again
  * with its normal approval, and the release is recorded with the mark it
- * cleared. `head` and `changed` are the preview's: a worktree that differs
- * is refused. Invokes `handoff_resume_release` with
- * `{ managedRef, head, changed, confirmed }`.
+ * cleared. `worktreeDigest` is the preview's: a worktree whose commit or
+ * changes differ is refused. Invokes `handoff_resume_release` with
+ * `{ managedRef, worktreeDigest, confirmed }`.
  *
  * # Errors
  * `handoff-release-unconfirmed`, `handoff-release-drifted`,
@@ -1329,11 +1353,10 @@ export async function handoffResumeReleasePreview(managedRef: string): Promise<H
  */
 export async function handoffResumeRelease(
   managedRef: string,
-  head: string,
-  changed: boolean,
+  worktreeDigest: string,
   confirmed: boolean,
 ): Promise<HandoffResumeRelease> {
-  return call('handoff_resume_release', { managedRef, head, changed, confirmed }, (r, body) => {
+  return call('handoff_resume_release', { managedRef, worktreeDigest, confirmed }, (r, body) => {
     r.schema(body, 'omnifrons.handoff-resume-release/1')
     return {
       schema: 'omnifrons.handoff-resume-release/1' as const,
