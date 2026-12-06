@@ -1,0 +1,96 @@
+# NOT FOR MERGING. This file exists on the `hunt/pty-spawn-revoke-race`
+# branch only, and must never reach `main`.
+#
+# It measures the hypothesis behind the rare macOS spawn failure
+# `failed to spawn process: Bad file descriptor (os error 9)`: that a
+# session-leader child's exit closes its descriptors, drains, and only then
+# revokes its controlling terminal, while the supervisor has already closed
+# the PTY master, so a later `openpty` is handed the same pty and the late
+# revoke turns it into a terminal whose `ioctl` fails with EBADF.
+#
+# Each job runs two ignored tests:
+#   * pty_revoke_race_probe: a deterministic OS-level probe, two arms (master
+#     closed before reap, master held until reap).
+#   * pty_revoke_race_volume: 64,000 supervisor launches with every spawn
+#     error classified (revoked / fd0_invalid / setsid / ebadf_plain).
+# `hold_master=1` sets OMNIFRONS_HUNT_HOLD_MASTER so the supervisor keeps the
+# master open until the child is reaped (the candidate fix, hunt-only).
+name: pty revoke race hunt
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions: read-all
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hunt:
+    name: hunt (${{ matrix.os }} shard ${{ matrix.shard }} hold_master=${{ matrix.hold_master }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+        shard: [1, 2, 3, 4, 5]
+        hold_master: [0, 1]
+        include:
+          # Linux control: expected to show no revoked terminal at all.
+          - os: ubuntu-latest
+            shard: 1
+            hold_master: 0
+          - os: ubuntu-latest
+            shard: 1
+            hold_master: 1
+    env:
+      OMNIFRONS_HUNT_HOLD_MASTER: ${{ matrix.hold_master }}
+      HUNT_PROBE_ROUNDS: 50
+      HUNT_THREADS: 8
+      HUNT_LAUNCHES: 8000
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7 # v7
+
+      - name: Setup toolchain
+        uses: ./.github/actions/setup-toolchain
+
+      - name: Build the hunt once
+        run: |
+          cargo test -p omnifrons-supervisor \
+            --test pty_revoke_race_probe --test pty_revoke_race_volume --no-run
+
+      - name: Probe
+        run: |
+          set +e
+          cargo test -p omnifrons-supervisor --test pty_revoke_race_probe \
+            -- --ignored --test-threads=1 --nocapture 2>&1 | tee probe.log
+          echo "probe exit status: ${PIPESTATUS[0]}"
+          echo "=================== PROBE SUMMARY ==================="
+          grep -E "^pty-revoke-probe os=" probe.log || echo "(no summary line)"
+          echo "--- rounds where something was not ok ---"
+          grep -E "^pty-revoke-probe-round" probe.log | head -n 200 || echo "(none)"
+          exit 0
+
+      - name: Volume
+        run: |
+          set +e
+          cargo test -p omnifrons-supervisor --test pty_revoke_race_volume \
+            -- --ignored --test-threads=1 --nocapture 2>&1 | tee volume.log
+          echo "volume exit status: ${PIPESTATUS[0]}"
+          echo "=================== VOLUME SUMMARY ==================="
+          echo "shard=${{ matrix.shard }} hold_master=${{ matrix.hold_master }}"
+          grep -E "^pty-revoke-volume os=" volume.log || echo "(no summary line)"
+          echo "--- every spawn error, classified ---"
+          grep -E "^pty-revoke-volume-error" volume.log | head -n 200 || echo "(none)"
+          echo "--- panics ---"
+          grep -E "panicked" volume.log || echo "(none)"
+          # Always green: the information is in the log, not in the conclusion.
+          exit 0

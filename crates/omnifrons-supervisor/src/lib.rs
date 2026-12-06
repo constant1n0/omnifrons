@@ -1211,7 +1211,7 @@ fn running_start(
     id: ProcessId,
 ) -> Option<ChildStart> {
     match lock_recovery::lock(children, "children").get(&id) {
-        Some(Tracked::Running(_, started, _)) => Some(*started),
+        Some(Tracked::Running(_, started, ..)) => Some(*started),
         _ => None,
     }
 }
@@ -1989,6 +1989,11 @@ enum Tracked {
             expect(dead_code, reason = "only `unix::stop` reads the recorded census")
         )]
         RecordedCensus,
+        // Hunt-only (`OMNIFRONS_HUNT_HOLD_MASTER=1`): an extra strong
+        // reference to the PTY master, so the master stays open until this
+        // entry is replaced by `Terminal` (the child is reaped). Never
+        // read; dropping it is the point.
+        #[allow(dead_code, reason = "hunt-only: held for its drop, never read")] HeldMaster,
     ),
     /// Confirmed terminal: the `Child` handle has been dropped, and this
     /// state is returned directly to any later `stop`/`observe` call.
@@ -2003,6 +2008,13 @@ enum Tracked {
 /// census. Held by the child's entry in `children`, so a pid recycled for a
 /// later child never reads an earlier child's census.
 type RecordedCensus = Arc<Mutex<Option<Census>>>;
+
+/// Hunt-only: the extra PTY master reference a `Tracked::Running` entry
+/// keeps when `OMNIFRONS_HUNT_HOLD_MASTER=1`.
+#[cfg(unix)]
+type HeldMaster = Option<pty::Master>;
+#[cfg(not(unix))]
+type HeldMaster = ();
 
 /// Why [`TokioProcessSupervisor::send_input`] wrote nothing, or not all of
 /// it. Its own type rather than a [`SupervisorError`] variant: only this
@@ -2568,6 +2580,15 @@ impl TokioProcessSupervisor {
         // ever inserted into `children`, so no other code path can observe
         // a `Tracked::Running` whose streams have already been taken out
         // from under it.
+        // Hunt-only: keep one more reference to the PTY master until the
+        // child is reaped, when `OMNIFRONS_HUNT_HOLD_MASTER=1`.
+        #[cfg(unix)]
+        let held_master: HeldMaster = match &wiring {
+            Wiring::Pty(master) if pty::hunt_hold_master() => Some(Arc::clone(master)),
+            _ => None,
+        };
+        #[cfg(not(unix))]
+        let held_master: HeldMaster = ();
         self.attach_output(&mut child, wiring, handles, id, prompt);
 
         // On the PTY path `command` still holds this process's copies of
@@ -2584,7 +2605,7 @@ impl TokioProcessSupervisor {
         let recorded = RecordedCensus::default();
         lock_recovery::lock(&self.inner.children, "children").insert(
             id,
-            Tracked::Running(Box::new(child), started, Arc::clone(&recorded)),
+            Tracked::Running(Box::new(child), started, Arc::clone(&recorded), held_master),
         );
 
         // From spawn, not from the readers' end: a descendant that inherited
@@ -3281,7 +3302,7 @@ mod unix {
                         .cloned(),
                     None,
                 ),
-                Some(Tracked::Running(_, _, kept)) => (None, None, Some(Arc::clone(kept))),
+                Some(Tracked::Running(_, _, kept, ..)) => (None, None, Some(Arc::clone(kept))),
             }
         };
         // Already confirmed terminal: report the same recorded state again.
@@ -3798,7 +3819,7 @@ mod self_exit_tests {
             .expect("children mutex poisoned")
             .get(&id)
         {
-            Some(super::Tracked::Running(_, started, _)) => *started,
+            Some(super::Tracked::Running(_, started, ..)) => *started,
             _ => panic!("the child must be tracked as running"),
         };
         assert_eq!(recorded, Some(starttime));

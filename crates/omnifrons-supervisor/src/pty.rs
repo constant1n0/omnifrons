@@ -61,6 +61,14 @@ const WINSIZE: Winsize = Winsize {
 pub(crate) const CHILD_ENV: [(&str, &str); 3] =
     [("TERM", "dumb"), ("COLUMNS", "80"), ("LINES", "24")];
 
+/// Hunt-only: whether `OMNIFRONS_HUNT_HOLD_MASTER=1` is set, read once per
+/// process. When it is, the supervisor keeps the PTY master open until the
+/// child is reaped.
+pub(crate) fn hunt_hold_master() -> bool {
+    static HOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HOLD.get_or_init(|| std::env::var_os("OMNIFRONS_HUNT_HOLD_MASTER").is_some_and(|v| v == "1"))
+}
+
 /// The master side, registered with the supervisor's runtime and shared
 /// by the one reader task and the prompt-typing task: `AsyncFd` polls
 /// readiness through `&self`, so one registration serves both.
@@ -247,9 +255,27 @@ fn install_controlling_terminal(command: &mut Command) {
     // (`prepare_child` sets it before this is installed).
     unsafe {
         command.pre_exec(|| {
-            nix::unistd::setsid()?;
+            // Hunt-only instrumentation (`hunt/pty-spawn-revoke-race`).
+            // Marker errnos, chosen because this spawn path never produces
+            // them otherwise and both Linux and macOS define them:
+            //   ENOTRECOVERABLE  `setsid` failed
+            //   EOWNERDEAD       fd 0 is invalid (`fcntl(0, F_GETFD)` failed)
+            //   ENOTSUP          fd 0 is valid but `TIOCSCTTY` failed with
+            //                    EBADF (a revoked terminal)
+            // Any other `TIOCSCTTY` error is returned unchanged. A plain
+            // EBADF from `spawn` then means std's own dup2 failed.
+            if libc::setsid() < 0 {
+                return Err(io::Error::from_raw_os_error(libc::ENOTRECOVERABLE));
+            }
+            if libc::fcntl(0, libc::F_GETFD) < 0 {
+                return Err(io::Error::from_raw_os_error(libc::EOWNERDEAD));
+            }
             if libc::ioctl(0, tiocsctty_request(), 0) < 0 {
-                return Err(io::Error::last_os_error());
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EBADF) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+                }
+                return Err(error);
             }
             Ok(())
         });
