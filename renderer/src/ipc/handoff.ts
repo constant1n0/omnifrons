@@ -272,9 +272,16 @@ export interface HandoffSentList {
   handoffs: HandoffSent[]
 }
 
-/** What a claimed handoff's resume has come to: `starting` is an unfinished start, read as `uncertain`. */
-export const HANDOFF_RESUME_MARKS = ['starting', 'claimed', 'uncertain', 'aborted'] as const
+/**
+ * What a claimed handoff's resume has come to: `starting` is an unfinished start, read as `uncertain`;
+ * `released` is a resume the user released, open again and not yet started.
+ */
+export const HANDOFF_RESUME_MARKS = ['starting', 'claimed', 'uncertain', 'aborted', 'released'] as const
 export type HandoffResumeMark = (typeof HANDOFF_RESUME_MARKS)[number]
+
+/** The marks a release can clear. */
+export const HANDOFF_RELEASED_MARKS = ['starting', 'uncertain'] as const
+export type HandoffReleasedMark = (typeof HANDOFF_RELEASED_MARKS)[number]
 
 /** One handoff this device claimed; `resume` is `null` while it was never resumed. */
 export interface HandoffClaimedEntry {
@@ -286,6 +293,10 @@ export interface HandoffClaimedEntry {
   /** The worktree is still there: a resume is only offered then. */
   worktreePresent: boolean
   resume: HandoffResumeMark | null
+  /** How many times an `uncertain` resume was released. */
+  releases: number
+  /** What the last release cleared; `null` before any. */
+  previousResume: HandoffReleasedMark | null
   /** When the handoff was prepared (the record keeps no claim time). */
   createdUnixSeconds: number
 }
@@ -431,6 +442,31 @@ export interface HandoffResumeCancel {
   outcome: 'aborted'
 }
 
+/** {@link handoffResumeReleasePreview}'s payload: the worktree as it is now and what a release would clear. */
+export interface HandoffResumeReleasePreview {
+  schema: 'omnifrons.handoff-resume-release-preview/1'
+  handoffId: string
+  /** The claimed worktree, for display only. */
+  worktreeDisplayPath: string
+  /** The commit the worktree is at; goes back with the release. */
+  head: string
+  /** The worktree holds changes; goes back with the release. */
+  changed: boolean
+  previous: HandoffReleasedMark
+  /** Releases that already happened. */
+  releases: number
+}
+
+/** {@link handoffResumeRelease}'s payload: the release was recorded. */
+export interface HandoffResumeRelease {
+  schema: 'omnifrons.handoff-resume-release/1'
+  handoffId: string
+  /** The mark the release cleared; the record keeps it. */
+  previous: HandoffReleasedMark
+  /** Releases the handoff has had, this one included. */
+  releases: number
+}
+
 /** {@link handoffClaim}'s payload: the new worktree's path, for display only. */
 export interface HandoffClaim {
   schema: 'omnifrons.handoff-claim/1'
@@ -484,6 +520,9 @@ export const HANDOFF_SHELL_CODES = [
   'handoff-not-resumable',
   'handoff-worktree-missing',
   'handoff-resume-concluded',
+  'handoff-not-releasable',
+  'handoff-release-unconfirmed',
+  'handoff-release-drifted',
   'handoff-record-corrupt',
   'handoff-store-unavailable',
   'git-failed',
@@ -1000,6 +1039,9 @@ export async function handoffListClaimed(): Promise<HandoffClaimedList> {
           worktreeDisplayPath: r.text(claimed.worktreeDisplayPath, at(field, 'worktreeDisplayPath')),
           worktreePresent: r.flag(claimed.worktreePresent, at(field, 'worktreePresent')),
           resume: claimed.resume === null ? null : r.token(claimed.resume, at(field, 'resume'), HANDOFF_RESUME_MARKS),
+          releases: r.count(claimed.releases, at(field, 'releases')),
+          previousResume:
+            claimed.previousResume === null ? null : r.token(claimed.previousResume, at(field, 'previousResume'), HANDOFF_RELEASED_MARKS),
           createdUnixSeconds: r.count(claimed.createdUnixSeconds, at(field, 'createdUnixSeconds')),
         }
       }),
@@ -1246,6 +1288,58 @@ export async function handoffResumeCancel(managedRef: string): Promise<HandoffRe
       schema: 'omnifrons.handoff-resume-cancel/1' as const,
       handoffId: r.text(body.handoffId, 'handoffId', isHandoffId),
       outcome: r.token(body.outcome, 'outcome', ['aborted'] as const),
+    }
+  })
+}
+
+/**
+ * What releasing an `uncertain` (or unfinished) resume would clear, and the
+ * claimed worktree's current commit and changes. Records nothing. Invokes
+ * `handoff_resume_release_preview` with `{ managedRef }`.
+ *
+ * # Errors
+ * `handoff-not-releasable`, `handoff-not-claimed`, `handoff-worktree-missing`,
+ * `run-active` while the slot is taken or a process runs.
+ */
+export async function handoffResumeReleasePreview(managedRef: string): Promise<HandoffResumeReleasePreview> {
+  return call('handoff_resume_release_preview', { managedRef }, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-resume-release-preview/1')
+    return {
+      schema: 'omnifrons.handoff-resume-release-preview/1' as const,
+      handoffId: r.text(body.handoffId, 'handoffId', isHandoffId),
+      worktreeDisplayPath: r.text(body.worktreeDisplayPath, 'worktreeDisplayPath'),
+      head: r.text(body.head, 'head', isObjectId),
+      changed: r.flag(body.changed, 'changed'),
+      previous: r.token(body.previous, 'previous', HANDOFF_RELEASED_MARKS),
+      releases: r.count(body.releases, 'releases'),
+    }
+  })
+}
+
+/**
+ * Release the resume after the user confirmed it: it can be resumed again
+ * with its normal approval, and the release is recorded with the mark it
+ * cleared. `head` and `changed` are the preview's: a worktree that differs
+ * is refused. Invokes `handoff_resume_release` with
+ * `{ managedRef, head, changed, confirmed }`.
+ *
+ * # Errors
+ * `handoff-release-unconfirmed`, `handoff-release-drifted`,
+ * `handoff-not-releasable`, `run-active`.
+ */
+export async function handoffResumeRelease(
+  managedRef: string,
+  head: string,
+  changed: boolean,
+  confirmed: boolean,
+): Promise<HandoffResumeRelease> {
+  return call('handoff_resume_release', { managedRef, head, changed, confirmed }, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-resume-release/1')
+    return {
+      schema: 'omnifrons.handoff-resume-release/1' as const,
+      handoffId: r.text(body.handoffId, 'handoffId', isHandoffId),
+      previous: r.token(body.previous, 'previous', HANDOFF_RELEASED_MARKS),
+      releases: r.count(body.releases, 'releases'),
     }
   })
 }

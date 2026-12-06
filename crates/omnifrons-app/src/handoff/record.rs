@@ -122,6 +122,63 @@ impl ResumeMark {
     }
 }
 
+/// What a release found: the resume mark it cleared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReleasedMark {
+    /// An unfinished start (the `starting` marker), read as `uncertain`.
+    Starting,
+    /// The resume's recorded outcome was `uncertain`.
+    Uncertain,
+}
+
+impl ReleasedMark {
+    /// The stored token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Uncertain => "uncertain",
+        }
+    }
+
+    /// The mark `token` names, or `None`.
+    #[must_use]
+    pub fn parse(token: &str) -> Option<Self> {
+        [Self::Starting, Self::Uncertain]
+            .into_iter()
+            .find(|mark| mark.as_str() == token)
+    }
+}
+
+/// The release history of a claimed handoff's resume: the mark the last
+/// release cleared, and how many releases happened. The release clears the
+/// mark, so the previous `uncertain` stays visible only here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ResumeRelease {
+    /// The mark the latest release cleared.
+    pub previous: ReleasedMark,
+    /// How many releases happened, at least one.
+    pub count: u32,
+}
+
+impl ResumeRelease {
+    fn token(self) -> String {
+        format!("{}:{}", self.previous.as_str(), self.count)
+    }
+
+    fn parse(token: &str) -> Result<Self, RecordError> {
+        let (previous, text) = token.split_once(':').ok_or(RecordError)?;
+        let count: u32 = text.parse().map_err(|_| RecordError)?;
+        if count == 0 || count.to_string() != text {
+            return Err(RecordError);
+        }
+        Ok(Self {
+            previous: ReleasedMark::parse(previous).ok_or(RecordError)?,
+            count,
+        })
+    }
+}
+
 /// A handoff this device prepared: its approval binding and the publish
 /// journal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +253,10 @@ pub struct ReceivedRecord {
     /// recorded (the switch's vocabulary); `None` before any. A record
     /// written before resume holds none.
     pub resume: Option<ResumeMark>,
+    /// How often the user released an `uncertain` resume, and what the
+    /// last release cleared; `None` before any. An older reader ignores
+    /// the field and reads the released resume as open.
+    pub released: Option<ResumeRelease>,
 }
 
 const SENT_SCHEMA: &str = "omnifrons.handoff-sent/1.0";
@@ -322,6 +383,9 @@ impl ReceivedRecord {
         if let Some(resume) = self.resume {
             push(&mut out, "resume", resume.as_str());
         }
+        if let Some(released) = self.released {
+            push(&mut out, "released", &released.token());
+        }
         out
     }
 
@@ -347,6 +411,10 @@ impl ReceivedRecord {
             resume: fields
                 .optional("resume")
                 .map(|token| ResumeMark::parse(token).ok_or(RecordError))
+                .transpose()?,
+            released: fields
+                .optional("released")
+                .map(ResumeRelease::parse)
                 .transpose()?,
         })
     }

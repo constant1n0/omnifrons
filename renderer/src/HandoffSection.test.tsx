@@ -898,6 +898,9 @@ const SENTENCES: [string, string][] = [
   ['handoff-not-claimed', 'This handoff is not claimed on this device. Claim it before resuming.'],
   ['handoff-not-resumable', 'This handoff carries no state vector, so it cannot be resumed.'],
   ['handoff-worktree-missing', 'The claimed worktree is missing or cannot be used as a workspace.'],
+  ['handoff-not-releasable', 'Only a resume that is uncertain or unfinished can be released.'],
+  ['handoff-release-unconfirmed', 'Releasing a resume needs your explicit confirmation.'],
+  ['handoff-release-drifted', 'The worktree changed since the release preview; preview it again.'],
   ['handoff-resume-concluded', 'This resume has already concluded.'],
   ['handoff-record-corrupt', 'The handoff record cannot be read by this version.'],
   ['handoff-store-unavailable', 'The handoff store could not be read or written. Try again: completed steps are resumed.'],
@@ -1295,6 +1298,8 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
       worktreeDisplayPath: `/home/u/repo-handoffs/${id}`,
       worktreePresent: present,
       resume,
+      releases: 0,
+      previousResume: null,
       createdUnixSeconds: 1_796_126_400,
     })
     const ID_STARTING = '20261201T130000Z-0000000000000001'
@@ -1408,6 +1413,156 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
       await screen.findByRole('region', { name: 'Resume outcome' })
       expect(argsOf(calls, 'handoff_resume_cancel')).toEqual([{ managedRef: REF }])
       await waitFor(() => expect(argsOf(calls, 'handoff_list_claimed')).toHaveLength(2))
+    })
+
+    describe('releasing an uncertain resume', () => {
+      const RELEASE_PREVIEW = {
+        schema: 'omnifrons.handoff-resume-release-preview/1',
+        handoffId: ID_UNCERTAIN,
+        worktreeDisplayPath: `/home/u/repo-handoffs/${ID_UNCERTAIN}`,
+        head: COMMIT,
+        changed: true,
+        previous: 'uncertain',
+        releases: 0,
+      }
+      const RELEASED_WIRE = {
+        schema: 'omnifrons.handoff-resume-release/1',
+        handoffId: ID_UNCERTAIN,
+        previous: 'uncertain',
+        releases: 1,
+      }
+      const UNCERTAIN_REF = `refs/omnifrons/handoffs/claude-code/${ID_UNCERTAIN}`
+      const AFTER_RELEASE: HandoffClaimedList = {
+        ...LISTED,
+        handoffs: [{ ...entry(ID_UNCERTAIN, 'released'), releases: 1, previousResume: 'uncertain' }],
+      }
+
+      it('offers the release only for an uncertain or starting resume whose worktree is present', async () => {
+        mount(answers({ handoff_list_claimed: { ...LISTED, handoffs: [...LISTED.handoffs, entry(ID_GONE.replace('5', '6'), 'uncertain', false)] } }))
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+
+        const offered = screen.getAllByRole('button', { name: /^Release resume / })
+        expect(offered.map((each) => each.getAttribute('aria-label'))).toEqual([
+          `Release resume ${ID_STARTING}`,
+          `Release resume ${ID_UNCERTAIN}`,
+        ])
+      })
+
+      it('previews the worktree commit, its changes and the warning, and records nothing before the confirmation', async () => {
+        const calls = mount(answers({ handoff_list_claimed: LISTED, handoff_resume_release_preview: RELEASE_PREVIEW }))
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+
+        fireEvent.click(screen.getByRole('button', { name: `Release resume ${ID_UNCERTAIN}` }))
+
+        const preview = await screen.findByRole('region', { name: 'Release resume preview' })
+        expect(argsOf(calls, 'handoff_resume_release_preview')).toEqual([{ managedRef: UNCERTAIN_REF }])
+        expect(within(preview).getByLabelText('Release worktree').textContent).toBe(
+          `Worktree: /home/u/repo-handoffs/${ID_UNCERTAIN}, at commit ${COMMIT.slice(0, 12)}, with changes.`,
+        )
+        expect(within(preview).getByLabelText('Release warning').textContent).toBe(
+          'Omnifrons cannot prove that no agent from an earlier session is still running in this worktree. Releasing records the release, keeps the earlier uncertain result in the record, and allows a new resume with its normal approval.',
+        )
+        expect(argsOf(calls, 'handoff_resume_release')).toEqual([])
+      })
+
+      it('says a worktree without changes has none', async () => {
+        mount(answers({ handoff_list_claimed: LISTED, handoff_resume_release_preview: { ...RELEASE_PREVIEW, changed: false } }))
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+        fireEvent.click(screen.getByRole('button', { name: `Release resume ${ID_UNCERTAIN}` }))
+
+        const preview = await screen.findByRole('region', { name: 'Release resume preview' })
+        expect(within(preview).getByLabelText('Release worktree').textContent).toContain(', with no changes.')
+      })
+
+      it('releases only after the explicit confirmation, with the previewed commit and changes, then offers the resume again', async () => {
+        let listed = 0
+        const calls = mount(
+          answers({
+            handoff_list_claimed: () => (listed++ === 0 ? LISTED : AFTER_RELEASE),
+            handoff_resume_release_preview: RELEASE_PREVIEW,
+            handoff_resume_release: RELEASED_WIRE,
+          }),
+        )
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+        fireEvent.click(screen.getByRole('button', { name: `Release resume ${ID_UNCERTAIN}` }))
+        await screen.findByRole('region', { name: 'Release resume preview' })
+
+        fireEvent.click(button('Confirm release'))
+
+        expect((await screen.findByLabelText('Released')).textContent).toBe(
+          `Released ${ID_UNCERTAIN}: the earlier uncertain result stays in the record, and the resume can be started again with its normal approval.`,
+        )
+        expect(argsOf(calls, 'handoff_resume_release')).toEqual([
+          { managedRef: UNCERTAIN_REF, head: COMMIT, changed: true, confirmed: true },
+        ])
+        expect(screen.queryByRole('region', { name: 'Release resume preview' })).toBeNull()
+        await waitFor(() => expect(items('Claimed handoff list')).toHaveLength(1))
+        expect(items('Claimed handoff list')[0]).toContain('released after an uncertain resume (1 release)')
+        expect(screen.getByRole('button', { name: `Resume ${ID_UNCERTAIN} with claude-code` })).toBeTruthy()
+        expect(screen.queryByRole('button', { name: /^Release resume / })).toBeNull()
+      })
+
+      it('keeps the resume uncertain when the preview is dismissed', async () => {
+        const calls = mount(answers({ handoff_list_claimed: LISTED, handoff_resume_release_preview: RELEASE_PREVIEW }))
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+        fireEvent.click(screen.getByRole('button', { name: `Release resume ${ID_UNCERTAIN}` }))
+        await screen.findByRole('region', { name: 'Release resume preview' })
+
+        fireEvent.click(button('Keep it uncertain'))
+
+        expect(screen.queryByRole('region', { name: 'Release resume preview' })).toBeNull()
+        expect(argsOf(calls, 'handoff_resume_release')).toEqual([])
+      })
+
+      it('holds the release while a run is active, and says why', async () => {
+        mount(answers({ handoff_list_claimed: LISTED }), { runActive: true })
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+
+        expect((screen.getByRole('button', { name: `Release resume ${ID_UNCERTAIN}` }) as HTMLButtonElement).disabled).toBe(true)
+        expect(screen.getByText('Release needs: the run to end.')).toBeTruthy()
+      })
+
+      it('shows a drifted worktree with its fixed sentence, closes the preview and reads the list again', async () => {
+        const calls = mount(
+          answers({
+            handoff_list_claimed: LISTED,
+            handoff_resume_release_preview: RELEASE_PREVIEW,
+            handoff_resume_release: () => {
+              throw { code: 'handoff-release-drifted', message: 'x' }
+            },
+          }),
+        )
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+        fireEvent.click(screen.getByRole('button', { name: `Release resume ${ID_UNCERTAIN}` }))
+        await screen.findByRole('region', { name: 'Release resume preview' })
+
+        fireEvent.click(button('Confirm release'))
+
+        expect(await alertText()).toBe('handoff-release-drifted: The worktree changed since the release preview; preview it again.')
+        expect(screen.queryByRole('region', { name: 'Release resume preview' })).toBeNull()
+        await waitFor(() => expect(argsOf(calls, 'handoff_list_claimed')).toHaveLength(2))
+      })
+
+      it('reads a released row as open again, and a row started again as its own mark with the history kept', async () => {
+        mount(
+          answers({
+            handoff_list_claimed: {
+              ...LISTED,
+              handoffs: [
+                { ...entry(HID, 'released'), releases: 2, previousResume: 'starting' },
+                { ...entry(ID_STARTING, 'starting'), releases: 1, previousResume: 'uncertain' },
+              ],
+            },
+          }),
+        )
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+
+        const rows = items('Claimed handoff list')
+        expect(rows[0]).toContain('released after a starting resume (2 releases)')
+        expect(rows[1]).toContain('resume started, outcome unknown: it needs review; released 1 time before')
+        expect(screen.getByRole('button', { name: `Resume ${HID} with claude-code` })).toBeTruthy()
+        expect(screen.queryByRole('button', { name: `Resume ${ID_STARTING} with claude-code` })).toBeNull()
+      })
     })
 
     it('holds a row resume while a run is active, and says why', async () => {

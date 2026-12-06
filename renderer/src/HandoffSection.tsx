@@ -21,6 +21,8 @@ import {
   handoffReceivePreview,
   handoffResumeCancel,
   handoffResumePrepare,
+  handoffResumeRelease,
+  handoffResumeReleasePreview,
   type HandoffApprove,
   type HandoffBlockReason,
   type HandoffCancel,
@@ -43,6 +45,8 @@ import {
   type HandoffResumeCancel,
   type HandoffResumeMark,
   type HandoffResumePrepare,
+  type HandoffResumeRelease,
+  type HandoffResumeReleasePreview,
   type HandoffResumeStart,
   type HandoffSecretRule,
   type HandoffSentList,
@@ -96,6 +100,9 @@ const ERROR_SENTENCES: Record<HandoffErrorCode, string> = {
   'handoff-not-claimed': 'This handoff is not claimed on this device. Claim it before resuming.',
   'handoff-not-resumable': 'This handoff carries no state vector, so it cannot be resumed.',
   'handoff-worktree-missing': 'The claimed worktree is missing or cannot be used as a workspace.',
+  'handoff-not-releasable': 'Only a resume that is uncertain or unfinished can be released.',
+  'handoff-release-unconfirmed': 'Releasing a resume needs your explicit confirmation.',
+  'handoff-release-drifted': 'The worktree changed since the release preview; preview it again.',
   'handoff-resume-concluded': 'This resume has already concluded.',
   'handoff-record-corrupt': 'The handoff record cannot be read by this version.',
   'handoff-store-unavailable': 'The handoff store could not be read or written. Try again: completed steps are resumed.',
@@ -107,6 +114,16 @@ const ERROR_SENTENCES: Record<HandoffErrorCode, string> = {
 const STALE_CODES: ReadonlySet<HandoffErrorCode> = new Set(['handoff-drift', 'worktree-changed', 'handoff-not-approvable'])
 
 /** After these, the open resume preview can no longer be started from: the resume ended or cannot be validated. */
+/** After these, the open release preview no longer stands: it is closed and the list read again. */
+const RELEASE_CLOSING_CODES: ReadonlySet<HandoffErrorCode> = new Set([
+  'handoff-not-releasable',
+  'handoff-release-drifted',
+  'handoff-not-claimed',
+  'handoff-worktree-missing',
+  'handoff-record-corrupt',
+  'handoff-unknown',
+])
+
 const RESUME_CLOSING_CODES: ReadonlySet<HandoffErrorCode> = new Set([
   'handoff-not-claimed',
   'handoff-not-resumable',
@@ -200,17 +217,29 @@ const RESUME_SENTENCES: Record<HandoffResumeMark, string> = {
   claimed: 'resumed: the target started in the worktree',
   uncertain: 'resumed, but not every condition was proven: it needs review',
   aborted: 'resume cancelled',
+  released: 'released: it can be resumed again',
 }
 
 /** What a claimed handoff's row says about its resume. */
 function claimedSentence(entry: HandoffClaimedEntry): string {
-  if (entry.resume !== null) return RESUME_SENTENCES[entry.resume]
+  if (entry.resume === 'released' && entry.previousResume !== null) {
+    return `released after ${entry.previousResume === 'starting' ? 'a starting' : 'an uncertain'} resume (${entry.releases} ${entry.releases === 1 ? 'release' : 'releases'}): it can be resumed again`
+  }
+  if (entry.resume !== null) {
+    const history = entry.releases > 0 ? `; released ${entry.releases} ${entry.releases === 1 ? 'time' : 'times'} before` : ''
+    return `${RESUME_SENTENCES[entry.resume]}${history}`
+  }
   return entry.worktreePresent ? 'not resumed' : 'not resumed; the worktree is gone (handoff-worktree-missing), so it cannot be resumed'
 }
 
 /** A claimed handoff is resumed from its row only while it was never resumed and its worktree is still there. */
 function canResumeClaimed(entry: HandoffClaimedEntry): boolean {
-  return entry.resume === null && entry.worktreePresent
+  return (entry.resume === null || entry.resume === 'released') && entry.worktreePresent
+}
+
+/** A resume is released from its row only while it is `uncertain` or an unfinished start, and its worktree is still there. */
+function canReleaseClaimed(entry: HandoffClaimedEntry): boolean {
+  return (entry.resume === 'uncertain' || entry.resume === 'starting') && entry.worktreePresent
 }
 
 /** `seconds` as a UTC timestamp to the second. */
@@ -586,6 +615,8 @@ type Step =
   | 'previewing resume'
   | 'resuming'
   | 'cancelling resume'
+  | 'previewing release'
+  | 'releasing'
   | 'cleaning up'
 
 /** One resume of a claimed handoff, as the panel's launch steps run it. */
@@ -632,6 +663,12 @@ interface OpenResume {
   closed: boolean
 }
 
+/** The release of one claimed handoff's `uncertain` resume, while the user decides. */
+interface OpenRelease {
+  managedRef: string
+  preview: HandoffResumeReleasePreview
+}
+
 /** How the last resume ended. */
 type ResumeOutcome = { kind: 'started'; start: HandoffResumeStart } | { kind: 'cancelled'; cancel: HandoffResumeCancel }
 
@@ -668,6 +705,9 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
   const [claimedFailure, setClaimedFailure] = useState<HandoffFailure | null>(null)
   /** The managed ref of the claimed-list row whose resume is open, or `null` when the open resume follows a claim in this panel. */
   const [resumeRow, setResumeRow] = useState<string | null>(null)
+  /** The release the user is deciding on, and the last one recorded. */
+  const [release, setRelease] = useState<OpenRelease | null>(null)
+  const [released, setReleased] = useState<HandoffResumeRelease | null>(null)
 
   /** One step at a time, readable in the tick a second click lands in. */
   const busyRef = useRef(false)
@@ -984,6 +1024,38 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
     )
   }
 
+  function handleReleasePreview(managedRef: string) {
+    setReleased(null)
+    void run(
+      'previewing release',
+      () => handoffResumeReleasePreview(managedRef),
+      (preview) => setRelease({ managedRef, preview }),
+      (read) => {
+        if (read.kind === 'handoff' && RELEASE_CLOSING_CODES.has(read.error.code)) refreshClaimed()
+      },
+    )
+  }
+
+  function handleRelease() {
+    if (release === null) return
+    const { managedRef, preview } = release
+    void run(
+      'releasing',
+      () => handoffResumeRelease(managedRef, preview.head, preview.changed, true),
+      (result) => {
+        setRelease(null)
+        setReleased(result)
+        refreshClaimed()
+      },
+      (read) => {
+        if (read.kind === 'handoff' && RELEASE_CLOSING_CODES.has(read.error.code)) {
+          setRelease(null)
+          refreshClaimed()
+        }
+      },
+    )
+  }
+
   const busy = step !== 'idle'
   const resumeOffered = received !== null && (claimed !== null || received.state === 'claimed')
   const resumePromptBytes = promptByteLength(resumePrompt)
@@ -1241,12 +1313,50 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
                     {adapterId === null ? 'Resume with an adapter' : `Resume with ${stripControlCharacters(adapterId)}`}
                   </button>
                 )}
+                {canReleaseClaimed(entry) && (
+                  <button
+                    type="button"
+                    aria-label={`Release resume ${entry.handoffId}`}
+                    onClick={() => handleReleasePreview(entry.managedRef)}
+                    disabled={busy || runActive}
+                  >
+                    Release resume
+                  </button>
+                )}
               </li>
             ))}
           </FactList>
         )}
         {!busy && resumeNeeds.length > 0 && claimedList !== null && claimedList.handoffs.some(canResumeClaimed) && (
           <p>{`Resume needs: ${resumeNeeds.join(', ')}.`}</p>
+        )}
+        {!busy && runActive && claimedList !== null && claimedList.handoffs.some(canReleaseClaimed) && (
+          <p>Release needs: the run to end.</p>
+        )}
+        {released !== null && (
+          <p aria-label="Released">
+            {`Released ${released.handoffId}: the earlier ${released.previous} result stays in the record, and the resume can be started again with its normal approval.`}
+          </p>
+        )}
+        {release !== null && (
+          <section aria-label="Release resume preview">
+            <p aria-label="Release worktree">
+              {'Worktree: '}
+              <PlainTextLine text={release.preview.worktreeDisplayPath} />
+              {`, at commit ${shortCommit(release.preview.head)}, ${release.preview.changed ? 'with changes' : 'with no changes'}.`}
+            </p>
+            <p aria-label="Release warning">
+              Omnifrons cannot prove that no agent from an earlier session is still running in this worktree. Releasing
+              records the release, keeps the earlier uncertain result in the record, and allows a new resume with its
+              normal approval.
+            </p>
+            <button type="button" onClick={handleRelease} disabled={busy || runActive}>
+              Confirm release
+            </button>
+            <button type="button" onClick={() => setRelease(null)} disabled={busy}>
+              Keep it uncertain
+            </button>
+          </section>
         )}
         {resumeRow !== null && resume !== null && (
           <ResumeBlock

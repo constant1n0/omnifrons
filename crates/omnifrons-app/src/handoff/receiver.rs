@@ -207,6 +207,7 @@ pub fn receive_preview(
                 worktree: None,
                 remote_deleted: false,
                 resume: None,
+                released: None,
             };
             save(ports, &record)?;
             record

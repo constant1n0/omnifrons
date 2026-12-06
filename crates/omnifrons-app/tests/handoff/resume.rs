@@ -12,12 +12,13 @@ use omnifrons_app::contract::definition::{InMemoryDefinitionTree, TreeSnapshotBu
 use omnifrons_app::contract::publication::FakeHasher;
 use omnifrons_app::definition::DefinitionPorts;
 use omnifrons_app::handoff::git_port::StatusFacts;
-use omnifrons_app::handoff::record::{ReceivedRecord, ResumeMark};
+use omnifrons_app::handoff::record::{ReceivedRecord, ReleasedMark, ResumeMark, ResumeRelease};
 use omnifrons_app::handoff::store::Role;
 use omnifrons_app::handoff::{
     ClaimRequest, HandoffError, HandoffStore, HarnessRun, InvalidHandoff, PlanRequest, ResumeEnd,
     ResumeRefusal, ResumeRequest, ResumeState, approve_with_task, claim, confirm_public_remote,
-    list_claimed, plan_resume, prepare, prepare_resume, publish, receive_preview, record_resume,
+    inspect_release, list_claimed, plan_resume, prepare, prepare_resume, publish, receive_preview,
+    record_resume, release_resume,
 };
 use omnifrons_app::handoff::{abandon_resume, begin_resume};
 use omnifrons_app::switch::SwitchOutcome;
@@ -639,4 +640,258 @@ fn a_claimed_handoff_whose_worktree_is_gone_is_flagged_not_present() {
     assert_eq!(listed.len(), 1);
     assert!(!listed[0].worktree_present);
     assert_eq!(listed[0].worktree, pair.worktree);
+}
+
+/// Leaves the resume `uncertain` the way a failed spawn does.
+fn make_uncertain(pair: &Pair) {
+    let plan = pair.plan("go").expect("plan");
+    record_resume(
+        &pair.receiver.ports(),
+        &pair.managed(),
+        ResumeEnd::SpawnFailed(&plan),
+    )
+    .expect("record");
+}
+
+/// Leaves the `starting` marker of a start whose outcome was lost.
+fn make_starting(pair: &Pair) {
+    let plan = pair.plan("go").expect("plan");
+    begin_resume(&pair.receiver.ports(), &pair.managed(), &plan).expect("begin");
+}
+
+fn release(pair: &Pair) -> Result<ResumeRelease, HandoffError> {
+    let view = inspect_release(&pair.receiver.ports(), &pair.managed())?;
+    release_resume(
+        &pair.receiver.ports(),
+        &pair.managed(),
+        &view.head,
+        view.changed,
+    )
+}
+
+#[test]
+fn the_release_preview_shows_the_head_the_changes_and_the_mark_and_writes_nothing() {
+    let pair = Pair::new(None);
+    make_uncertain(&pair);
+    let before = pair.record();
+    let view = inspect_release(&pair.receiver.ports(), &pair.managed()).expect("inspect");
+    assert_eq!(view.handoff, pair.id);
+    assert_eq!(view.worktree, pair.worktree);
+    assert_eq!(view.head, pair.record().commit);
+    assert!(!view.changed);
+    assert_eq!(view.mark, ReleasedMark::Uncertain);
+    assert_eq!(view.releases, 0);
+    assert_eq!(pair.record(), before, "a preview writes nothing");
+
+    pair.change_worktree();
+    let view = inspect_release(&pair.receiver.ports(), &pair.managed()).expect("inspect");
+    assert!(view.changed);
+
+    let starting = Pair::new(None);
+    make_starting(&starting);
+    let view = inspect_release(&starting.receiver.ports(), &starting.managed()).expect("inspect");
+    assert_eq!(view.mark, ReleasedMark::Starting);
+}
+
+#[test]
+fn only_an_uncertain_or_starting_resume_can_be_released() {
+    let none = Pair::new(None);
+    let claimed = Pair::new(None);
+    let plan = claimed.plan("go").expect("plan");
+    record_resume(
+        &claimed.receiver.ports(),
+        &claimed.managed(),
+        ResumeEnd::Spawned(&plan),
+    )
+    .expect("record");
+    let aborted = Pair::new(None);
+    record_resume(
+        &aborted.receiver.ports(),
+        &aborted.managed(),
+        ResumeEnd::Cancelled(&aborted.id),
+    )
+    .expect("record");
+    for pair in [&none, &claimed, &aborted] {
+        let before = pair.record();
+        assert_eq!(
+            refusal(inspect_release(&pair.receiver.ports(), &pair.managed()).unwrap_err()),
+            ResumeRefusal::NotReleasable
+        );
+        assert_eq!(
+            refusal(release(pair).unwrap_err()),
+            ResumeRefusal::NotReleasable
+        );
+        assert_eq!(pair.record(), before, "a refused release writes nothing");
+    }
+    let unclaimed = Pair::build(None, false, false);
+    assert_eq!(
+        refusal(release(&unclaimed).unwrap_err()),
+        ResumeRefusal::NotClaimed
+    );
+    let gone = Pair::new(None);
+    make_uncertain(&gone);
+    gone.receiver.git.worktrees.borrow_mut().clear();
+    assert_eq!(
+        refusal(release(&gone).unwrap_err()),
+        ResumeRefusal::WorktreeMissing
+    );
+}
+
+#[test]
+fn a_release_checks_the_agent_of_the_ref_like_the_other_steps() {
+    let pair = Pair::new(None);
+    make_uncertain(&pair);
+    let other = ManagedRef::new(
+        omnifrons_domain::handoff::ids::LogicalAgentId::new("other-agent").expect("agent"),
+        pair.id.clone(),
+    );
+    let ports = pair.receiver.ports();
+    assert_eq!(
+        inspect_release(&ports, &other).unwrap_err(),
+        HandoffError::NotPreviewed
+    );
+    assert_eq!(
+        release_resume(&ports, &other, &pair.record().commit, false).unwrap_err(),
+        HandoffError::NotPreviewed
+    );
+}
+
+#[test]
+fn a_release_keeps_the_previous_mark_and_count_and_opens_the_resume_again() {
+    let pair = Pair::new(None);
+    make_uncertain(&pair);
+    assert_eq!(
+        release(&pair),
+        Ok(ResumeRelease {
+            previous: ReleasedMark::Uncertain,
+            count: 1
+        })
+    );
+    let record = pair.record();
+    assert_eq!(record.resume, None);
+    assert_eq!(
+        record.released,
+        Some(ResumeRelease {
+            previous: ReleasedMark::Uncertain,
+            count: 1
+        })
+    );
+    // Prepare, plan and start work again, with the normal approval.
+    pair.prepare().expect("prepare again");
+    let plan = pair.plan("again").expect("plan again");
+    begin_resume(&pair.receiver.ports(), &pair.managed(), &plan).expect("begin again");
+    assert_eq!(pair.record().resume, Some(ResumeMark::Starting));
+    assert_eq!(pair.record().released.map(|r| r.count), Some(1));
+    // A lost outcome is released again from `starting`, and counted.
+    assert_eq!(
+        release(&pair),
+        Ok(ResumeRelease {
+            previous: ReleasedMark::Starting,
+            count: 2
+        })
+    );
+    let plan = pair.plan("third").expect("plan");
+    record_resume(
+        &pair.receiver.ports(),
+        &pair.managed(),
+        ResumeEnd::Spawned(&plan),
+    )
+    .expect("record");
+    assert_eq!(
+        pair.record().resume,
+        Some(ResumeMark::Outcome(SwitchOutcome::Claimed))
+    );
+    assert_eq!(pair.record().released.map(|r| r.count), Some(2));
+    assert_eq!(
+        refusal(release(&pair).unwrap_err()),
+        ResumeRefusal::NotReleasable,
+        "a claimed resume cannot be released"
+    );
+}
+
+#[test]
+fn a_release_refuses_a_worktree_that_changed_since_the_preview() {
+    let changed = Pair::new(None);
+    make_uncertain(&changed);
+    let view = inspect_release(&changed.receiver.ports(), &changed.managed()).expect("inspect");
+    changed.change_worktree();
+    assert_eq!(
+        refusal(
+            release_resume(
+                &changed.receiver.ports(),
+                &changed.managed(),
+                &view.head,
+                view.changed
+            )
+            .unwrap_err()
+        ),
+        ResumeRefusal::ReleaseDrifted
+    );
+    assert_eq!(
+        changed.record().resume.map(ResumeMark::as_str),
+        Some("uncertain")
+    );
+    assert_eq!(changed.record().released, None);
+
+    let moved = Pair::new(None);
+    make_uncertain(&moved);
+    let view = inspect_release(&moved.receiver.ports(), &moved.managed()).expect("inspect");
+    moved
+        .receiver
+        .git
+        .worktrees
+        .borrow_mut()
+        .insert(moved.worktree.clone(), oid("commit", b"elsewhere"));
+    assert_eq!(
+        refusal(
+            release_resume(
+                &moved.receiver.ports(),
+                &moved.managed(),
+                &view.head,
+                view.changed
+            )
+            .unwrap_err()
+        ),
+        ResumeRefusal::ReleaseDrifted
+    );
+    assert_eq!(moved.record().released, None);
+}
+
+#[test]
+fn the_released_token_round_trips_and_a_record_from_before_has_none() {
+    let pair = Pair::new(None);
+    let mut record = pair.record();
+    assert_eq!(record.released, None);
+    assert!(!record.encode().contains("\nreleased="));
+    record.released = Some(ResumeRelease {
+        previous: ReleasedMark::Starting,
+        count: 3,
+    });
+    let text = record.encode();
+    assert!(text.contains("released=10:starting:3\n"), "{text}");
+    assert_eq!(ReceivedRecord::decode(&text), Ok(record));
+    for bad in [
+        "released=10:starting:0\n",
+        "released=9:claimed:1\n",
+        "released=10:starting:x\n",
+    ] {
+        let forged = text.replace("released=10:starting:3\n", bad);
+        assert!(ReceivedRecord::decode(&forged).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn the_claimed_listing_carries_the_release() {
+    let pair = Pair::new(None);
+    make_uncertain(&pair);
+    release(&pair).expect("release");
+    let listed = list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list");
+    assert_eq!(listed[0].resume, None);
+    assert_eq!(
+        listed[0].released,
+        Some(ResumeRelease {
+            previous: ReleasedMark::Uncertain,
+            count: 1
+        })
+    );
 }

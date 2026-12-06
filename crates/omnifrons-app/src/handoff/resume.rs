@@ -22,7 +22,7 @@
 use std::path::{Path, PathBuf};
 
 use omnifrons_domain::adapter::{AdapterId, AgentPrompt, PromptError};
-use omnifrons_domain::handoff::ids::{HandoffId, LogicalAgentId, ManagedRef};
+use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, LogicalAgentId, ManagedRef};
 use omnifrons_domain::handoff::vector::StateVector;
 use omnifrons_domain::switch_brief::{WorktreeCondition, compose_prompt, render_resume_brief};
 
@@ -32,7 +32,7 @@ use crate::switch::SwitchOutcome;
 use crate::switch_check::{SwitchCheck, switch_check};
 
 use super::receiver::{received_ref, validate};
-use super::record::{ReceivedRecord, ResumeMark};
+use super::record::{ReceivedRecord, ReleasedMark, ResumeMark, ResumeRelease};
 use super::store::{Role, Terminal};
 use super::{HandoffError, HandoffPorts, InvalidHandoff, project_of, repository};
 
@@ -57,6 +57,13 @@ pub enum ResumeRefusal {
     /// The switch check's definition scan of the worktree failed.
     #[error("the target check failed: {0}")]
     Definition(DefinitionError),
+    /// Only a resume marked `uncertain` or still `starting` can be released.
+    #[error("only an uncertain or unfinished resume can be released")]
+    NotReleasable,
+    /// The worktree's `HEAD` or changes differ from what the release
+    /// preview showed.
+    #[error("the worktree changed since the release preview")]
+    ReleaseDrifted,
     /// The brief and the user's prompt together exceed the prompt cap.
     #[error("the startup brief and the prompt together exceed the prompt size cap")]
     PromptTooLarge,
@@ -226,6 +233,8 @@ pub struct ClaimedSummary {
     pub worktree_present: bool,
     /// What the resume has come to; `None` while it was never started.
     pub resume: Option<ResumeMark>,
+    /// The releases of an `uncertain` resume, and what the last cleared.
+    pub released: Option<ResumeRelease>,
     /// When the handoff was prepared, from its id (the record keeps no
     /// claim time).
     pub created_unix_seconds: u64,
@@ -264,9 +273,100 @@ pub fn list_claimed(
             worktree,
             worktree_present,
             resume: record.resume,
+            released: record.released,
         });
     }
     Ok(out)
+}
+
+/// What the user sees before releasing an `uncertain` resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseView {
+    /// The handoff.
+    pub handoff: HandoffId,
+    /// The claimed worktree.
+    pub worktree: PathBuf,
+    /// The commit the worktree is at now.
+    pub head: GitObjectId,
+    /// Whether the worktree holds tracked, untracked, submodule or nested
+    /// changes now.
+    pub changed: bool,
+    /// What the release would clear.
+    pub mark: ReleasedMark,
+    /// How many releases already happened.
+    pub releases: u32,
+}
+
+/// The resume mark a release may clear: `uncertain` or `starting`.
+const fn releasable(mark: Option<ResumeMark>) -> Option<ReleasedMark> {
+    match mark {
+        Some(ResumeMark::Starting) => Some(ReleasedMark::Starting),
+        Some(ResumeMark::Outcome(SwitchOutcome::Uncertain)) => Some(ReleasedMark::Uncertain),
+        _ => None,
+    }
+}
+
+/// Read what releasing the resume of the claimed handoff would clear, and
+/// the worktree as it is now. Read-only: nothing is validated against the
+/// received ref, started, recorded or changed.
+///
+/// # Errors
+/// [`HandoffError::NotPreviewed`] for another agent's ref,
+/// [`ResumeRefusal::NotClaimed`], [`ResumeRefusal::NotReleasable`] for any
+/// mark but `uncertain` or `starting`, [`ResumeRefusal::WorktreeMissing`],
+/// and the store's and Git's failures.
+pub fn inspect_release(
+    ports: &HandoffPorts<'_>,
+    managed_ref: &ManagedRef,
+) -> Result<ReleaseView, HandoffError> {
+    let record = load(ports, managed_ref)?;
+    let mark = releasable(record.resume).ok_or(ResumeRefusal::NotReleasable)?;
+    let worktree = record.worktree.ok_or(HandoffError::RecordCorrupt)?;
+    let head = ports
+        .git
+        .worktree_head(&worktree)?
+        .ok_or(ResumeRefusal::WorktreeMissing)?;
+    let changed = !clean(ports, &worktree)?;
+    Ok(ReleaseView {
+        handoff: record.handoff,
+        worktree,
+        head,
+        changed,
+        mark,
+        releases: record.released.map_or(0, |released| released.count),
+    })
+}
+
+/// Release an `uncertain` (or unfinished) resume the user confirmed after
+/// [`inspect_release`]: the mark is cleared so the handoff can be resumed
+/// again, and the release is recorded with what it cleared and a running
+/// count. The worktree must still be at `head` with the same `changed`
+/// state the preview showed.
+///
+/// # Errors
+/// As [`inspect_release`], and [`ResumeRefusal::ReleaseDrifted`] when the
+/// worktree differs from the preview; nothing is recorded then.
+pub fn release_resume(
+    ports: &HandoffPorts<'_>,
+    managed_ref: &ManagedRef,
+    head: &GitObjectId,
+    changed: bool,
+) -> Result<ResumeRelease, HandoffError> {
+    let view = inspect_release(ports, managed_ref)?;
+    if &view.head != head || view.changed != changed {
+        return Err(ResumeRefusal::ReleaseDrifted.into());
+    }
+    let mut record = load(ports, managed_ref)?;
+    let released = ResumeRelease {
+        previous: view.mark,
+        count: view.releases.saturating_add(1),
+    };
+    record.resume = None;
+    record.released = Some(released);
+    ports
+        .store
+        .save(Role::Receiver, &view.handoff, &record.encode())?;
+    Ok(released)
 }
 
 /// A claimed handoff, validated again from its received ref.

@@ -74,8 +74,9 @@ use omnifrons_app::handoff::{
     ClaimRequest, GitPortError, HandoffError, HandoffPorts, HarnessRun, InvalidHandoff,
     PlanRequest, PrepareRequest, RemoteRejection, ResumeEnd, ResumePlan, ResumeRefusal,
     ResumeRequest, ResumeState, StaleCleanup, approve_with_task, cancel, check_consent, claim,
-    cleanup_stale, confirm_public_remote, grant_consent, list_claimed, list_remote, list_sent,
-    plan_resume, prepare, prepare_resume, publish, receive_preview, record_resume,
+    cleanup_stale, confirm_public_remote, grant_consent, inspect_release, list_claimed,
+    list_remote, list_sent, plan_resume, prepare, prepare_resume, publish, receive_preview,
+    record_resume, release_resume,
 };
 use omnifrons_app::handoff::{abandon_resume, begin_resume};
 use omnifrons_app::launch_gate::GateDecision;
@@ -99,9 +100,10 @@ use crate::ipc::dto::{
     HandoffClaimDto, HandoffClaimedListDto, HandoffCleanupDto, HandoffConfirmDto,
     HandoffConsentCheckDto, HandoffConsentDto, HandoffConsentGrantDto, HandoffPrepareDto,
     HandoffPublishDto, HandoffReceivePreviewDto, HandoffRemoteListDto, HandoffResumeCancelDto,
-    HandoffResumePrepareDto, HandoffResumeResultDto, HandoffResumeStartDto, HandoffSentListDto,
-    HarnessFrame, HarnessKindDto, ProcessIdDto, ShellError, ShellErrorCode, ShellErrorDetail,
-    SwitchOutcomeTag, WorkspaceDto,
+    HandoffResumePrepareDto, HandoffResumeReleaseDto, HandoffResumeReleasePreviewDto,
+    HandoffResumeResultDto, HandoffResumeStartDto, HandoffSentListDto, HarnessFrame,
+    HarnessKindDto, ProcessIdDto, ShellError, ShellErrorCode, ShellErrorDetail, SwitchOutcomeTag,
+    WorkspaceDto,
 };
 use crate::ipc::publication::RunActivity;
 use crate::outbox_state::OutboxState;
@@ -562,6 +564,14 @@ fn resume_refusal(refusal: ResumeRefusal) -> ShellError {
                 outcome: outcome.into(),
             },
         ),
+        ResumeRefusal::NotReleasable => ShellError::new(
+            Code::HandoffNotReleasable,
+            "only a resume marked uncertain or still starting can be released",
+        ),
+        ResumeRefusal::ReleaseDrifted => ShellError::new(
+            Code::HandoffReleaseDrifted,
+            "the worktree changed since the release preview; preview it again",
+        ),
         ResumeRefusal::Definition(error) => ShellError::from(error),
         ResumeRefusal::PromptTooLarge => ShellError::new(
             Code::PromptTooLarge,
@@ -869,6 +879,58 @@ pub(crate) fn resume_plan_for(
         },
     )
     .map_err(handoff_error)
+}
+
+/// Show what releasing the `uncertain` resume of `managed_ref` would clear
+/// and the worktree as it is now, refusing while a process runs. Records
+/// nothing.
+pub(crate) fn resume_release_preview_for(
+    activity: &(impl RunActivity + ?Sized),
+    ports: &HandoffPorts<'_>,
+    managed_ref: &ManagedRef,
+) -> Result<HandoffResumeReleasePreviewDto, ShellError> {
+    if activity.any_running() {
+        return Err(release_process_running());
+    }
+    inspect_release(ports, managed_ref)
+        .map(|view| HandoffResumeReleasePreviewDto::from_view(&view))
+        .map_err(handoff_error)
+}
+
+/// Release the resume of `managed_ref` the user confirmed after the
+/// preview that showed `head` and `changed`. Refused while a process runs,
+/// then unless `confirmed`, before the store is read; refused again when
+/// the worktree no longer matches the preview.
+pub(crate) fn resume_release_for(
+    activity: &(impl RunActivity + ?Sized),
+    ports: &HandoffPorts<'_>,
+    managed_ref: &ManagedRef,
+    head: &str,
+    changed: bool,
+    confirmed: bool,
+) -> Result<HandoffResumeReleaseDto, ShellError> {
+    if activity.any_running() {
+        return Err(release_process_running());
+    }
+    if !confirmed {
+        return Err(ShellError::new(
+            ShellErrorCode::HandoffReleaseUnconfirmed,
+            "releasing a resume needs your explicit confirmation",
+        ));
+    }
+    let head = GitObjectId::parse(head)
+        .map_err(|_| invalid_request("the previewed commit is not a Git object id"))?;
+    release_resume(ports, managed_ref, &head, changed)
+        .map(|released| HandoffResumeReleaseDto::from_release(managed_ref.handoff(), released))
+        .map_err(handoff_error)
+}
+
+/// The refusal of a release while any process runs.
+fn release_process_running() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::RunActive,
+        "a run is still active; stop it before releasing a resume",
+    )
 }
 
 /// What the shell spawns a resume's target with, read from its plan.
@@ -1588,6 +1650,84 @@ pub async fn handoff_resume_start(
         concluded.workspace,
         concluded.result,
     ))
+}
+
+/// Show what releasing the `uncertain` resume of `managed_ref` would clear
+/// and the worktree's current commit and changes. Takes the launch slot
+/// like the resume's start, so a release cannot race a start. Records
+/// nothing.
+///
+/// # Errors
+///
+/// `invalid-request`, `run-active` while the slot is taken or a process
+/// runs, `workspace-unavailable`, [`handoff_error`]'s codes
+/// (`handoff-not-releasable`, `handoff-not-claimed`,
+/// `handoff-worktree-missing`...), `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_resume_release_preview(
+    app: AppHandle,
+    managed_ref: String,
+) -> Result<HandoffResumeReleasePreviewDto, ShellError> {
+    let managed_ref = parse_managed_ref(&managed_ref)?;
+    let tracker = app.state::<AdapterState>().runs.clone();
+    let _slot = begin_step(&tracker)?;
+    workspace(&app)?;
+    let step_app = app.clone();
+    crate::ipc::commands::with_supervisor(
+        app,
+        task_panicked(
+            ShellErrorCode::HandoffStoreUnavailable,
+            "the release could not be previewed",
+        ),
+        move |supervisor| {
+            let supervisor: &TokioProcessSupervisor = supervisor;
+            step_app
+                .state::<HandoffShellState>()
+                .step(|ports| resume_release_preview_for(supervisor, ports, &managed_ref))
+        },
+    )
+    .await?
+}
+
+/// Release the `uncertain` (or unfinished) resume of `managed_ref` after
+/// the user confirmed it: the mark is cleared so the handoff can be
+/// resumed again with its normal approval, and the release is recorded
+/// with the mark it cleared. `head` and `changed` are the preview's; a
+/// worktree that differs is refused.
+///
+/// # Errors
+///
+/// `invalid-request`, `run-active` while the slot is taken or a process
+/// runs, `handoff-release-unconfirmed` unless `confirmed` is true,
+/// `handoff-release-drifted`, [`handoff_error`]'s codes
+/// (`handoff-not-releasable`...), `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_resume_release(
+    app: AppHandle,
+    managed_ref: String,
+    head: String,
+    changed: bool,
+    confirmed: bool,
+) -> Result<HandoffResumeReleaseDto, ShellError> {
+    let managed_ref = parse_managed_ref(&managed_ref)?;
+    let tracker = app.state::<AdapterState>().runs.clone();
+    let _slot = begin_step(&tracker)?;
+    workspace(&app)?;
+    let step_app = app.clone();
+    crate::ipc::commands::with_supervisor(
+        app,
+        task_panicked(
+            ShellErrorCode::HandoffStoreUnavailable,
+            "the resume could not be released",
+        ),
+        move |supervisor| {
+            let supervisor: &TokioProcessSupervisor = supervisor;
+            step_app.state::<HandoffShellState>().step(|ports| {
+                resume_release_for(supervisor, ports, &managed_ref, &head, changed, confirmed)
+            })
+        },
+    )
+    .await?
 }
 
 /// Cancel a resume before any spawn: records `aborted`. Nothing is
@@ -2865,7 +3005,7 @@ mod tests {
     #[test]
     fn the_claimed_listing_carries_the_resume_mark_and_the_worktree_presence() {
         use omnifrons_app::handoff::ClaimedSummary;
-        use omnifrons_app::handoff::record::ResumeMark;
+        use omnifrons_app::handoff::record::{ReleasedMark, ResumeMark, ResumeRelease};
         use omnifrons_app::switch::SwitchOutcome;
         use omnifrons_domain::handoff::ids::LogicalAgentId;
 
@@ -2878,6 +3018,7 @@ mod tests {
             worktree: std::path::PathBuf::from("/work/claimed"),
             worktree_present: present,
             resume,
+            released: None,
             created_unix_seconds: 1_790_000_000,
         };
         let ref_name = format!("refs/omnifrons/handoffs/claude-code/{}", handoff_id());
@@ -2899,6 +3040,8 @@ mod tests {
                 "worktreeDisplayPath": "/work/claimed",
                 "worktreePresent": true,
                 "resume": null,
+                "releases": 0,
+                "previousResume": null,
                 "createdUnixSeconds": 1_790_000_000,
             })
         );
@@ -2919,6 +3062,28 @@ mod tests {
             ]
         );
         assert_eq!(wire["handoffs"][3]["worktreePresent"], json!(false));
+        let released = [ClaimedSummary {
+            released: Some(ResumeRelease {
+                previous: ReleasedMark::Uncertain,
+                count: 2,
+            }),
+            ..entry(None, true)
+        }];
+        let wire_after = json_of(&HandoffClaimedListDto::from_claimed(&released));
+        assert_eq!(wire_after["handoffs"][0]["resume"], json!("released"));
+        assert_eq!(wire_after["handoffs"][0]["releases"], json!(2));
+        assert_eq!(
+            wire_after["handoffs"][0]["previousResume"],
+            json!("uncertain")
+        );
+        // A start after a release shows its own mark; the history stays.
+        let again = [ClaimedSummary {
+            resume: Some(ResumeMark::Starting),
+            ..released[0].clone()
+        }];
+        let wire_after = json_of(&HandoffClaimedListDto::from_claimed(&again));
+        assert_eq!(wire_after["handoffs"][0]["resume"], json!("starting"));
+        assert_eq!(wire_after["handoffs"][0]["releases"], json!(2));
     }
 
     /// The receiver's preview and the listings carry every field the
@@ -3595,6 +3760,139 @@ mod tests {
         }
 
         #[test]
+        fn the_release_payloads_carry_every_field() {
+            use crate::ipc::dto::{HandoffResumeReleaseDto, HandoffResumeReleasePreviewDto};
+            use omnifrons_app::handoff::ReleaseView;
+            use omnifrons_app::handoff::record::{ReleasedMark, ResumeRelease};
+
+            let view = ReleaseView {
+                handoff: super::handoff_id(),
+                worktree: std::path::PathBuf::from("/work/receiver-handoffs/x"),
+                head: super::oid('c'),
+                changed: true,
+                mark: ReleasedMark::Starting,
+                releases: 1,
+            };
+            assert_eq!(
+                json_of(&HandoffResumeReleasePreviewDto::from_view(&view)),
+                serde_json::json!({
+                    "schema": "omnifrons.handoff-resume-release-preview/1",
+                    "handoffId": super::handoff_id().as_str(),
+                    "worktreeDisplayPath": "/work/receiver-handoffs/x",
+                    "head": "c".repeat(40),
+                    "changed": true,
+                    "previous": "starting",
+                    "releases": 1,
+                })
+            );
+            let released = ResumeRelease {
+                previous: ReleasedMark::Uncertain,
+                count: 2,
+            };
+            assert_eq!(
+                json_of(&HandoffResumeReleaseDto::from_release(
+                    &super::handoff_id(),
+                    released
+                )),
+                serde_json::json!({
+                    "schema": "omnifrons.handoff-resume-release/1",
+                    "handoffId": super::handoff_id().as_str(),
+                    "previous": "uncertain",
+                    "releases": 2,
+                })
+            );
+        }
+
+        #[test]
+        fn a_release_is_refused_while_a_process_runs_unconfirmed_or_with_a_bad_head() {
+            let scratch = super::Scratch::new("resume-release");
+            scratch.init(&[("a.txt", "a\n")]);
+            let real = scratch.ports();
+            let managed = omnifrons_domain::handoff::ids::ManagedRef::new(
+                omnifrons_domain::handoff::ids::LogicalAgentId::new("claude-code").expect("agent"),
+                super::handoff_id(),
+            );
+            let head = "c".repeat(40);
+            let code = |result: Result<_, crate::ipc::dto::ShellError>| {
+                json_of(&result.map(|_: serde_json::Value| ()).expect_err("refused"))["code"]
+                    .clone()
+            };
+            // A running process refuses both, before anything is read.
+            assert_eq!(
+                code(
+                    super::super::resume_release_preview_for(&super::Busy, &real.ports(), &managed)
+                        .map(|dto| json_of(&dto))
+                ),
+                "run-active"
+            );
+            assert_eq!(
+                code(
+                    super::super::resume_release_for(
+                        &super::Busy,
+                        &real.ports(),
+                        &managed,
+                        &head,
+                        false,
+                        true
+                    )
+                    .map(|dto| json_of(&dto))
+                ),
+                "run-active"
+            );
+            // Idle, an unconfirmed release is refused before the store is read.
+            assert_eq!(
+                code(
+                    super::super::resume_release_for(
+                        &super::Idle,
+                        &real.ports(),
+                        &managed,
+                        &head,
+                        false,
+                        false
+                    )
+                    .map(|dto| json_of(&dto))
+                ),
+                "handoff-release-unconfirmed"
+            );
+            assert_eq!(
+                code(
+                    super::super::resume_release_for(
+                        &super::Idle,
+                        &real.ports(),
+                        &managed,
+                        "not-a-commit",
+                        false,
+                        true
+                    )
+                    .map(|dto| json_of(&dto))
+                ),
+                "invalid-request"
+            );
+            // Confirmed and idle, it reaches the store and finds no such handoff.
+            assert_eq!(
+                code(
+                    super::super::resume_release_for(
+                        &super::Idle,
+                        &real.ports(),
+                        &managed,
+                        &head,
+                        false,
+                        true
+                    )
+                    .map(|dto| json_of(&dto))
+                ),
+                "handoff-unknown"
+            );
+            assert_eq!(
+                code(
+                    super::super::resume_release_preview_for(&super::Idle, &real.ports(), &managed)
+                        .map(|dto| json_of(&dto))
+                ),
+                "handoff-unknown"
+            );
+        }
+
+        #[test]
         fn every_resume_refusal_answers_its_fixed_code() {
             for (refusal, code) in [
                 (ResumeRefusal::NotClaimed, "handoff-not-claimed"),
@@ -3604,6 +3902,8 @@ mod tests {
                     ResumeRefusal::WorktreeUnreadable,
                     "handoff-worktree-missing",
                 ),
+                (ResumeRefusal::NotReleasable, "handoff-not-releasable"),
+                (ResumeRefusal::ReleaseDrifted, "handoff-release-drifted"),
                 (ResumeRefusal::PromptTooLarge, "prompt-too-large"),
                 (ResumeRefusal::PromptContainsNul, "invalid-request"),
             ] {

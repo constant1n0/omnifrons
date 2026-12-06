@@ -19,6 +19,8 @@ import {
   handoffFailure,
   handoffListClaimed,
   handoffListRemote,
+  handoffResumeRelease,
+  handoffResumeReleasePreview,
   handoffListSent,
   handoffPrepare,
   handoffPublish,
@@ -39,6 +41,8 @@ import {
   type HandoffPublish,
   type HandoffReceivePreview,
   type HandoffClaimedList,
+  type HandoffResumeRelease,
+  type HandoffResumeReleasePreview,
   type HandoffRemoteList,
   type HandoffResumePrepare,
   type HandoffResumeStart,
@@ -159,6 +163,8 @@ const CLAIMED_LIST: HandoffClaimedList = {
       worktreeDisplayPath: '/home/u/repo-handoffs/claimed',
       worktreePresent: true,
       resume: null,
+      releases: 0,
+      previousResume: null,
       createdUnixSeconds: 1_796_126_400,
     },
     {
@@ -168,6 +174,8 @@ const CLAIMED_LIST: HandoffClaimedList = {
       worktreeDisplayPath: '/home/u/repo-handoffs/old',
       worktreePresent: false,
       resume: 'uncertain',
+      releases: 1,
+      previousResume: 'starting',
       createdUnixSeconds: 1_795_165_200,
     },
   ],
@@ -832,6 +840,63 @@ describe('handoffResumeStart', () => {
   })
 })
 
+const RELEASE_PREVIEW: HandoffResumeReleasePreview = {
+  schema: 'omnifrons.handoff-resume-release-preview/1',
+  handoffId: HID,
+  worktreeDisplayPath: '/home/u/repo-handoffs/claimed',
+  head: COMMIT,
+  changed: true,
+  previous: 'uncertain',
+  releases: 0,
+}
+
+const RELEASED: HandoffResumeRelease = {
+  schema: 'omnifrons.handoff-resume-release/1',
+  handoffId: HID,
+  previous: 'starting',
+  releases: 2,
+}
+
+describe('handoffResumeReleasePreview', () => {
+  it('invokes handoff_resume_release_preview with exactly { managedRef } and reads the worktree and the mark', async () => {
+    const calls = answer('handoff_resume_release_preview', RELEASE_PREVIEW)
+
+    await expect(handoffResumeReleasePreview(REF)).resolves.toEqual(RELEASE_PREVIEW)
+
+    expect(calls).toEqual([{ cmd: 'handoff_resume_release_preview', args: { managedRef: REF } }])
+  })
+
+  it.each([
+    ['head', { ...RELEASE_PREVIEW, head: 'main' }],
+    ['changed', { ...RELEASE_PREVIEW, changed: 'yes' }],
+    ['previous', { ...RELEASE_PREVIEW, previous: 'claimed' }],
+    ['releases', { ...RELEASE_PREVIEW, releases: -1 }],
+    ['worktreeDisplayPath', { ...RELEASE_PREVIEW, worktreeDisplayPath: undefined }],
+  ])('refuses an answer malformed at %s', async (field, value) => {
+    answer('handoff_resume_release_preview', value)
+
+    expect(await malformedField(handoffResumeReleasePreview(REF))).toBe(field)
+  })
+})
+
+describe('handoffResumeRelease', () => {
+  it('invokes handoff_resume_release with the ref, the previewed head and changes, and the confirmation', async () => {
+    const calls = answer('handoff_resume_release', RELEASED)
+
+    await expect(handoffResumeRelease(REF, COMMIT, true, true)).resolves.toEqual(RELEASED)
+
+    expect(calls).toEqual([
+      { cmd: 'handoff_resume_release', args: { managedRef: REF, head: COMMIT, changed: true, confirmed: true } },
+    ])
+  })
+
+  it('refuses an answer for another schema or a bad mark', async () => {
+    answer('handoff_resume_release', { ...RELEASED, previous: 'aborted' })
+
+    expect(await malformedField(handoffResumeRelease(REF, COMMIT, false, true))).toBe('previous')
+  })
+})
+
 describe('handoffResumeCancel', () => {
   it('invokes handoff_resume_cancel with exactly { managedRef } and reads aborted', async () => {
     const calls = answer('handoff_resume_cancel', {
@@ -935,6 +1000,9 @@ describe('handoffFailure', () => {
     'handoff-not-claimed',
     'handoff-not-resumable',
     'handoff-worktree-missing',
+    'handoff-not-releasable',
+    'handoff-release-unconfirmed',
+    'handoff-release-drifted',
   ])('reads %s as a handoff code with no detail', (code) => {
     const error = { code, message: 'the shell says so' }
 
@@ -980,7 +1048,7 @@ describe('HANDOFF_ERROR_CODES, read against the shell', () => {
     const { default: source } = await import('../../../src-tauri/src/ipc/dto.rs?raw')
     const codes = shellHandoffCodes(source)
 
-    expect(codes.length).toBe(37)
+    expect(codes.length).toBe(40)
     expect(codes.filter((code) => !(HANDOFF_ERROR_CODES as readonly string[]).includes(code))).toEqual([])
   })
 })

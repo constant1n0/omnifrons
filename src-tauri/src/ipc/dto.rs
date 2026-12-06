@@ -2078,6 +2078,15 @@ pub enum ShellErrorCode {
     /// [`ShellErrorDetail::CheckpointConcluded`] with the outcome. Nothing
     /// was started.
     HandoffResumeConcluded,
+    /// Only a resume marked `uncertain` or still `starting` can be
+    /// released. Nothing was recorded.
+    HandoffNotReleasable,
+    /// A release needs the user's explicit confirmation. Nothing was
+    /// recorded.
+    HandoffReleaseUnconfirmed,
+    /// The worktree's commit or changes differ from what the release
+    /// preview showed, so the release was not recorded.
+    HandoffReleaseDrifted,
     /// A stored handoff record is not one this version reads.
     HandoffRecordCorrupt,
     /// The handoff store could not be read or written, or a handoff
@@ -4536,7 +4545,13 @@ pub struct HandoffClaimedDto {
     pub managed_ref: String,
     pub worktree_display_path: String,
     pub worktree_present: bool,
+    /// `starting`, `claimed`, `uncertain` or `aborted`; `released` while a
+    /// released resume has not been started again; `null` when never resumed.
     pub resume: Option<&'static str>,
+    /// How many times an `uncertain` resume was released.
+    pub releases: u32,
+    /// What the last release cleared (`starting` or `uncertain`), or `null`.
+    pub previous_resume: Option<&'static str>,
     pub created_unix_seconds: u64,
 }
 
@@ -4567,10 +4582,75 @@ impl HandoffClaimedListDto {
                     worktree_present: summary.worktree_present,
                     resume: summary
                         .resume
-                        .map(omnifrons_app::handoff::record::ResumeMark::as_str),
+                        .map(omnifrons_app::handoff::record::ResumeMark::as_str)
+                        .or(summary.released.map(|_| "released")),
+                    releases: summary.released.map_or(0, |released| released.count),
+                    previous_resume: summary.released.map(|released| released.previous.as_str()),
                     created_unix_seconds: summary.created_unix_seconds,
                 })
                 .collect(),
+        }
+    }
+}
+
+/// `handoff_resume_release_preview`'s payload: what releasing an
+/// `uncertain` resume would clear and the worktree as it is now. `head` and
+/// `changed` go back with the release, which refuses a worktree that
+/// differs. `worktree_display_path` is for display only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffResumeReleasePreviewDto {
+    pub schema: String,
+    pub handoff_id: String,
+    pub worktree_display_path: String,
+    pub head: String,
+    pub changed: bool,
+    /// `starting` or `uncertain`: the mark the release would clear.
+    pub previous: &'static str,
+    /// How many releases already happened.
+    pub releases: u32,
+}
+
+impl HandoffResumeReleasePreviewDto {
+    /// The wire form of `view`.
+    #[must_use]
+    pub fn from_view(view: &omnifrons_app::handoff::ReleaseView) -> Self {
+        Self {
+            schema: "omnifrons.handoff-resume-release-preview/1".to_string(),
+            handoff_id: view.handoff.as_str().to_string(),
+            worktree_display_path: view.worktree.to_string_lossy().into_owned(),
+            head: view.head.as_str().to_string(),
+            changed: view.changed,
+            previous: view.mark.as_str(),
+            releases: view.releases,
+        }
+    }
+}
+
+/// `handoff_resume_release`'s payload: the release was recorded. `previous`
+/// is the mark it cleared, which the record keeps, and `releases` how many
+/// releases the handoff has had, this one included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffResumeReleaseDto {
+    pub schema: String,
+    pub handoff_id: String,
+    pub previous: &'static str,
+    pub releases: u32,
+}
+
+impl HandoffResumeReleaseDto {
+    /// The wire form of `released` for `handoff`.
+    #[must_use]
+    pub fn from_release(
+        handoff: &omnifrons_domain::handoff::ids::HandoffId,
+        released: omnifrons_app::handoff::record::ResumeRelease,
+    ) -> Self {
+        Self {
+            schema: "omnifrons.handoff-resume-release/1".to_string(),
+            handoff_id: handoff.as_str().to_string(),
+            previous: released.previous.as_str(),
+            releases: released.count,
         }
     }
 }
