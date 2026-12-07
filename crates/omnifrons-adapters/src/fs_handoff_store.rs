@@ -18,8 +18,10 @@
 //! that is hard-linked to `<id>.terminal`; a link never replaces a name,
 //! so of two terminal states racing exactly one is recorded. On a file
 //! system without hard links the final name is created exclusively and
-//! written (the first still wins; a half-written token reads as
-//! `Unavailable`, failing closed), as the checkpoint store does.
+//! written (the first still wins; a token left half-written by a crash
+//! reads as `Malformed`, which every caller refuses as it does
+//! `Unavailable`, and which the discard may set aside), as the checkpoint
+//! store does.
 //!
 //! **Discard.** [`HandoffStore::discard`] sets a record and its terminal
 //! marker aside in `<role>/discarded/<id>.<n>.record` and

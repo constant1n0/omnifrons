@@ -821,7 +821,16 @@ impl HandoffStore for MemoryStore {
         if let Some(error) = self.terminal_failures.borrow().get(id) {
             return Err(*error);
         }
-        self.load(role, id)?;
+        // Checked directly rather than through `load`, so a failure
+        // injected into `load_failures` fails `load` alone, as a record file
+        // that cannot be read leaves its marker readable on disk.
+        if !self
+            .records
+            .borrow()
+            .contains_key(&(role.as_str(), id.clone()))
+        {
+            return Err(HandoffStoreError::NotFound);
+        }
         Ok(self
             .terminals
             .borrow()

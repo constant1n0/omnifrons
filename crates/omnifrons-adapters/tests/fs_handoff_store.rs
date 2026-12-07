@@ -444,6 +444,13 @@ fn a_marker_that_names_no_state_is_malformed_not_unavailable() {
         store.terminal(Role::Receiver, &id(1)),
         Err(HandoffStoreError::Malformed)
     );
+    // What a crash halfway through writing `claimed` leaves on a file
+    // system without hard links.
+    std::fs::write(&marker, "clai").expect("write a truncated marker");
+    assert_eq!(
+        store.terminal(Role::Receiver, &id(1)),
+        Err(HandoffStoreError::Malformed)
+    );
 }
 
 /// A marker that cannot be hard-linked (here a directory, which no
