@@ -557,7 +557,10 @@ fn self_exit_verdict(
 
 /// Without `/proc` there is no census to settle from (see the `Census`
 /// stub): the reap-derived state stands, unless a reader outlasted the
-/// exit grace or a census refresh in flight at the exit was dropped.
+/// exit grace. A refresh dropped at the exit is ignored here: off Linux it
+/// walks nothing, so it cannot have sighted a descendant, and an
+/// unfinished no-op on a busy blocking pool must not turn a clean exit
+/// uncertain.
 #[cfg(not(target_os = "linux"))]
 fn self_exit_verdict(
     census: &Census,
@@ -567,8 +570,8 @@ fn self_exit_verdict(
     walk_dropped: bool,
     trusted: &[GroupMember],
 ) -> SelfExitVerdict {
-    let _ = (census, id, trusted);
-    if lingering || walk_dropped {
+    let _ = (census, id, trusted, walk_dropped);
+    if lingering {
         SelfExitVerdict::unproven(lingering)
     } else {
         SelfExitVerdict {
