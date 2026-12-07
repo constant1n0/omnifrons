@@ -332,6 +332,41 @@ fn a_refused_update_puts_the_received_ref_back_at_the_earlier_commit() {
 }
 
 #[test]
+fn the_received_ref_goes_back_in_one_move_never_through_a_create() {
+    let pair = Pair::new();
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+    let forged = forged_on(&pair, &pair.commit);
+    pair.sender
+        .git
+        .world
+        .remote
+        .borrow_mut()
+        .insert(pair.managed().to_string(), forged);
+    // A delete followed by a create would lose the ref here.
+    pair.receiver.git.fail_once("create_ref", When::Before);
+
+    let refused = receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    );
+    assert!(
+        matches!(refused, Err(HandoffError::Invalid(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        pair.receiver.git.refs.borrow().get(&received_ref(&pair)),
+        Some(&pair.commit),
+        "the ref is back at the earlier valid commit"
+    );
+}
+
+#[test]
 fn a_successful_preview_leaves_the_received_ref_at_the_fetched_commit() {
     let pair = Pair::new();
     let preview = receive_preview(

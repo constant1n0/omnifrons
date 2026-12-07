@@ -14,7 +14,7 @@ use omnifrons_domain::handoff::state::HandoffState;
 use omnifrons_domain::handoff::vector::StateVector;
 
 use super::candidate::{is_binary, manifest_entries};
-use super::git_port::{FetchResult, RefCreated, RefDeleted, RemoteDeleted, RemoteRejection};
+use super::git_port::{FetchResult, RefDeleted, RefMoved, RemoteDeleted, RemoteRejection};
 use super::message::{self, Decoded, MessageError};
 use super::record::{ReceivedRecord, UncertainReason};
 use super::store::{Role, Terminal};
@@ -194,9 +194,10 @@ pub fn receive_preview(
     preview
 }
 
-/// Put the received ref back after a refused preview: the commit the fetch
-/// moved it to is removed only while the ref still points at it, then the
-/// earlier commit, if there was one, is created again. A failure here never
+/// Put the received ref back after a refused preview: the ref the fetch
+/// moved is changed only while it still points at the fetched commit, in one
+/// atomic update, back to the earlier commit or, when there was none,
+/// removed. A failure here never
 /// replaces the refusal; it is reported without any path or secret.
 fn restore_received_ref(
     ports: &HandoffPorts<'_>,
@@ -205,15 +206,15 @@ fn restore_received_ref(
     fetched: &GitObjectId,
     previous: Option<&GitObjectId>,
 ) {
-    let restored = match ports.git.delete_ref(repo, local, fetched) {
-        Ok(RefDeleted::Deleted) => match previous {
-            Some(commit) => matches!(
-                ports.git.create_ref(repo, local, commit),
-                Ok(RefCreated::Created)
-            ),
-            None => true,
-        },
-        Ok(RefDeleted::NotAtExpected(_)) | Err(_) => false,
+    let restored = match previous {
+        Some(commit) => matches!(
+            ports.git.move_ref(repo, local, commit, fetched),
+            Ok(RefMoved::Moved)
+        ),
+        None => matches!(
+            ports.git.delete_ref(repo, local, fetched),
+            Ok(RefDeleted::Deleted)
+        ),
     };
     if !restored {
         eprintln!("omnifrons: a refused handoff preview could not put its received ref back");

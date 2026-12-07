@@ -18,7 +18,7 @@ use omnifrons_app::contract::publication::FakeHasher;
 use omnifrons_app::handoff::HandoffPorts;
 use omnifrons_app::handoff::git_port::{
     BuiltCandidate, CandidateBuild, CommitFacts, ConfigFindingView, FetchResult, GitDirectory,
-    GitFailure, GitPortError, HandoffGit, PortUrl, PushResult, RefCreated, RefDeleted,
+    GitFailure, GitPortError, HandoffGit, PortUrl, PushResult, RefCreated, RefDeleted, RefMoved,
     RemoteConfigFacts, RemoteDeleted, RemoteRejection, RemoteUrls, RepositoryFacts, StatusFacts,
     SubmoduleFacts, TreeFile, WorktreeEntry, WrittenPath,
 };
@@ -625,6 +625,24 @@ impl HandoffGit for FakeGit {
                 Ok(RefDeleted::Deleted)
             }
             current => Ok(RefDeleted::NotAtExpected(current.cloned())),
+        }
+    }
+
+    fn move_ref(
+        &self,
+        _repo: &Path,
+        name: &str,
+        new: &GitObjectId,
+        expected: &GitObjectId,
+    ) -> Result<RefMoved, GitPortError> {
+        self.enter("move_ref")?;
+        let mut refs = self.refs.borrow_mut();
+        match refs.get(name) {
+            Some(current) if current == expected => {
+                refs.insert(name.to_owned(), new.clone());
+                Ok(RefMoved::Moved)
+            }
+            current => Ok(RefMoved::NotAtExpected(current.cloned())),
         }
     }
 

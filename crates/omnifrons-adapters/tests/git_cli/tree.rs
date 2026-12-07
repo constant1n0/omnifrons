@@ -8,7 +8,7 @@ use std::path::Path;
 use omnifrons_adapters::git_cli::{
     CandidateAction, CandidateRequest, CandidateSelection, CandidateTree, CommitIdentity,
     FALLBACK_IDENTITY_EMAIL, FALLBACK_IDENTITY_NAME, FileMode, GitError, GitPath, ObjectId,
-    PathProblem, RefCreation, RefDeletion,
+    PathProblem, RefCreation, RefDeletion, RefMovement,
 };
 
 use crate::support::{Sandbox, index_bytes, write};
@@ -312,6 +312,49 @@ fn a_path_with_a_filter_attribute_is_stored_raw_and_its_filter_never_runs() {
     assert!(!marker.exists(), "the clean filter ran");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_filter_driver_named_unspecified_or_unset_never_runs() {
+    for name in ["unspecified", "unset"] {
+        let sandbox = Sandbox::new(&format!("candidate-filter-{name}"));
+        let repo = sandbox.init_repo("repo", &[("keep.txt", b"keep\n")]);
+        let marker = sandbox.path("filter-ran");
+        let clean = format!("sh -c 'echo clean >> \"{}\"; tr a-z A-Z'", marker.display());
+        sandbox.git(
+            &repo,
+            &["config", &format!("filter.{name}.clean"), clean.as_str()],
+        );
+        sandbox.git(&repo, &["config", "core.autocrlf", "false"]);
+        write(
+            &repo,
+            ".gitattributes",
+            format!("*.big filter={name}\n").as_bytes(),
+        );
+        write(&repo, "model.big", b"lower\r\ncase\r\n");
+        let blob = candidate_blob(&sandbox, &repo, "model.big");
+        assert!(!marker.exists(), "the {name} clean filter ran");
+        assert!(
+            blob == b"lower\r\ncase\r\n".to_vec() || blob == b"lower\ncase\n".to_vec(),
+            "the blob is the filter's output for {name}"
+        );
+    }
+}
+
+#[test]
+fn a_path_whose_encoding_cannot_be_converted_is_stored_raw() {
+    let sandbox = Sandbox::new("candidate-bad-encoding");
+    let repo = sandbox.init_repo("repo", &[("keep.txt", b"keep\n")]);
+    write(
+        &repo,
+        ".gitattributes",
+        b"*.u16 working-tree-encoding=UTF-16\n",
+    );
+    // UTF-16 without a BOM: Git refuses to convert it.
+    let raw = b"a\0b\0\n\0".to_vec();
+    write(&repo, "note.u16", &raw);
+    assert_eq!(candidate_blob(&sandbox, &repo, "note.u16"), raw);
+}
+
 #[test]
 fn text_unset_paths_and_symlinks_keep_their_raw_bytes_under_autocrlf() {
     let sandbox = Sandbox::new("candidate-raw");
@@ -533,6 +576,56 @@ fn the_commit_has_the_base_as_parent_and_the_configured_or_fallback_identity() {
     let expected = "Configured Person <configured@example.invalid>";
     assert_eq!(author(&configured.commit), format!("{expected}|{expected}"));
     assert_eq!(sandbox.oid(&repo, "HEAD"), base, "HEAD moved");
+}
+
+#[test]
+fn a_ref_moves_only_from_the_expected_commit() {
+    let sandbox = Sandbox::new("refs-move");
+    let repo = sandbox.init_repo("repo", &[("a.txt", b"a\n")]);
+    let first = sandbox.oid(&repo, "HEAD");
+    write(&repo, "a.txt", b"b\n");
+    let candidate = build(&sandbox, &repo, &[include("a.txt")]);
+    let second = sandbox
+        .cli
+        .create_commit(&repo, &candidate.tree, &first, "h")
+        .expect("commit")
+        .commit;
+    let name = "refs/omnifrons/handoffs/agent-1/h2";
+    sandbox
+        .cli
+        .create_ref(&repo, name, &second)
+        .expect("create");
+
+    assert_eq!(
+        sandbox
+            .cli
+            .move_ref(&repo, name, &first, &first)
+            .expect("move"),
+        RefMovement::NotAtExpected {
+            current: Some(second.clone())
+        }
+    );
+    assert_eq!(sandbox.oid(&repo, name), second, "the ref moved anyway");
+    assert_eq!(
+        sandbox
+            .cli
+            .move_ref(&repo, name, &first, &second)
+            .expect("move"),
+        RefMovement::Moved
+    );
+    assert_eq!(sandbox.oid(&repo, name), first);
+    assert_eq!(
+        sandbox
+            .cli
+            .move_ref(
+                &repo,
+                "refs/omnifrons/handoffs/agent-1/none",
+                &first,
+                &second
+            )
+            .expect("move absent"),
+        RefMovement::NotAtExpected { current: None }
+    );
 }
 
 #[test]

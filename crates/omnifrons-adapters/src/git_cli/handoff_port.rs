@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use omnifrons_app::handoff::git_port::{
     BuiltCandidate, CandidateBuild, CommitFacts, ConfigFindingView, FetchResult, GitDirectory,
-    GitFailure, GitPortError, HandoffGit, PortUrl, PushResult, RefCreated, RefDeleted,
+    GitFailure, GitPortError, HandoffGit, PortUrl, PushResult, RefCreated, RefDeleted, RefMoved,
     RemoteConfigFacts, RemoteDeleted, RemoteRejection, RemoteUrls as PortUrls,
     RepositoryFacts as PortFacts, StatusFacts, SubmoduleFacts, TreeFile, WorktreeEntry,
     WrittenPath,
@@ -29,7 +29,7 @@ use omnifrons_domain::handoff::manifest::{self, RepoPath};
 use super::{
     AttrValue, CandidateAction, CandidateRequest, CandidateSelection, ChangeKind, ConfigClass,
     DeleteOutcome, DivergentState, FetchOutcome, FileMode, GitCli, GitError, GitPath, ObjectId,
-    PushOutcome, RefCreation, RefDeletion, Rejection,
+    PushOutcome, RefCreation, RefDeletion, RefMovement, Rejection,
 };
 
 impl GitCli {
@@ -473,6 +473,23 @@ impl HandoffGit for GitCli {
         {
             RefDeletion::Deleted => Ok(RefDeleted::Deleted),
             RefDeletion::NotAtExpected { current } => Ok(RefDeleted::NotAtExpected(
+                current.as_ref().map(domain_oid).transpose()?,
+            )),
+        }
+    }
+
+    fn move_ref(
+        &self,
+        repo: &Path,
+        name: &str,
+        new: &GitObjectId,
+        expected: &GitObjectId,
+    ) -> Result<RefMoved, GitPortError> {
+        match GitCli::move_ref(self, repo, name, &adapter_oid(new), &adapter_oid(expected))
+            .map_err(|error| port(&error))?
+        {
+            RefMovement::Moved => Ok(RefMoved::Moved),
+            RefMovement::NotAtExpected { current } => Ok(RefMoved::NotAtExpected(
                 current.as_ref().map(domain_oid).transpose()?,
             )),
         }

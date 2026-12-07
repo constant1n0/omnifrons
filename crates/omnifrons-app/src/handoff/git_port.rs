@@ -268,6 +268,15 @@ pub enum RefDeleted {
     NotAtExpected(Option<GitObjectId>),
 }
 
+/// The result of moving a local ref from an expected commit to another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefMoved {
+    /// Moved.
+    Moved,
+    /// Absent (`None`) or elsewhere; nothing was changed.
+    NotAtExpected(Option<GitObjectId>),
+}
+
 /// Why a remote refused a ref update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteRejection {
@@ -461,6 +470,19 @@ pub trait HandoffGit {
         name: &str,
         expected: &GitObjectId,
     ) -> Result<RefDeleted, GitPortError>;
+
+    /// Move the local ref `name` to `new` in one atomic update, only if it
+    /// points at `expected`.
+    ///
+    /// # Errors
+    /// A failed Git call.
+    fn move_ref(
+        &self,
+        repo: &Path,
+        name: &str,
+        new: &GitObjectId,
+        expected: &GitObjectId,
+    ) -> Result<RefMoved, GitPortError>;
 
     /// The commit the local ref `name` points at, or `None` when the ref
     /// does not exist.

@@ -14,10 +14,13 @@
 //! module), and the first byte past a limit stops and kills the call
 //! ([`GitError::OutputTooLarge`]). Calls that can read worktree
 //! content through a filter driver (`status`, `worktree add`) also
-//! neutralize every configured `filter.<driver>` for that call, and the
-//! candidate's blobs are hashed from bytes the adapter read itself
-//! (`hash-object --no-filters --stdin`), so no clean, smudge, or process
-//! filter runs. stderr is scrubbed
+//! neutralize every configured `filter.<driver>` for that call. The
+//! candidate's blobs are hashed from bytes the adapter read itself: a
+//! path with no `filter` attribute gets Git's line-ending conversion
+//! (`hash-object --path`) with every filter driver neutralized, and a
+//! filtered path, a symlink, a non-UTF-8 path, or a path whose
+//! conversion fails is hashed raw (`--no-filters`), so no clean, smudge,
+//! or process filter runs. stderr is scrubbed
 //! (`omnifrons_domain::redaction::scrub_secrets`) before it reaches a
 //! [`GitError`].
 //!
@@ -64,7 +67,7 @@ pub use status::{ChangeKind, ConflictedEntry, SubmoduleChange, TrackedChange, Wo
 pub use tree::{
     CandidateAction, CandidateEntry, CandidateRequest, CandidateSelection, CandidateTree,
     CommitIdentity, FALLBACK_IDENTITY_EMAIL, FALLBACK_IDENTITY_NAME, HandoffCommit, RefCreation,
-    RefDeletion, looks_like_lfs_pointer,
+    RefDeletion, RefMovement, looks_like_lfs_pointer,
 };
 pub use types::{FileMode, GitPath, ObjectFormat, ObjectId, RemoteUrl, redact_for_display};
 pub use version::{GitVersion, MINIMUM_GIT_VERSION};

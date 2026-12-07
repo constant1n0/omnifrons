@@ -109,6 +109,16 @@ pub enum RefDeletion {
     },
 }
 
+/// The result of moving a local ref from an expected commit to another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefMovement {
+    Moved,
+    /// The ref was absent or pointed elsewhere; it was left as it was.
+    NotAtExpected {
+        current: Option<ObjectId>,
+    },
+}
+
 /// Whether `bytes` start like a Git LFS pointer file (the current or the
 /// pre-release `version` line) and are small enough to be one.
 #[must_use]
@@ -427,6 +437,7 @@ impl GitCli {
         }
         let selected: Vec<&GitPath> = includes.collect();
         let filtered = self.filtered_paths(repo, &selected)?;
+        let neutralizers = self.filter_neutralizers(repo)?;
         let mut index_info = Vec::new();
         let mut written = Vec::new();
         for path in selected {
@@ -446,7 +457,7 @@ impl GitCli {
             // The buffer moves into the call and is gone before the next read.
             let convert =
                 (!mode.is_symlink() && !filtered.contains(path.as_bytes())).then_some(path);
-            let oid = self.hash_blob(repo, bytes, convert)?;
+            let oid = self.hash_blob(repo, bytes, convert, &neutralizers)?;
             index_info.extend_from_slice(format!("{mode} {oid}\t").as_bytes());
             index_info.extend_from_slice(path.as_bytes());
             index_info.push(0);
@@ -498,33 +509,50 @@ impl GitCli {
     /// attribute), Git converts the line endings and encoding as `git add`
     /// would for that path (`hash-object -w --path=<path> --stdin`);
     /// `core.safecrlf=false` keeps an irreversible conversion from
-    /// aborting the call. No external program runs, because a path with a
-    /// filter is never passed here. Without it the bytes are stored exactly
-    /// as given (`--no-filters`: no clean filter, no conversion), which
-    /// is also the case for a path that is not valid UTF-8.
+    /// aborting the call. `neutralizers` turn every configured filter
+    /// driver into a no-op, so no external program runs even when
+    /// `check-attr` reports a driver literally named `unspecified` or
+    /// `unset` like an absent attribute. When the conversion itself fails
+    /// (an encoding Git cannot convert), the bytes are stored raw. Without
+    /// `convert` they are stored exactly as given (`--no-filters`: no clean
+    /// filter, no conversion), which is also the case for a path that is
+    /// not valid UTF-8.
     fn hash_blob(
         &self,
         repo: &Path,
         bytes: Vec<u8>,
         convert: Option<&GitPath>,
+        neutralizers: &[OsString],
     ) -> Result<ObjectId, GitError> {
-        let mut call = self.local("hash-object", repo);
         // A path that is not UTF-8 cannot be named to Git portably; it is
         // stored raw.
-        let path_option = match convert.and_then(GitPath::to_str) {
-            Some(path) => {
-                call = call.args(["-c", "core.safecrlf=false"]);
-                format!("--path={path}")
+        let converted = convert.and_then(GitPath::to_str);
+        if let Some(path) = converted {
+            let finished = self.exec.run(
+                self.local("hash-object", repo)
+                    .args(neutralizers)
+                    .args(["-c", "core.safecrlf=false", "hash-object", "-w"])
+                    .arg(format!("--path={path}"))
+                    .args(["-t", "blob", "--stdin"])
+                    .stdin(bytes.clone()),
+            )?;
+            if finished.success() {
+                return Self::parse_blob_id(&finished.stdout);
             }
-            None => "--no-filters".to_owned(),
-        };
+            // Falls through to the raw write; nothing about the path or
+            // the content is reported.
+        }
         let stdout = self.exec.run_ok(
-            call.args(["hash-object", "-w"])
-                .arg(path_option)
+            self.local("hash-object", repo)
+                .args(["hash-object", "-w", "--no-filters"])
                 .args(["-t", "blob", "--stdin"])
                 .stdin(bytes),
         )?;
-        ObjectId::parse(String::from_utf8_lossy(&stdout).trim())
+        Self::parse_blob_id(&stdout)
+    }
+
+    fn parse_blob_id(stdout: &[u8]) -> Result<ObjectId, GitError> {
+        ObjectId::parse(String::from_utf8_lossy(stdout).trim())
             .ok_or_else(|| GitError::malformed("hash-object", "object name"))
     }
 
@@ -713,6 +741,36 @@ impl GitCli {
         match self.resolve_ref(repo, refname)? {
             Some(current) if &current == expected => Err(finished.into_failure()),
             current => Ok(RefDeletion::NotAtExpected { current }),
+        }
+    }
+
+    /// Move `refname` to `new` only if it points at `expected`
+    /// (`update-ref --no-deref <ref> <new> <expected>`), in one atomic
+    /// update.
+    ///
+    /// # Errors
+    /// A refused ref name or a failed Git call.
+    pub fn move_ref(
+        &self,
+        repo: &Path,
+        refname: &str,
+        new: &ObjectId,
+        expected: &ObjectId,
+    ) -> Result<RefMovement, GitError> {
+        checked_ref("update-ref", refname)?;
+        let finished = self.exec.run(self.local("update-ref", repo).args([
+            "update-ref",
+            "--no-deref",
+            refname,
+            new.as_str(),
+            expected.as_str(),
+        ]))?;
+        if finished.success() {
+            return Ok(RefMovement::Moved);
+        }
+        match self.resolve_ref(repo, refname)? {
+            Some(current) if &current == expected => Err(finished.into_failure()),
+            current => Ok(RefMovement::NotAtExpected { current }),
         }
     }
 
