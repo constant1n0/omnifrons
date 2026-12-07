@@ -3003,9 +3003,40 @@ mod tests {
         assert_eq!(wire["trackedChanges"], json!([]));
     }
 
+    /// The claimed listing's vector flag is a tri-state on the wire: yes,
+    /// no (a 1.0 handoff), unknown.
+    #[test]
+    fn the_claimed_listing_carries_the_vector_flag_as_yes_no_or_unknown() {
+        use omnifrons_app::handoff::{ClaimedItem, ClaimedSummary};
+        use omnifrons_domain::handoff::ids::LogicalAgentId;
+
+        use crate::ipc::dto::HandoffClaimedListDto;
+
+        let flags: Vec<Value> = [Some(true), Some(false), None]
+            .into_iter()
+            .map(|carries_vector| {
+                let item = ClaimedItem::Ready(ClaimedSummary {
+                    handoff: handoff_id(),
+                    agent: LogicalAgentId::new("claude-code").expect("agent"),
+                    worktree: std::path::PathBuf::from("/work/claimed"),
+                    worktree_present: true,
+                    resume: None,
+                    released: None,
+                    carries_vector,
+                    created_unix_seconds: 1_790_000_000,
+                });
+                json_of(&HandoffClaimedListDto::from_claimed(&[item]))["handoffs"][0]
+                    ["carriesVector"]
+                    .clone()
+            })
+            .collect();
+        assert_eq!(flags, [json!(true), json!(false), Value::Null]);
+    }
+
     /// The claimed listing maps each record's resume mark to its token,
     /// `null` when never resumed, and flags a worktree that is gone.
     #[test]
+    #[allow(clippy::too_many_lines)] // one listing walked through every resume state
     fn the_claimed_listing_carries_the_resume_mark_and_the_worktree_presence() {
         use omnifrons_app::handoff::record::{ReleasedMark, ResumeMark, ResumeRelease};
         use omnifrons_app::handoff::{
@@ -3024,6 +3055,7 @@ mod tests {
             worktree_present: present,
             resume,
             released: None,
+            carries_vector: Some(true),
             created_unix_seconds: 1_790_000_000,
         };
         let entry = |resume, present| ClaimedItem::Ready(summary(resume, present));
@@ -3049,6 +3081,7 @@ mod tests {
                 "resume": null,
                 "releases": 0,
                 "previousResume": null,
+                "carriesVector": true,
                 "createdUnixSeconds": 1_790_000_000,
             })
         );

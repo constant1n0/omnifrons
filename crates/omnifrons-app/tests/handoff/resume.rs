@@ -644,6 +644,34 @@ fn a_claimed_handoff_whose_worktree_is_gone_is_flagged_not_present() {
     assert_eq!(listed[0].worktree, pair.worktree);
 }
 
+#[test]
+fn a_claimed_row_says_whether_its_commit_carries_a_resume_vector() {
+    let with_vector = Pair::new(None);
+    let listed = ready(
+        list_claimed(&with_vector.receiver.ports(), with_vector.receiver.repo()).expect("list"),
+    );
+    assert_eq!(listed[0].carries_vector, Some(true));
+
+    let old = Pair::build(None, true, true);
+    let before = old.record();
+    let listed = ready(list_claimed(&old.receiver.ports(), old.receiver.repo()).expect("list"));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].handoff, old.id);
+    assert_eq!(listed[0].carries_vector, Some(false));
+    assert_eq!(old.record(), before, "listing writes no record");
+}
+
+#[test]
+fn a_claimed_row_whose_commit_cannot_be_read_still_lists_with_an_unknown_vector() {
+    let pair = Pair::new(None);
+    let commit = pair.record().commit;
+    pair.receiver.git.world.commits.borrow_mut().remove(&commit);
+    let listed = ready(list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list"));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].handoff, pair.id);
+    assert_eq!(listed[0].carries_vector, None);
+}
+
 /// Leaves the resume `uncertain` the way a failed spawn does.
 fn make_uncertain(pair: &Pair) {
     let plan = pair.plan("go").expect("plan");

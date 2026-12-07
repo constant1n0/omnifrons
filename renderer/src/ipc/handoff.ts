@@ -302,6 +302,8 @@ export interface HandoffClaimedEntry {
   releases: number
   /** What the last release cleared; `null` before any. */
   previousResume: HandoffReleasedMark | null
+  /** The claimed commit carries a resume vector; `false` for a 1.0 handoff (no resume), `null` when it could not be read. */
+  carriesVector: boolean | null
   /** When the handoff was prepared (the record keeps no claim time). */
   createdUnixSeconds: number
 }
@@ -1066,6 +1068,7 @@ export async function handoffListClaimed(): Promise<HandoffClaimedList> {
           releases: r.count(claimed.releases, at(field, 'releases')),
           previousResume:
             claimed.previousResume === null ? null : r.token(claimed.previousResume, at(field, 'previousResume'), HANDOFF_RELEASED_MARKS),
+          carriesVector: claimed.carriesVector === null ? null : r.flag(claimed.carriesVector, at(field, 'carriesVector')),
           createdUnixSeconds: r.count(claimed.createdUnixSeconds, at(field, 'createdUnixSeconds')),
         }
       }),

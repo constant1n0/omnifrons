@@ -244,9 +244,24 @@ function claimedSentence(entry: HandoffClaimedEntry): string {
   return entry.worktreePresent ? 'not resumed' : 'not resumed; the worktree is gone (handoff-worktree-missing), so it cannot be resumed'
 }
 
-/** A claimed handoff is resumed from its row only while it was never resumed and its worktree is still there. */
+/** A claimed handoff is resumed from its row only while it was never resumed, its worktree is still there and it is not known to lack a resume vector. */
 function canResumeClaimed(entry: ClaimedRow): boolean {
-  return entry.kind === 'claimed' && (entry.resume === null || entry.resume === 'released') && entry.worktreePresent
+  return (
+    entry.kind === 'claimed' &&
+    (entry.resume === null || entry.resume === 'released') &&
+    entry.worktreePresent &&
+    entry.carriesVector !== false
+  )
+}
+
+/** A claimed row's handoff is a 1.0 one: its claimed commit carries no resume vector, so it can never be resumed. */
+function lacksVector(entry: ClaimedRow): boolean {
+  return entry.kind === 'claimed' && entry.carriesVector === false
+}
+
+/** What a handoff without a resume vector says, in the claimed row and after a claim. */
+function ResumeUnavailable() {
+  return <p aria-label="Resume unavailable">This handoff cannot be resumed: it carries no state vector.</p>
 }
 
 /** A resume is released from its row only while it is `uncertain` or an unfinished start, and its worktree is still there. */
@@ -1322,6 +1337,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
                   {`${entry.handoffId} (${entry.agent}, ${formatInstant(entry.createdUnixSeconds)}, worktree `}
                   <PlainTextLine text={entry.worktreeDisplayPath} />
                   {`): ${claimedSentence(entry)}`}
+                  {lacksVector(entry) && <ResumeUnavailable />}
                   {canResumeClaimed(entry) && (
                     <button
                       type="button"
@@ -1513,7 +1529,7 @@ function ResumeBlock({
   onCancel,
 }: ResumeBlockProps) {
   if (!resumable) {
-    return <p aria-label="Resume unavailable">This handoff cannot be resumed: it carries no state vector.</p>
+    return <ResumeUnavailable />
   }
   const tooLarge = promptBytes > PROMPT_MAX_BYTES
   return (

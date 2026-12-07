@@ -35,6 +35,7 @@ use crate::switch::SwitchOutcome;
 use crate::switch_check::{SwitchCheck, switch_check};
 
 use super::git_port::{CandidateBuild, GitFailure, StatusFacts, WorktreeEntry};
+use super::message;
 use super::receiver::{received_ref, validate};
 use super::record::{ReceivedRecord, ReleasedMark, ResumeMark, ResumeRelease};
 use super::store::{Role, Terminal};
@@ -228,7 +229,9 @@ impl<'a> ResumeEnd<'a> {
 }
 
 /// One handoff this device claimed, as the store holds it: no Git
-/// validation, so listing never moves a ref or a record.
+/// validation, so listing never moves a ref or a record. The only Git
+/// reads are the worktree probe and the claimed commit's message, read
+/// to tell whether it carries a resume vector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedSummary {
     /// The handoff.
@@ -244,6 +247,11 @@ pub struct ClaimedSummary {
     pub resume: Option<ResumeMark>,
     /// The releases of an `uncertain` resume, and what the last cleared.
     pub released: Option<ResumeRelease>,
+    /// Whether the claimed commit's envelope carries a resume vector
+    /// (minor 1.1 and later): `Some(false)` for a 1.0 handoff, which a
+    /// resume refuses; `None` when the commit cannot be read or its
+    /// message does not decode. Read without validating anything.
+    pub carries_vector: Option<bool>,
     /// When the handoff was prepared, from its id (the record keeps no
     /// claim time).
     pub created_unix_seconds: u64,
@@ -289,7 +297,9 @@ pub enum ClaimedItem {
 }
 
 /// Every handoff this device claimed in `repo`'s project, ascending, with
-/// its resume mark and whether its worktree is still there. Records that
+/// its resume mark, whether its worktree is still there and whether its
+/// claimed commit carries a resume vector (that message is decoded, not
+/// validated: no ref moves and no record is written). Records that
 /// are not claimed (previewed, aborted) are not listed, and another
 /// project's record is skipped from what its text says of its project,
 /// readable or not beyond that. A claimed record that cannot be read or
@@ -346,6 +356,12 @@ pub fn list_claimed(
             continue;
         };
         let worktree_present = matches!(ports.git.worktree_head(&worktree), Ok(Some(_)));
+        let carries_vector = ports
+            .git
+            .commit(repo, &record.commit)
+            .ok()
+            .and_then(|facts| message::decode(&facts.message, &record.commit).ok())
+            .map(|decoded| decoded.envelope.fields().vector.is_some());
         out.push(ClaimedItem::Ready(ClaimedSummary {
             created_unix_seconds: handoff.unix_seconds(),
             handoff,
@@ -354,6 +370,7 @@ pub fn list_claimed(
             worktree_present,
             resume: record.resume,
             released: record.released,
+            carries_vector,
         }));
     }
     Ok(out)

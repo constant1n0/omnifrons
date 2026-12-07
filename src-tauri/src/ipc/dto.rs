@@ -4562,6 +4562,10 @@ pub enum HandoffClaimedDto {
         releases: u32,
         /// What the last release cleared (`starting` or `uncertain`), or `null`.
         previous_resume: Option<&'static str>,
+        /// Whether the claimed commit carries a resume vector: `true`,
+        /// `false` (a 1.0 handoff, which cannot resume), or `null` when it
+        /// could not be read.
+        carries_vector: Option<bool>,
         created_unix_seconds: u64,
     },
     Unreadable {
@@ -4608,6 +4612,7 @@ impl HandoffClaimedListDto {
                         previous_resume: summary
                             .released
                             .map(|released| released.previous.as_str()),
+                        carries_vector: summary.carries_vector,
                         created_unix_seconds: summary.created_unix_seconds,
                     },
                     ClaimedItem::Unreadable(entry) => HandoffClaimedDto::Unreadable {

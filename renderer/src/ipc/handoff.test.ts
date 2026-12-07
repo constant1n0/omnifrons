@@ -166,6 +166,7 @@ const CLAIMED_LIST: HandoffClaimedList = {
       resume: null,
       releases: 0,
       previousResume: null,
+      carriesVector: true,
       createdUnixSeconds: 1_796_126_400,
     },
     {
@@ -178,6 +179,7 @@ const CLAIMED_LIST: HandoffClaimedList = {
       resume: 'uncertain',
       releases: 1,
       previousResume: 'starting',
+      carriesVector: false,
       createdUnixSeconds: 1_795_165_200,
     },
     { kind: 'unreadable', handoffId: '20261201T130000Z-0000000000000001', reason: 'record-unreadable' },
@@ -562,7 +564,16 @@ describe('handoffListClaimed', () => {
     await expect(handoffListClaimed()).resolves.toEqual(list)
   })
 
+  it('reads an unknown vector flag as null', async () => {
+    const list = broken(CLAIMED_LIST, (copy) => ((copy.handoffs as Record<string, unknown>[])[0]!.carriesVector = null))
+    answer('handoff_list_claimed', list)
+
+    await expect(handoffListClaimed()).resolves.toEqual(list)
+  })
+
   it.each([
+    ['handoffs[0].carriesVector', broken(CLAIMED_LIST, (copy) => delete (copy.handoffs as Record<string, unknown>[])[0]!.carriesVector)],
+    ['handoffs[1].carriesVector', broken(CLAIMED_LIST, (copy) => ((copy.handoffs as Record<string, unknown>[])[1]!.carriesVector = 'yes'))],
     ['handoffs[0].resume', broken(CLAIMED_LIST, (copy) => ((copy.handoffs as Record<string, unknown>[])[0]!.resume = 'released-ish'))],
     ['handoffs[0].resume', broken(CLAIMED_LIST, (copy) => delete (copy.handoffs as Record<string, unknown>[])[0]!.resume)],
     ['handoffs[1].worktreePresent', broken(CLAIMED_LIST, (copy) => ((copy.handoffs as Record<string, unknown>[])[1]!.worktreePresent = 'no'))],

@@ -1292,7 +1292,12 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
   })
 
   describe('claimed handoffs after a restart', () => {
-    const entry = (id: string, resume: HandoffClaimedEntry['resume'], present = true): HandoffClaimedEntry => ({
+    const entry = (
+      id: string,
+      resume: HandoffClaimedEntry['resume'],
+      present = true,
+      carriesVector: HandoffClaimedEntry['carriesVector'] = true,
+    ): HandoffClaimedEntry => ({
       kind: 'claimed',
       handoffId: id,
       agent: 'claude-code',
@@ -1302,6 +1307,7 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
       resume,
       releases: 0,
       previousResume: null,
+      carriesVector,
       createdUnixSeconds: 1_796_126_400,
     })
     const ID_STARTING = '20261201T130000Z-0000000000000001'
@@ -1368,6 +1374,33 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
 
       const offered = screen.getAllByRole('button', { name: /^Resume 2026.* with claude-code$/ })
       expect(offered.map((each) => each.getAttribute('aria-label'))).toEqual([`Resume ${HID} with claude-code`])
+    })
+
+    it('says a claimed row whose handoff carries no vector cannot be resumed, and keeps resume for a vector or an unknown', async () => {
+      const NO_VECTOR = '20261201T130000Z-00000000000000cc'
+      const UNKNOWN = '20261201T130000Z-00000000000000dd'
+      mount(
+        answers({
+          handoff_list_claimed: {
+            ...LISTED,
+            handoffs: [entry(NO_VECTOR, null, true, false), entry(HID, null, true, true), entry(UNKNOWN, null, true, null)],
+          },
+        }),
+      )
+      await screen.findByRole('region', { name: 'Claimed handoffs' })
+
+      const rows = items('Claimed handoff list')
+      expect(rows).toHaveLength(3)
+      expect(rows[0]).toContain('This handoff cannot be resumed: it carries no state vector.')
+      expect(screen.queryByRole('button', { name: `Resume ${NO_VECTOR} with claude-code` })).toBeNull()
+      expect(screen.getAllByLabelText('Resume unavailable')).toHaveLength(1)
+      expect(rows[1]).not.toContain('cannot be resumed')
+      expect(rows[2]).not.toContain('cannot be resumed')
+      const offered = screen.getAllByRole('button', { name: /^Resume 2026.* with claude-code$/ })
+      expect(offered.map((each) => each.getAttribute('aria-label'))).toEqual([
+        `Resume ${HID} with claude-code`,
+        `Resume ${UNKNOWN} with claude-code`,
+      ])
     })
 
     it('says an empty store claimed nothing', async () => {
