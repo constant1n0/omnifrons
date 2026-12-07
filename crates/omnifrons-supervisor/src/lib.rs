@@ -708,6 +708,9 @@ impl SelfExitReaper {
                 }
                 other => other,
             };
+            // A refresh that has already finished is adopted before the
+            // reap: it read `/proc` while the child still held its pid.
+            census = adopt_finished(census, &mut refresh).await;
             match self.try_reap(exit) {
                 ReapAttempt::Reaped(state, settling) => {
                     // A walk still in flight here (the exit could not be read
@@ -719,14 +722,7 @@ impl SelfExitReaper {
                     // (`descendants::Leftovers`). Every adopted walk
                     // finished before this reap. What it may have sighted
                     // is unproven, so the verdict is orphan-risk/uncertain.
-                    if refresh.take().is_some() {
-                        tracing::warn!(
-                            pid = self.id.0,
-                            "a census refresh was still in flight when the child was reaped; \
-                             dropping it, so the verdict is orphan-risk/uncertain"
-                        );
-                        walk_dropped = true;
-                    }
+                    walk_dropped |= drop_unfinished(self.id, &mut refresh);
                     self.end_after_reap(census, state, walk_dropped).await;
                     #[cfg(test)]
                     hold_reaper_end(self.id).await;
@@ -1095,6 +1091,34 @@ async fn adopt_in_flight(
              without it, so the verdict is orphan-risk/uncertain"
         );
         (census, true)
+    }
+}
+
+/// Drop (detach) a refresh still in flight at the reap of `id`, and say
+/// whether there was one: what it may have sighted is unproven. Off Linux
+/// the refresh walks nothing, and the verdict ignores the drop (see
+/// `self_exit_verdict`), so the warning is Linux-only.
+fn drop_unfinished(id: ProcessId, refresh: &mut Option<JoinHandle<Census>>) -> bool {
+    let dropped = refresh.take().is_some();
+    #[cfg(target_os = "linux")]
+    if dropped {
+        tracing::warn!(
+            pid = id.0,
+            "a census refresh was still in flight when the child was reaped; \
+             dropping it, so the verdict is orphan-risk/uncertain"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = id;
+    dropped
+}
+
+/// `census` with `refresh` folded in when that refresh has already
+/// finished, which leaves `refresh` empty; an unfinished one stays.
+async fn adopt_finished(census: Census, refresh: &mut Option<JoinHandle<Census>>) -> Census {
+    match refresh.take_if(|handle| handle.is_finished()) {
+        Some(handle) => adopt_joined(census, handle.await),
+        None => census,
     }
 }
 
@@ -3495,15 +3519,17 @@ mod unix {
         // for, at most `in_flight_wait` (the reaper's own bound, which
         // never covers a Stop: once this Stop registered, the reaper reaps
         // nothing). Nothing is held meanwhile, `children` least of all: the
-        // reaper and the readers need it. A walk unfinished at the bound
-        // leaves the census short of what it would have sighted, so the
-        // verdict below is orphan-risk/uncertain, never a clean exit.
+        // reaper and the readers need it. The wait is charged to this
+        // Stop's deadline (never longer than the bound). A walk unfinished
+        // then leaves the census short of what it would have sighted, so
+        // the verdict below is orphan-risk/uncertain, never a clean exit.
         let mut walk_unfinished = false;
         let census = Census::take_at_stop(
             pgid,
             || {
                 kept.and_then(|kept| {
-                    let (census, finished) = recorded_after_refresh(id, &kept, in_flight_wait);
+                    let wait = in_flight_wait.min(deadline);
+                    let (census, finished) = recorded_after_refresh(id, &kept, wait);
                     walk_unfinished = !finished;
                     census
                 })
@@ -5331,6 +5357,40 @@ mod self_exit_tests {
             last,
             Some(FramePayload::State(state)),
             "the final frame must carry the state stop returned"
+        );
+    }
+
+    /// The wait for a walk in flight is charged to the Stop's own deadline:
+    /// a Stop given no time does not wait for the walk at all, and reports
+    /// orphan-risk/uncertain rather than a clean exit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_with_no_deadline_does_not_wait_for_the_walk_and_is_uncertain() {
+        const WAIT: Duration = Duration::from_millis(1500);
+        let pacing = ReapPacing {
+            in_flight_wait: WAIT,
+            ..HELD_WALK_PACING
+        };
+        let mut scenario =
+            exiting_child_with_a_helper_in_a_held_walk(pacing, "stop-no-deadline", true);
+        scenario.exit_the_child();
+        let id = scenario.id;
+
+        let stopped = std::time::Instant::now();
+        let state = scenario
+            .supervisor
+            .stop(id, Duration::ZERO)
+            .expect("stop must return a result");
+        let waited = stopped.elapsed();
+        drop(std::mem::replace(
+            &mut scenario.release,
+            std::sync::mpsc::channel().0,
+        ));
+
+        assert_eq!(state, ProcessTerminalState::OrphanRiskUncertain);
+        assert!(
+            waited < WAIT,
+            "a Stop with no deadline must not wait for the walk, it waited {waited:?}"
         );
     }
 
