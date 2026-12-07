@@ -536,7 +536,7 @@ impl GitCli {
     /// literally named `unspecified` or `unset` like an absent attribute.
     /// Only a path with a `working-tree-encoding` falls back to the raw
     /// bytes when the conversion fails (an encoding Git cannot convert,
-    /// as before this branch); for any other path a failing call is a
+    /// stored as its worktree bytes); for any other path a failing call is a
     /// [`GitError`]. Without `convert` the bytes are stored exactly as
     /// given (`--no-filters`: no clean filter, no conversion), which is
     /// also the case for a path that is not valid UTF-8.

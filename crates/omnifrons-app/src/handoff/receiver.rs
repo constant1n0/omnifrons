@@ -199,7 +199,7 @@ pub fn receive_preview(
 /// atomic update, back to the earlier commit or, when there was none,
 /// removed. A failure here never replaces the refusal. A ref found already
 /// moved elsewhere is left alone and is not a failure; a failed Git call is
-/// reported on stderr with the managed ref's name (it holds no path or
+/// reported on stderr with the received ref's name (it holds no path or
 /// secret; the app crate has no logging).
 fn restore_received_ref(
     ports: &HandoffPorts<'_>,

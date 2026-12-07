@@ -594,13 +594,17 @@ pub fn list_sent(ports: &HandoffPorts<'_>, repo: &Path) -> Result<Vec<SentItem>,
     };
     let mut out = Vec::new();
     for handoff in ports.store.list(Role::Sender)? {
-        let unreadable = |handoff: HandoffId, error: HandoffStoreError| {
-            let reason = if error == HandoffStoreError::Unavailable {
+        let unreadable = |handoff: HandoffId, reason: UnreadableReason| {
+            SentItem::Unreadable(UnreadableSent { handoff, reason })
+        };
+        // A store read failure may pass; content this version cannot use
+        // will not.
+        let read_failure = |error: HandoffStoreError| {
+            if error == HandoffStoreError::Unavailable {
                 UnreadableReason::StoreUnavailable
             } else {
                 UnreadableReason::RecordUnreadable
-            };
-            SentItem::Unreadable(UnreadableSent { handoff, reason })
+            }
         };
         // A record that is gone (or whose marker is gone) was removed
         // between the listing and this read: it is no longer a row, not a
@@ -609,26 +613,30 @@ pub fn list_sent(ports: &HandoffPorts<'_>, repo: &Path) -> Result<Vec<SentItem>,
             Ok(text) => text,
             Err(HandoffStoreError::NotFound) => continue,
             Err(error) => {
-                out.push(unreadable(handoff, error));
+                out.push(unreadable(handoff, read_failure(error)));
                 continue;
             }
         };
-        // The only project check: `peek_project` reads the same field the
-        // same way `decode` does, so a record that decodes names the
-        // project it peeks. One that does not decode but still names
-        // another project is that project's, not a row here.
+        // A record that does not decode but still names another project
+        // is that project's, not a row here.
         if SentRecord::peek_project(&text).is_some_and(|other| other != project) {
             continue;
         }
         let Ok(record) = SentRecord::decode(&text) else {
-            out.push(unreadable(handoff, HandoffStoreError::Malformed));
+            out.push(unreadable(handoff, UnreadableReason::RecordUnreadable));
             continue;
         };
+        // `peek_project` reads the same field as `decode` today, so this
+        // never skips; it is kept so a decodable record of another project
+        // can never become a row here should the two parsers diverge.
+        if record.project != project {
+            continue;
+        }
         let terminal = match ports.store.terminal(Role::Sender, &handoff) {
             Ok(terminal) => terminal,
             Err(HandoffStoreError::NotFound) => continue,
             Err(error) => {
-                out.push(unreadable(handoff, error));
+                out.push(unreadable(handoff, read_failure(error)));
                 continue;
             }
         };
