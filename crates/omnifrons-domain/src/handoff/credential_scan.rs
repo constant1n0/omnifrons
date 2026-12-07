@@ -153,7 +153,10 @@ pub enum ContentScan {
 /// Scan a file's bytes: binary when a NUL appears in the first
 /// [`BINARY_SNIFF_BYTES`]; otherwise text, read lossily when it is not
 /// UTF-8, and secret-shaped when [`scrub_secrets`] changes it after the
-/// known digest shapes are set aside (`mask_known_digests`).
+/// known digest shapes are set aside (`mask_known_digests`). A 40-hex run
+/// that is the value of a secret-labelled key (`SECRET_KEY_PARTS`, used
+/// for that purpose only) is not set aside, so `TOKEN=<40 hex>` is
+/// secret-shaped while a bare commit id stays clean.
 #[must_use]
 pub fn scan_content(bytes: &[u8]) -> ContentScan {
     let head = &bytes[..bytes.len().min(BINARY_SNIFF_BYTES)];
@@ -176,7 +179,12 @@ const INTEGRITY_FORMS: [(&[u8], usize); 3] = [(b"sha256-", 44), (b"sha384-", 64)
 /// so the long-run rule of [`scrub_secrets`] does not read it as a
 /// secret (user choice, 2026-12-01: lockfiles and docs quote them):
 /// - a Git object id: exactly 40 lowercase hex characters, with no letter
-///   or digit on either side;
+///   or digit on either side, unless it is the value of a secret-labelled
+///   key: on the same line, a key (letters, digits, `_`, `-`, `.`,
+///   optionally quoted) whose lowercase form contains one of
+///   `SECRET_KEY_PARTS`, then optional spaces, `=` or `:`, optional
+///   spaces and an optional opening quote. The key list serves only this
+///   decision and is separate from [`scrub_secrets`];
 /// - a subresource-integrity value (`sha256-`, `sha384-` or `sha512-` and
 ///   its base64 digest, as npm lockfiles write), with no letter or digit
 ///   before it.
@@ -192,6 +200,7 @@ fn mask_known_digests(text: &str) -> String {
         if let Some(len) = after_boundary
             .then(|| known_digest_len(&bytes[index..]))
             .flatten()
+            .filter(|_| !is_secret_labelled_value(bytes, index))
         {
             out.push_str(&text[copied..index]);
             out.push(' ');
@@ -203,6 +212,60 @@ fn mask_known_digests(text: &str) -> String {
     }
     out.push_str(&text[copied..]);
     out
+}
+
+/// Key-name fragments (lowercase) that make a key secret-labelled. A bare
+/// `auth` is left out on purpose: it would match `author`.
+const SECRET_KEY_PARTS: [&str; 16] = [
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "passphrase",
+    "apikey",
+    "api_key",
+    "api-key",
+    "credential",
+    "private_key",
+    "privatekey",
+    "access_key",
+    "accesskey",
+    "auth_key",
+    "authkey",
+    "client_secret",
+];
+
+const fn is_key_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+}
+
+/// Whether the value starting at `at` follows, on the same line, a
+/// secret-labelled key: optional opening quote, optional spaces, `=` or
+/// `:`, optional spaces, then the key, optionally closed by a quote.
+fn is_secret_labelled_value(bytes: &[u8], at: usize) -> bool {
+    let mut end = at;
+    if end > 0 && matches!(bytes[end - 1], b'"' | b'\'') {
+        end -= 1;
+    }
+    while end > 0 && matches!(bytes[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    if end == 0 || !matches!(bytes[end - 1], b'=' | b':') {
+        return false;
+    }
+    end -= 1;
+    while end > 0 && matches!(bytes[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    if end > 0 && matches!(bytes[end - 1], b'"' | b'\'') {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && is_key_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    let key = String::from_utf8_lossy(&bytes[start..end]).to_ascii_lowercase();
+    SECRET_KEY_PARTS.iter().any(|part| key.contains(part))
 }
 
 /// The length of the known digest shape `rest` starts with, if any.

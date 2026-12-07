@@ -119,6 +119,34 @@ fn credential_path_rules_have_stable_tokens() {
     assert_eq!(CredentialPathRule::parse("other"), None);
 }
 
+const HEX40: &str = "0123456789abcdef0123456789abcdef01234567";
+
+#[test]
+fn a_secret_labelled_40_hex_value_is_secret_shaped() {
+    let line = format!("TOKEN={HEX40}\n");
+    assert_eq!(scan_content(line.as_bytes()), ContentScan::SecretShaped);
+}
+
+#[test]
+fn a_quoted_secret_labelled_40_hex_value_is_secret_shaped() {
+    let line = format!("api_key: \"{HEX40}\"\n");
+    assert_eq!(scan_content(line.as_bytes()), ContentScan::SecretShaped);
+}
+
+#[test]
+fn unlabelled_git_object_ids_and_integrity_values_stay_clean() {
+    let integrity = format!("\"integrity\": \"sha256-{}=\"\n", "A".repeat(43));
+    for text in [
+        format!("fixed in {HEX40} upstream\n"),
+        format!("\"resolved\": \"git+https://example.com/r.git#{HEX40}\"\n"),
+        format!("commit {HEX40}\n"),
+        format!("author: {HEX40}\n"),
+        integrity,
+    ] {
+        assert_eq!(scan_content(text.as_bytes()), ContentScan::Clean, "{text}");
+    }
+}
+
 #[test]
 fn text_content_is_scanned_with_the_scrub_secrets_heuristic() {
     assert_eq!(scan_content(b""), ContentScan::Clean);
