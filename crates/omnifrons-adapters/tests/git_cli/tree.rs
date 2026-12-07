@@ -1,4 +1,5 @@
-//! S2: the candidate tree is the selected worktree bytes on the base, built
+//! S2: the candidate tree is the selected worktree files on the base (with
+//! Git's end-of-line conversion, never a filter), built
 //! in a temporary index; the user's index, `HEAD`, and branch never move;
 //! the commit has the base as parent; its ref is create-only.
 
@@ -256,6 +257,84 @@ fn a_candidate_of_many_files_is_the_tree_git_builds_from_the_same_bytes() {
 /// comes, after the previous one is in the object store. A `git` wrapper
 /// rewrites the second file while the first is hashed; the candidate holds
 /// the rewritten bytes.
+/// The blob the candidate stores for `path`.
+fn candidate_blob(sandbox: &Sandbox, repo: &Path, path: &str) -> Vec<u8> {
+    let candidate = build(sandbox, repo, &[include(path)]);
+    blob_at(sandbox, repo, &candidate.tree, path).expect("blob")
+}
+
+#[test]
+fn autocrlf_stores_line_feeds_as_a_plain_commit_would() {
+    let sandbox = Sandbox::new("candidate-autocrlf");
+    let repo = sandbox.init_repo("repo", &[("note.txt", b"one\n")]);
+    sandbox.git(&repo, &["config", "core.autocrlf", "true"]);
+    write(&repo, "note.txt", b"one\r\ntwo\r\n");
+    assert_eq!(
+        candidate_blob(&sandbox, &repo, "note.txt"),
+        b"one\ntwo\n".to_vec()
+    );
+}
+
+#[test]
+fn an_eol_attribute_stores_line_feeds_without_autocrlf() {
+    let sandbox = Sandbox::new("candidate-eol-attr");
+    let repo = sandbox.init_repo("repo", &[("note.txt", b"one\n")]);
+    sandbox.git(&repo, &["config", "core.autocrlf", "false"]);
+    write(&repo, ".gitattributes", b"*.txt text eol=lf\n");
+    write(&repo, "note.txt", b"one\r\ntwo\r\n");
+    assert_eq!(
+        candidate_blob(&sandbox, &repo, "note.txt"),
+        b"one\ntwo\n".to_vec()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_path_with_a_filter_attribute_is_stored_raw_and_its_filter_never_runs() {
+    let sandbox = Sandbox::new("candidate-filter");
+    let repo = sandbox.init_repo("repo", &[("keep.txt", b"keep\n")]);
+    let marker = sandbox.path("filter-ran");
+    let clean = format!("sh -c 'echo clean >> \"{}\"; tr a-z A-Z'", marker.display());
+    sandbox.git(&repo, &["config", "filter.fake.clean", clean.as_str()]);
+    sandbox.git(&repo, &["config", "core.autocrlf", "true"]);
+    write(&repo, ".gitattributes", b"*.big filter=fake\n");
+    // Positive control: the filter is live for plain Git.
+    write(&repo, "control.big", b"control\n");
+    sandbox.git(&repo, &["hash-object", "--path=control.big", "control.big"]);
+    assert!(marker.exists(), "the control filter did not run");
+    std::fs::remove_file(&marker).unwrap();
+
+    write(&repo, "model.big", b"lower\r\ncase\r\n");
+    assert_eq!(
+        candidate_blob(&sandbox, &repo, "model.big"),
+        b"lower\r\ncase\r\n".to_vec()
+    );
+    assert!(!marker.exists(), "the clean filter ran");
+}
+
+#[test]
+fn text_unset_paths_and_symlinks_keep_their_raw_bytes_under_autocrlf() {
+    let sandbox = Sandbox::new("candidate-raw");
+    let repo = sandbox.init_repo("repo", &[("keep.txt", b"keep\n")]);
+    sandbox.git(&repo, &["config", "core.autocrlf", "true"]);
+    write(&repo, ".gitattributes", b"*.dat -text\n*.bin binary\n");
+    write(&repo, "a.dat", b"one\r\ntwo\r\n");
+    write(&repo, "b.bin", b"one\r\ntwo\r\n");
+    assert_eq!(
+        candidate_blob(&sandbox, &repo, "a.dat"),
+        b"one\r\ntwo\r\n".to_vec()
+    );
+    assert_eq!(
+        candidate_blob(&sandbox, &repo, "b.bin"),
+        b"one\r\ntwo\r\n".to_vec()
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("a\r\nb", repo.join("link")).unwrap();
+        assert_eq!(candidate_blob(&sandbox, &repo, "link"), b"a\r\nb".to_vec());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn each_file_is_read_only_after_the_previous_one_is_hashed() {
