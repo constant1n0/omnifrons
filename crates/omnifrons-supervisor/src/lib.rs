@@ -2029,6 +2029,12 @@ type RecordedCensus = Arc<Mutex<Option<Census>>>;
 /// A duplicate rather than another reference to the reader's master, so
 /// the terminal entry `send_input` writes through still lapses at end of
 /// input exactly as before.
+///
+/// On Linux this also moves the hang-up that closing the master sends.
+/// A child that closes its terminal and keeps running used to be killed by
+/// that `SIGHUP` at end of input; it now runs until it exits or is
+/// stopped, as it already did on macOS (where its session keeps the
+/// terminal open) and as a pipe child that closes its output does.
 #[cfg(unix)]
 type KeptMaster = Option<std::os::fd::OwnedFd>;
 /// No PTY path off unix: nothing to keep.

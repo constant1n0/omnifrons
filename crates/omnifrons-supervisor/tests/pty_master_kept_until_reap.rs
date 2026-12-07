@@ -13,7 +13,8 @@
 //! That race sits inside the kernel's exit and cannot be triggered on
 //! demand, so this file pins the invariant that closes it instead: while
 //! the child is not reaped, no other `openpty` gets its pair, and once it
-//! is reaped the pair is free again. The child prints its terminal's name,
+//! is reaped no master descriptor of it is left open (checked on Linux,
+//! which lists descriptors under `/proc`). The child prints its terminal's name,
 //! closes every descriptor on it, and keeps running. On Linux the master
 //! reaches end of input at that close, long before the reap, so this is
 //! where the unfixed supervisor fails the first assertion. On macOS the
@@ -129,6 +130,18 @@ fn handed_out(child: &str) -> bool {
     false
 }
 
+/// How many pty master descriptors this process holds, the supervisor's
+/// included (Linux: listed under `/proc`; macOS has no `/proc`).
+#[cfg(target_os = "linux")]
+fn open_pty_masters() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .expect("/proc/self/fd must be readable")
+        .filter_map(Result::ok)
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .filter(|target| target.to_string_lossy().contains("ptmx"))
+        .count()
+}
+
 /// The first stdout line that names a terminal.
 fn terminal_name(frames: &Receiver<OutputFrame>) -> String {
     let end = Instant::now() + DEADLINE;
@@ -167,6 +180,8 @@ fn wait_for_state(frames: &Receiver<OutputFrame>) {
 #[test]
 fn a_pty_pair_is_not_handed_out_again_before_its_child_is_reaped() {
     let _ptys = exclusive_ptys();
+    #[cfg(target_os = "linux")]
+    let baseline = open_pty_masters();
     let mut supervisor = TokioProcessSupervisor::new();
     let child = detached_child(&mut supervisor, "pair");
 
@@ -187,19 +202,29 @@ fn a_pty_pair_is_not_handed_out_again_before_its_child_is_reaped() {
         Some(ProcessStatus::Running),
         "the child must outlive the watch"
     );
+    #[cfg(target_os = "linux")]
+    assert!(
+        open_pty_masters() > baseline,
+        "the running child's pair must still be held by this process"
+    );
 
     supervisor
         .stop(child.id, Duration::from_millis(500))
         .expect("stopping the child must succeed");
     wait_for_state(&child.frames);
-    let end = Instant::now() + DEADLINE;
-    while !handed_out(&child.name) {
-        assert!(
-            Instant::now() < end,
-            "{} must be free again once its child is reaped",
-            child.name
-        );
-        std::thread::sleep(Duration::from_millis(10));
+    // Counted in this process rather than by asking `openpty` for the pair
+    // again: another process on the host may take a freed number first.
+    #[cfg(target_os = "linux")]
+    {
+        let end = Instant::now() + DEADLINE;
+        while open_pty_masters() != baseline {
+            assert!(
+                Instant::now() < end,
+                "{} must be released once its child is reaped",
+                child.name
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     let _ = std::fs::remove_dir_all(&child.dir);
 }
