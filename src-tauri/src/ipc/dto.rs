@@ -4546,7 +4546,8 @@ pub struct HandoffClaimDto {
 /// explicit `null` for a handoff never resumed. `created_unix_seconds` is
 /// when it was prepared, from its id. An `unreadable` row holds the
 /// handoff id and the `reason` (`record-unreadable` or
-/// `worktree-not-recorded`); nothing can be done with it here.
+/// `worktree-not-recorded`); the only action on it is
+/// `handoff_discard_unreadable`, which moves its record aside.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(
     tag = "kind",

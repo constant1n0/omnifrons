@@ -1158,6 +1158,29 @@ fn another_projects_readable_record_is_refused_and_kept() {
 }
 
 #[test]
+fn an_unclaimed_record_is_refused_and_kept_even_when_it_cannot_be_read() {
+    let pair = Pair::new(None);
+    // Saved with no terminal marker: previewed, never claimed. Its text
+    // is unreadable, so only the terminal-state rule keeps it out.
+    let unclaimed = HandoffId::parse("20261201T130000Z-0000000000000008").expect("id");
+    pair.receiver
+        .store
+        .save(Role::Receiver, &unclaimed, "not a record")
+        .expect("save");
+    let stored = pair.receiver.store.load(Role::Receiver, &unclaimed);
+    assert_eq!(
+        refusal(discard(&pair, &unclaimed).unwrap_err()),
+        ResumeRefusal::NotDiscardable
+    );
+    assert_eq!(pair.receiver.store.load(Role::Receiver, &unclaimed), stored);
+    assert_eq!(
+        pair.receiver.store.terminal(Role::Receiver, &unclaimed),
+        Ok(None)
+    );
+    assert!(pair.receiver.store.discarded.borrow().is_empty());
+}
+
+#[test]
 fn an_unknown_id_is_refused() {
     let pair = Pair::new(None);
     let unknown = HandoffId::parse("20261201T130000Z-00000000000000ff").expect("id");
