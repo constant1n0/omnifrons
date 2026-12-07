@@ -320,6 +320,13 @@ struct ReapPacing {
     /// itself is bounded at two signal rounds of about 300 ms each, so this
     /// is only a backstop against a stuck blocking pool.
     settle_wait: Duration,
+    /// How long a census refresh still in flight at the child's exit is
+    /// waited for, by the self-exit reaper and by `stop` alike
+    /// ([`IN_FLIGHT_REFRESH_WAIT`] by default). Past it the walk is not
+    /// folded, and the child's end is reported as orphan-risk/uncertain:
+    /// that walk may be the only one that sighted a descendant that left
+    /// the process group.
+    in_flight_wait: Duration,
 }
 
 impl ReapPacing {
@@ -335,6 +342,7 @@ impl ReapPacing {
         exit_grace: Duration::from_secs(2),
         stall_grace: Duration::from_secs(6),
         settle_wait: Duration::from_secs(5),
+        in_flight_wait: IN_FLIGHT_REFRESH_WAIT,
     };
 
     /// The poll interval `elapsed` after the output closed.
@@ -508,7 +516,9 @@ impl SelfExitVerdict {
 /// nothing: the reap-derived state stands only when no recorded descendant
 /// is still running and the process group is empty, and never when a
 /// reader outlasted the exit grace (`lingering`), since something then
-/// still holds the output open. `trusted` are the group members read while
+/// still holds the output open, and never when a census walk still in flight
+/// at the exit was dropped (`walk_dropped`): that walk may be the only one
+/// that sighted a descendant that left the group. `trusted` are the group members read while
 /// the exited child was still an unreaped zombie ([`reap_after_exit_census`]).
 #[cfg(target_os = "linux")]
 fn self_exit_verdict(
@@ -516,6 +526,7 @@ fn self_exit_verdict(
     id: ProcessId,
     reaped: ProcessTerminalState,
     lingering: bool,
+    walk_dropped: bool,
     trusted: &[GroupMember],
 ) -> SelfExitVerdict {
     let found = census.leftovers(pid_of(id), trusted);
@@ -526,7 +537,7 @@ fn self_exit_verdict(
             "a self-exited child's descendants are not proven gone; orphan-risk/uncertain"
         );
     }
-    let state = if lingering || found.unproven.is_some() {
+    let state = if lingering || walk_dropped || found.unproven.is_some() {
         ProcessTerminalState::OrphanRiskUncertain
     } else {
         reaped
@@ -546,18 +557,19 @@ fn self_exit_verdict(
 
 /// Without `/proc` there is no census to settle from (see the `Census`
 /// stub): the reap-derived state stands, unless a reader outlasted the
-/// exit grace.
+/// exit grace or a census refresh in flight at the exit was dropped.
 #[cfg(not(target_os = "linux"))]
 fn self_exit_verdict(
     census: &Census,
     id: ProcessId,
     reaped: ProcessTerminalState,
     lingering: bool,
+    walk_dropped: bool,
     trusted: &[GroupMember],
 ) -> SelfExitVerdict {
     let _ = (census, id, trusted);
-    if lingering {
-        SelfExitVerdict::unproven(true)
+    if lingering || walk_dropped {
+        SelfExitVerdict::unproven(lingering)
     } else {
         SelfExitVerdict {
             state: reaped,
@@ -659,6 +671,10 @@ impl SelfExitReaper {
         // the exit: it may predate the census, or the child (`walk_how`).
         let mut census_from = std::time::Instant::now();
         let mut refresh: Option<JoinHandle<Census>> = None;
+        // Raised once a census walk still in flight at the exit is dropped:
+        // the census then lacks what only that walk may have sighted, so the
+        // verdict cannot be a clean exit.
+        let mut walk_dropped = false;
         // The current cadence phase began at spawn, and begins again when
         // the child's output closes.
         let mut phase_began = std::time::Instant::now();
@@ -681,8 +697,10 @@ impl SelfExitReaper {
             // id, and only then is the child reaped (`try_reap`).
             let exit = match peek_exit(self.id) {
                 ExitCensus::Exited(_) => {
-                    let (adopted, exit) = self.at_exit(census, refresh.take(), &exiting).await;
+                    let (adopted, exit, dropped) =
+                        self.at_exit(census, refresh.take(), &exiting).await;
                     census = adopted;
+                    walk_dropped |= dropped;
                     exit
                 }
                 other => other,
@@ -696,9 +714,17 @@ impl SelfExitReaper {
                     // unrelated process, and only sightings taken while the
                     // child held its pid may later authorize a group signal
                     // (`descendants::Leftovers`). Every adopted walk
-                    // finished before this reap.
-                    drop(refresh.take());
-                    self.end_after_reap(census, state).await;
+                    // finished before this reap. What it may have sighted
+                    // is unproven, so the verdict is orphan-risk/uncertain.
+                    if refresh.take().is_some() {
+                        tracing::warn!(
+                            pid = self.id.0,
+                            "a census refresh was still in flight when the child was reaped; \
+                             dropping it, so the verdict is orphan-risk/uncertain"
+                        );
+                        walk_dropped = true;
+                    }
+                    self.end_after_reap(census, state, walk_dropped).await;
                     #[cfg(test)]
                     hold_reaper_end(self.id).await;
                     drop(settling);
@@ -738,7 +764,12 @@ impl SelfExitReaper {
                 let (id, bound, recorded) = (self.id, self.pacing.census_bound, census.clone());
                 let (walks, exiting) = (Arc::clone(&self.walks), Arc::clone(&exiting));
                 let (not_before, shared) = (census_from, Arc::clone(&self.recorded));
+                // Marked before the task is queued, so a Stop that finds the
+                // child exited never reads the shared census while this walk
+                // is about to publish (`Recorded::census_after_refresh`).
+                let in_flight = shared.begin_refresh();
                 refresh = Some(tokio::task::spawn_blocking(move || {
+                    let _in_flight = in_flight;
                     refresh_census(recorded, id, bound, &walks, &exiting, not_before, &shared)
                 }));
                 // Timed from the request, not from the walk's start: a
@@ -774,14 +805,15 @@ impl SelfExitReaper {
     /// awaited and adopted now (#197). A refresh still waiting for another
     /// child's walk folds that walk once it ends instead of taking its own
     /// (`exiting`), so this costs the rest of one walk, at most
-    /// `IN_FLIGHT_REFRESH_WAIT`.
+    /// `ReapPacing::in_flight_wait`. The last element of the result is
+    /// whether such a walk was still unfinished at that bound and dropped.
     async fn at_exit(
         &self,
         census: Census,
         refresh: Option<JoinHandle<Census>>,
         exiting: &std::sync::atomic::AtomicBool,
-    ) -> (Census, ExitCensus) {
-        let census = match refresh {
+    ) -> (Census, ExitCensus, bool) {
+        let (census, dropped) = match refresh {
             Some(handle) => {
                 self.walks.raise_exiting(exiting);
                 #[cfg(test)]
@@ -789,9 +821,9 @@ impl SelfExitReaper {
                     .lock()
                     .expect("exit wait counter poisoned")
                     .push(self.id.0);
-                adopt_in_flight(census, handle, self.id).await
+                adopt_in_flight(census, handle, self.id, self.pacing.in_flight_wait).await
             }
-            None => census,
+            None => (census, false),
         };
         let (id, started) = (self.id, self.started);
         let exit = tokio::task::spawn_blocking(move || {
@@ -801,7 +833,7 @@ impl SelfExitReaper {
         .unwrap_or(ExitCensus::Exited(Vec::new()));
         #[cfg(test)]
         hold_reaper_at_exit(self.id).await;
-        (census, exit)
+        (census, exit, dropped)
     }
 
     /// Give the readers the exit grace, counted from now: `true` when one
@@ -828,7 +860,12 @@ impl SelfExitReaper {
     /// until the verdict is recorded `observe` does not report (or finalize
     /// with) the reap-derived state and `stop` waits for it. The grace is
     /// shorter than `settle_wait`, which bounds that wait.
-    async fn end_after_reap(&self, census: Census, reaped: ProcessTerminalState) {
+    async fn end_after_reap(
+        &self,
+        census: Census,
+        reaped: ProcessTerminalState,
+        walk_dropped: bool,
+    ) {
         let trusted = take_group_record(&self.exit_members, self.id);
         let lingering = self.readers_outlast_grace().await;
         let id = self.id;
@@ -836,7 +873,7 @@ impl SelfExitReaper {
         let verdict = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             hold_settle(id);
-            self_exit_verdict(&census, id, reaped, lingering, &trusted)
+            self_exit_verdict(&census, id, reaped, lingering, walk_dropped, &trusted)
         })
         .await
         .unwrap_or_else(|error| {
@@ -1018,10 +1055,13 @@ fn record_self_exit_verdict(
     output_capture::record_confirmed_state(outputs, id, verdict.state);
 }
 
-/// How long the self-exit reaper waits, at the child's exit, for a census
-/// refresh still in flight before reaping without it: one walk takes tens
-/// of milliseconds (about 20 ms with 1,400 processes), so this bounds only
-/// a walk that is stuck.
+/// How long the self-exit reaper, and a `stop` that finds the child exited,
+/// wait at the child's exit for a census refresh still in flight
+/// (`ReapPacing::in_flight_wait`): one walk takes tens of milliseconds
+/// (about 20 ms with 1,400 processes), so this bounds only a walk that is
+/// stuck. Past it the walk is dropped and the child's end is reported as
+/// orphan-risk/uncertain, never as a clean exit: that walk may be the only
+/// one that sighted a descendant that left the process group.
 const IN_FLIGHT_REFRESH_WAIT: Duration = Duration::from_secs(1);
 
 /// Adopt a finished census refresh ([`refresh_census`]): it started from a
@@ -1033,18 +1073,25 @@ async fn adopt_refresh(census: Census, refresh: JoinHandle<Census>) -> Census {
 }
 
 /// [`adopt_refresh`] for a refresh still in flight at the child's exit,
-/// waiting at most [`IN_FLIGHT_REFRESH_WAIT`]; past it the refresh is
-/// dropped (detached) and the census stands as it is.
-async fn adopt_in_flight(census: Census, mut refresh: JoinHandle<Census>, id: ProcessId) -> Census {
-    if let Ok(joined) = tokio::time::timeout(IN_FLIGHT_REFRESH_WAIT, &mut refresh).await {
-        adopt_joined(census, joined)
+/// waiting at most `wait` ([`IN_FLIGHT_REFRESH_WAIT`] by default); past it
+/// the refresh is dropped (detached) and the census stands as it is. The
+/// flag is `true` for that drop: the walk may be the only one that sighted
+/// a descendant, so the caller must not report a clean exit.
+async fn adopt_in_flight(
+    census: Census,
+    mut refresh: JoinHandle<Census>,
+    id: ProcessId,
+    wait: Duration,
+) -> (Census, bool) {
+    if let Ok(joined) = tokio::time::timeout(wait, &mut refresh).await {
+        (adopt_joined(census, joined), false)
     } else {
         tracing::warn!(
             pid = id.0,
-            "a census refresh was still running {IN_FLIGHT_REFRESH_WAIT:?} after the child's \
-             exit; reaping without it, so a descendant only that walk saw is not counted"
+            "a census refresh was still running {wait:?} after the child's exit; reaping \
+             without it, so the verdict is orphan-risk/uncertain"
         );
-        census
+        (census, true)
     }
 }
 
@@ -1386,7 +1433,7 @@ fn refresh_census(
 /// Share `census` with a Stop that lands before the child's reap
 /// ([`RecordedCensus`]).
 fn record_census(recorded: &RecordedCensus, census: &Census) {
-    *lock_recovery::lock(recorded, "recorded_census") = Some(census.clone());
+    *lock_recovery::lock(&recorded.census, "recorded_census") = Some(census.clone());
 }
 
 /// One `/proc` walk at a time per supervisor, shared by every running
@@ -1712,6 +1759,12 @@ static CENSUS_TAKES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 #[cfg(test)]
 static EXIT_WAITS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
+/// The pid of every child whose `stop` found it exited and is about to wait
+/// for its census refresh in flight; unit tests wait on it instead of
+/// sleeping.
+#[cfg(all(test, target_os = "linux"))]
+static STOP_WAITS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
 /// The pid of the child whose census refresh read the whole process table,
 /// once per full `/proc` walk; unit tests count their own children's.
 #[cfg(all(test, target_os = "linux"))]
@@ -2005,10 +2058,78 @@ enum Tracked {
 /// self-exit reaper folded in, shared with `stop` as soon as that walk is
 /// folded (`refresh_census`): a Stop that lands after the child exited,
 /// before the reaper reaped it, folds it in, since its own walk of the
-/// zombie child can link no descendant (#199). `None` until the spawn
+/// zombie child can link no descendant (#199), after it has waited for a
+/// refresh still in flight, for at most `ReapPacing::in_flight_wait`: past
+/// that bound the Stop reports orphan-risk/uncertain. `None` until the spawn
 /// census. Held by the child's entry in `children`, so a pid recycled for a
 /// later child never reads an earlier child's census.
-type RecordedCensus = Arc<Mutex<Option<Census>>>;
+type RecordedCensus = Arc<Recorded>;
+
+/// The census shared with `stop` ([`RecordedCensus`]), and whether a census
+/// refresh of the same child is in flight: a refresh publishes its census
+/// only once its walk ends, so a Stop that finds the child exited reads it
+/// only after that, for at most the in-flight wait
+/// ([`Recorded::census_after_refresh`]).
+///
+/// Lock order: `refreshing` and `census` are never held together, and
+/// nothing is awaited while the table `children` is held.
+#[derive(Default)]
+struct Recorded {
+    census: Mutex<Option<Census>>,
+    /// How many refreshes of this child are in flight ([`Refreshing`]).
+    refreshing: Mutex<usize>,
+    /// Notified whenever a refresh ends, however it ends.
+    idle: std::sync::Condvar,
+}
+
+/// A refresh of a child's census in flight, until dropped: when the task
+/// ends (it returned, it panicked, or the runtime dropped it) it wakes the
+/// Stop that waits for it, after its walk's census was recorded.
+struct Refreshing(RecordedCensus);
+
+impl Recorded {
+    /// Mark a refresh as in flight, before its task is queued.
+    fn begin_refresh(self: &Arc<Self>) -> Refreshing {
+        *lock_recovery::lock(&self.refreshing, "recorded_refreshing") += 1;
+        Refreshing(Arc::clone(self))
+    }
+
+    /// The shared census, once no refresh is in flight, or `wait` after
+    /// this call at the latest. `true` when no refresh was left in flight:
+    /// `false` means the census may lack what that walk would have sighted.
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only `unix::stop` waits"))]
+    fn census_after_refresh(&self, wait: Duration) -> (Option<Census>, bool) {
+        let until = std::time::Instant::now() + wait;
+        let mut refreshing = lock_recovery::lock(&self.refreshing, "recorded_refreshing");
+        while *refreshing > 0 {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            refreshing = self
+                .idle
+                .wait_timeout(refreshing, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        let finished = *refreshing == 0;
+        drop(refreshing);
+        (
+            lock_recovery::lock(&self.census, "recorded_census").clone(),
+            finished,
+        )
+    }
+}
+
+impl Drop for Refreshing {
+    fn drop(&mut self) {
+        // Poison-tolerant: this runs during unwinding as readily as not.
+        let mut refreshing = lock_recovery::lock(&self.0.refreshing, "recorded_refreshing");
+        *refreshing = refreshing.saturating_sub(1);
+        drop(refreshing);
+        self.0.idle.notify_all();
+    }
+}
 
 /// A PTY child's pseudo-terminal pair, kept allocated until the child is
 /// reaped: a duplicate of the master descriptor, closed only when the
@@ -2975,7 +3096,10 @@ impl ProcessSupervisor for TokioProcessSupervisor {
                 &self.inner.outputs,
                 id,
                 deadline,
-                self.inner.reap_pacing.census_bound,
+                (
+                    self.inner.reap_pacing.census_bound,
+                    self.inner.reap_pacing.in_flight_wait,
+                ),
             )
         }
         #[cfg(windows)]
@@ -2991,7 +3115,8 @@ impl ProcessSupervisor for TokioProcessSupervisor {
         // descendant census decides the terminal state; `observe` reports
         // `Running` meanwhile. After the child exits, that lasts until the
         // reaper's next poll notices the exit, then while it awaits a census
-        // walk still in flight (Linux only, at most `IN_FLIGHT_REFRESH_WAIT`),
+        // walk still in flight (Linux only, at most `IN_FLIGHT_REFRESH_WAIT`;
+        // a walk dropped at that bound makes the verdict orphan-risk/uncertain),
         // then while a reader still holds the output, then for the verdict's
         // census walk. With `ReapPacing::DEFAULT` (whose values are quoted
         // here) that is at most `idle_poll`, 2 s (`slow_poll`, 250 ms, or less
@@ -3316,7 +3441,7 @@ mod unix {
         outputs: &OutputTable,
         id: ProcessId,
         deadline: Duration,
-        census_bound: usize,
+        (census_bound, in_flight_wait): (usize, Duration),
     ) -> Result<ProcessTerminalState, SupervisorError> {
         let (recorded, members, kept) = {
             let guard = crate::lock_recovery::lock(children, "children");
@@ -3361,10 +3486,25 @@ mod unix {
         // child has already exited on its own and only awaits its reap, the
         // walk links none of them to it, so the census its self-exit reaper
         // kept while it lived is folded in (#199), read only after the walk
-        // found the exit, so it holds every walk finished by then.
+        // found the exit, so it holds every walk finished by then. A walk
+        // still in flight then publishes only when it ends, and may be the
+        // only one that sighted a helper that left the group: it is waited
+        // for, at most `in_flight_wait` (the reaper's own bound, which
+        // never covers a Stop: once this Stop registered, the reaper reaps
+        // nothing). Nothing is held meanwhile, `children` least of all: the
+        // reaper and the readers need it. A walk unfinished at the bound
+        // leaves the census short of what it would have sighted, so the
+        // verdict below is orphan-risk/uncertain, never a clean exit.
+        let mut walk_unfinished = false;
         let census = Census::take_at_stop(
             pgid,
-            || kept.and_then(|kept| crate::lock_recovery::lock(&kept, "recorded_census").clone()),
+            || {
+                kept.and_then(|kept| {
+                    let (census, finished) = recorded_after_refresh(id, &kept, in_flight_wait);
+                    walk_unfinished = !finished;
+                    census
+                })
+            },
             census_bound,
         );
 
@@ -3397,7 +3537,7 @@ mod unix {
             // that is still running and downgrades this state to
             // `OrphanRiskUncertain` unless all of them -- and the process
             // group itself -- are proven gone.
-            let state = census.settle(pgid, state);
+            let state = settled(&census, pgid, state, walk_unfinished);
             record_settled_state(children, outputs, id, state);
             tracing::debug!(pid = id.0, ?state, "process group terminated gracefully");
             return Ok(state);
@@ -3428,7 +3568,7 @@ mod unix {
         ) {
             // Same proof obligation as the graceful path above: a reaped
             // direct child is not a contained process tree.
-            let state = census.settle(pgid, state);
+            let state = settled(&census, pgid, state, walk_unfinished);
             record_settled_state(children, outputs, id, state);
             return Ok(state);
         }
@@ -3441,6 +3581,48 @@ mod unix {
             "SIGKILL sent but reap unconfirmed; orphan-risk/uncertain"
         );
         Ok(ProcessTerminalState::OrphanRiskUncertain)
+    }
+
+    /// The census the child's reaper shared, once its refresh in flight has
+    /// ended, or `in_flight_wait` after the call at the latest: `true` when
+    /// none is left in flight ([`Recorded::census_after_refresh`]).
+    fn recorded_after_refresh(
+        id: ProcessId,
+        kept: &crate::Recorded,
+        in_flight_wait: Duration,
+    ) -> (Option<Census>, bool) {
+        #[cfg(all(test, target_os = "linux"))]
+        crate::STOP_WAITS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(id.0);
+        let (census, finished) = kept.census_after_refresh(in_flight_wait);
+        if !finished {
+            tracing::warn!(
+                pid = id.0,
+                "a census refresh was still running {in_flight_wait:?} after the child's \
+                 exit; stopping without it, so the verdict is orphan-risk/uncertain"
+            );
+        }
+        (census, finished)
+    }
+
+    /// [`Census::settle`], except that a census known to be short
+    /// (`walk_unfinished`: a refresh in flight at the exit never ended in
+    /// time) never proves a clean stop. The sweep still runs: what the
+    /// census holds is signalled either way.
+    fn settled(
+        census: &Census,
+        pgid: Pid,
+        reaped: ProcessTerminalState,
+        walk_unfinished: bool,
+    ) -> ProcessTerminalState {
+        let state = census.settle(pgid, reaped);
+        if walk_unfinished {
+            ProcessTerminalState::OrphanRiskUncertain
+        } else {
+            state
+        }
     }
 
     /// Record `state` as this child's settled terminal state: the one
@@ -3783,6 +3965,7 @@ mod self_exit_tests {
         exit_grace: Duration::from_secs(2),
         stall_grace: Duration::from_secs(3),
         settle_wait: Duration::from_secs(5),
+        in_flight_wait: super::IN_FLIGHT_REFRESH_WAIT,
     };
 
     /// Every `State` frame the receiver yields until its channel closes.
@@ -3980,6 +4163,7 @@ mod self_exit_tests {
         exit_grace: Duration::from_secs(2),
         stall_grace: Duration::from_secs(30),
         settle_wait: Duration::from_secs(30),
+        in_flight_wait: super::IN_FLIGHT_REFRESH_WAIT,
     };
 
     /// A scratch directory and, once known, a helper pid: the directory is
@@ -4035,7 +4219,8 @@ mod self_exit_tests {
     /// A census walk that is still running when the child exits delays
     /// the run's end by at most `IN_FLIGHT_REFRESH_WAIT`: past it the reaper
     /// reaps without the walk, so a stuck `/proc` read cannot hold the final
-    /// `State` frame back (Codex review of #206).
+    /// `State` frame back (Codex review of #206); the walk may have been the
+    /// only one to sight a descendant, so the run ends orphan-risk/uncertain.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_census_walk_stuck_at_the_exit_delays_the_end_by_at_most_the_wait() {
@@ -4084,8 +4269,8 @@ mod self_exit_tests {
         drop(release);
         assert_eq!(
             state,
-            Some(ProcessTerminalState::Exited { code: Some(0) }),
-            "the run must end within {budget:?} while the walk is stuck"
+            Some(ProcessTerminalState::OrphanRiskUncertain),
+            "the run must end within {budget:?} while the walk is stuck, and not as a clean exit"
         );
     }
 
@@ -4915,6 +5100,274 @@ mod self_exit_tests {
         );
     }
 
+    /// A child that spawns a `setsid` helper, the helper's pid, and the
+    /// census refresh of the child that sighted it, held in flight (see
+    /// [`exiting_child_with_a_helper_in_a_held_walk`]).
+    #[cfg(target_os = "linux")]
+    struct HeldHelperScenario {
+        /// Ends the held walk when sent to or dropped. First, so that it is
+        /// dropped before the supervisor, whose runtime waits for the held
+        /// walk's blocking task at its own drop.
+        release: std::sync::mpsc::Sender<()>,
+        supervisor: TokioProcessSupervisor,
+        id: omnifrons_app::ProcessId,
+        frames: std::sync::mpsc::Receiver<omnifrons_app::OutputFrame>,
+        /// The scratch directory and the helper, cleaned up when dropped.
+        cleanup: HeldWalkCleanup,
+        /// The hold on the child's walk and on its reaper at the exit.
+        _hold: super::HookRegistration<super::HeldWalk>,
+        _reaper_hold: Option<HeldExit>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl HeldHelperScenario {
+        /// Let the child exit, and wait until it is a zombie.
+        fn exit_the_child(&self) {
+            std::fs::write(self.cleanup.0.join("end"), b"").expect("the end file must be written");
+            wait_until_not_running(self.id.0, Duration::from_secs(5));
+            assert!(
+                !running(self.id.0),
+                "the child must have exited, awaiting its reap"
+            );
+        }
+
+        fn helper(&self) -> u32 {
+            u32::try_from(self.cleanup.1.expect("the helper is known")).expect("a pid is positive")
+        }
+    }
+
+    /// A child that forks a `setsid` helper and, once told, exits by itself;
+    /// its census refresh that follows the fork reads `/proc` (so it sights
+    /// the helper, a descendant of the live child) and is held in flight.
+    /// With `hold_reaper`, the reaper is also held once it has read the
+    /// exit, so that a Stop reaps.
+    #[cfg(target_os = "linux")]
+    fn exiting_child_with_a_helper_in_a_held_walk(
+        pacing: ReapPacing,
+        name: &str,
+        hold_reaper: bool,
+    ) -> HeldHelperScenario {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos());
+        let mut cleanup = HeldWalkCleanup(
+            std::env::temp_dir().join(format!("omnifrons-{name}-{}-{nanos}", std::process::id())),
+            None,
+        );
+        std::fs::create_dir(&cleanup.0).expect("the scratch directory must be created");
+        let (go, end) = (cleanup.0.join("go"), cleanup.0.join("end"));
+        let script = "while [ ! -e \"$1\" ]; do sleep 0.01; done; \
+                      setsid sleep 30 >/dev/null 2>&1 </dev/null & echo \"$!\"; \
+                      while [ ! -e \"$2\" ]; do sleep 0.01; done; exit 0";
+        let mut supervisor = TokioProcessSupervisor::build_with(None, pacing);
+        let walks = std::sync::Arc::clone(&supervisor.inner.census_walks);
+        let id = supervisor
+            .spawn(ProcessSpec::new("/bin/sh").with_args([
+                "-c".to_owned(),
+                script.to_owned(),
+                "sh".to_owned(),
+                go.to_str().expect("UTF-8 path").to_owned(),
+                end.to_str().expect("UTF-8 path").to_owned(),
+            ]))
+            .expect("spawning sh must succeed");
+        super::PROC_WALKS
+            .lock()
+            .expect("walk counter poisoned")
+            .retain(|walker| *walker != id.0);
+        super::STOP_WAITS
+            .lock()
+            .expect("stop wait counter poisoned")
+            .retain(|waited| *waited != id.0);
+        let reaper_hold = hold_reaper.then(|| HeldExit::new(id.0));
+        let frames = supervisor.subscribe(id).expect("subscribe must succeed");
+        // The first refresh walks for itself and ends before the helper
+        // exists, so the held one below is the only walk that sights it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while walks_taken_for(id.0) < 1 || walks.queue() != (0, false) {
+            assert!(std::time::Instant::now() < deadline, "no first refresh");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::fs::write(&go, b"").expect("the go file must be written");
+        cleanup.1 = Some(loop {
+            let frame = frames
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the helper's pid must be printed");
+            if let FramePayload::Text { text, .. } = &frame.payload
+                && let Ok(pid) = text.trim().parse::<i32>()
+            {
+                break pid;
+            }
+        });
+        // The next refresh reads `/proc` with the helper alive, then waits.
+        let (walked_tx, walked) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let hold = super::register_hook(
+            &super::HELD_WALKS,
+            super::HeldWalk {
+                pid: id.0,
+                walked: walked_tx,
+                release: release_rx,
+                unwind: false,
+            },
+        );
+        walked
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a refresh must walk and be held");
+        HeldHelperScenario {
+            supervisor,
+            id,
+            frames,
+            release,
+            cleanup,
+            _hold: hold,
+            _reaper_hold: reaper_hold,
+        }
+    }
+
+    /// Wait, at most 10 s, until `stop` of `pid` waits for the census
+    /// refresh in flight.
+    #[cfg(target_os = "linux")]
+    fn wait_for_stop_wait(pid: u32) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !super::STOP_WAITS
+            .lock()
+            .expect("stop wait counter poisoned")
+            .contains(&pid)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stop must wait for the refresh in flight"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// S2: a Stop that lands after the child exited on its own, while a
+    /// census refresh that sighted a `setsid` helper is still in flight,
+    /// waits for that walk and sweeps what it sighted. Before, it took the
+    /// census the walk had not published yet, found no helper and reported
+    /// a clean exit while the helper lived.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_after_a_self_exit_waits_for_the_walk_in_flight_and_sweeps_what_it_sighted() {
+        let mut scenario = exiting_child_with_a_helper_in_a_held_walk(
+            HELD_WALK_PACING,
+            "stop-waits-for-walk",
+            true,
+        );
+        scenario.exit_the_child();
+        let id = scenario.id;
+        // Released once the Stop waits for it.
+        let release = std::mem::replace(&mut scenario.release, std::sync::mpsc::channel().0);
+        let releaser = std::thread::spawn(move || {
+            wait_for_stop_wait(id.0);
+            drop(release);
+        });
+
+        let state = scenario
+            .supervisor
+            .stop(id, Duration::from_secs(2))
+            .expect("stop must return a result");
+        releaser.join().expect("the release must end");
+
+        let helper = scenario.helper();
+        wait_until_not_running(helper, Duration::from_millis(500));
+        assert!(
+            !running(helper),
+            "stop reported {state:?} while the escaped helper {helper} kept running"
+        );
+        assert_eq!(state, ProcessTerminalState::Exited { code: Some(0) });
+        assert_eq!(
+            scenario.supervisor.observe(id),
+            Some(ProcessStatus::Terminal(state))
+        );
+    }
+
+    /// S2: a walk still in flight past the bound is not waited for any
+    /// longer: the Stop reports orphan-risk/uncertain, never a clean exit,
+    /// since that walk may be the only one that sighted a helper.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_after_a_self_exit_with_a_walk_stuck_past_the_bound_is_uncertain() {
+        const WAIT: Duration = Duration::from_millis(300);
+        let pacing = ReapPacing {
+            in_flight_wait: WAIT,
+            ..HELD_WALK_PACING
+        };
+        let mut scenario =
+            exiting_child_with_a_helper_in_a_held_walk(pacing, "stop-walk-stuck", true);
+        scenario.exit_the_child();
+        let id = scenario.id;
+
+        let stopped = std::time::Instant::now();
+        let state = scenario
+            .supervisor
+            .stop(id, Duration::from_secs(2))
+            .expect("stop must return a result");
+        let waited = stopped.elapsed();
+        // The walk is released only now: it was still in flight at the bound.
+        drop(std::mem::replace(
+            &mut scenario.release,
+            std::sync::mpsc::channel().0,
+        ));
+
+        assert_eq!(state, ProcessTerminalState::OrphanRiskUncertain);
+        assert!(
+            waited >= WAIT,
+            "stop must wait for the walk for the bound, not {waited:?}"
+        );
+        assert_eq!(
+            scenario.supervisor.observe(id),
+            Some(ProcessStatus::Terminal(state))
+        );
+        let mut last = None;
+        while let Ok(frame) = scenario.frames.recv_timeout(Duration::from_secs(10)) {
+            last = Some(frame.payload);
+        }
+        assert_eq!(
+            last,
+            Some(FramePayload::State(state)),
+            "the final frame must carry the state stop returned"
+        );
+    }
+
+    /// S2: the reaper that drops a walk still in flight at the child's exit
+    /// settles orphan-risk/uncertain, and the run's `State` frame says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_reaper_dropping_a_walk_in_flight_at_the_exit_settles_uncertain() {
+        let pacing = ReapPacing {
+            in_flight_wait: Duration::from_millis(300),
+            ..HELD_WALK_PACING
+        };
+        let scenario =
+            exiting_child_with_a_helper_in_a_held_walk(pacing, "reaper-drops-walk", false);
+        scenario.exit_the_child();
+
+        // The walk stays held for the whole run: the reaper drops it.
+        let mut last = None;
+        while let Ok(frame) = scenario.frames.recv_timeout(Duration::from_secs(10)) {
+            let ended = matches!(frame.payload, FramePayload::State(_));
+            last = Some(frame.payload);
+            if ended {
+                break;
+            }
+        }
+        assert_eq!(
+            last,
+            Some(FramePayload::State(
+                ProcessTerminalState::OrphanRiskUncertain
+            )),
+            "the run must end uncertain, not as a clean exit"
+        );
+        assert_eq!(
+            scenario.supervisor.observe(scenario.id),
+            Some(ProcessStatus::Terminal(
+                ProcessTerminalState::OrphanRiskUncertain
+            ))
+        );
+    }
+
     /// #199 (verification B1): the census a Stop folds in holds every walk
     /// that ended before the Stop read it, one the reaper has not adopted
     /// yet included. The reaper adopts a walk at its next poll, up to a
@@ -5124,6 +5577,7 @@ mod self_exit_tests {
         exit_grace: Duration::from_secs(2),
         stall_grace: Duration::from_millis(300),
         settle_wait: Duration::from_secs(5),
+        in_flight_wait: super::IN_FLIGHT_REFRESH_WAIT,
     };
 
     #[test]
