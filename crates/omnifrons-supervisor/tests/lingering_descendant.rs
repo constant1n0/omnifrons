@@ -33,11 +33,17 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// Scheduling headroom on top of [`EXIT_GRACE`]: noticing the exit (one
 /// 250 ms poll while the output is still open) and settling the verdict take
-/// well under a second; the rest is room for a loaded runner.
-const MARGIN: Duration = Duration::from_secs(4);
+/// well under a second; the rest is room for a loaded runner. It only ever
+/// bounds how long a test waits for something that must happen, never how
+/// soon it must.
+const MARGIN: Duration = Duration::from_secs(10);
 
 /// How long a test waits for a line the child prints at once.
 const LINE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long a test polls `observe` for a recorded exit that needs a child's
+/// lifetime plus the exit grace; a deadline, so it is generous.
+const SETTLE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// How long every helper sleeps if nothing kills it first.
 const HELPER_SECS: u32 = 30;
@@ -502,24 +508,43 @@ fn only_a_reader_that_discarded_output_logs_it_once() {
     capture_warnings();
     let mut supervisor = TokioProcessSupervisor::new();
     let started = Instant::now();
-    let id = spawn_sh(
-        &mut supervisor,
-        "(i=0; while [ \"$i\" -lt 100 ]; do echo late; sleep 0.1; i=$((i+1)); done) & \
-         echo \"$!\"; exit 0",
-    );
+    // After each line it writes to the run's stdout, the helper appends one
+    // line to the file named by `$1`: a count of its writes the test can read.
+    let scratch = Scratch::new("late-writes");
+    let progress = scratch.path().join("progress");
+    let spec = ProcessSpec::new("/bin/sh").with_args([
+        "-c",
+        "(i=0; while [ \"$i\" -lt 100 ]; do echo late; echo \"$i\" >> \"$1\"; \
+         sleep 0.1; i=$((i+1)); done) & echo \"$!\"; exit 0",
+        "sh",
+        progress.to_str().expect("the temp directory path is UTF-8"),
+    ]);
+    let id = supervisor.spawn(spec).expect("spawning sh must succeed");
     let frames = supervisor.subscribe(id).expect("subscribe must succeed");
     let mut seen = Vec::new();
     let helper = helper_from_first_line(&frames, &mut seen);
     let _ = collect_until_closed(&frames, &mut seen, started, EXIT_GRACE + MARGIN);
 
-    // Let the helper write past the end of the run, then end it: both
-    // readers reach EOF within its last `sleep 0.1`.
-    std::thread::sleep(Duration::from_millis(500));
+    // Wait until the helper has written past the end of the run: the count
+    // read now was reached after the channel closed, so the line written
+    // before its second next count was written after it. Then end the
+    // helper; both readers reach EOF within its last `sleep 0.1`.
+    let written = |path: &std::path::Path| {
+        std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
+    };
+    let at_close = written(&progress);
+    let end = Instant::now() + LINE_DEADLINE;
+    while written(&progress) < at_close + 2 {
+        assert!(Instant::now() < end, "the helper stopped writing");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     drop(helper);
     let end = Instant::now() + LINE_DEADLINE;
     while warnings_for(id.0, NEEDLE).is_empty() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(20));
     }
+    // A negative watch: the stderr reader, which discarded nothing, must not
+    // log. A longer window can only delay the test, never fail it.
     std::thread::sleep(Duration::from_millis(500));
 
     let warnings = warnings_for(id.0, NEEDLE);
@@ -553,7 +578,7 @@ fn stop_after_the_recorded_exit_still_signals_the_lingering_group() {
     let mut seen = Vec::new();
     let helper = helper_from_first_line(&frames, &mut seen);
 
-    let end = Instant::now() + Duration::from_secs(1) + EXIT_GRACE + MARGIN;
+    let end = Instant::now() + SETTLE_DEADLINE;
     let recorded = loop {
         match supervisor.observe(id) {
             Some(ProcessStatus::Terminal(state)) => break state,
@@ -567,7 +592,7 @@ fn stop_after_the_recorded_exit_still_signals_the_lingering_group() {
         .expect("stop after a recorded exit must succeed");
 
     assert!(
-        helper.ends_within(Duration::from_secs(3)),
+        helper.ends_within(LINE_DEADLINE),
         "stop must reach the lingering descendant through its process group"
     );
     assert_eq!(recorded, ProcessTerminalState::OrphanRiskUncertain);
@@ -606,7 +631,7 @@ fn stop_reaches_a_helper_orphaned_before_any_census_walk() {
         .expect("stop after the run ended must succeed");
 
     assert!(
-        helper.ends_within(Duration::from_secs(3)),
+        helper.ends_within(LINE_DEADLINE),
         "stop must reach the helper through the group read at the exit"
     );
     assert_eq!(stopped, ProcessTerminalState::OrphanRiskUncertain);
@@ -688,7 +713,7 @@ fn a_stop_during_the_grace_reports_the_verdict_and_reaches_the_group() {
         .expect("stop during the grace must succeed");
 
     assert!(
-        helper.ends_within(Duration::from_secs(3)),
+        helper.ends_within(LINE_DEADLINE),
         "stop must reach the lingering descendant through its process group"
     );
     assert_eq!(stopped, ProcessTerminalState::OrphanRiskUncertain);
@@ -788,7 +813,7 @@ fn a_concurrent_mix_of_runs_keeps_every_run_invariant() {
                         &frames,
                         &mut seen,
                         started,
-                        Duration::from_secs(12),
+                        SETTLE_DEADLINE,
                     );
                     if !closed || !run_invariants_hold(&seen) {
                         broken.push(format!(
