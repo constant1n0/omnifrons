@@ -80,6 +80,8 @@ pub(crate) const INPUT_WRITE_WAIT: Duration = Duration::from_secs(2);
 /// frame arrives"), plus the run's write lock. Every write to the
 /// terminal after spawn -- the typed prompt and each forwarded input --
 /// holds that lock for its whole duration, so no two of them interleave.
+/// The pair itself stays allocated until the child is reaped, through a
+/// separate duplicate of the master (`KeptMaster` in `lib.rs`).
 pub(crate) struct TerminalEntry {
     master: Weak<AsyncFd<OwnedFd>>,
     turn: Arc<AsyncMutex<()>>,

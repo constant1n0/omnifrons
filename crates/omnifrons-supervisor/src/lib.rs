@@ -1211,7 +1211,7 @@ fn running_start(
     id: ProcessId,
 ) -> Option<ChildStart> {
     match lock_recovery::lock(children, "children").get(&id) {
-        Some(Tracked::Running(_, started, _)) => Some(*started),
+        Some(Tracked::Running(_, started, ..)) => Some(*started),
         _ => None,
     }
 }
@@ -1979,8 +1979,9 @@ enum Tracked {
     /// boxing keeps every `Tracked` entry (including the far more common
     /// eventual `Terminal` one) at the smaller size instead of every entry
     /// paying for the largest variant. With it, the child's start time as
-    /// read right after spawn ([`ChildStart`]), and the census its self-exit
-    /// reaper keeps ([`RecordedCensus`]).
+    /// read right after spawn ([`ChildStart`]), the census its self-exit
+    /// reaper keeps ([`RecordedCensus`]), and its pseudo-terminal pair,
+    /// kept until the reap drops this variant ([`KeptMaster`]).
     Running(
         Box<Child>,
         ChildStart,
@@ -1989,6 +1990,11 @@ enum Tracked {
             expect(dead_code, reason = "only `unix::stop` reads the recorded census")
         )]
         RecordedCensus,
+        #[cfg_attr(
+            unix,
+            expect(dead_code, reason = "held for its drop at reap, never read")
+        )]
+        KeptMaster,
     ),
     /// Confirmed terminal: the `Child` handle has been dropped, and this
     /// state is returned directly to any later `stop`/`observe` call.
@@ -2003,6 +2009,31 @@ enum Tracked {
 /// census. Held by the child's entry in `children`, so a pid recycled for a
 /// later child never reads an earlier child's census.
 type RecordedCensus = Arc<Mutex<Option<Census>>>;
+
+/// A PTY child's pseudo-terminal pair, kept allocated until the child is
+/// reaped: a duplicate of the master descriptor, closed only when the
+/// child's entry leaves `Tracked::Running`. `None` on the pipe path.
+///
+/// The reader still closes its own master descriptor at end of input, but
+/// on macOS that end comes while the child is still exiting: a session
+/// leader's exit closes its descriptors, waits for its terminal's output to
+/// drain, and only then revokes that terminal, and the master reaches end
+/// of input inside the revoke. Were the pair freed there, another `openpty`
+/// could be handed it, and the end of the revoke would leave the new slave
+/// dead: that child's `TIOCSCTTY` fails with `EBADF` on a valid descriptor,
+/// and its spawn with `Bad file descriptor`. A measurement on macOS CI saw
+/// this once in 320 000 launches (PR #250), and never with the pair kept
+/// until reap: `waitpid` returns only after the exit has finished the
+/// revoke (`tests/pty_master_kept_until_reap.rs`).
+///
+/// A duplicate rather than another reference to the reader's master, so
+/// the terminal entry `send_input` writes through still lapses at end of
+/// input exactly as before.
+#[cfg(unix)]
+type KeptMaster = Option<std::os::fd::OwnedFd>;
+/// No PTY path off unix: nothing to keep.
+#[cfg(not(unix))]
+type KeptMaster = ();
 
 /// Why [`TokioProcessSupervisor::send_input`] wrote nothing, or not all of
 /// it. Its own type rather than a [`SupervisorError`] variant: only this
@@ -2497,6 +2528,17 @@ impl TokioProcessSupervisor {
 
         self.ensure_running_capacity()?;
 
+        // Taken before the spawn, so a failure leaves nothing running.
+        #[cfg(unix)]
+        let kept_master: KeptMaster = match &wiring {
+            Wiring::Pty(master) => Some(master.get_ref().try_clone().map_err(|error| {
+                SupervisorError::Spawn(format!("could not keep the pty master: {error}"))
+            })?),
+            Wiring::Pipes => None,
+        };
+        #[cfg(not(unix))]
+        let kept_master: KeptMaster = ();
+
         // Best-effort safety net: if this supervisor is dropped without an
         // explicit `stop` for this child (a panicking test, an early
         // return), `Drop` below still tries to signal it, but `kill_on_drop`
@@ -2584,7 +2626,7 @@ impl TokioProcessSupervisor {
         let recorded = RecordedCensus::default();
         lock_recovery::lock(&self.inner.children, "children").insert(
             id,
-            Tracked::Running(Box::new(child), started, Arc::clone(&recorded)),
+            Tracked::Running(Box::new(child), started, Arc::clone(&recorded), kept_master),
         );
 
         // From spawn, not from the readers' end: a descendant that inherited
@@ -3281,7 +3323,7 @@ mod unix {
                         .cloned(),
                     None,
                 ),
-                Some(Tracked::Running(_, _, kept)) => (None, None, Some(Arc::clone(kept))),
+                Some(Tracked::Running(_, _, kept, _)) => (None, None, Some(Arc::clone(kept))),
             }
         };
         // Already confirmed terminal: report the same recorded state again.
@@ -3798,7 +3840,7 @@ mod self_exit_tests {
             .expect("children mutex poisoned")
             .get(&id)
         {
-            Some(super::Tracked::Running(_, started, _)) => *started,
+            Some(super::Tracked::Running(_, started, ..)) => *started,
             _ => panic!("the child must be tracked as running"),
         };
         assert_eq!(recorded, Some(starttime));
