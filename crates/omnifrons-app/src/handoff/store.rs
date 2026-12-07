@@ -142,6 +142,18 @@ pub trait HandoffStore {
         terminal: Terminal,
     ) -> Result<(), HandoffStoreError>;
 
+    /// Set one handoff aside: its record, then its terminal marker, move
+    /// out of `role`'s listing into a `discarded` folder beside them,
+    /// where they stay recoverable by hand. A name already taken there is
+    /// never overwritten, and a file already gone is not an error, so the
+    /// call is idempotent. The record goes first: a marker left without
+    /// its record is invisible to [`Self::list`], while a record left
+    /// without its marker would look unclaimed.
+    ///
+    /// # Errors
+    /// [`HandoffStoreError::Unavailable`].
+    fn discard(&self, role: Role, id: &HandoffId) -> Result<(), HandoffStoreError>;
+
     /// The consent digest granted under `key`, or `None`.
     ///
     /// # Errors

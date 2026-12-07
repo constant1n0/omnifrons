@@ -898,6 +898,7 @@ const SENTENCES: [string, string][] = [
   ['handoff-not-claimed', 'This handoff is not claimed on this device. Claim it before resuming.'],
   ['handoff-not-resumable', 'This handoff carries no state vector, so it cannot be resumed.'],
   ['handoff-worktree-missing', 'The claimed worktree is missing or cannot be used as a workspace.'],
+  ['handoff-not-discardable', 'Only an unreadable claimed handoff can be discarded; the list is out of date.'],
   ['handoff-not-releasable', 'Only a resume that is uncertain or unfinished can be released.'],
   ['handoff-release-unconfirmed', 'Releasing a resume needs your explicit confirmation.'],
   ['handoff-release-drifted', 'The worktree changed since the release preview; preview it again.'],
@@ -1342,7 +1343,7 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
       expect(calls.map((call) => call.cmd)).toEqual(['handoff_list_claimed'])
     })
 
-    it('shows an unreadable claimed record as a row with its reason, offers nothing on it, and the other rows work', async () => {
+    it('shows an unreadable claimed record as a row with its reason and a Discard button, and the other rows work', async () => {
       const BAD = '20261201T130000Z-00000000000000aa'
       const NO_TREE = '20261201T130000Z-00000000000000bb'
       mount(
@@ -1361,11 +1362,128 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
 
       const rows = items('Claimed handoff list')
       expect(rows).toHaveLength(3)
-      expect(rows[0]).toBe(`${BAD}: this record cannot be read by this version, so nothing can be done with it here.`)
-      expect(rows[2]).toBe(`${NO_TREE}: this record names no worktree, so nothing can be done with it here.`)
+      expect(rows[0]).toBe(`${BAD}: this record cannot be read by this version.Discard`)
+      expect(rows[2]).toBe(`${NO_TREE}: this record names no worktree.Discard`)
       expect(rows[1]).toContain('not resumed')
       expect(screen.getAllByRole('button', { name: /with claude-code$/ })).toHaveLength(1)
+      expect(screen.getAllByRole('button', { name: /^Discard / }).map((each) => each.getAttribute('aria-label'))).toEqual([
+        `Discard ${BAD}`,
+        `Discard ${NO_TREE}`,
+      ])
       expect(screen.queryByLabelText('Claimed handoffs unavailable')).toBeNull()
+    })
+
+    describe('discarding an unreadable claimed record', () => {
+      const BAD = '20261201T130000Z-00000000000000aa'
+      const NO_TREE = '20261201T130000Z-00000000000000bb'
+      const WITH_BAD = {
+        ...LISTED,
+        handoffs: [
+          { kind: 'unreadable', handoffId: BAD, reason: 'record-unreadable' },
+          { kind: 'unreadable', handoffId: NO_TREE, reason: 'worktree-not-recorded' },
+          entry(ID_UNCERTAIN, 'uncertain', true),
+        ],
+      }
+      const DISCARDED = { schema: 'omnifrons.handoff-discard/1', handoffId: BAD }
+      const RELEASE_PREVIEW = {
+        schema: 'omnifrons.handoff-resume-release-preview/1',
+        handoffId: ID_UNCERTAIN,
+        worktreeDisplayPath: `/home/u/repo-handoffs/${ID_UNCERTAIN}`,
+        head: COMMIT,
+        changed: true,
+        worktreeDigest: DIGEST,
+        previous: 'uncertain',
+        releases: 0,
+      }
+
+      it('opens a confirmation that names the handoff and what is and is not touched, and calls nothing before it is confirmed', async () => {
+        const calls = mount(answers({ handoff_list_claimed: WITH_BAD, handoff_discard_unreadable: DISCARDED }))
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+
+        fireEvent.click(button(`Discard ${BAD}`))
+
+        const confirmation = await screen.findByRole('region', { name: 'Discard unreadable handoff' })
+        expect(within(confirmation).getByLabelText('Discard warning').textContent).toBe(
+          `Discard ${BAD}? Its record is moved aside to the discarded/ folder in the app data, where it can be recovered by hand. The worktree and the Git ref are not touched.`,
+        )
+        expect(within(confirmation).getByRole('button', { name: `Confirm discard of ${BAD}` })).toBeTruthy()
+        expect(argsOf(calls, 'handoff_discard_unreadable')).toEqual([])
+        expect(argsOf(calls, 'handoff_list_claimed')).toHaveLength(1)
+      })
+
+      it('closes the confirmation on cancel and calls nothing', async () => {
+        const calls = mount(answers({ handoff_list_claimed: WITH_BAD, handoff_discard_unreadable: DISCARDED }))
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+        fireEvent.click(button(`Discard ${BAD}`))
+        await screen.findByRole('region', { name: 'Discard unreadable handoff' })
+
+        fireEvent.click(button('Keep it'))
+
+        expect(screen.queryByRole('region', { name: 'Discard unreadable handoff' })).toBeNull()
+        expect(argsOf(calls, 'handoff_discard_unreadable')).toEqual([])
+        expect(argsOf(calls, 'handoff_list_claimed')).toHaveLength(1)
+      })
+
+      it('calls the command with the id on confirm, reads the list again and shows the row gone', async () => {
+        let reads = 0
+        const calls = mount(
+          answers({
+            handoff_list_claimed: () => {
+              reads += 1
+              return reads === 1 ? WITH_BAD : { ...WITH_BAD, handoffs: WITH_BAD.handoffs.slice(1) }
+            },
+            handoff_discard_unreadable: DISCARDED,
+          }),
+        )
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+        fireEvent.click(button(`Discard ${BAD}`))
+        fireEvent.click(await screen.findByRole('button', { name: `Confirm discard of ${BAD}` }))
+
+        await waitFor(() => expect(screen.queryByRole('button', { name: `Discard ${BAD}` })).toBeNull())
+        expect(argsOf(calls, 'handoff_discard_unreadable')).toEqual([{ handoffId: BAD }])
+        expect(argsOf(calls, 'handoff_list_claimed')).toHaveLength(2)
+        expect(screen.queryByRole('region', { name: 'Discard unreadable handoff' })).toBeNull()
+        expect(screen.getByRole('button', { name: `Discard ${NO_TREE}` })).toBeTruthy()
+      })
+
+      it('keeps one confirmation open at a time and closes an open release preview', async () => {
+        mount(answers({ handoff_list_claimed: WITH_BAD, handoff_resume_release_preview: RELEASE_PREVIEW }))
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+        fireEvent.click(button(`Release resume ${ID_UNCERTAIN}`))
+        await screen.findByRole('region', { name: 'Release resume preview' })
+
+        fireEvent.click(button(`Discard ${BAD}`))
+        const first = await screen.findByRole('region', { name: 'Discard unreadable handoff' })
+        expect(screen.queryByRole('region', { name: 'Release resume preview' })).toBeNull()
+        expect(within(first).getByRole('button', { name: `Confirm discard of ${BAD}` })).toBeTruthy()
+
+        fireEvent.click(button(`Discard ${NO_TREE}`))
+        const confirmations = await screen.findAllByRole('region', { name: 'Discard unreadable handoff' })
+        expect(confirmations).toHaveLength(1)
+        expect(within(confirmations[0]).getByRole('button', { name: `Confirm discard of ${NO_TREE}` })).toBeTruthy()
+
+        fireEvent.click(button(`Release resume ${ID_UNCERTAIN}`))
+        await screen.findByRole('region', { name: 'Release resume preview' })
+        expect(screen.queryByRole('region', { name: 'Discard unreadable handoff' })).toBeNull()
+      })
+
+      it('says the row is out of date on handoff-not-discardable, closes the confirmation and reads the list again', async () => {
+        const calls = mount(
+          answers({
+            handoff_list_claimed: WITH_BAD,
+            handoff_discard_unreadable: () => Promise.reject({ code: 'handoff-not-discardable', message: 'SHELL TEXT' }),
+          }),
+        )
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+        fireEvent.click(button(`Discard ${BAD}`))
+        fireEvent.click(await screen.findByRole('button', { name: `Confirm discard of ${BAD}` }))
+
+        expect(await alertText()).toBe(
+          'handoff-not-discardable: Only an unreadable claimed handoff can be discarded; the list is out of date.',
+        )
+        await waitFor(() => expect(argsOf(calls, 'handoff_list_claimed')).toHaveLength(2))
+        expect(screen.queryByRole('region', { name: 'Discard unreadable handoff' })).toBeNull()
+      })
     })
 
     it('offers resume only on a handoff not resumed whose worktree is present', async () => {

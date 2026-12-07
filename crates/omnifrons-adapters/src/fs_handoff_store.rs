@@ -21,6 +21,12 @@
 //! written (the first still wins; a half-written token reads as
 //! `Unavailable`, failing closed), as the checkpoint store does.
 //!
+//! **Discard.** [`HandoffStore::discard`] moves a record, then its
+//! terminal marker, into `<role>/discarded/<id>.<n>.record` and
+//! `<id>.<n>.terminal`, by hard link and unlink so a taken name is never
+//! replaced; one discard shares one `<n>`. Listing and pruning read only
+//! the role's own directory, never `discarded/`.
+//!
 //! **Owner-only.** Directories are `0700` and files `0600` on unix.
 //!
 //! **Bounded.** A record read takes at most [`FsHandoffStore::MAX_BYTES`].
@@ -69,6 +75,8 @@ impl FsHandoffStore {
     pub const TERMINAL_EXTENSION: &'static str = "terminal";
     /// A consent digest's extension.
     pub const CONSENT_EXTENSION: &'static str = "consent";
+    /// The folder, inside a role's directory, that holds discarded handoffs.
+    pub const DISCARDED_DIR: &'static str = "discarded";
     /// The most ended handoffs kept per role.
     pub const RETAINED: usize = 64;
     /// The most bytes a record read takes: a manifest at its entry cap.
@@ -198,6 +206,28 @@ impl HandoffStore for FsHandoffStore {
         }
     }
 
+    fn discard(&self, role: Role, id: &HandoffId) -> Result<(), HandoffStoreError> {
+        let record = self.file(role, id, Self::RECORD_EXTENSION);
+        let marker = self.file(role, id, Self::TERMINAL_EXTENSION);
+        let (record_there, marker_there) = (present(&record)?, present(&marker)?);
+        if !record_there && !marker_there {
+            return Ok(());
+        }
+        let dir = self.role_dir(role).join(Self::DISCARDED_DIR);
+        create_owner_only_dir(&dir).map_err(|_| HandoffStoreError::Unavailable)?;
+        let suffix = free_discard_suffix(&dir, id)?;
+        let name = |extension: &str| dir.join(format!("{id}.{suffix}.{extension}"));
+        if record_there {
+            move_without_overwrite(&record, &name(Self::RECORD_EXTENSION))?;
+        }
+        if marker_there {
+            move_without_overwrite(&marker, &name(Self::TERMINAL_EXTENSION))?;
+        }
+        sync_dir(&dir);
+        sync_dir(&self.role_dir(role));
+        Ok(())
+    }
+
     fn consent(&self, key: &ConsentKey) -> Result<Option<Sha256Digest>, HandoffStoreError> {
         let text = match std::fs::read_to_string(self.consent_file(key)) {
             Ok(text) => text,
@@ -223,6 +253,66 @@ impl HandoffStore for FsHandoffStore {
             .map_err(|_| HandoffStoreError::Unavailable)?;
         sync_dir(&dir);
         Ok(())
+    }
+}
+
+/// Whether a file exists at `path`; a failure to tell is `Unavailable`.
+fn present(path: &Path) -> Result<bool, HandoffStoreError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(HandoffStoreError::Unavailable),
+    }
+}
+
+/// The most discards of one handoff a folder is searched for a free name.
+const MAX_DISCARD_SUFFIX: u32 = 10_000;
+
+/// The least counter for which neither `<id>.<n>.record` nor
+/// `<id>.<n>.terminal` exists in `dir`, so one discard shares one suffix.
+fn free_discard_suffix(dir: &Path, id: &HandoffId) -> Result<u32, HandoffStoreError> {
+    for suffix in 0..MAX_DISCARD_SUFFIX {
+        let taken = [
+            FsHandoffStore::RECORD_EXTENSION,
+            FsHandoffStore::TERMINAL_EXTENSION,
+        ]
+        .iter()
+        .try_fold(false, |taken, extension| {
+            present(&dir.join(format!("{id}.{suffix}.{extension}"))).map(|there| taken || there)
+        })?;
+        if !taken {
+            return Ok(suffix);
+        }
+    }
+    Err(HandoffStoreError::Unavailable)
+}
+
+/// Move `from` to `to`, which must not exist: the file is hard-linked to
+/// its new name, which never replaces one, and the old name is removed.
+/// Without hard links, a `to` that is free is renamed into. A `from`
+/// already gone is not an error.
+fn move_without_overwrite(from: &Path, to: &Path) -> Result<(), HandoffStoreError> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(HandoffStoreError::Unavailable);
+        }
+        Err(_) => {
+            if present(to)? {
+                return Err(HandoffStoreError::Unavailable);
+            }
+            return match std::fs::rename(from, to) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(HandoffStoreError::Unavailable),
+            };
+        }
+    }
+    match std::fs::remove_file(from) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(HandoffStoreError::Unavailable),
     }
 }
 

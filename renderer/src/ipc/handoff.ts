@@ -255,6 +255,12 @@ export interface HandoffCancel {
   state: HandoffState
 }
 
+/** {@link handoffDiscardUnreadable}'s payload: the unreadable claimed handoff whose record was set aside. */
+export interface HandoffDiscard {
+  schema: 'omnifrons.handoff-discard/1'
+  handoffId: string
+}
+
 /** One handoff this device prepared. */
 export interface HandoffSent {
   handoffId: string
@@ -308,7 +314,7 @@ export interface HandoffClaimedEntry {
   createdUnixSeconds: number
 }
 
-/** A claimed record this version cannot use: nothing can be done with it here. */
+/** A claimed record this version cannot use: it is shown with its reason and can be discarded. */
 export interface HandoffUnreadableEntry {
   kind: 'unreadable'
   handoffId: string
@@ -536,6 +542,7 @@ export const HANDOFF_SHELL_CODES = [
   'handoff-not-resumable',
   'handoff-worktree-missing',
   'handoff-resume-concluded',
+  'handoff-not-discardable',
   'handoff-not-releasable',
   'handoff-release-unconfirmed',
   'handoff-release-drifted',
@@ -1367,6 +1374,28 @@ export async function handoffResumeRelease(
       handoffId: r.text(body.handoffId, 'handoffId', isHandoffId),
       previous: r.token(body.previous, 'previous', HANDOFF_RELEASED_MARKS),
       releases: r.count(body.releases, 'releases'),
+    }
+  })
+}
+
+/**
+ * Set an unreadable claimed handoff aside, after the user confirmed it: its
+ * record and terminal marker move to the app data's `discarded/` folder,
+ * where they can be recovered by hand. The shell judges the row again under
+ * its locks and never touches the worktree or the received Git ref. Invokes
+ * `handoff_discard_unreadable` with `{ handoffId }`.
+ *
+ * # Errors
+ * `handoff-not-discardable` when the row is not an unreadable claimed one
+ * any more, `run-active` while the launch slot is taken,
+ * `handoff-store-unavailable`.
+ */
+export async function handoffDiscardUnreadable(handoffId: string): Promise<HandoffDiscard> {
+  return call('handoff_discard_unreadable', { handoffId }, (r, body) => {
+    r.schema(body, 'omnifrons.handoff-discard/1')
+    return {
+      schema: 'omnifrons.handoff-discard/1' as const,
+      handoffId: r.text(body.handoffId, 'handoffId', isHandoffId),
     }
   })
 }

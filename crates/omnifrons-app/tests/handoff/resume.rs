@@ -17,8 +17,8 @@ use omnifrons_app::handoff::store::Role;
 use omnifrons_app::handoff::{
     ClaimRequest, ClaimedItem, HandoffError, HandoffStore, HarnessRun, InvalidHandoff, PlanRequest,
     ResumeEnd, ResumeRefusal, ResumeRequest, ResumeState, UnreadableReason, approve_with_task,
-    claim, confirm_public_remote, inspect_release, list_claimed, plan_resume, prepare,
-    prepare_resume, publish, receive_preview, record_resume, release_resume,
+    claim, confirm_public_remote, discard_unreadable, inspect_release, list_claimed, plan_resume,
+    prepare, prepare_resume, publish, receive_preview, record_resume, release_resume,
 };
 use omnifrons_app::handoff::{abandon_resume, begin_resume};
 use omnifrons_app::switch::SwitchOutcome;
@@ -1043,6 +1043,137 @@ fn a_claimed_record_without_a_worktree_is_a_row_not_an_error() {
         ClaimedItem::Unreadable(entry)
             if entry.handoff == id && entry.reason == UnreadableReason::WorktreeNotRecorded
     )));
+}
+
+fn unreadable_ids(pair: &Pair) -> Vec<HandoffId> {
+    list_claimed(&pair.receiver.ports(), pair.receiver.repo())
+        .expect("list")
+        .into_iter()
+        .filter_map(|item| match item {
+            ClaimedItem::Unreadable(entry) => Some(entry.handoff),
+            ClaimedItem::Ready(_) => None,
+        })
+        .collect()
+}
+
+fn discard(pair: &Pair, id: &HandoffId) -> Result<(), HandoffError> {
+    discard_unreadable(&pair.receiver.ports(), pair.receiver.repo(), id)
+}
+
+#[test]
+fn an_unreadable_row_of_either_reason_is_set_aside_and_leaves_the_list() {
+    let pair = Pair::new(None);
+    let bad = corrupt_record(&pair, "20261201T130000Z-0000000000000005", |_| {
+        "not a record".to_owned()
+    });
+    let unrecorded = corrupt_record(&pair, "20261201T130000Z-0000000000000006", |text| {
+        let mut record = ReceivedRecord::decode(&text).expect("decode");
+        record.worktree = None;
+        record.encode()
+    });
+    assert_eq!(unreadable_ids(&pair), vec![bad.clone(), unrecorded.clone()]);
+    let ref_before = pair.receiver.git.refs.borrow().clone();
+    let readable_before = pair.record().encode();
+
+    discard(&pair, &bad).expect("discard the malformed record");
+    assert_eq!(unreadable_ids(&pair), vec![unrecorded.clone()]);
+    discard(&pair, &unrecorded).expect("discard the unrecorded worktree");
+    assert_eq!(unreadable_ids(&pair), Vec::<HandoffId>::new());
+
+    let discarded: Vec<_> = pair
+        .receiver
+        .store
+        .discarded
+        .borrow()
+        .iter()
+        .map(|((role, id), record, terminal)| (*role, id.clone(), record.is_some(), *terminal))
+        .collect();
+    assert_eq!(
+        discarded,
+        vec![
+            (
+                "received",
+                bad.clone(),
+                true,
+                Some(omnifrons_app::handoff::Terminal::Claimed)
+            ),
+            (
+                "received",
+                unrecorded.clone(),
+                true,
+                Some(omnifrons_app::handoff::Terminal::Claimed)
+            ),
+        ]
+    );
+    assert_eq!(
+        pair.receiver.store.load(Role::Receiver, &bad),
+        Err(omnifrons_app::handoff::HandoffStoreError::NotFound)
+    );
+    assert_eq!(*pair.receiver.git.refs.borrow(), ref_before, "no ref moved");
+    assert_eq!(pair.record().encode(), readable_before);
+    assert_eq!(
+        ready(list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list")).len(),
+        1,
+        "the readable row stays"
+    );
+}
+
+#[test]
+fn a_ready_row_is_refused_and_its_record_and_marker_are_byte_identical() {
+    let pair = Pair::new(None);
+    let record = pair.record().encode();
+    let terminal = pair.receiver.store.terminal(Role::Receiver, &pair.id);
+    assert_eq!(
+        refusal(discard(&pair, &pair.id).unwrap_err()),
+        ResumeRefusal::NotDiscardable
+    );
+    assert_eq!(pair.record().encode(), record);
+    assert_eq!(
+        pair.receiver.store.terminal(Role::Receiver, &pair.id),
+        terminal
+    );
+    assert!(pair.receiver.store.discarded.borrow().is_empty());
+}
+
+#[test]
+fn another_projects_readable_record_is_refused_and_kept() {
+    let pair = Pair::new(None);
+    let other_project = omnifrons_domain::handoff::ids::ProjectIdentity::from_roots([oid(
+        "commit",
+        b"another project's root",
+    )])
+    .expect("project");
+    let other = corrupt_record(&pair, "20261201T130000Z-0000000000000007", |text| {
+        let mut record = ReceivedRecord::decode(&text).expect("decode");
+        record.project = other_project.clone();
+        record.encode()
+    });
+    let stored = pair.receiver.store.load(Role::Receiver, &other);
+    assert_eq!(
+        refusal(discard(&pair, &other).unwrap_err()),
+        ResumeRefusal::NotDiscardable
+    );
+    assert_eq!(pair.receiver.store.load(Role::Receiver, &other), stored);
+    assert!(pair.receiver.store.discarded.borrow().is_empty());
+}
+
+#[test]
+fn an_unknown_id_is_refused() {
+    let pair = Pair::new(None);
+    let unknown = HandoffId::parse("20261201T130000Z-00000000000000ff").expect("id");
+    assert_eq!(
+        refusal(discard(&pair, &unknown).unwrap_err()),
+        ResumeRefusal::NotDiscardable
+    );
+    assert!(pair.receiver.store.discarded.borrow().is_empty());
+    assert_eq!(
+        pair.receiver
+            .store
+            .list(Role::Receiver)
+            .expect("list")
+            .len(),
+        1
+    );
 }
 
 /// A claimed worktree already dirty: `a.txt` is modified (and holds

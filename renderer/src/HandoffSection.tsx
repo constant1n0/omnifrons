@@ -21,6 +21,7 @@ import {
   handoffReceivePreview,
   handoffResumeCancel,
   handoffResumePrepare,
+  handoffDiscardUnreadable,
   handoffResumeRelease,
   handoffResumeReleasePreview,
   type HandoffApprove,
@@ -101,6 +102,7 @@ const ERROR_SENTENCES: Record<HandoffErrorCode, string> = {
   'handoff-not-claimed': 'This handoff is not claimed on this device. Claim it before resuming.',
   'handoff-not-resumable': 'This handoff carries no state vector, so it cannot be resumed.',
   'handoff-worktree-missing': 'The claimed worktree is missing or cannot be used as a workspace.',
+  'handoff-not-discardable': 'Only an unreadable claimed handoff can be discarded; the list is out of date.',
   'handoff-not-releasable': 'Only a resume that is uncertain or unfinished can be released.',
   'handoff-release-unconfirmed': 'Releasing a resume needs your explicit confirmation.',
   'handoff-release-drifted': 'The worktree changed since the release preview; preview it again.',
@@ -644,6 +646,7 @@ type Step =
   | 'cancelling resume'
   | 'previewing release'
   | 'releasing'
+  | 'discarding'
   | 'cleaning up'
 
 /** One resume of a claimed handoff, as the panel's launch steps run it. */
@@ -735,6 +738,8 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
   /** The release the user is deciding on, and the last one recorded. */
   const [release, setRelease] = useState<OpenRelease | null>(null)
   const [released, setReleased] = useState<HandoffResumeRelease | null>(null)
+  /** The unreadable claimed row whose discard the user is confirming, by handoff id. */
+  const [discard, setDiscard] = useState<string | null>(null)
 
   /** One step at a time, readable in the tick a second click lands in. */
   const busyRef = useRef(false)
@@ -1055,6 +1060,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
     // Any open preview closes first: a failed one leaves none, so a confirm can only name what was just shown.
     setRelease(null)
     setReleased(null)
+    setDiscard(null)
     void run(
       'previewing release',
       () => handoffResumeReleasePreview(managedRef),
@@ -1079,6 +1085,32 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
       (read) => {
         if (read.kind === 'handoff' && RELEASE_CLOSING_CODES.has(read.error.code)) {
           setRelease(null)
+          refreshClaimed()
+        }
+      },
+    )
+  }
+
+  /** Opens the one confirmation, closing any open release preview; nothing is called until it is confirmed. */
+  function handleDiscardOpen(handoffId: string) {
+    setRelease(null)
+    setReleased(null)
+    setDiscard(handoffId)
+  }
+
+  function handleDiscard() {
+    if (discard === null) return
+    const handoffId = discard
+    void run(
+      'discarding',
+      () => handoffDiscardUnreadable(handoffId),
+      () => {
+        setDiscard(null)
+        refreshClaimed()
+      },
+      (read) => {
+        if (read.kind === 'handoff' && read.error.code === 'handoff-not-discardable') {
+          setDiscard(null)
           refreshClaimed()
         }
       },
@@ -1330,7 +1362,15 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
             {claimedList.handoffs.map((entry) =>
               entry.kind === 'unreadable' ? (
                 <li key={entry.handoffId}>
-                  {`${entry.handoffId}: ${UNREADABLE_SENTENCES[entry.reason]}, so nothing can be done with it here.`}
+                  {`${entry.handoffId}: ${UNREADABLE_SENTENCES[entry.reason]}.`}
+                  <button
+                    type="button"
+                    aria-label={`Discard ${entry.handoffId}`}
+                    onClick={() => handleDiscardOpen(entry.handoffId)}
+                    disabled={busy}
+                  >
+                    Discard
+                  </button>
                 </li>
               ) : (
                 <li key={entry.handoffId}>
@@ -1373,6 +1413,19 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
           <p aria-label="Released">
             {`Released ${released.handoffId}: the earlier ${released.previous} result stays in the record, and the resume can be started again with its normal approval.`}
           </p>
+        )}
+        {discard !== null && (
+          <section aria-label="Discard unreadable handoff">
+            <p aria-label="Discard warning">
+              {`Discard ${discard}? Its record is moved aside to the discarded/ folder in the app data, where it can be recovered by hand. The worktree and the Git ref are not touched.`}
+            </p>
+            <button type="button" onClick={handleDiscard} disabled={busy}>
+              {`Confirm discard of ${discard}`}
+            </button>
+            <button type="button" onClick={() => setDiscard(null)} disabled={busy}>
+              Keep it
+            </button>
+          </section>
         )}
         {release !== null && (
           <section aria-label="Release resume preview">

@@ -777,6 +777,9 @@ pub struct MemoryStore {
     pub records: RefCell<BTreeMap<(&'static str, HandoffId), String>>,
     pub terminals: RefCell<BTreeMap<(&'static str, HandoffId), Terminal>>,
     pub consents: RefCell<BTreeMap<String, Sha256Digest>>,
+    /// What `discard` set aside, in order: the key, record and marker.
+    #[allow(clippy::type_complexity)]
+    pub discarded: RefCell<Vec<((&'static str, HandoffId), Option<String>, Option<Terminal>)>>,
     pub saves: Cell<usize>,
     pub fail_save_at: Cell<Option<usize>>,
 }
@@ -831,6 +834,16 @@ impl HandoffStore for MemoryStore {
             Some(existing) if existing == terminal => Ok(()),
             Some(existing) => Err(HandoffStoreError::Concluded(existing)),
         }
+    }
+
+    fn discard(&self, role: Role, id: &HandoffId) -> Result<(), HandoffStoreError> {
+        let key = (role.as_str(), id.clone());
+        let record = self.records.borrow_mut().remove(&key);
+        let terminal = self.terminals.borrow_mut().remove(&key);
+        if record.is_some() || terminal.is_some() {
+            self.discarded.borrow_mut().push((key, record, terminal));
+        }
+        Ok(())
     }
 
     fn consent(&self, key: &ConsentKey) -> Result<Option<Sha256Digest>, HandoffStoreError> {

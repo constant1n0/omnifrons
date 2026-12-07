@@ -16,6 +16,7 @@ import {
   handoffConfirmPublicRemote,
   handoffConsentCheck,
   handoffConsentGrant,
+  handoffDiscardUnreadable,
   handoffFailure,
   handoffListClaimed,
   handoffListRemote,
@@ -528,6 +529,26 @@ describe('handoffCancel', () => {
   })
 })
 
+describe('handoffDiscardUnreadable', () => {
+  const DISCARDED = { schema: 'omnifrons.handoff-discard/1' as const, handoffId: HID }
+
+  it('invokes handoff_discard_unreadable with exactly { handoffId } and reads the handoff set aside', async () => {
+    const calls = answer('handoff_discard_unreadable', DISCARDED)
+
+    await expect(handoffDiscardUnreadable(HID)).resolves.toEqual(DISCARDED)
+
+    expect(calls).toEqual([{ cmd: 'handoff_discard_unreadable', args: { handoffId: HID } }])
+  })
+
+  it('refuses an answer for another schema or with a malformed handoff id', async () => {
+    answer('handoff_discard_unreadable', { ...DISCARDED, handoffId: 'not-an-id' })
+    expect(await malformedField(handoffDiscardUnreadable(HID))).toBe('handoffId')
+
+    answer('handoff_discard_unreadable', { ...DISCARDED, schema: 'omnifrons.handoff-discard/2' })
+    expect(await malformedField(handoffDiscardUnreadable(HID))).toBe('schema')
+  })
+})
+
 describe('handoffListSent', () => {
   it('invokes handoff_list_sent with no arguments and returns every sent handoff', async () => {
     const calls = answer('handoff_list_sent', SENT)
@@ -1020,6 +1041,7 @@ describe('handoffFailure', () => {
     'handoff-not-claimed',
     'handoff-not-resumable',
     'handoff-worktree-missing',
+    'handoff-not-discardable',
     'handoff-not-releasable',
     'handoff-release-unconfirmed',
     'handoff-release-drifted',
@@ -1069,7 +1091,7 @@ describe('HANDOFF_ERROR_CODES, read against the shell', () => {
     const { default: source } = await import('../../../src-tauri/src/ipc/dto.rs?raw')
     const codes = shellHandoffCodes(source)
 
-    expect(codes.length).toBe(41)
+    expect(codes.length).toBe(42)
     expect(codes.filter((code) => !(HANDOFF_ERROR_CODES as readonly string[]).includes(code))).toEqual([])
   })
 })

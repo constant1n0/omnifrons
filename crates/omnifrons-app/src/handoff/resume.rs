@@ -24,7 +24,9 @@ use std::path::{Path, PathBuf};
 use omnifrons_domain::adapter::{AdapterId, AgentPrompt, PromptError};
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::handoff::candidate::DEFAULT_MAX_FILE_BYTES;
-use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, LogicalAgentId, ManagedRef};
+use omnifrons_domain::handoff::ids::{
+    GitObjectId, HandoffId, LogicalAgentId, ManagedRef, ProjectIdentity,
+};
 use omnifrons_domain::handoff::manifest::ChangeKind;
 use omnifrons_domain::handoff::vector::StateVector;
 use omnifrons_domain::switch_brief::{WorktreeCondition, compose_prompt, render_resume_brief};
@@ -62,6 +64,9 @@ pub enum ResumeRefusal {
     /// The switch check's definition scan of the worktree failed.
     #[error("the target check failed: {0}")]
     Definition(DefinitionError),
+    /// Only an unreadable claimed row can be discarded.
+    #[error("only an unreadable claimed handoff can be discarded")]
+    NotDiscardable,
     /// Only a resume marked `uncertain` or still `starting` can be released.
     #[error("only an uncertain or unfinished resume can be released")]
     NotReleasable,
@@ -278,7 +283,7 @@ impl UnreadableReason {
 }
 
 /// A claimed handoff whose record cannot be used: it is shown, with its
-/// id, and nothing can be done with it here.
+/// id, and it can only be set aside ([`discard_unreadable`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadableClaim {
     /// The handoff, from the record's file name.
@@ -320,40 +325,13 @@ pub fn list_claimed(
     };
     let mut out = Vec::new();
     for handoff in ports.store.list(Role::Receiver)? {
-        let text = match ports.store.load(Role::Receiver, &handoff) {
-            Ok(text) => Some(text),
-            Err(super::HandoffStoreError::NotFound) => continue,
-            Err(_) => None,
-        };
-        if let Some(other) = text.as_deref().and_then(ReceivedRecord::peek_project)
-            && other != project
-        {
-            continue;
-        }
-        let unreadable = |reason| {
-            ClaimedItem::Unreadable(UnreadableClaim {
-                handoff: handoff.clone(),
-                reason,
-            })
-        };
-        match ports.store.terminal(Role::Receiver, &handoff) {
-            Ok(Some(Terminal::Claimed)) => {}
-            Ok(_) | Err(super::HandoffStoreError::NotFound) => continue,
-            Err(_) => {
-                out.push(unreadable(UnreadableReason::RecordUnreadable));
+        let (record, worktree) = match classify_claimed(ports, &project, &handoff) {
+            Classification::Skipped => continue,
+            Classification::Unreadable(reason) => {
+                out.push(ClaimedItem::Unreadable(UnreadableClaim { handoff, reason }));
                 continue;
             }
-        }
-        let Some(Ok(record)) = text.as_deref().map(ReceivedRecord::decode) else {
-            out.push(unreadable(UnreadableReason::RecordUnreadable));
-            continue;
-        };
-        if record.project != project {
-            continue;
-        }
-        let Some(worktree) = record.worktree else {
-            out.push(unreadable(UnreadableReason::WorktreeNotRecorded));
-            continue;
+            Classification::Readable(record, worktree) => (record, worktree),
         };
         let worktree_present = matches!(ports.git.worktree_head(&worktree), Ok(Some(_)));
         let carries_vector = ports
@@ -374,6 +352,82 @@ pub fn list_claimed(
         }));
     }
     Ok(out)
+}
+
+/// What [`classify_claimed`] makes of one received handoff.
+enum Classification {
+    /// Not a row of this project's claimed list: another project's, not
+    /// claimed, or gone.
+    Skipped,
+    /// A claimed record that cannot be used.
+    Unreadable(UnreadableReason),
+    /// A claimed record of this project, with the worktree it names.
+    Readable(Box<ReceivedRecord>, PathBuf),
+}
+
+/// The one rule that says whether a received handoff is a row of `project`'s
+/// claimed list and of which kind: [`list_claimed`] lists by it and
+/// [`discard_unreadable`] re-checks by it. It reads the store only.
+fn classify_claimed(
+    ports: &HandoffPorts<'_>,
+    project: &ProjectIdentity,
+    handoff: &HandoffId,
+) -> Classification {
+    let text = match ports.store.load(Role::Receiver, handoff) {
+        Ok(text) => Some(text),
+        Err(super::HandoffStoreError::NotFound) => return Classification::Skipped,
+        Err(_) => None,
+    };
+    if let Some(other) = text.as_deref().and_then(ReceivedRecord::peek_project)
+        && other != *project
+    {
+        return Classification::Skipped;
+    }
+    match ports.store.terminal(Role::Receiver, handoff) {
+        Ok(Some(Terminal::Claimed)) => {}
+        Ok(_) | Err(super::HandoffStoreError::NotFound) => return Classification::Skipped,
+        Err(_) => return Classification::Unreadable(UnreadableReason::RecordUnreadable),
+    }
+    let Some(Ok(mut record)) = text.as_deref().map(ReceivedRecord::decode) else {
+        return Classification::Unreadable(UnreadableReason::RecordUnreadable);
+    };
+    if record.project != *project {
+        return Classification::Skipped;
+    }
+    match record.worktree.take() {
+        Some(worktree) => Classification::Readable(Box::new(record), worktree),
+        None => Classification::Unreadable(UnreadableReason::WorktreeNotRecorded),
+    }
+}
+
+/// Set one unreadable claimed row aside: its record and terminal marker
+/// move to the store's `discarded` folder, where they can be recovered by
+/// hand. The row is judged again here by the rule [`list_claimed`] uses; a
+/// row that is readable, another project's, not claimed or not stored is
+/// refused with [`ResumeRefusal::NotDiscardable`] and the store is left as
+/// it was. Neither the worktree nor the received ref is touched: no Git
+/// port is written.
+///
+/// # Errors
+/// [`HandoffError::NotRepositoryRoot`], a Git failure reading the
+/// repository's identity, [`ResumeRefusal::NotDiscardable`], or a store
+/// that cannot move the files.
+pub fn discard_unreadable(
+    ports: &HandoffPorts<'_>,
+    repo: &Path,
+    handoff: &HandoffId,
+) -> Result<(), HandoffError> {
+    let facts = repository(ports, repo)?;
+    let Some(project) = project_of(&facts.root_commits) else {
+        return Err(ResumeRefusal::NotDiscardable.into());
+    };
+    match classify_claimed(ports, &project, handoff) {
+        Classification::Unreadable(_) => ports.store.discard(Role::Receiver, handoff)?,
+        Classification::Skipped | Classification::Readable(..) => {
+            return Err(ResumeRefusal::NotDiscardable.into());
+        }
+    }
+    Ok(())
 }
 
 /// What the user sees before releasing an `uncertain` resume.

@@ -74,9 +74,9 @@ use omnifrons_app::handoff::{
     ClaimRequest, GitPortError, HandoffError, HandoffPorts, HarnessRun, InvalidHandoff,
     PlanRequest, PrepareRequest, RemoteRejection, ResumeEnd, ResumePlan, ResumeRefusal,
     ResumeRequest, ResumeState, StaleCleanup, approve_with_task, cancel, check_consent, claim,
-    cleanup_stale, confirm_public_remote, grant_consent, inspect_release, list_claimed,
-    list_remote, list_sent, plan_resume, prepare, prepare_resume, publish, receive_preview,
-    record_resume, release_resume,
+    cleanup_stale, confirm_public_remote, discard_unreadable, grant_consent, inspect_release,
+    list_claimed, list_remote, list_sent, plan_resume, prepare, prepare_resume, publish,
+    receive_preview, record_resume, release_resume,
 };
 use omnifrons_app::handoff::{abandon_resume, begin_resume};
 use omnifrons_app::launch_gate::GateDecision;
@@ -98,12 +98,12 @@ use crate::ipc::commands::{run_blocking, task_panicked, with_gate};
 use crate::ipc::dto::{
     ApprovalIdDto, HANDOFF_GIT_MESSAGE_MAX_CHARS, HandoffApproveDto, HandoffCancelDto,
     HandoffClaimDto, HandoffClaimedListDto, HandoffCleanupDto, HandoffConfirmDto,
-    HandoffConsentCheckDto, HandoffConsentDto, HandoffConsentGrantDto, HandoffPrepareDto,
-    HandoffPublishDto, HandoffReceivePreviewDto, HandoffRemoteListDto, HandoffResumeCancelDto,
-    HandoffResumePrepareDto, HandoffResumeReleaseDto, HandoffResumeReleasePreviewDto,
-    HandoffResumeResultDto, HandoffResumeStartDto, HandoffSentListDto, HarnessFrame,
-    HarnessKindDto, ProcessIdDto, ShellError, ShellErrorCode, ShellErrorDetail, SwitchOutcomeTag,
-    WorkspaceDto,
+    HandoffConsentCheckDto, HandoffConsentDto, HandoffConsentGrantDto, HandoffDiscardDto,
+    HandoffPrepareDto, HandoffPublishDto, HandoffReceivePreviewDto, HandoffRemoteListDto,
+    HandoffResumeCancelDto, HandoffResumePrepareDto, HandoffResumeReleaseDto,
+    HandoffResumeReleasePreviewDto, HandoffResumeResultDto, HandoffResumeStartDto,
+    HandoffSentListDto, HarnessFrame, HarnessKindDto, ProcessIdDto, ShellError, ShellErrorCode,
+    ShellErrorDetail, SwitchOutcomeTag, WorkspaceDto,
 };
 use crate::ipc::publication::RunActivity;
 use crate::outbox_state::OutboxState;
@@ -564,6 +564,10 @@ fn resume_refusal(refusal: ResumeRefusal) -> ShellError {
                 outcome: outcome.into(),
             },
         ),
+        ResumeRefusal::NotDiscardable => ShellError::new(
+            Code::HandoffNotDiscardable,
+            "only an unreadable claimed handoff can be discarded; the list is out of date",
+        ),
         ResumeRefusal::NotReleasable => ShellError::new(
             Code::HandoffNotReleasable,
             "only a resume marked uncertain or still starting can be released",
@@ -926,6 +930,22 @@ pub(crate) fn resume_release_for(
         .ok_or_else(|| invalid_request("the previewed worktree digest is not a SHA-256 digest"))?;
     release_resume(ports, managed_ref, &state)
         .map(|released| HandoffResumeReleaseDto::from_release(managed_ref.handoff(), released))
+        .map_err(handoff_error)
+}
+
+/// Set the unreadable claimed row `handoff` aside, judged again under the
+/// locks: its record and marker move to the store's `discarded` folder.
+/// The worktree and the received ref are never touched.
+pub(crate) fn discard_unreadable_for(
+    ports: &HandoffPorts<'_>,
+    workspace: &WorkspaceRoot,
+    handoff: &HandoffId,
+) -> Result<HandoffDiscardDto, ShellError> {
+    discard_unreadable(ports, workspace.path(), handoff)
+        .map(|()| HandoffDiscardDto {
+            schema: "omnifrons.handoff-discard/1".to_string(),
+            handoff_id: handoff.as_str().to_string(),
+        })
         .map_err(handoff_error)
 }
 
@@ -1731,6 +1751,33 @@ pub async fn handoff_resume_release(
         },
     )
     .await?
+}
+
+/// Set an unreadable claimed row aside after the user confirmed it: its
+/// record and terminal marker move to the app data's `discarded` folder,
+/// where they can be recovered by hand. Takes the launch slot and the step
+/// lock like a release, and judges the row again under them. Never touches
+/// the worktree or the received ref, so `handoff_id` is not a managed ref.
+///
+/// # Errors
+///
+/// `invalid-request`, `run-active` while the slot is taken,
+/// `workspace-unavailable`, `handoff-not-discardable` when the row is no
+/// longer an unreadable claimed one, `git-unavailable`,
+/// `handoff-store-unavailable`.
+#[tauri::command]
+pub async fn handoff_discard_unreadable(
+    app: AppHandle,
+    handoff_id: String,
+) -> Result<HandoffDiscardDto, ShellError> {
+    let handoff = parse_handoff_id(&handoff_id)?;
+    let tracker = app.state::<AdapterState>().runs.clone();
+    let _slot = begin_step(&tracker)?;
+    let workspace = workspace(&app)?;
+    with_ports(app, "the handoff could not be discarded", move |ports| {
+        discard_unreadable_for(ports, &workspace, &handoff)
+    })
+    .await
 }
 
 /// Cancel a resume before any spawn: records `aborted`. Nothing is
@@ -3951,6 +3998,32 @@ mod tests {
         }
 
         #[test]
+        fn discarding_a_row_that_is_not_unreadable_answers_not_discardable() {
+            let scratch = super::Scratch::new("discard-unknown");
+            scratch.init(&[("a.txt", "a\n")]);
+            let real = scratch.ports();
+            let refused = super::super::discard_unreadable_for(
+                &real.ports(),
+                &scratch.workspace(),
+                &super::handoff_id(),
+            )
+            .expect_err("nothing stored under that id");
+            let wire = json_of(&refused);
+            assert_eq!(wire["code"], "handoff-not-discardable");
+            assert!(refused.detail.is_none());
+            assert_eq!(
+                json_of(&crate::ipc::dto::HandoffDiscardDto {
+                    schema: "omnifrons.handoff-discard/1".to_string(),
+                    handoff_id: super::handoff_id().as_str().to_string(),
+                }),
+                serde_json::json!({
+                    "schema": "omnifrons.handoff-discard/1",
+                    "handoffId": super::handoff_id().as_str(),
+                })
+            );
+        }
+
+        #[test]
         fn every_resume_refusal_answers_its_fixed_code() {
             for (refusal, code) in [
                 (ResumeRefusal::NotClaimed, "handoff-not-claimed"),
@@ -3960,6 +4033,7 @@ mod tests {
                     ResumeRefusal::WorktreeUnreadable,
                     "handoff-worktree-missing",
                 ),
+                (ResumeRefusal::NotDiscardable, "handoff-not-discardable"),
                 (ResumeRefusal::NotReleasable, "handoff-not-releasable"),
                 (ResumeRefusal::ReleaseDrifted, "handoff-release-drifted"),
                 (ResumeRefusal::ReleaseTooLarge, "handoff-release-too-large"),

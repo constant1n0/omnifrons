@@ -241,3 +241,165 @@ fn every_directory_and_file_is_owner_only() {
         assert_eq!(mode(&file), 0o600, "{}", file.display());
     }
 }
+
+#[test]
+fn discarding_moves_the_record_then_its_marker_into_discarded() {
+    let temp = TempDir::new("discard");
+    let store = temp.store();
+    store
+        .save(Role::Receiver, &id(1), "unreadable")
+        .expect("save");
+    store
+        .record_terminal(Role::Receiver, &id(1), Terminal::Claimed)
+        .expect("claim");
+    store.save(Role::Receiver, &id(2), "kept").expect("save");
+
+    assert_eq!(store.discard(Role::Receiver, &id(1)), Ok(()));
+
+    assert_eq!(store.list(Role::Receiver), Ok(vec![id(2)]));
+    assert_eq!(
+        store.load(Role::Receiver, &id(1)),
+        Err(HandoffStoreError::NotFound)
+    );
+    assert_eq!(store.load(Role::Receiver, &id(2)).as_deref(), Ok("kept"));
+    let received = store.dir().join("received");
+    assert_eq!(
+        names(&received),
+        vec![format!("{}.record", id(2)), "discarded".to_owned()]
+    );
+    let discarded = received.join("discarded");
+    let moved = names(&discarded);
+    assert_eq!(moved.len(), 2, "{moved:?}");
+    let record = moved
+        .iter()
+        .find(|name| name.starts_with(&id(1).to_string()) && name.ends_with(".record"))
+        .expect("the record moved");
+    let marker = moved
+        .iter()
+        .find(|name| name.starts_with(&id(1).to_string()) && name.ends_with(".terminal"))
+        .expect("the marker moved");
+    assert_eq!(
+        std::fs::read_to_string(discarded.join(record)).expect("record"),
+        "unreadable"
+    );
+    assert_eq!(
+        std::fs::read_to_string(discarded.join(marker)).expect("marker"),
+        "claimed"
+    );
+    let stem = |name: &str| name.rsplit_once('.').map(|(stem, _)| stem.to_owned());
+    assert_eq!(stem(record), stem(marker), "one discard shares its suffix");
+}
+
+#[test]
+fn a_second_discard_of_the_same_id_overwrites_nothing() {
+    let temp = TempDir::new("discard-twice");
+    let store = temp.store();
+    for text in ["first", "second"] {
+        store.save(Role::Receiver, &id(1), text).expect("save");
+        store
+            .record_terminal(Role::Receiver, &id(1), Terminal::Claimed)
+            .expect("claim");
+        store.discard(Role::Receiver, &id(1)).expect("discard");
+    }
+    let discarded = store.dir().join("received").join("discarded");
+    let moved = names(&discarded);
+    assert_eq!(moved.len(), 4, "{moved:?}");
+    let mut texts: Vec<String> = moved
+        .iter()
+        .map(|name| std::fs::read_to_string(discarded.join(name)).expect("file"))
+        .collect();
+    texts.sort();
+    assert_eq!(texts, vec!["claimed", "claimed", "first", "second"]);
+    assert_eq!(store.list(Role::Receiver), Ok(Vec::new()));
+}
+
+#[test]
+fn discarding_tolerates_a_missing_marker_a_missing_record_and_nothing() {
+    let temp = TempDir::new("discard-missing");
+    let store = temp.store();
+    assert_eq!(store.discard(Role::Receiver, &id(9)), Ok(()), "nothing");
+
+    store
+        .save(Role::Receiver, &id(1), "no marker")
+        .expect("save");
+    assert_eq!(store.discard(Role::Receiver, &id(1)), Ok(()));
+    assert_eq!(store.list(Role::Receiver), Ok(Vec::new()));
+
+    store.save(Role::Receiver, &id(2), "gone").expect("save");
+    store
+        .record_terminal(Role::Receiver, &id(2), Terminal::Claimed)
+        .expect("claim");
+    std::fs::remove_file(
+        store
+            .dir()
+            .join("received")
+            .join(format!("{}.record", id(2))),
+    )
+    .expect("remove the record");
+    assert_eq!(store.discard(Role::Receiver, &id(2)), Ok(()));
+    let discarded = store.dir().join("received").join("discarded");
+    let moved = names(&discarded);
+    assert_eq!(moved.len(), 2, "{moved:?}");
+    assert!(moved.iter().any(|name| name.ends_with(".terminal")));
+    assert_eq!(
+        names(&store.dir().join("received")),
+        vec!["discarded".to_owned()]
+    );
+}
+
+#[test]
+fn retention_and_listing_leave_the_discarded_folder_alone() {
+    let temp = TempDir::new("discard-retention");
+    let store = temp.store();
+    store
+        .save(Role::Receiver, &id(1), "set aside")
+        .expect("save");
+    store
+        .record_terminal(Role::Receiver, &id(1), Terminal::Claimed)
+        .expect("claim");
+    store.discard(Role::Receiver, &id(1)).expect("discard");
+    let discarded = store.dir().join("received").join("discarded");
+    let before = names(&discarded);
+    assert_eq!(before.len(), 2);
+
+    let ended = FsHandoffStore::RETAINED as u64 + 3;
+    for n in 10..10 + ended {
+        store.save(Role::Receiver, &id(n), "ended").expect("save");
+        store
+            .record_terminal(Role::Receiver, &id(n), Terminal::Aborted)
+            .expect("end");
+    }
+    assert_eq!(
+        store.list(Role::Receiver).expect("list").len(),
+        FsHandoffStore::RETAINED
+    );
+    assert_eq!(names(&discarded), before, "prune never enters discarded/");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_discarded_folder_and_its_files_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if nix::unistd::Uid::effective().is_root() {
+        return; // root reads everything whatever the bits say
+    }
+    let temp = TempDir::new("discard-modes");
+    let store = temp.store();
+    store.save(Role::Receiver, &id(1), "record").expect("save");
+    store
+        .record_terminal(Role::Receiver, &id(1), Terminal::Claimed)
+        .expect("claim");
+    store.discard(Role::Receiver, &id(1)).expect("discard");
+    let mode = |path: &Path| {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    let discarded = store.dir().join("received").join("discarded");
+    assert_eq!(mode(&discarded), 0o700);
+    for name in names(&discarded) {
+        assert_eq!(mode(&discarded.join(&name)), 0o600, "{name}");
+    }
+}

@@ -2078,6 +2078,9 @@ pub enum ShellErrorCode {
     /// [`ShellErrorDetail::CheckpointConcluded`] with the outcome. Nothing
     /// was started.
     HandoffResumeConcluded,
+    /// Only an unreadable claimed handoff can be discarded; the row is not
+    /// one any more (or never was). Nothing was moved.
+    HandoffNotDiscardable,
     /// Only a resume marked `uncertain` or still `starting` can be
     /// released. Nothing was recorded.
     HandoffNotReleasable,
@@ -4824,6 +4827,15 @@ pub struct HandoffResumeCancelDto {
     pub schema: String,
     pub handoff_id: String,
     pub outcome: SwitchOutcomeTag,
+}
+
+/// `handoff_discard_unreadable`'s payload: the handoff whose record and
+/// marker were set aside.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffDiscardDto {
+    pub schema: String,
+    pub handoff_id: String,
 }
 
 /// `handoff_cleanup_stale`'s payload: `deleted`, or `not-at-expected`
