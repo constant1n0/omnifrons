@@ -268,7 +268,7 @@ impl From<HandoffStoreError> for HandoffError {
         match error {
             HandoffStoreError::NotFound => Self::NotFound,
             HandoffStoreError::Concluded(terminal) => Self::Concluded(terminal),
-            HandoffStoreError::Unavailable => Self::Store(error),
+            HandoffStoreError::Unavailable | HandoffStoreError::Malformed => Self::Store(error),
         }
     }
 }

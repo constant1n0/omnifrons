@@ -1313,3 +1313,135 @@ fn a_changed_file_over_the_cap_or_too_many_changes_refuse_the_release_fixed() {
         ResumeRefusal::ReleaseTooLarge
     );
 }
+
+#[test]
+fn a_claimed_row_whose_commit_message_does_not_decode_lists_with_an_unknown_vector() {
+    let pair = Pair::new(None);
+    let commit = pair.record().commit;
+    pair.receiver
+        .git
+        .world
+        .commits
+        .borrow_mut()
+        .get_mut(&commit)
+        .expect("the claimed commit exists")
+        .message = "not a handoff envelope".to_owned();
+    let listed = ready(list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list"));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].handoff, pair.id);
+    assert_eq!(listed[0].carries_vector, None);
+}
+
+#[test]
+fn a_row_unreadable_through_store_io_is_listed_but_never_set_aside() {
+    use omnifrons_app::handoff::HandoffStoreError;
+    for through_terminal in [false, true] {
+        let pair = Pair::new(None);
+        let bad = corrupt_record(&pair, "20261201T130000Z-0000000000000009", |_| {
+            "not a record".to_owned()
+        });
+        let failures = if through_terminal {
+            &pair.receiver.store.terminal_failures
+        } else {
+            &pair.receiver.store.load_failures
+        };
+        failures
+            .borrow_mut()
+            .insert(bad.clone(), HandoffStoreError::Unavailable);
+        let listed = list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list");
+        assert!(
+            listed.iter().any(|item| matches!(
+                item,
+                ClaimedItem::Unreadable(entry)
+                    if entry.handoff == bad && entry.reason == UnreadableReason::RecordUnreadable
+            )),
+            "still listed unreadable (terminal: {through_terminal}): {listed:?}"
+        );
+        assert_eq!(
+            discard(&pair, &bad),
+            Err(HandoffError::Store(HandoffStoreError::Unavailable))
+        );
+        assert!(pair.receiver.store.discarded.borrow().is_empty());
+        assert_eq!(
+            pair.receiver
+                .store
+                .list(Role::Receiver)
+                .expect("list")
+                .len(),
+            2,
+            "the store is untouched"
+        );
+    }
+}
+
+#[test]
+fn a_row_with_an_io_failure_and_a_malformed_marker_is_never_set_aside() {
+    use omnifrons_app::handoff::HandoffStoreError;
+    let pair = Pair::new(None);
+    let bad = corrupt_record(&pair, "20261201T130000Z-000000000000000c", |_| {
+        "not a record".to_owned()
+    });
+    // Both causes at once: the record cannot be read, the marker is
+    // malformed. A failure to read wins, so nothing moves.
+    pair.receiver
+        .store
+        .load_failures
+        .borrow_mut()
+        .insert(bad.clone(), HandoffStoreError::Unavailable);
+    pair.receiver
+        .store
+        .terminal_failures
+        .borrow_mut()
+        .insert(bad.clone(), HandoffStoreError::Malformed);
+    assert_eq!(
+        discard(&pair, &bad),
+        Err(HandoffError::Store(HandoffStoreError::Unavailable))
+    );
+    assert!(pair.receiver.store.discarded.borrow().is_empty());
+    assert_eq!(
+        pair.receiver
+            .store
+            .list(Role::Receiver)
+            .expect("list")
+            .len(),
+        2,
+        "the store is untouched"
+    );
+}
+
+#[test]
+fn a_row_whose_record_or_marker_is_malformed_is_still_set_aside() {
+    use omnifrons_app::handoff::HandoffStoreError;
+    let pair = Pair::new(None);
+    let bad_record = corrupt_record(&pair, "20261201T130000Z-000000000000000a", |_| {
+        "not a record".to_owned()
+    });
+    let bad_marker = corrupt_record(&pair, "20261201T130000Z-000000000000000b", |_| {
+        "not a record".to_owned()
+    });
+    pair.receiver
+        .store
+        .load_failures
+        .borrow_mut()
+        .insert(bad_record.clone(), HandoffStoreError::Malformed);
+    pair.receiver
+        .store
+        .terminal_failures
+        .borrow_mut()
+        .insert(bad_marker.clone(), HandoffStoreError::Malformed);
+    assert_eq!(
+        unreadable_ids(&pair),
+        vec![bad_record.clone(), bad_marker.clone()]
+    );
+    assert_eq!(discard(&pair, &bad_record), Ok(()));
+    assert_eq!(discard(&pair, &bad_marker), Ok(()));
+    let moved: Vec<_> = pair
+        .receiver
+        .store
+        .discarded
+        .borrow()
+        .iter()
+        .map(|((_, id), _, _)| id.clone())
+        .collect();
+    assert_eq!(moved, vec![bad_record, bad_marker]);
+}

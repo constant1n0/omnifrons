@@ -21,11 +21,22 @@
 //! written (the first still wins; a half-written token reads as
 //! `Unavailable`, failing closed), as the checkpoint store does.
 //!
-//! **Discard.** [`HandoffStore::discard`] moves a record, then its
-//! terminal marker, into `<role>/discarded/<id>.<n>.record` and
-//! `<id>.<n>.terminal`, by hard link and unlink so a taken name is never
-//! replaced; one discard shares one `<n>`. Listing and pruning read only
-//! the role's own directory, never `discarded/`.
+//! **Discard.** [`HandoffStore::discard`] sets a record and its terminal
+//! marker aside in `<role>/discarded/<id>.<n>.record` and
+//! `<id>.<n>.terminal` (one discard shares one `<n>`), in three steps: hard
+//! link the record, hard link the marker, then unlink the record and the
+//! marker. A link never replaces a name, and there is no rename or copy
+//! fallback: any link failure other than a source already gone is a clean
+//! `Unavailable` with nothing moved (the record link already made is
+//! removed again), because every supported data directory (ext4, APFS,
+//! NTFS) has hard links. A file already gone is not an error, so a repeat
+//! is idempotent. One case is not atomic: if unlinking the marker fails
+//! after the record was unlinked, the call fails with `Unavailable` and the
+//! marker stays in the role's directory without its record. It is invisible
+//! to the list, a later `prune` removes it once it falls outside the
+//! retained count, and no data is lost, as the discarded
+//! copies are complete. Listing and pruning read only the role's own
+//! directory, never `discarded/`.
 //!
 //! **Owner-only.** Directories are `0700` and files `0600` on unix.
 //!
@@ -35,7 +46,9 @@
 //! is never pruned, so a failed publish keeps its record (HTP-001-R12).
 //!
 //! No error carries a path: the port's errors are `NotFound`,
-//! `Unavailable` and `Concluded`.
+//! `Unavailable` (an I/O failure), `Malformed` (a stored file that was read
+//! but is not valid text for this version: not UTF-8, over the size cap, or a
+//! marker naming no state) and `Concluded`.
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -164,9 +177,9 @@ impl HandoffStore for FsHandoffStore {
         let mut text = String::new();
         file.take(Self::MAX_BYTES + 1)
             .read_to_string(&mut text)
-            .map_err(|_| HandoffStoreError::Unavailable)?;
+            .map_err(|error| malformed_or_unavailable(&error))?;
         if text.len() as u64 > Self::MAX_BYTES {
-            return Err(HandoffStoreError::Unavailable);
+            return Err(HandoffStoreError::Malformed);
         }
         Ok(text)
     }
@@ -217,11 +230,37 @@ impl HandoffStore for FsHandoffStore {
         create_owner_only_dir(&dir).map_err(|_| HandoffStoreError::Unavailable)?;
         let suffix = free_discard_suffix(&dir, id)?;
         let name = |extension: &str| dir.join(format!("{id}.{suffix}.{extension}"));
-        if record_there {
-            move_without_overwrite(&record, &name(Self::RECORD_EXTENSION))?;
+        let (record_aside, marker_aside) =
+            (name(Self::RECORD_EXTENSION), name(Self::TERMINAL_EXTENSION));
+        // Link both files before unlinking either, so that a failure to
+        // link anything leaves the store as it was.
+        let record_linked = record_there && link_aside(&record, &record_aside)?;
+        let marker_linked = if marker_there {
+            match link_aside(&marker, &marker_aside) {
+                Ok(linked) => linked,
+                Err(error) => {
+                    if record_linked {
+                        let _ = std::fs::remove_file(&record_aside);
+                    }
+                    return Err(error);
+                }
+            }
+        } else {
+            false
+        };
+        if record_linked && let Err(error) = unlink(&record) {
+            let _ = std::fs::remove_file(&record_aside);
+            if marker_linked {
+                let _ = std::fs::remove_file(&marker_aside);
+            }
+            return Err(error);
         }
-        if marker_there {
-            move_without_overwrite(&marker, &name(Self::TERMINAL_EXTENSION))?;
+        // A failure here strands the marker beside the listing: it is
+        // invisible to `list`, a later `prune` removes it once it falls
+        // outside the retained count, and the discarded copies
+        // are complete.
+        if marker_linked {
+            unlink(&marker)?;
         }
         sync_dir(&dir);
         sync_dir(&self.role_dir(role));
@@ -287,29 +326,21 @@ fn free_discard_suffix(dir: &Path, id: &HandoffId) -> Result<u32, HandoffStoreEr
     Err(HandoffStoreError::Unavailable)
 }
 
-/// Move `from` to `to`, which must not exist: the file is hard-linked to
-/// its new name, which never replaces one, and the old name is removed.
-/// Without hard links, a `to` that is free is renamed into. A `from`
-/// already gone is not an error.
-fn move_without_overwrite(from: &Path, to: &Path) -> Result<(), HandoffStoreError> {
+/// Hard-link `from` to the new name `to`, which never replaces a file:
+/// `Ok(true)` when linked, `Ok(false)` when `from` is already gone. Any other
+/// failure, including a file system without hard links, is `Unavailable`
+/// with nothing linked; there is no copy or rename fallback.
+fn link_aside(from: &Path, to: &Path) -> Result<bool, HandoffStoreError> {
     match std::fs::hard_link(from, to) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(HandoffStoreError::Unavailable);
-        }
-        Err(_) => {
-            if present(to)? {
-                return Err(HandoffStoreError::Unavailable);
-            }
-            return match std::fs::rename(from, to) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(_) => Err(HandoffStoreError::Unavailable),
-            };
-        }
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(HandoffStoreError::Unavailable),
     }
-    match std::fs::remove_file(from) {
+}
+
+/// Remove `path`; a file already gone is not an error.
+fn unlink(path: &Path) -> Result<(), HandoffStoreError> {
+    match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(HandoffStoreError::Unavailable),
@@ -326,10 +357,20 @@ fn read_terminal(path: &Path) -> Result<Option<Terminal>, HandoffStoreError> {
     let mut token = String::new();
     file.take(MAX_TERMINAL_BYTES)
         .read_to_string(&mut token)
-        .map_err(|_| HandoffStoreError::Unavailable)?;
+        .map_err(|error| malformed_or_unavailable(&error))?;
     Terminal::parse(&token)
         .map(Some)
-        .ok_or(HandoffStoreError::Unavailable)
+        .ok_or(HandoffStoreError::Malformed)
+}
+
+/// A read that found bytes that are not UTF-8 read a malformed file; any
+/// other failure is the store's.
+fn malformed_or_unavailable(error: &std::io::Error) -> HandoffStoreError {
+    if error.kind() == std::io::ErrorKind::InvalidData {
+        HandoffStoreError::Malformed
+    } else {
+        HandoffStoreError::Unavailable
+    }
 }
 
 fn not_found_or(error: &std::io::Error) -> HandoffStoreError {

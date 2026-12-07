@@ -403,3 +403,80 @@ fn the_discarded_folder_and_its_files_are_owner_only() {
         assert_eq!(mode(&discarded.join(&name)), 0o600, "{name}");
     }
 }
+
+#[test]
+fn a_record_that_is_not_utf8_is_malformed_not_unavailable() {
+    let temp = TempDir::new("malformed-record");
+    let store = temp.store();
+    store.save(Role::Receiver, &id(1), "fine").expect("save");
+    let file = store
+        .dir()
+        .join("received")
+        .join(format!("{}.record", id(1)));
+    std::fs::write(&file, [0xff, 0xfe, 0x00, 0x80]).expect("corrupt the record");
+    assert_eq!(
+        store.load(Role::Receiver, &id(1)),
+        Err(HandoffStoreError::Malformed)
+    );
+    assert_eq!(
+        store.load(Role::Receiver, &id(2)),
+        Err(HandoffStoreError::NotFound),
+        "a missing record is still not found"
+    );
+}
+
+#[test]
+fn a_marker_that_names_no_state_is_malformed_not_unavailable() {
+    let temp = TempDir::new("malformed-marker");
+    let store = temp.store();
+    store.save(Role::Receiver, &id(1), "record").expect("save");
+    let marker = store
+        .dir()
+        .join("received")
+        .join(format!("{}.terminal", id(1)));
+    std::fs::write(&marker, "garbage").expect("write a garbage marker");
+    assert_eq!(
+        store.terminal(Role::Receiver, &id(1)),
+        Err(HandoffStoreError::Malformed)
+    );
+    std::fs::write(&marker, [0xff, 0xfe]).expect("write a non-UTF-8 marker");
+    assert_eq!(
+        store.terminal(Role::Receiver, &id(1)),
+        Err(HandoffStoreError::Malformed)
+    );
+}
+
+/// A marker that cannot be hard-linked (here a directory, which no
+/// platform links) must stop the discard before anything moves: the
+/// record link made first is removed again.
+#[cfg(unix)]
+#[test]
+fn when_the_marker_cannot_be_linked_nothing_moves() {
+    let temp = TempDir::new("discard-link-fails");
+    let store = temp.store();
+    store
+        .save(Role::Receiver, &id(1), "unreadable")
+        .expect("save");
+    let received = store.dir().join("received");
+    let marker = received.join(format!("{}.terminal", id(1)));
+    std::fs::create_dir(&marker).expect("a marker that cannot be linked");
+
+    assert_eq!(
+        store.discard(Role::Receiver, &id(1)),
+        Err(HandoffStoreError::Unavailable)
+    );
+
+    assert_eq!(
+        store.load(Role::Receiver, &id(1)).as_deref(),
+        Ok("unreadable"),
+        "the record stays where it was"
+    );
+    assert_eq!(store.list(Role::Receiver), Ok(vec![id(1)]));
+    assert!(marker.is_dir(), "the marker stays where it was");
+    let discarded = received.join("discarded");
+    assert_eq!(
+        names(&discarded),
+        Vec::<String>::new(),
+        "no record link is left in discarded/"
+    );
+}

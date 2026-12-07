@@ -96,8 +96,8 @@ use crate::adapter_state::{AdapterState, LaunchOrigin, RunTracker, SlotRefusal, 
 use crate::handoff_state::HandoffShellState;
 use crate::ipc::commands::{run_blocking, task_panicked, with_gate};
 use crate::ipc::dto::{
-    ApprovalIdDto, HANDOFF_GIT_MESSAGE_MAX_CHARS, HandoffApproveDto, HandoffCancelDto,
-    HandoffClaimDto, HandoffClaimedListDto, HandoffCleanupDto, HandoffConfirmDto,
+    ApprovalIdDto, HANDOFF_DISCARD_SCHEMA, HANDOFF_GIT_MESSAGE_MAX_CHARS, HandoffApproveDto,
+    HandoffCancelDto, HandoffClaimDto, HandoffClaimedListDto, HandoffCleanupDto, HandoffConfirmDto,
     HandoffConsentCheckDto, HandoffConsentDto, HandoffConsentGrantDto, HandoffDiscardDto,
     HandoffPrepareDto, HandoffPublishDto, HandoffReceivePreviewDto, HandoffRemoteListDto,
     HandoffResumeCancelDto, HandoffResumePrepareDto, HandoffResumeReleaseDto,
@@ -943,7 +943,7 @@ pub(crate) fn discard_unreadable_for(
 ) -> Result<HandoffDiscardDto, ShellError> {
     discard_unreadable(ports, workspace.path(), handoff)
         .map(|()| HandoffDiscardDto {
-            schema: "omnifrons.handoff-discard/1".to_string(),
+            schema: HANDOFF_DISCARD_SCHEMA.to_string(),
             handoff_id: handoff.as_str().to_string(),
         })
         .map_err(handoff_error)
@@ -3378,16 +3378,19 @@ mod tests {
     mod resume {
         use std::cell::RefCell;
 
+        use omnifrons_adapters::FsHandoffStore;
         use omnifrons_app::WorkspaceRoot;
-        use omnifrons_app::handoff::{HandoffError, ResumeRefusal};
+        use omnifrons_app::handoff::{
+            HandoffError, HandoffStore as _, ResumeRefusal, Role, Terminal,
+        };
         use omnifrons_app::switch::SwitchOutcome;
         use omnifrons_domain::adapter::{AdapterId, AgentPrompt};
 
         use super::{handoff_error, json_of};
         use crate::adapter_state::RunTracker;
         use crate::ipc::dto::{
-            HandoffResumeResultDto, ProcessIdDto, ShellError, ShellErrorCode, SwitchOutcomeTag,
-            WorkAreaStateTag, WorkspaceDto,
+            HANDOFF_DISCARD_SCHEMA, HandoffDiscardDto, HandoffResumeResultDto, ProcessIdDto,
+            ShellError, ShellErrorCode, SwitchOutcomeTag, WorkAreaStateTag, WorkspaceDto,
         };
         use crate::ipc::handoff::{
             ResumeLaunch, ResumeSteps, StepFuture, begin_step, conclude_resume,
@@ -4011,13 +4014,63 @@ mod tests {
             let wire = json_of(&refused);
             assert_eq!(wire["code"], "handoff-not-discardable");
             assert!(refused.detail.is_none());
+        }
+
+        #[test]
+        fn discarding_an_unreadable_row_moves_it_and_answers_the_schema_and_id() {
+            let scratch = super::Scratch::new("discard-moves");
+            scratch.init(&[("a.txt", "a\n")]);
+            let real = scratch.ports();
+            let id = super::handoff_id();
+            real.store
+                .save(Role::Receiver, &id, "not a record")
+                .expect("save");
+            real.store
+                .record_terminal(Role::Receiver, &id, Terminal::Claimed)
+                .expect("claim");
+
+            let answer =
+                super::super::discard_unreadable_for(&real.ports(), &scratch.workspace(), &id)
+                    .expect("an unreadable claimed row is set aside");
+
             assert_eq!(
-                json_of(&crate::ipc::dto::HandoffDiscardDto {
-                    schema: "omnifrons.handoff-discard/1".to_string(),
+                json_of(&answer),
+                serde_json::json!({
+                    "schema": HANDOFF_DISCARD_SCHEMA,
+                    "handoffId": id.as_str(),
+                })
+            );
+            assert_eq!(real.store.list(Role::Receiver), Ok(Vec::new()));
+            let discarded = scratch
+                .store_dir()
+                .join("received")
+                .join(FsHandoffStore::DISCARDED_DIR);
+            let mut moved: Vec<String> = std::fs::read_dir(&discarded)
+                .expect("the discarded folder")
+                .map(|entry| {
+                    entry
+                        .expect("entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            moved.sort();
+            assert_eq!(
+                moved,
+                vec![format!("{id}.0.record"), format!("{id}.0.terminal")]
+            );
+        }
+
+        #[test]
+        fn the_discard_answer_is_the_fixed_wire_shape() {
+            assert_eq!(
+                json_of(&HandoffDiscardDto {
+                    schema: HANDOFF_DISCARD_SCHEMA.to_string(),
                     handoff_id: super::handoff_id().as_str().to_string(),
                 }),
                 serde_json::json!({
-                    "schema": "omnifrons.handoff-discard/1",
+                    "schema": HANDOFF_DISCARD_SCHEMA,
                     "handoffId": super::handoff_id().as_str(),
                 })
             );

@@ -4830,6 +4830,10 @@ pub struct HandoffResumeCancelDto {
     pub outcome: SwitchOutcomeTag,
 }
 
+/// The `schema` of [`HandoffDiscardDto`], shared by the command and its
+/// tests so the literal is spelled once.
+pub const HANDOFF_DISCARD_SCHEMA: &str = "omnifrons.handoff-discard/1";
+
 /// `handoff_discard_unreadable`'s payload: the handoff whose record and
 /// marker were set aside.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

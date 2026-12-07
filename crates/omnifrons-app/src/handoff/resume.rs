@@ -327,7 +327,7 @@ pub fn list_claimed(
     for handoff in ports.store.list(Role::Receiver)? {
         let (record, worktree) = match classify_claimed(ports, &project, &handoff) {
             Classification::Skipped => continue,
-            Classification::Unreadable(reason) => {
+            Classification::Unreadable(reason, _) => {
                 out.push(ClaimedItem::Unreadable(UnreadableClaim { handoff, reason }));
                 continue;
             }
@@ -359,10 +359,21 @@ enum Classification {
     /// Not a row of this project's claimed list: another project's, not
     /// claimed, or gone.
     Skipped,
-    /// A claimed record that cannot be used.
-    Unreadable(UnreadableReason),
+    /// A claimed record that cannot be used, and why.
+    Unreadable(UnreadableReason, Cause),
     /// A claimed record of this project, with the worktree it names.
     Readable(Box<ReceivedRecord>, PathBuf),
+}
+
+/// Why a claimed row is unreadable: the stored content is not valid, or
+/// the store failed to answer. Only the first can be set aside, because the
+/// second may pass and leave a sound record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// The store answered, and what it holds is not valid for this version.
+    Content,
+    /// The store failed to read it.
+    StoreIo,
 }
 
 /// The one rule that says whether a received handoff is a row of `project`'s
@@ -373,30 +384,47 @@ fn classify_claimed(
     project: &ProjectIdentity,
     handoff: &HandoffId,
 ) -> Classification {
+    let mut io_failed = false;
     let text = match ports.store.load(Role::Receiver, handoff) {
         Ok(text) => Some(text),
         Err(super::HandoffStoreError::NotFound) => return Classification::Skipped,
-        Err(_) => None,
+        Err(error) => {
+            io_failed = error == super::HandoffStoreError::Unavailable;
+            None
+        }
     };
     if let Some(other) = text.as_deref().and_then(ReceivedRecord::peek_project)
         && other != *project
     {
         return Classification::Skipped;
     }
+    let cause = |io_failed: bool| {
+        if io_failed {
+            Cause::StoreIo
+        } else {
+            Cause::Content
+        }
+    };
     match ports.store.terminal(Role::Receiver, handoff) {
         Ok(Some(Terminal::Claimed)) => {}
         Ok(_) | Err(super::HandoffStoreError::NotFound) => return Classification::Skipped,
-        Err(_) => return Classification::Unreadable(UnreadableReason::RecordUnreadable),
+        Err(error) => {
+            io_failed |= error == super::HandoffStoreError::Unavailable;
+            return Classification::Unreadable(
+                UnreadableReason::RecordUnreadable,
+                cause(io_failed),
+            );
+        }
     }
     let Some(Ok(mut record)) = text.as_deref().map(ReceivedRecord::decode) else {
-        return Classification::Unreadable(UnreadableReason::RecordUnreadable);
+        return Classification::Unreadable(UnreadableReason::RecordUnreadable, cause(io_failed));
     };
     if record.project != *project {
         return Classification::Skipped;
     }
     match record.worktree.take() {
         Some(worktree) => Classification::Readable(Box::new(record), worktree),
-        None => Classification::Unreadable(UnreadableReason::WorktreeNotRecorded),
+        None => Classification::Unreadable(UnreadableReason::WorktreeNotRecorded, Cause::Content),
     }
 }
 
@@ -405,7 +433,11 @@ fn classify_claimed(
 /// hand. The row is judged again here by the rule [`list_claimed`] uses; a
 /// row that is readable, another project's, not claimed or not stored is
 /// refused with [`ResumeRefusal::NotDiscardable`] and the store is left as
-/// it was. Neither the worktree nor the received ref is touched: no Git
+/// it was. Only a row whose stored content is not valid (a record that does
+/// not decode, a malformed file, a worktree not recorded) is set aside: a
+/// row unreadable because the store failed to answer is refused with
+/// [`HandoffStoreError::Unavailable`](super::HandoffStoreError::Unavailable),
+/// as a retry may find a sound record. Neither the worktree nor the received ref is touched: no Git
 /// port is written.
 ///
 /// # Errors
@@ -422,7 +454,12 @@ pub fn discard_unreadable(
         return Err(ResumeRefusal::NotDiscardable.into());
     };
     match classify_claimed(ports, &project, handoff) {
-        Classification::Unreadable(_) => ports.store.discard(Role::Receiver, handoff)?,
+        Classification::Unreadable(_, Cause::Content) => {
+            ports.store.discard(Role::Receiver, handoff)?;
+        }
+        Classification::Unreadable(_, Cause::StoreIo) => {
+            return Err(HandoffError::Store(super::HandoffStoreError::Unavailable));
+        }
         Classification::Skipped | Classification::Readable(..) => {
             return Err(ResumeRefusal::NotDiscardable.into());
         }

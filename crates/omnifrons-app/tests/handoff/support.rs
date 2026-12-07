@@ -782,6 +782,10 @@ pub struct MemoryStore {
     pub discarded: RefCell<Vec<((&'static str, HandoffId), Option<String>, Option<Terminal>)>>,
     pub saves: Cell<usize>,
     pub fail_save_at: Cell<Option<usize>>,
+    /// Ids whose `load` answers this error instead of the record.
+    pub load_failures: RefCell<BTreeMap<HandoffId, HandoffStoreError>>,
+    /// Ids whose `terminal` answers this error instead of the marker.
+    pub terminal_failures: RefCell<BTreeMap<HandoffId, HandoffStoreError>>,
 }
 
 impl HandoffStore for MemoryStore {
@@ -799,6 +803,9 @@ impl HandoffStore for MemoryStore {
     }
 
     fn load(&self, role: Role, id: &HandoffId) -> Result<String, HandoffStoreError> {
+        if let Some(error) = self.load_failures.borrow().get(id) {
+            return Err(*error);
+        }
         let records = self.records.borrow();
         let record = records.get(&(role.as_str(), id.clone()));
         record.cloned().ok_or(HandoffStoreError::NotFound)
@@ -811,6 +818,9 @@ impl HandoffStore for MemoryStore {
     }
 
     fn terminal(&self, role: Role, id: &HandoffId) -> Result<Option<Terminal>, HandoffStoreError> {
+        if let Some(error) = self.terminal_failures.borrow().get(id) {
+            return Err(*error);
+        }
         self.load(role, id)?;
         Ok(self
             .terminals

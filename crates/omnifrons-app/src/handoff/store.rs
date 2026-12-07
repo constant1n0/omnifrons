@@ -96,6 +96,12 @@ pub enum HandoffStoreError {
     /// The store could not be read or written.
     #[error("the handoff store is unavailable")]
     Unavailable,
+    /// The stored file was read, but its content is not valid for this
+    /// version: a record that is not UTF-8 or is over the size cap, or a
+    /// terminal marker that names no known state. Unlike
+    /// [`Self::Unavailable`], reading it again gives the same answer.
+    #[error("the stored handoff content is malformed")]
+    Malformed,
     /// The handoff already ended in this other terminal state.
     #[error("the handoff already ended as `{}`", .0.as_str())]
     Concluded(Terminal),
@@ -113,7 +119,9 @@ pub trait HandoffStore {
     /// The record stored under `role` and `id`.
     ///
     /// # Errors
-    /// [`HandoffStoreError::NotFound`] or [`HandoffStoreError::Unavailable`].
+    /// [`HandoffStoreError::NotFound`], [`HandoffStoreError::Malformed`]
+    /// for a stored file that is not valid text for this version, or
+    /// [`HandoffStoreError::Unavailable`] for an I/O failure.
     fn load(&self, role: Role, id: &HandoffId) -> Result<String, HandoffStoreError>;
 
     /// Every id stored under `role`, ascending.
@@ -125,7 +133,8 @@ pub trait HandoffStore {
     /// The terminal state recorded for `id`, or `None`.
     ///
     /// # Errors
-    /// As [`Self::load`].
+    /// As [`Self::load`]; a marker naming no known state is
+    /// [`HandoffStoreError::Malformed`].
     fn terminal(&self, role: Role, id: &HandoffId) -> Result<Option<Terminal>, HandoffStoreError>;
 
     /// Record `terminal` for `id`, first-wins and atomically: the same
@@ -142,13 +151,25 @@ pub trait HandoffStore {
         terminal: Terminal,
     ) -> Result<(), HandoffStoreError>;
 
-    /// Set one handoff aside: its record, then its terminal marker, move
-    /// out of `role`'s listing into a `discarded` folder beside them,
-    /// where they stay recoverable by hand. A name already taken there is
-    /// never overwritten, and a file already gone is not an error, so the
-    /// call is idempotent. The record goes first: a marker left without
-    /// its record is invisible to [`Self::list`], while a record left
-    /// without its marker would look unclaimed.
+    /// Set one handoff aside: its record and its terminal marker leave
+    /// `role`'s listing for a `discarded` folder beside them, where they
+    /// stay recoverable by hand.
+    ///
+    /// Guaranteed: both files are linked into the folder before either
+    /// is unlinked, so a failure to link anything leaves the store as it
+    /// was (a link already made is removed again). A name already taken
+    /// there is never overwritten, and no fallback replaces a link by a
+    /// rename. A file already gone is not an error, so the call is
+    /// idempotent. The record is unlinked first, because a marker left
+    /// without its record is invisible to [`Self::list`], while a record
+    /// left without its marker would look unclaimed.
+    ///
+    /// Not guaranteed: if unlinking the marker fails after the record
+    /// was unlinked, the call fails with [`HandoffStoreError::Unavailable`]
+    /// and the marker stays stranded in the listing's folder. It is
+    /// invisible to the list, a later prune removes it once it falls outside
+    /// the retained count, and no data is lost: the
+    /// moved copies are complete.
     ///
     /// # Errors
     /// [`HandoffStoreError::Unavailable`].
