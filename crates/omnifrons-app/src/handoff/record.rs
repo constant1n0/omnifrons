@@ -312,6 +312,10 @@ impl SentRecord {
     /// rest: a record another version wrote, or one damaged elsewhere, still
     /// says which project it belongs to. `None` when the text is not a sent
     /// record of this schema or names no readable project.
+    ///
+    /// It is bound to the sent schema: a record of another schema version
+    /// gives `None` (it cannot say its project), and a record this version
+    /// decodes always gives the project `decode` reads.
     #[must_use]
     pub fn peek_project(text: &str) -> Option<ProjectIdentity> {
         let fields = Fields::parse(text, SENT_SCHEMA).ok()?;

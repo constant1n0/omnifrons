@@ -217,13 +217,15 @@ fn remote_refs(sandbox: &Sandbox, bare: &Path) -> String {
     )
 }
 
+/// The state and reason of every sent row. An unreadable row is a failure
+/// of the test, never a row to leave out.
 fn sent_state(dev: &Device<'_>) -> Vec<(HandoffState, Option<UncertainReason>)> {
     list_sent(&dev.ports(), &dev.repo)
         .expect("list sent")
         .into_iter()
-        .filter_map(|item| match item {
-            SentItem::Ready(s) => Some((s.state, s.reason)),
-            SentItem::Unreadable(_) => None,
+        .map(|item| match item {
+            SentItem::Ready(s) => (s.state, s.reason),
+            SentItem::Unreadable(entry) => panic!("unexpected unreadable sent row {entry:?}"),
         })
         .collect()
 }

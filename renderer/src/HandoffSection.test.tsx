@@ -597,6 +597,24 @@ describe('HandoffSection an unreadable sent record', () => {
   })
 })
 
+describe('HandoffSection a record the store could not read right now', () => {
+  const BAD = '20261201T130000Z-0000000000000001'
+
+  it('says in the sent list that it can be tried again, with no action on it', async () => {
+    mount(
+      answers({
+        handoff_list_sent: { ...SENT, handoffs: [{ kind: 'unreadable', handoffId: BAD, reason: 'store-unavailable' }, ...SENT.handoffs] },
+      }),
+    )
+
+    fireEvent.click(button('Show sent handoffs'))
+
+    const sent = await screen.findByRole('region', { name: 'Sent handoffs' })
+    expect(items('Sent handoff list', sent)[0]).toBe(`${BAD}: this record could not be read right now; list the handoffs again to retry.`)
+    expect(within(sent).queryByRole('button', { name: `Cancel ${BAD}` })).toBeNull()
+  })
+})
+
 /** Lists the remote and waits for its region. */
 async function listRemote(): Promise<HTMLElement> {
   fireEvent.click(button('List remote handoffs'))
@@ -1392,6 +1410,29 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
         `Discard ${NO_TREE}`,
       ])
       expect(screen.queryByLabelText('Claimed handoffs unavailable')).toBeNull()
+    })
+
+    it('says in the claimed list that it can be tried again and offers no Discard, which would be refused', async () => {
+      const BAD_CLAIMED = '20261201T130000Z-00000000000000cc'
+      const BAD = '20261201T130000Z-00000000000000aa'
+      mount(
+        answers({
+          handoff_list_claimed: {
+            ...LISTED,
+            handoffs: [
+              { kind: 'unreadable', handoffId: BAD_CLAIMED, reason: 'store-unavailable' },
+              { kind: 'unreadable', handoffId: BAD, reason: 'record-unreadable' },
+            ],
+          },
+        }),
+      )
+      await screen.findByRole('region', { name: 'Claimed handoffs' })
+
+      const rows = items('Claimed handoff list')
+      expect(rows[0]).toBe(`${BAD_CLAIMED}: this record could not be read right now; list the handoffs again to retry.`)
+      expect(rows[1]).toBe(`${BAD}: this record cannot be read by this version.Discard`)
+      expect(screen.queryByRole('button', { name: `Discard ${BAD_CLAIMED}` })).toBeNull()
+      expect(screen.getByRole('button', { name: `Discard ${BAD}` })).toBeTruthy()
     })
 
     describe('discarding an unreadable claimed record', () => {

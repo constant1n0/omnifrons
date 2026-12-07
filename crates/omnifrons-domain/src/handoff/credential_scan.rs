@@ -214,9 +214,12 @@ fn mask_known_digests(text: &str) -> String {
     out
 }
 
-/// Key-name fragments (lowercase) that make a key secret-labelled. A bare
-/// `auth` is left out on purpose: it would match `author`.
-const SECRET_KEY_PARTS: [&str; 16] = [
+/// Key-name fragments (lowercase) that make a key secret-labelled. A key
+/// matches when its lowercase form contains a fragment as a substring, so
+/// `client_secret` and `github_token` match through `secret` and `token`
+/// and need no entry of their own. A bare `auth` is left out on purpose: it
+/// would match `author`.
+const SECRET_KEY_PARTS: [&str; 15] = [
     "token",
     "secret",
     "password",
@@ -232,7 +235,6 @@ const SECRET_KEY_PARTS: [&str; 16] = [
     "accesskey",
     "auth_key",
     "authkey",
-    "client_secret",
 ];
 
 const fn is_key_byte(byte: u8) -> bool {

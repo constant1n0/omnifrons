@@ -274,11 +274,14 @@ export interface HandoffSent {
   createdUnixSeconds: number
 }
 
+/** Why a sent record cannot be used: it is not valid, or the store could not read it right now. */
+export const HANDOFF_SENT_UNREADABLE_REASONS = ['record-unreadable', 'store-unavailable'] as const
+
 /** A sent record this version cannot use: it is shown with its id and reason, and offers no action. */
 export interface HandoffSentUnreadable {
   kind: 'unreadable'
   handoffId: string
-  reason: 'record-unreadable'
+  reason: (typeof HANDOFF_SENT_UNREADABLE_REASONS)[number]
 }
 
 export interface HandoffSentList {
@@ -297,8 +300,11 @@ export type HandoffResumeMark = (typeof HANDOFF_RESUME_MARKS)[number]
 export const HANDOFF_RELEASED_MARKS = ['starting', 'uncertain'] as const
 export type HandoffReleasedMark = (typeof HANDOFF_RELEASED_MARKS)[number]
 
-/** Why a claimed record cannot be used. */
-export const HANDOFF_UNREADABLE_REASONS = ['record-unreadable', 'worktree-not-recorded'] as const
+/**
+ * Why a claimed record cannot be used. `store-unavailable` is a read that failed right now: the record may be
+ * sound, so it is never offered for discard.
+ */
+export const HANDOFF_UNREADABLE_REASONS = ['record-unreadable', 'worktree-not-recorded', 'store-unavailable'] as const
 export type HandoffUnreadableReason = (typeof HANDOFF_UNREADABLE_REASONS)[number]
 
 /** One handoff this device claimed; `resume` is `null` while it was never resumed. */
@@ -1043,7 +1049,7 @@ export async function handoffListSent(): Promise<HandoffSentList> {
           return {
             kind,
             handoffId: r.text(sent.handoffId, at(field, 'handoffId'), isHandoffId),
-            reason: r.token(sent.reason, at(field, 'reason'), ['record-unreadable'] as const),
+            reason: r.token(sent.reason, at(field, 'reason'), HANDOFF_SENT_UNREADABLE_REASONS),
           }
         }
         return compact({

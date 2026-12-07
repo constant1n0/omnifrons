@@ -3182,6 +3182,10 @@ mod tests {
                 handoff: handoff_id(),
                 reason: UnreadableReason::WorktreeNotRecorded,
             }),
+            ClaimedItem::Unreadable(UnreadableClaim {
+                handoff: handoff_id(),
+                reason: UnreadableReason::StoreUnavailable,
+            }),
         ];
         let wire_after = json_of(&HandoffClaimedListDto::from_claimed(&unreadable));
         assert_eq!(
@@ -3189,6 +3193,7 @@ mod tests {
             json!([
                 { "kind": "unreadable", "handoffId": handoff_id().as_str(), "reason": "record-unreadable" },
                 { "kind": "unreadable", "handoffId": handoff_id().as_str(), "reason": "worktree-not-recorded" },
+                { "kind": "unreadable", "handoffId": handoff_id().as_str(), "reason": "store-unavailable" },
             ])
         );
     }
@@ -3329,6 +3334,10 @@ mod tests {
                 handoff: handoff_id(),
                 reason: UnreadableReason::RecordUnreadable,
             }),
+            SentItem::Unreadable(UnreadableSent {
+                handoff: handoff_id(),
+                reason: UnreadableReason::StoreUnavailable,
+            }),
         ];
         assert_eq!(
             json_of(&HandoffSentListDto::from_sent(&sent)),
@@ -3349,6 +3358,11 @@ mod tests {
                         "kind": "unreadable",
                         "handoffId": handoff_id().as_str(),
                         "reason": "record-unreadable",
+                    },
+                    {
+                        "kind": "unreadable",
+                        "handoffId": handoff_id().as_str(),
+                        "reason": "store-unavailable",
                     },
                 ],
             })

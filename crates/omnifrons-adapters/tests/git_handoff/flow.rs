@@ -112,6 +112,73 @@ fn a_handoff_travels_to_a_second_clone_without_moving_either_checkout() {
     prepare_from_the_claim(&sandbox, &fixture, &claimed);
 }
 
+/// A sender with `core.autocrlf=true` changes a text file written with
+/// CRLF: the handoff commit stores line feeds, as `git add` would, and the
+/// receiver's preview validates it (its manifest describes the stored blob,
+/// so the digest matches), with no filter run anywhere.
+#[test]
+fn a_crlf_file_travels_as_line_feeds_and_the_receiver_validates_it() {
+    let sandbox = Sandbox::new("handoff-crlf");
+    let fixture = fixture(&sandbox);
+    sandbox.git(&fixture.sender_repo, &["config", "core.autocrlf", "true"]);
+    write(&fixture.sender_repo, "a.txt", b"changed\r\nsecond\r\n");
+    let sender = Device {
+        repo: canonical(&fixture.sender_repo),
+        git: &sandbox.cli,
+        store: FsHandoffStore::under(&sandbox.path("sender-data")),
+    };
+    let prepared = prepare(
+        &sender.ports(),
+        PrepareRequest {
+            repo: sender.repo.clone(),
+            agent: LogicalAgentId::new("agent-1").expect("agent"),
+            harness: HarnessRun {
+                run: None,
+                terminal: None,
+                adapter: None,
+            },
+            outbox: OutboxPath::default_path(),
+            selected: Vec::new(),
+        },
+    )
+    .expect("prepare");
+    assert!(!prepared.preview.is_blocked());
+    let id = prepared.preview.handoff().clone();
+    approve(&sender.ports(), &sender.repo, &id).expect("approve");
+    sender.consent();
+    confirm_public_remote(&sender.ports(), &id).expect("confirm");
+    let published = publish(&sender.ports(), &sender.repo, &id).expect("publish");
+
+    let stored = sandbox.try_git(
+        &fixture.sender_repo,
+        &["cat-file", "blob", &format!("{}:a.txt", published.commit)],
+    );
+    assert!(stored.status.success());
+    assert_eq!(stored.stdout, b"changed\nsecond\n");
+
+    let receiver = Device {
+        repo: canonical(&fixture.receiver_repo),
+        git: &sandbox.cli,
+        store: FsHandoffStore::under(&sandbox.path("receiver-data")),
+    };
+    receiver.consent();
+    let previewed = receive_preview(&receiver.ports(), &receiver.repo, &published.managed_ref)
+        .expect("the receiver validates the converted candidate");
+    assert_eq!(previewed.commit, published.commit);
+    let changed: Vec<String> = previewed
+        .manifest
+        .entries()
+        .iter()
+        .map(|e| e.path().to_string())
+        .collect();
+    assert_eq!(changed, ["a.txt"]);
+    let at_receiver = sandbox.try_git(
+        &fixture.receiver_repo,
+        &["cat-file", "blob", &format!("{}:a.txt", published.commit)],
+    );
+    assert_eq!(at_receiver.stdout, b"changed\nsecond\n");
+}
+
 fn fixture(sandbox: &Sandbox) -> Fixture {
     use std::os::unix::fs::PermissionsExt as _;
     let root = sandbox.path("");

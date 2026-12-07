@@ -253,10 +253,6 @@ fn a_candidate_of_many_files_is_the_tree_git_builds_from_the_same_bytes() {
     assert_eq!(candidate.tree.as_str(), tree);
 }
 
-/// Peak memory stays at one file: each file is read only when its turn
-/// comes, after the previous one is in the object store. A `git` wrapper
-/// rewrites the second file while the first is hashed; the candidate holds
-/// the rewritten bytes.
 /// The blob the candidate stores for `path`.
 fn candidate_blob(sandbox: &Sandbox, repo: &Path, path: &str) -> Vec<u8> {
     let candidate = build(sandbox, repo, &[include(path)]);
@@ -355,6 +351,61 @@ fn a_path_whose_encoding_cannot_be_converted_is_stored_raw() {
     assert_eq!(candidate_blob(&sandbox, &repo, "note.u16"), raw);
 }
 
+/// A `git` wrapper whose converting `hash-object --path=...` call fails
+/// (exit 1, as Git does for a conversion it cannot make). Only a path with
+/// a `working-tree-encoding` is then stored raw; any other path is a
+/// [`GitError`], and nothing is written for the failed path.
+#[cfg(unix)]
+#[test]
+fn a_failing_conversion_is_an_error_unless_the_path_has_an_encoding() {
+    let sandbox = Sandbox::new("candidate-conversion-fails");
+    let repo = sandbox.init_repo("repo", &[("keep.txt", b"keep\n")]);
+    write(
+        &repo,
+        ".gitattributes",
+        b"*.u16 working-tree-encoding=UTF-16\n",
+    );
+    write(&repo, "plain.txt", b"one\r\n");
+    write(&repo, "note.u16", b"a\0b\0\n\0");
+    let wrapper_dir = sandbox.path("wrapper");
+    std::fs::create_dir_all(&wrapper_dir).unwrap();
+    crate::exec::unix::script(
+        &wrapper_dir.join("git"),
+        &format!(
+            "case \" $* \" in *\" --path=\"*) cat >/dev/null; echo 'conversion failed' >&2; \
+             exit 1 ;;\nesac\nexec '{git}' \"$@\"",
+            git = sandbox.cli.program().display(),
+        ),
+    );
+    let cli = sandbox.cli_with_program_dir(&wrapper_dir);
+    let base = sandbox.oid(&repo, "HEAD");
+    let attempt = |path: &str| {
+        let selections = [include(path)];
+        cli.build_candidate_tree(
+            &repo,
+            &CandidateRequest {
+                base: &base,
+                selections: &selections,
+                max_file_bytes: 1024,
+            },
+        )
+    };
+    match attempt("plain.txt") {
+        Err(GitError::Failed {
+            operation, code, ..
+        }) => {
+            assert_eq!(operation, "hash-object");
+            assert_eq!(code, Some(1));
+        }
+        other => panic!("a failing conversion must be an error, got {other:?}"),
+    }
+    let encoded = attempt("note.u16").expect("an encoded path falls back to raw bytes");
+    assert_eq!(
+        blob_at(&sandbox, &repo, &encoded.tree, "note.u16"),
+        Some(b"a\0b\0\n\0".to_vec())
+    );
+}
+
 #[test]
 fn text_unset_paths_and_symlinks_keep_their_raw_bytes_under_autocrlf() {
     let sandbox = Sandbox::new("candidate-raw");
@@ -378,6 +429,10 @@ fn text_unset_paths_and_symlinks_keep_their_raw_bytes_under_autocrlf() {
     }
 }
 
+/// Peak memory stays at one file: each file is read only when its turn
+/// comes, after the previous one is in the object store. A `git` wrapper
+/// rewrites the second file while the first is hashed; the candidate holds
+/// the rewritten bytes.
 #[cfg(unix)]
 #[test]
 fn each_file_is_read_only_after_the_previous_one_is_hashed() {

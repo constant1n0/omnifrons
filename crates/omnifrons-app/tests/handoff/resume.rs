@@ -1353,9 +1353,9 @@ fn a_row_unreadable_through_store_io_is_listed_but_never_set_aside() {
             listed.iter().any(|item| matches!(
                 item,
                 ClaimedItem::Unreadable(entry)
-                    if entry.handoff == bad && entry.reason == UnreadableReason::RecordUnreadable
+                    if entry.handoff == bad && entry.reason == UnreadableReason::StoreUnavailable
             )),
-            "still listed unreadable (terminal: {through_terminal}): {listed:?}"
+            "still listed unreadable, for the store (terminal: {through_terminal}): {listed:?}"
         );
         assert_eq!(
             discard(&pair, &bad),
@@ -1372,6 +1372,31 @@ fn a_row_unreadable_through_store_io_is_listed_but_never_set_aside() {
             "the store is untouched"
         );
     }
+}
+
+#[test]
+fn a_malformed_file_is_listed_as_a_record_failure_and_can_be_set_aside() {
+    use omnifrons_app::handoff::HandoffStoreError;
+    let pair = Pair::new(None);
+    let bad = corrupt_record(&pair, "20261201T130000Z-000000000000000d", |_| {
+        "not a record".to_owned()
+    });
+    pair.receiver
+        .store
+        .load_failures
+        .borrow_mut()
+        .insert(bad.clone(), HandoffStoreError::Malformed);
+    let listed = list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list");
+    assert!(
+        listed.iter().any(|item| matches!(
+            item,
+            ClaimedItem::Unreadable(entry)
+                if entry.handoff == bad && entry.reason == UnreadableReason::RecordUnreadable
+        )),
+        "a content failure keeps record-unreadable: {listed:?}"
+    );
+    assert_eq!(discard(&pair, &bad), Ok(()));
+    assert_eq!(pair.receiver.store.discarded.borrow().len(), 1);
 }
 
 #[test]

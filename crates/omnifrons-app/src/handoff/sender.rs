@@ -579,8 +579,10 @@ pub enum SentItem {
 /// Every handoff this device prepared in `repo`'s project, ascending. A
 /// record that cannot be loaded or decoded, or whose terminal state cannot
 /// be read, is a row of its own ([`SentItem::Unreadable`]) and the others
-/// are still listed. Another project's record is skipped from what its text
-/// says of its project, readable or not beyond that.
+/// are still listed: with [`UnreadableReason::StoreUnavailable`] when the
+/// store failed to answer, and [`UnreadableReason::RecordUnreadable`] when
+/// what it holds is not valid. Another project's record is skipped from
+/// what its text says of its project, readable or not beyond that.
 ///
 /// # Errors
 /// [`HandoffError::NotRepositoryRoot`], or a Git failure or a store that
@@ -592,34 +594,41 @@ pub fn list_sent(ports: &HandoffPorts<'_>, repo: &Path) -> Result<Vec<SentItem>,
     };
     let mut out = Vec::new();
     for handoff in ports.store.list(Role::Sender)? {
-        let unreadable = |handoff: HandoffId| {
-            SentItem::Unreadable(UnreadableSent {
-                handoff,
-                reason: UnreadableReason::RecordUnreadable,
-            })
+        let unreadable = |handoff: HandoffId, error: HandoffStoreError| {
+            let reason = if error == HandoffStoreError::Unavailable {
+                UnreadableReason::StoreUnavailable
+            } else {
+                UnreadableReason::RecordUnreadable
+            };
+            SentItem::Unreadable(UnreadableSent { handoff, reason })
         };
+        // A record that is gone (or whose marker is gone) was removed
+        // between the listing and this read: it is no longer a row, not a
+        // failure.
         let text = match ports.store.load(Role::Sender, &handoff) {
-            Ok(text) => Some(text),
+            Ok(text) => text,
             Err(HandoffStoreError::NotFound) => continue,
-            Err(_) => None,
+            Err(error) => {
+                out.push(unreadable(handoff, error));
+                continue;
+            }
         };
-        if let Some(other) = text.as_deref().and_then(SentRecord::peek_project)
-            && other != project
-        {
+        // The only project check: `peek_project` reads the same field the
+        // same way `decode` does, so a record that decodes names the
+        // project it peeks. One that does not decode but still names
+        // another project is that project's, not a row here.
+        if SentRecord::peek_project(&text).is_some_and(|other| other != project) {
             continue;
         }
-        let Some(Ok(record)) = text.as_deref().map(SentRecord::decode) else {
-            out.push(unreadable(handoff));
+        let Ok(record) = SentRecord::decode(&text) else {
+            out.push(unreadable(handoff, HandoffStoreError::Malformed));
             continue;
         };
-        if record.project != project {
-            continue;
-        }
         let terminal = match ports.store.terminal(Role::Sender, &handoff) {
             Ok(terminal) => terminal,
             Err(HandoffStoreError::NotFound) => continue,
-            Err(_) => {
-                out.push(unreadable(handoff));
+            Err(error) => {
+                out.push(unreadable(handoff, error));
                 continue;
             }
         };

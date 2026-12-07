@@ -385,6 +385,14 @@ fn link_bytes(target: &Path) -> Vec<u8> {
     target.to_string_lossy().replace('\\', "/").into_bytes()
 }
 
+/// What `check-attr` says about the selected paths (see
+/// [`GitCli::path_attributes`]).
+#[derive(Default)]
+struct PathAttributes {
+    filtered: BTreeSet<Vec<u8>>,
+    encoded: BTreeSet<Vec<u8>>,
+}
+
 impl GitCli {
     /// Build the candidate tree for `request` in a temporary index:
     /// `read-tree <base>`, then each included path's worktree bytes (read
@@ -436,8 +444,11 @@ impl GitCli {
             return Err(refuse(path, PathProblem::Gitlink));
         }
         let selected: Vec<&GitPath> = includes.collect();
-        let filtered = self.filtered_paths(repo, &selected)?;
-        let neutralizers = self.filter_neutralizers(repo)?;
+        let attributes = self.path_attributes(repo, &selected)?;
+        // Read only when some path is converted; the port's `status` has
+        // already refused a repository whose driver names `-c` cannot
+        // express, before any candidate build.
+        let mut neutralizers: Option<Vec<OsString>> = None;
         let mut index_info = Vec::new();
         let mut written = Vec::new();
         for path in selected {
@@ -455,9 +466,19 @@ impl GitCli {
             let binary = bytes[..bytes.len().min(BINARY_PROBE)].contains(&0);
             let lfs_pointer = looks_like_lfs_pointer(&bytes);
             // The buffer moves into the call and is gone before the next read.
-            let convert =
-                (!mode.is_symlink() && !filtered.contains(path.as_bytes())).then_some(path);
-            let oid = self.hash_blob(repo, bytes, convert, &neutralizers)?;
+            let convert = (!mode.is_symlink() && !attributes.filtered.contains(path.as_bytes()))
+                .then_some(path);
+            let oid = match convert {
+                Some(path) => {
+                    let drivers = match &neutralizers {
+                        Some(drivers) => drivers,
+                        None => neutralizers.insert(self.filter_neutralizers(repo)?),
+                    };
+                    let encoded = attributes.encoded.contains(path.as_bytes());
+                    self.hash_blob(repo, bytes, Some((path, encoded)), drivers)?
+                }
+                None => self.hash_blob(repo, bytes, None, &[])?,
+            };
             index_info.extend_from_slice(format!("{mode} {oid}\t").as_bytes());
             index_info.extend_from_slice(path.as_bytes());
             index_info.push(0);
@@ -506,42 +527,53 @@ impl GitCli {
     /// Write `bytes` as a blob.
     ///
     /// With `convert` (a repository-relative path that has no `filter`
-    /// attribute), Git converts the line endings and encoding as `git add`
-    /// would for that path (`hash-object -w --path=<path> --stdin`);
-    /// `core.safecrlf=false` keeps an irreversible conversion from
-    /// aborting the call. `neutralizers` turn every configured filter
-    /// driver into a no-op, so no external program runs even when
-    /// `check-attr` reports a driver literally named `unspecified` or
-    /// `unset` like an absent attribute. When the conversion itself fails
-    /// (an encoding Git cannot convert), the bytes are stored raw. Without
-    /// `convert` they are stored exactly as given (`--no-filters`: no clean
-    /// filter, no conversion), which is also the case for a path that is
-    /// not valid UTF-8.
+    /// attribute, and whether it has a `working-tree-encoding`), Git
+    /// converts the line endings and encoding as `git add` would for that
+    /// path (`hash-object -w --path=<path> --stdin`); `core.safecrlf=false`
+    /// keeps an irreversible conversion from aborting the call.
+    /// `neutralizers` turn every configured filter driver into a no-op, so
+    /// no external program runs even when `check-attr` reports a driver
+    /// literally named `unspecified` or `unset` like an absent attribute.
+    /// Only a path with a `working-tree-encoding` falls back to the raw
+    /// bytes when the conversion fails (an encoding Git cannot convert,
+    /// as before this branch); for any other path a failing call is a
+    /// [`GitError`]. Without `convert` the bytes are stored exactly as
+    /// given (`--no-filters`: no clean filter, no conversion), which is
+    /// also the case for a path that is not valid UTF-8.
     fn hash_blob(
         &self,
         repo: &Path,
         bytes: Vec<u8>,
-        convert: Option<&GitPath>,
+        convert: Option<(&GitPath, bool)>,
         neutralizers: &[OsString],
     ) -> Result<ObjectId, GitError> {
         // A path that is not UTF-8 cannot be named to Git portably; it is
         // stored raw.
-        let converted = convert.and_then(GitPath::to_str);
-        if let Some(path) = converted {
+        let converted = convert.and_then(|(path, encoded)| path.to_str().map(|p| (p, encoded)));
+        if let Some((path, encoded)) = converted {
+            // The buffer is cloned for the retry only when a raw fallback
+            // is allowed.
+            let retry = encoded.then(|| bytes.clone());
             let finished = self.exec.run(
                 self.local("hash-object", repo)
                     .args(neutralizers)
                     .args(["-c", "core.safecrlf=false", "hash-object", "-w"])
                     .arg(format!("--path={path}"))
                     .args(["-t", "blob", "--stdin"])
-                    .stdin(bytes.clone()),
+                    .stdin(bytes),
             )?;
             if finished.success() {
                 return Self::parse_blob_id(&finished.stdout);
             }
-            // Falls through to the raw write; nothing about the path or
-            // the content is reported.
+            let Some(raw) = retry else {
+                return Err(finished.into_failure());
+            };
+            return self.hash_raw(repo, raw);
         }
+        self.hash_raw(repo, bytes)
+    }
+
+    fn hash_raw(&self, repo: &Path, bytes: Vec<u8>) -> Result<ObjectId, GitError> {
         let stdout = self.exec.run_ok(
             self.local("hash-object", repo)
                 .args(["hash-object", "-w", "--no-filters"])
@@ -556,42 +588,52 @@ impl GitCli {
             .ok_or_else(|| GitError::malformed("hash-object", "object name"))
     }
 
-    /// The `paths` that have a `filter` attribute set to anything but
-    /// unspecified or unset (one `check-attr -z --stdin` call). Such a path
-    /// is never converted, because converting it would run the filter.
-    fn filtered_paths(
-        &self,
-        repo: &Path,
-        paths: &[&GitPath],
-    ) -> Result<BTreeSet<Vec<u8>>, GitError> {
+    /// The attributes of `paths` that candidate building depends on (one
+    /// `check-attr -z --stdin filter working-tree-encoding` call): which
+    /// have a `filter` set to anything but unspecified or unset (such a
+    /// path is never converted, because converting it would run the
+    /// filter), and which have a `working-tree-encoding` set (the only
+    /// ones that may fall back to raw bytes).
+    fn path_attributes(&self, repo: &Path, paths: &[&GitPath]) -> Result<PathAttributes, GitError> {
         let mut stdin = Vec::new();
         for path in paths {
             stdin.extend_from_slice(path.as_bytes());
             stdin.push(0);
         }
+        let mut found = PathAttributes::default();
         if stdin.is_empty() {
-            return Ok(BTreeSet::new());
+            return Ok(found);
         }
         let stdout = self.exec.run_ok(
             self.local("check-attr", repo)
-                .args(["check-attr", "-z", "--stdin", "filter"])
+                .args([
+                    "check-attr",
+                    "-z",
+                    "--stdin",
+                    "filter",
+                    "working-tree-encoding",
+                ])
                 .stdin(stdin)
                 .stdout_limit(LISTING_STDOUT_LIMIT),
         )?;
         let mut fields = stdout.split(|&b| b == 0);
-        let mut filtered = BTreeSet::new();
         while let Some(path) = fields.next() {
             if path.is_empty() {
                 break;
             }
-            let (Some(_name), Some(value)) = (fields.next(), fields.next()) else {
+            let (Some(name), Some(value)) = (fields.next(), fields.next()) else {
                 return Err(GitError::malformed("check-attr", "truncated record"));
             };
-            if value != b"unspecified" && value != b"unset" {
-                filtered.insert(path.to_vec());
+            if value == b"unspecified" || value == b"unset" {
+                continue;
             }
+            match name {
+                b"filter" => found.filtered.insert(path.to_vec()),
+                b"working-tree-encoding" => found.encoded.insert(path.to_vec()),
+                _ => return Err(GitError::malformed("check-attr", "unexpected attribute")),
+            };
         }
-        Ok(filtered)
+        Ok(found)
     }
 
     /// Every stage-0 path of the index `call` names, with its mode.

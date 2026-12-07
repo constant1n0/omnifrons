@@ -134,6 +134,30 @@ fn a_quoted_secret_labelled_40_hex_value_is_secret_shaped() {
 }
 
 #[test]
+fn the_key_forms_of_json_ini_and_tab_separated_files_are_secret_shaped() {
+    for text in [
+        // A quoted JSON key and value.
+        format!("{{\"token\": \"{HEX40}\"}}\n"),
+        format!("{{ \"auth_token\" : \"{HEX40}\" }}\n"),
+        // Spaces around the separator.
+        format!("token = {HEX40}\n"),
+        format!("API_KEY  =  {HEX40}\n"),
+        // A tab around or after the separator.
+        format!("TOKEN=\t{HEX40}\n"),
+        format!("TOKEN\t=\t{HEX40}\n"),
+        format!("password:\t{HEX40}\n"),
+        // A key that only contains a secret part.
+        format!("github_client_secret={HEX40}\n"),
+    ] {
+        assert_eq!(
+            scan_content(text.as_bytes()),
+            ContentScan::SecretShaped,
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
 fn unlabelled_git_object_ids_and_integrity_values_stay_clean() {
     let integrity = format!("\"integrity\": \"sha256-{}=\"\n", "A".repeat(43));
     for text in [

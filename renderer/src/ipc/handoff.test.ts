@@ -569,6 +569,16 @@ describe('handoffListSent', () => {
     await expect(handoffListSent()).resolves.toEqual(mixed)
   })
 
+  it('accepts a row the store could not read right now', async () => {
+    const mixed: HandoffSentList = {
+      ...SENT,
+      handoffs: [...SENT.handoffs, { kind: 'unreadable', handoffId: '20261201T130000Z-0000000000000001', reason: 'store-unavailable' }],
+    }
+    answer('handoff_list_sent', mixed)
+
+    await expect(handoffListSent()).resolves.toEqual(mixed)
+  })
+
   it.each([
     ['handoffs[0].reason', broken(SENT, (copy) => ((copy.handoffs as Record<string, unknown>[])[0]!.reason = 'lost'))],
     ['handoffs[1].createdUnixSeconds', broken(SENT, (copy) => ((copy.handoffs as Record<string, unknown>[])[1]!.createdUnixSeconds = 1.5))],
@@ -590,6 +600,16 @@ describe('handoffListSent', () => {
 })
 
 describe('handoffListClaimed', () => {
+  it('accepts a row the store could not read right now', async () => {
+    const listed: HandoffClaimedList = {
+      ...CLAIMED_LIST,
+      handoffs: [{ kind: 'unreadable', handoffId: '20261201T130000Z-0000000000000003', reason: 'store-unavailable' }],
+    }
+    answer('handoff_list_claimed', listed)
+
+    await expect(handoffListClaimed()).resolves.toEqual(listed)
+  })
+
   it('invokes handoff_list_claimed with no arguments and returns every claimed handoff', async () => {
     const calls = answer('handoff_list_claimed', CLAIMED_LIST)
 

@@ -197,8 +197,10 @@ pub fn receive_preview(
 /// Put the received ref back after a refused preview: the ref the fetch
 /// moved is changed only while it still points at the fetched commit, in one
 /// atomic update, back to the earlier commit or, when there was none,
-/// removed. A failure here never
-/// replaces the refusal; it is reported without any path or secret.
+/// removed. A failure here never replaces the refusal. A ref found already
+/// moved elsewhere is left alone and is not a failure; a failed Git call is
+/// reported on stderr with the managed ref's name (it holds no path or
+/// secret; the app crate has no logging).
 fn restore_received_ref(
     ports: &HandoffPorts<'_>,
     repo: &Path,
@@ -206,19 +208,40 @@ fn restore_received_ref(
     fetched: &GitObjectId,
     previous: Option<&GitObjectId>,
 ) {
-    let restored = match previous {
-        Some(commit) => matches!(
-            ports.git.move_ref(repo, local, commit, fetched),
-            Ok(RefMoved::Moved)
-        ),
-        None => matches!(
-            ports.git.delete_ref(repo, local, fetched),
-            Ok(RefDeleted::Deleted)
-        ),
+    let outcome = match previous {
+        Some(commit) => match ports.git.move_ref(repo, local, commit, fetched) {
+            Ok(RefMoved::Moved) => Restoration::Restored,
+            Ok(RefMoved::NotAtExpected(_)) => Restoration::LeftAlone,
+            Err(_) => Restoration::Failed,
+        },
+        None => match ports.git.delete_ref(repo, local, fetched) {
+            Ok(RefDeleted::Deleted) => Restoration::Restored,
+            Ok(RefDeleted::NotAtExpected(_)) => Restoration::LeftAlone,
+            Err(_) => Restoration::Failed,
+        },
     };
-    if !restored {
-        eprintln!("omnifrons: a refused handoff preview could not put its received ref back");
+    if let Some(notice) = restore_notice(local, outcome) {
+        eprintln!("{notice}");
     }
+}
+
+/// How putting the received ref back ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Restoration {
+    /// The ref is back as it was.
+    Restored,
+    /// The ref no longer pointed at the fetched commit (it had already
+    /// moved), so it was left alone.
+    LeftAlone,
+    /// The Git call failed; the ref may still hold the fetched commit.
+    Failed,
+}
+
+/// The stderr line for a restore outcome, if it is worth one.
+fn restore_notice(local: &str, outcome: Restoration) -> Option<String> {
+    (outcome == Restoration::Failed).then(|| {
+        format!("omnifrons: a refused handoff preview could not put the received ref {local} back")
+    })
 }
 
 /// Everything a preview does once `commit` is fetched: validate it and
@@ -626,4 +649,22 @@ fn now_seconds(ports: &HandoffPorts<'_>) -> u64 {
         .now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Restoration, restore_notice};
+
+    const REF: &str = "refs/omnifrons/received/claude-code/20261201T130000Z-0000000000000001";
+
+    #[test]
+    fn only_a_failed_git_call_is_reported_and_it_names_the_ref() {
+        assert_eq!(restore_notice(REF, Restoration::Restored), None);
+        // The ref was already moved by someone else and was left alone.
+        assert_eq!(restore_notice(REF, Restoration::LeftAlone), None);
+        let failed = restore_notice(REF, Restoration::Failed).expect("a failure is reported");
+        assert!(failed.contains(REF), "{failed}");
+        assert!(failed.contains("could not put"), "{failed}");
+        assert!(!failed.contains('\n'), "one line: {failed}");
+    }
 }

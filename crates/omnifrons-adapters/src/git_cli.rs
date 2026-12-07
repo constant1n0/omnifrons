@@ -18,9 +18,10 @@
 //! candidate's blobs are hashed from bytes the adapter read itself: a
 //! path with no `filter` attribute gets Git's line-ending conversion
 //! (`hash-object --path`) with every filter driver neutralized, and a
-//! filtered path, a symlink, a non-UTF-8 path, or a path whose
-//! conversion fails is hashed raw (`--no-filters`), so no clean, smudge,
-//! or process filter runs. stderr is scrubbed
+//! filtered path, a symlink, or a non-UTF-8 path is hashed raw
+//! (`--no-filters`), so no clean, smudge, or process filter runs. A
+//! conversion that fails is an error, except for a path with a
+//! `working-tree-encoding`, which is then hashed raw. stderr is scrubbed
 //! (`omnifrons_domain::redaction::scrub_secrets`) before it reaches a
 //! [`GitError`].
 //!

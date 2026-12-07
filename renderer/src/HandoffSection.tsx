@@ -232,6 +232,7 @@ type ClaimedRow = HandoffClaimedList['handoffs'][number]
 const UNREADABLE_SENTENCES: Record<HandoffUnreadableReason, string> = {
   'record-unreadable': 'this record cannot be read by this version',
   'worktree-not-recorded': 'this record names no worktree',
+  'store-unavailable': 'this record could not be read right now; list the handoffs again to retry',
 }
 
 /** What a claimed handoff's row says about its resume. */
@@ -1367,14 +1368,17 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
               entry.kind === 'unreadable' ? (
                 <li key={entry.handoffId}>
                   {`${entry.handoffId}: ${UNREADABLE_SENTENCES[entry.reason]}.`}
-                  <button
-                    type="button"
-                    aria-label={`Discard ${entry.handoffId}`}
-                    onClick={() => handleDiscardOpen(entry.handoffId)}
-                    disabled={busy}
-                  >
-                    Discard
-                  </button>
+                  {/* A read that failed right now may pass later, so the store refuses to set the record aside. */}
+                  {entry.reason !== 'store-unavailable' && (
+                    <button
+                      type="button"
+                      aria-label={`Discard ${entry.handoffId}`}
+                      onClick={() => handleDiscardOpen(entry.handoffId)}
+                      disabled={busy}
+                    >
+                      Discard
+                    </button>
+                  )}
                 </li>
               ) : (
                 <li key={entry.handoffId}>

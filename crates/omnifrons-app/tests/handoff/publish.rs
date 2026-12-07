@@ -400,14 +400,12 @@ fn three_sent(device: &Device) -> [HandoffId; 3] {
     ids
 }
 
-fn unreadable_ids(items: &[SentItem]) -> Vec<HandoffId> {
+/// The unreadable rows, with the reason each one gives.
+fn unreadable_rows(items: &[SentItem]) -> Vec<(HandoffId, UnreadableReason)> {
     items
         .iter()
         .filter_map(|item| match item {
-            SentItem::Unreadable(entry) => {
-                assert_eq!(entry.reason, UnreadableReason::RecordUnreadable);
-                Some(entry.handoff.clone())
-            }
+            SentItem::Unreadable(entry) => Some((entry.handoff.clone(), entry.reason)),
             SentItem::Ready(_) => None,
         })
         .collect()
@@ -426,7 +424,10 @@ fn a_corrupt_sent_record_is_a_row_of_its_own_and_the_others_still_list() {
     let items = list_sent(&device.ports(), device.repo()).expect("list");
 
     assert_eq!(items.len(), 3);
-    assert_eq!(unreadable_ids(&items), vec![ids[1].clone()]);
+    assert_eq!(
+        unreadable_rows(&items),
+        vec![(ids[1].clone(), UnreadableReason::RecordUnreadable)]
+    );
     let listed: Vec<HandoffId> = items
         .iter()
         .map(|item| match item {
@@ -455,8 +456,41 @@ fn a_load_failure_and_a_terminal_failure_each_give_an_unreadable_row() {
     let items = list_sent(&device.ports(), device.repo()).expect("list");
 
     assert_eq!(items.len(), 3);
-    assert_eq!(unreadable_ids(&items), vec![ids[0].clone(), ids[2].clone()]);
+    // The store failed to answer: not the same as a record that is bad.
+    assert_eq!(
+        unreadable_rows(&items),
+        vec![
+            (ids[0].clone(), UnreadableReason::StoreUnavailable),
+            (ids[2].clone(), UnreadableReason::StoreUnavailable)
+        ]
+    );
     assert!(matches!(&items[1], SentItem::Ready(s) if s.handoff == ids[1]));
+}
+
+#[test]
+fn a_malformed_file_is_a_content_failure_not_a_store_failure() {
+    let device = device();
+    let ids = three_sent(&device);
+    device
+        .store
+        .load_failures
+        .borrow_mut()
+        .insert(ids[0].clone(), HandoffStoreError::Malformed);
+    device
+        .store
+        .terminal_failures
+        .borrow_mut()
+        .insert(ids[2].clone(), HandoffStoreError::Malformed);
+
+    let items = list_sent(&device.ports(), device.repo()).expect("list");
+
+    assert_eq!(
+        unreadable_rows(&items),
+        vec![
+            (ids[0].clone(), UnreadableReason::RecordUnreadable),
+            (ids[2].clone(), UnreadableReason::RecordUnreadable)
+        ]
+    );
 }
 
 #[test]
@@ -488,7 +522,7 @@ fn another_projects_sent_record_is_skipped_readable_or_not() {
     let items = list_sent(&device.ports(), device.repo()).expect("list");
 
     assert_eq!(items.len(), 3);
-    assert!(unreadable_ids(&items).is_empty());
+    assert!(unreadable_rows(&items).is_empty());
     for id in ids {
         assert!(
             items

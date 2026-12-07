@@ -195,6 +195,56 @@ fn an_oversized_consent_file_is_malformed() {
     assert_eq!(store.consent(&key), Err(HandoffStoreError::Malformed));
 }
 
+/// What `consent` answers for a consent file holding exactly `bytes`.
+fn consent_of_file(name: &str, bytes: &[u8]) -> Result<Option<Sha256Digest>, HandoffStoreError> {
+    let temp = TempDir::new(name);
+    let store = temp.store();
+    let key = ConsentKey::from_digest(&Sha256Digest([1; 32]));
+    store
+        .save_consent(&key, &Sha256Digest([2; 32]))
+        .expect("grant");
+    let file = store
+        .dir()
+        .join("consent")
+        .join(format!("{}.consent", key.as_str()));
+    std::fs::write(&file, bytes).expect("write the consent file");
+    store.consent(&key)
+}
+
+/// The boundaries of the bounded read: exactly a digest is granted; one
+/// byte more (a trailing newline makes 65 bytes), a short file and
+/// non-UTF-8 bytes are all `Malformed`, never `Unavailable`.
+#[test]
+fn a_consent_file_is_exactly_a_digest_or_malformed() {
+    let digest = Sha256Digest([2; 32]);
+    let hex = digest.to_hex();
+    assert_eq!(
+        consent_of_file("consent-exact", hex.as_bytes()),
+        Ok(Some(digest))
+    );
+    let mut with_newline = hex.clone().into_bytes();
+    with_newline.push(b'\n');
+    assert_eq!(with_newline.len(), 65);
+    assert_eq!(
+        consent_of_file("consent-newline", &with_newline),
+        Err(HandoffStoreError::Malformed)
+    );
+    assert_eq!(
+        consent_of_file("consent-short", &hex.as_bytes()[..63]),
+        Err(HandoffStoreError::Malformed)
+    );
+    assert_eq!(
+        consent_of_file("consent-empty", b""),
+        Err(HandoffStoreError::Malformed)
+    );
+    let mut not_utf8 = hex.into_bytes();
+    not_utf8[10] = 0xFF;
+    assert_eq!(
+        consent_of_file("consent-not-utf8", &not_utf8),
+        Err(HandoffStoreError::Malformed)
+    );
+}
+
 #[test]
 fn retention_prunes_only_ended_handoffs_oldest_first() {
     let temp = TempDir::new("retention");

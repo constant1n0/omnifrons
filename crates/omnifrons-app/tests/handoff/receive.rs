@@ -366,6 +366,80 @@ fn the_received_ref_goes_back_in_one_move_never_through_a_create() {
     );
 }
 
+/// A preview of a forged remote ref, refused; `failing` makes that Git
+/// call fail while the received ref is put back. With `previous`, the ref
+/// held a valid commit before (so the restore is a move); without, it did
+/// not exist (so the restore is a delete). Returns the refusal and the
+/// received ref afterwards.
+fn refused_preview(
+    previous: bool,
+    failing: Option<&'static str>,
+) -> (Result<(), HandoffError>, Option<GitObjectId>, GitObjectId) {
+    let pair = Pair::new();
+    if previous {
+        receive_preview(
+            &pair.receiver.ports(),
+            pair.receiver.repo(),
+            &pair.managed(),
+        )
+        .expect("preview");
+    }
+    let forged = forged_on(&pair, &pair.commit);
+    pair.sender
+        .git
+        .world
+        .remote
+        .borrow_mut()
+        .insert(pair.managed().to_string(), forged.clone());
+    if let Some(operation) = failing {
+        pair.receiver.git.fail_once(operation, When::Before);
+    }
+    let refused = receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .map(|_| ());
+    let after = pair
+        .receiver
+        .git
+        .refs
+        .borrow()
+        .get(&received_ref(&pair))
+        .cloned();
+    (refused, after, forged)
+}
+
+#[test]
+fn a_failed_move_back_still_returns_the_original_refusal() {
+    let (control, restored, _) = refused_preview(true, None);
+    assert!(
+        matches!(control, Err(HandoffError::Invalid(_))),
+        "{control:?}"
+    );
+    assert!(restored.is_some(), "the control put the ref back");
+
+    let (refused, after, forged) = refused_preview(true, Some("move_ref"));
+
+    assert_eq!(refused, control, "the same refusal, not the Git failure");
+    assert_eq!(after, Some(forged), "the ref could not be moved back");
+}
+
+#[test]
+fn a_failed_delete_still_returns_the_original_refusal() {
+    let (control, restored, _) = refused_preview(false, None);
+    assert!(
+        matches!(control, Err(HandoffError::Invalid(_))),
+        "{control:?}"
+    );
+    assert_eq!(restored, None, "the control deleted the ref");
+
+    let (refused, after, forged) = refused_preview(false, Some("delete_ref"));
+
+    assert_eq!(refused, control, "the same refusal, not the Git failure");
+    assert_eq!(after, Some(forged), "the ref could not be deleted");
+}
+
 #[test]
 fn a_successful_preview_leaves_the_received_ref_at_the_fetched_commit() {
     let pair = Pair::new();

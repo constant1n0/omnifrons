@@ -4336,7 +4336,9 @@ impl HandoffCancelDto {
 /// use. A `sent` row holds its managed ref, its state (terminal ones
 /// included), why it is `uncertain`, its commit once created, and when it
 /// was prepared. An `unreadable` row holds the handoff id and the `reason`
-/// (`record-unreadable`); it offers no action.
+/// (`record-unreadable` when what the store holds is not valid,
+/// `store-unavailable` when the store failed to read it right now); it
+/// offers no action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(
     tag = "kind",
@@ -4567,9 +4569,11 @@ pub struct HandoffClaimDto {
 /// `released` while a released resume has not been started again; and an
 /// explicit `null` for a handoff never resumed. `created_unix_seconds` is
 /// when it was prepared, from its id. An `unreadable` row holds the
-/// handoff id and the `reason` (`record-unreadable` or
-/// `worktree-not-recorded`); the only action on it is
-/// `handoff_discard_unreadable`, which moves its record aside.
+/// handoff id and the `reason` (`record-unreadable`,
+/// `worktree-not-recorded`, or `store-unavailable`: the store failed to read
+/// it right now); the only action on it is `handoff_discard_unreadable`,
+/// which moves its record aside, and the store refuses it for
+/// `store-unavailable`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(
     tag = "kind",

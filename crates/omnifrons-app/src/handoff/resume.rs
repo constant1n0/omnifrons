@@ -262,11 +262,17 @@ pub struct ClaimedSummary {
     pub created_unix_seconds: u64,
 }
 
-/// Why a claimed handoff's row cannot be used.
+/// Why a handoff's row, sent or claimed, cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnreadableReason {
-    /// The record, or its terminal state, cannot be read by this version.
+    /// What the store holds for the record, or its terminal state, is not
+    /// valid for this version (a file that does not decode, a malformed
+    /// one).
     RecordUnreadable,
+    /// The store failed to read the record or its terminal state right
+    /// now ([`HandoffStoreError::Unavailable`](super::HandoffStoreError::Unavailable)):
+    /// the content may be sound, and a later list may show it.
+    StoreUnavailable,
     /// The claimed record names no worktree.
     WorktreeNotRecorded,
 }
@@ -277,13 +283,15 @@ impl UnreadableReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::RecordUnreadable => "record-unreadable",
+            Self::StoreUnavailable => "store-unavailable",
             Self::WorktreeNotRecorded => "worktree-not-recorded",
         }
     }
 }
 
 /// A claimed handoff whose record cannot be used: it is shown, with its
-/// id, and it can only be set aside ([`discard_unreadable`]).
+/// id, and it can only be set aside ([`discard_unreadable`]), which the
+/// store refuses for [`UnreadableReason::StoreUnavailable`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadableClaim {
     /// The handoff, from the record's file name.
@@ -398,11 +406,11 @@ fn classify_claimed(
     {
         return Classification::Skipped;
     }
-    let cause = |io_failed: bool| {
+    let unreadable = |io_failed: bool| {
         if io_failed {
-            Cause::StoreIo
+            Classification::Unreadable(UnreadableReason::StoreUnavailable, Cause::StoreIo)
         } else {
-            Cause::Content
+            Classification::Unreadable(UnreadableReason::RecordUnreadable, Cause::Content)
         }
     };
     match ports.store.terminal(Role::Receiver, handoff) {
@@ -410,14 +418,11 @@ fn classify_claimed(
         Ok(_) | Err(super::HandoffStoreError::NotFound) => return Classification::Skipped,
         Err(error) => {
             io_failed |= error == super::HandoffStoreError::Unavailable;
-            return Classification::Unreadable(
-                UnreadableReason::RecordUnreadable,
-                cause(io_failed),
-            );
+            return unreadable(io_failed);
         }
     }
     let Some(Ok(mut record)) = text.as_deref().map(ReceivedRecord::decode) else {
-        return Classification::Unreadable(UnreadableReason::RecordUnreadable, cause(io_failed));
+        return unreadable(io_failed);
     };
     if record.project != *project {
         return Classification::Skipped;
