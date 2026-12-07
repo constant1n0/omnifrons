@@ -174,6 +174,27 @@ fn consent_is_kept_as_a_digest_and_replaced() {
     );
 }
 
+/// A consent file is read only up to a digest's length: one larger than
+/// that is not a digest, and is answered as malformed without being read
+/// whole.
+#[test]
+fn an_oversized_consent_file_is_malformed() {
+    let temp = TempDir::new("consent-oversized");
+    let store = temp.store();
+    let key = ConsentKey::from_digest(&Sha256Digest([1; 32]));
+    store
+        .save_consent(&key, &Sha256Digest([2; 32]))
+        .expect("grant");
+    let file = store
+        .dir()
+        .join("consent")
+        .join(format!("{}.consent", key.as_str()));
+    let mut oversized = Sha256Digest([2; 32]).to_hex().into_bytes();
+    oversized.resize(1024 * 1024, b'a');
+    std::fs::write(&file, &oversized).expect("write an oversized consent file");
+    assert_eq!(store.consent(&key), Err(HandoffStoreError::Malformed));
+}
+
 #[test]
 fn retention_prunes_only_ended_handoffs_oldest_first() {
     let temp = TempDir::new("retention");

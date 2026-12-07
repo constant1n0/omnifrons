@@ -72,6 +72,10 @@ const TEMPORARY_EXTENSION: &str = "part";
 /// More than the longest terminal token, so a longer file is not one.
 const MAX_TERMINAL_BYTES: u64 = 16;
 
+/// One byte more than a consent digest's hex (64 characters), so a longer
+/// file is read no further and is not one.
+const MAX_CONSENT_BYTES: u64 = 65;
+
 /// The most directory entries one listing or prune looks at.
 const MAX_SCANNED_ENTRIES: usize = 16_384;
 
@@ -269,16 +273,22 @@ impl HandoffStore for FsHandoffStore {
         Ok(())
     }
 
+    /// The granted digest, read only up to [`MAX_CONSENT_BYTES`]: a file
+    /// that is longer, or is not exactly a digest's hex, is `Malformed`.
     fn consent(&self, key: &ConsentKey) -> Result<Option<Sha256Digest>, HandoffStoreError> {
-        let text = match std::fs::read_to_string(self.consent_file(key)) {
-            Ok(text) => text,
+        let file = match std::fs::File::open(self.consent_file(key)) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(HandoffStoreError::Unavailable),
         };
+        let mut text = String::new();
+        file.take(MAX_CONSENT_BYTES)
+            .read_to_string(&mut text)
+            .map_err(|error| malformed_or_unavailable(&error))?;
         Sha256Digest::from_hex(&text)
             .filter(|digest| digest.to_hex() == text)
             .map(Some)
-            .ok_or(HandoffStoreError::Unavailable)
+            .ok_or(HandoffStoreError::Malformed)
     }
 
     fn save_consent(
