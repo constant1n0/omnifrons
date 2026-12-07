@@ -14,7 +14,7 @@ use omnifrons_domain::handoff::state::HandoffState;
 use omnifrons_domain::handoff::vector::StateVector;
 
 use super::candidate::{is_binary, manifest_entries};
-use super::git_port::{FetchResult, RemoteDeleted, RemoteRejection};
+use super::git_port::{FetchResult, RefCreated, RefDeleted, RemoteDeleted, RemoteRejection};
 use super::message::{self, Decoded, MessageError};
 use super::record::{ReceivedRecord, UncertainReason};
 use super::store::{Role, Terminal};
@@ -161,6 +161,13 @@ pub fn list_remote(ports: &HandoffPorts<'_>, repo: &Path) -> Result<RemoteListin
 /// index and the worktree stay as they are. The first preview records the
 /// handoff `published-unverified` on this device (first contact, R10).
 ///
+/// The fetch moves the received ref before the commit is validated. A
+/// preview that then refuses, for any reason, puts the ref back as it was:
+/// at the commit it held before (the one a claim's resume relies on), or
+/// deleted when it did not exist, so a forged commit never stays under it
+/// and a later preview of the corrected remote ref is not `RefMoved`. A
+/// refusal before the fetch, or a rejected fetch, leaves it alone.
+///
 /// # Errors
 /// [`HandoffError::NotOnRemote`], [`HandoffError::Invalid`],
 /// [`HandoffError::ProjectMismatch`], or as [`list_remote`].
@@ -171,6 +178,7 @@ pub fn receive_preview(
 ) -> Result<ReceivePreview, HandoffError> {
     let (remote, urls) = upstream(ports, repo)?;
     let local = received_ref(managed_ref);
+    let previous = ports.git.resolve_ref(repo, &local)?;
     let commit = match ports
         .git
         .fetch(repo, &remote, &managed_ref.to_string(), &local)?
@@ -179,6 +187,49 @@ pub fn receive_preview(
         FetchResult::NotFound => return Err(HandoffError::NotOnRemote),
         FetchResult::Rejected(_) => return Err(HandoffError::Invalid(InvalidHandoff::RefMoved)),
     };
+    let preview = preview_fetched(ports, repo, managed_ref, remote, urls, commit.clone());
+    if preview.is_err() && previous.as_ref() != Some(&commit) {
+        restore_received_ref(ports, repo, &local, &commit, previous.as_ref());
+    }
+    preview
+}
+
+/// Put the received ref back after a refused preview: the commit the fetch
+/// moved it to is removed only while the ref still points at it, then the
+/// earlier commit, if there was one, is created again. A failure here never
+/// replaces the refusal; it is reported without any path or secret.
+fn restore_received_ref(
+    ports: &HandoffPorts<'_>,
+    repo: &Path,
+    local: &str,
+    fetched: &GitObjectId,
+    previous: Option<&GitObjectId>,
+) {
+    let restored = match ports.git.delete_ref(repo, local, fetched) {
+        Ok(RefDeleted::Deleted) => match previous {
+            Some(commit) => matches!(
+                ports.git.create_ref(repo, local, commit),
+                Ok(RefCreated::Created)
+            ),
+            None => true,
+        },
+        Ok(RefDeleted::NotAtExpected(_)) | Err(_) => false,
+    };
+    if !restored {
+        eprintln!("omnifrons: a refused handoff preview could not put its received ref back");
+    }
+}
+
+/// Everything a preview does once `commit` is fetched: validate it and
+/// check its project, then record or match the receiver's record.
+fn preview_fetched(
+    ports: &HandoffPorts<'_>,
+    repo: &Path,
+    managed_ref: &ManagedRef,
+    remote: String,
+    urls: CheckedUrls,
+    commit: GitObjectId,
+) -> Result<ReceivePreview, HandoffError> {
     let decoded = validate(ports, repo, managed_ref, &commit)?;
     let facts = repository(ports, repo)?;
     let fields = decoded.envelope.fields();

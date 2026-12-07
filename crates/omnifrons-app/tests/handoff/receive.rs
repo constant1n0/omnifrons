@@ -239,6 +239,114 @@ fn a_manifest_that_lies_about_the_change_is_refused() {
     );
 }
 
+/// A commit on top of `parent` whose message is not a handoff's, so a
+/// preview refuses it after the fetch moved the received ref there.
+fn forged_on(pair: &Pair, parent: &GitObjectId) -> GitObjectId {
+    let world = &pair.sender.git.world;
+    let tree = world.commits.borrow()[parent].tree.clone();
+    world.commit(&tree, std::slice::from_ref(parent), "not a handoff")
+}
+
+#[test]
+fn a_refused_first_preview_leaves_no_received_ref_and_a_corrected_one_succeeds() {
+    let pair = Pair::new();
+    let world = &pair.sender.git.world;
+    let genuine = pair.commit.clone();
+    let facts = world.commits.borrow()[&genuine].clone();
+    let forged = world.commit(&facts.tree, &facts.parents, "not a handoff");
+    world
+        .remote
+        .borrow_mut()
+        .insert(pair.managed().to_string(), forged);
+
+    let refused = receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    );
+    assert!(
+        matches!(refused, Err(HandoffError::Invalid(_))),
+        "{refused:?}"
+    );
+    assert!(
+        !pair
+            .receiver
+            .git
+            .refs
+            .borrow()
+            .contains_key(&received_ref(&pair)),
+        "the forged commit stays under no received ref"
+    );
+    assert!(pair.receiver.store.records.borrow().is_empty());
+
+    world
+        .remote
+        .borrow_mut()
+        .insert(pair.managed().to_string(), genuine.clone());
+    let preview = receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("the corrected remote ref previews");
+    assert_eq!(preview.commit, genuine);
+    assert_eq!(
+        pair.receiver.git.refs.borrow().get(&received_ref(&pair)),
+        Some(&genuine)
+    );
+}
+
+#[test]
+fn a_refused_update_puts_the_received_ref_back_at_the_earlier_commit() {
+    let pair = Pair::new();
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+    let record_before = received(&pair);
+    let forged = forged_on(&pair, &pair.commit);
+    pair.sender
+        .git
+        .world
+        .remote
+        .borrow_mut()
+        .insert(pair.managed().to_string(), forged);
+
+    let refused = receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    );
+    assert!(
+        matches!(refused, Err(HandoffError::Invalid(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        pair.receiver.git.refs.borrow().get(&received_ref(&pair)),
+        Some(&pair.commit),
+        "the ref is back at the earlier valid commit"
+    );
+    assert_eq!(received(&pair), record_before, "the record is unchanged");
+}
+
+#[test]
+fn a_successful_preview_leaves_the_received_ref_at_the_fetched_commit() {
+    let pair = Pair::new();
+    let preview = receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+    assert_eq!(
+        pair.receiver.git.refs.borrow().get(&received_ref(&pair)),
+        Some(&preview.commit)
+    );
+    assert_eq!(received(&pair).commit, preview.commit);
+}
+
 /// Publish on `pair`'s remote, in place of its handoff, a commit of
 /// `tree` whose message carries `manifest` (its digest made to match).
 fn forge(pair: &Pair, tree: &GitObjectId, manifest: &Manifest) {

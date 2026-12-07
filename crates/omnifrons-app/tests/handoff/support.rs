@@ -125,6 +125,22 @@ impl World {
         id
     }
 
+    /// Whether `ancestor` is `commit` or one of its ancestors: the test a
+    /// fetch makes before it moves a ref forward.
+    pub fn descends_from(&self, commit: &GitObjectId, ancestor: &GitObjectId) -> bool {
+        let commits = self.commits.borrow();
+        let mut pending = vec![commit.clone()];
+        while let Some(next) = pending.pop() {
+            if next == *ancestor {
+                return true;
+            }
+            if let Some(facts) = commits.get(&next) {
+                pending.extend(facts.parents.iter().cloned());
+            }
+        }
+        false
+    }
+
     pub fn commit(
         &self,
         tree: &GitObjectId,
@@ -686,7 +702,10 @@ impl HandoffGit for FakeGit {
             return Ok(FetchResult::NotFound);
         };
         let mut refs = self.refs.borrow_mut();
-        if refs.get(dst).is_some_and(|current| *current != commit) {
+        if refs
+            .get(dst)
+            .is_some_and(|current| !self.world.descends_from(&commit, current))
+        {
             return Ok(FetchResult::Rejected(RemoteRejection::NonFastForward));
         }
         refs.insert(dst.to_owned(), commit.clone());
