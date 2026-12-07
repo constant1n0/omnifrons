@@ -129,8 +129,9 @@ const PUBLISHED = {
 const SENT: HandoffSentList = {
   schema: 'omnifrons.handoff-sent/1',
   handoffs: [
-    { handoffId: OLD_HID, agent: 'claude-code', managedRef: OLD_REF, state: 'claimed', commit: COMMIT, createdUnixSeconds: 1_795_165_200 },
+    { kind: 'sent', handoffId: OLD_HID, agent: 'claude-code', managedRef: OLD_REF, state: 'claimed', commit: COMMIT, createdUnixSeconds: 1_795_165_200 },
     {
+      kind: 'sent',
       handoffId: HID,
       agent: 'claude-code',
       managedRef: REF,
@@ -573,6 +574,26 @@ describe('HandoffSection sent handoffs', () => {
     expect(within(sent).getByLabelText('Cancelled').textContent).toBe(
       `Cancelled ${HID}: local ref deleted, remote ref deleted; state aborted.`,
     )
+  })
+})
+
+describe('HandoffSection an unreadable sent record', () => {
+  it('shows the unreadable row with its id and reason and offers no action on it, while the others work', async () => {
+    const BAD = '20261201T130000Z-0000000000000001'
+    mount(
+      answers({
+        handoff_list_sent: { ...SENT, handoffs: [{ kind: 'unreadable', handoffId: BAD, reason: 'record-unreadable' }, ...SENT.handoffs] },
+      }),
+    )
+
+    fireEvent.click(button('Show sent handoffs'))
+
+    const sent = await screen.findByRole('region', { name: 'Sent handoffs' })
+    const rows = items('Sent handoff list', sent)
+    expect(rows[0]).toBe(`${BAD}: this record cannot be read by this version.`)
+    expect(rows).toHaveLength(3)
+    expect(within(sent).queryByRole('button', { name: `Cancel ${BAD}` })).toBeNull()
+    expect(within(sent).getByRole('button', { name: `Cancel ${HID}` })).toBeTruthy()
   })
 })
 

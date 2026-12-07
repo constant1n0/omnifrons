@@ -6,11 +6,11 @@
 //! cancel deletes both refs and records `aborted` once.
 
 use omnifrons_app::handoff::message;
-use omnifrons_app::handoff::record::UncertainReason;
+use omnifrons_app::handoff::record::{SentRecord, UncertainReason};
 use omnifrons_app::handoff::store::Terminal;
 use omnifrons_app::handoff::{
-    HandoffError, RefCleanup, RemoteRejection, approve, cancel, confirm_public_remote, list_sent,
-    publish,
+    HandoffError, HandoffStoreError, RefCleanup, RemoteRejection, SentItem, SentSummary,
+    UnreadableReason, approve, cancel, confirm_public_remote, list_sent, publish,
 };
 use omnifrons_domain::handoff::ids::{HandoffId, ManagedRef};
 use omnifrons_domain::handoff::remote::RemoteUrlError;
@@ -359,7 +359,7 @@ fn the_sent_list_shows_every_handoff_of_the_project_with_its_state() {
         .borrow_mut()
         .insert(("sent", foreign), text);
 
-    let list = list_sent(&device.ports(), device.repo()).expect("list");
+    let list = ready_sent(list_sent(&device.ports(), device.repo()).expect("list"));
 
     let states: Vec<(HandoffId, HandoffState)> =
         list.iter().map(|s| (s.handoff.clone(), s.state)).collect();
@@ -376,4 +376,124 @@ fn the_sent_list_shows_every_handoff_of_the_project_with_its_state() {
         .expect("published");
     assert!(entry.commit.is_some());
     assert_eq!(entry.created_unix_seconds, crate::support::NOW);
+}
+
+/// The sent list's rows, every one of them readable.
+fn ready_sent(items: Vec<SentItem>) -> Vec<SentSummary> {
+    items
+        .into_iter()
+        .map(|item| match item {
+            SentItem::Ready(summary) => summary,
+            SentItem::Unreadable(entry) => panic!("unexpected unreadable entry {entry:?}"),
+        })
+        .collect()
+}
+
+/// Three prepared handoffs in one project, ascending by id.
+fn three_sent(device: &Device) -> [HandoffId; 3] {
+    let mut ids = [
+        prepared(device, &[]).preview.handoff().clone(),
+        prepared(device, &[]).preview.handoff().clone(),
+        prepared(device, &[]).preview.handoff().clone(),
+    ];
+    ids.sort();
+    ids
+}
+
+fn unreadable_ids(items: &[SentItem]) -> Vec<HandoffId> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            SentItem::Unreadable(entry) => {
+                assert_eq!(entry.reason, UnreadableReason::RecordUnreadable);
+                Some(entry.handoff.clone())
+            }
+            SentItem::Ready(_) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_corrupt_sent_record_is_a_row_of_its_own_and_the_others_still_list() {
+    let device = device();
+    let ids = three_sent(&device);
+    device
+        .store
+        .records
+        .borrow_mut()
+        .insert(("sent", ids[1].clone()), "not a record".to_owned());
+
+    let items = list_sent(&device.ports(), device.repo()).expect("list");
+
+    assert_eq!(items.len(), 3);
+    assert_eq!(unreadable_ids(&items), vec![ids[1].clone()]);
+    let listed: Vec<HandoffId> = items
+        .iter()
+        .map(|item| match item {
+            SentItem::Ready(summary) => summary.handoff.clone(),
+            SentItem::Unreadable(entry) => entry.handoff.clone(),
+        })
+        .collect();
+    assert_eq!(listed, ids);
+}
+
+#[test]
+fn a_load_failure_and_a_terminal_failure_each_give_an_unreadable_row() {
+    let device = device();
+    let ids = three_sent(&device);
+    device
+        .store
+        .load_failures
+        .borrow_mut()
+        .insert(ids[0].clone(), HandoffStoreError::Unavailable);
+    device
+        .store
+        .terminal_failures
+        .borrow_mut()
+        .insert(ids[2].clone(), HandoffStoreError::Unavailable);
+
+    let items = list_sent(&device.ports(), device.repo()).expect("list");
+
+    assert_eq!(items.len(), 3);
+    assert_eq!(unreadable_ids(&items), vec![ids[0].clone(), ids[2].clone()]);
+    assert!(matches!(&items[1], SentItem::Ready(s) if s.handoff == ids[1]));
+}
+
+#[test]
+fn another_projects_sent_record_is_skipped_readable_or_not() {
+    let device = device();
+    let ids = three_sent(&device);
+    let elsewhere = Device::new(FakeGit::new(
+        &World::new(),
+        &absolute("/work/other"),
+        &[("b", b"b")],
+    ));
+    let foreign = prepared(&elsewhere, &[]).preview.handoff().clone();
+    let text = sent(&elsewhere, &foreign).encode();
+    // Its project line stays readable, but the rest of the record does not.
+    let damaged = text.replace(":prepared\n", ":prepaxxx\n");
+    assert_ne!(damaged, text);
+    assert!(SentRecord::decode(&damaged).is_err());
+    device
+        .store
+        .records
+        .borrow_mut()
+        .insert(("sent", foreign.clone()), damaged);
+    let readable_foreign = prepared(&elsewhere, &[]).preview.handoff().clone();
+    device.store.records.borrow_mut().insert(
+        ("sent", readable_foreign.clone()),
+        sent(&elsewhere, &readable_foreign).encode(),
+    );
+
+    let items = list_sent(&device.ports(), device.repo()).expect("list");
+
+    assert_eq!(items.len(), 3);
+    assert!(unreadable_ids(&items).is_empty());
+    for id in ids {
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, SentItem::Ready(s) if s.handoff == id))
+        );
+    }
 }

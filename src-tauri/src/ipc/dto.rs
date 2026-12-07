@@ -4332,21 +4332,33 @@ impl HandoffCancelDto {
     }
 }
 
-/// One handoff this device prepared: its managed ref, its state (terminal
-/// ones included), why it is `uncertain`, its commit once created, and
-/// when it was prepared.
+/// One handoff this device prepared, or a sent record this version cannot
+/// use. A `sent` row holds its managed ref, its state (terminal ones
+/// included), why it is `uncertain`, its commit once created, and when it
+/// was prepared. An `unreadable` row holds the handoff id and the `reason`
+/// (`record-unreadable`); it offers no action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HandoffSentDto {
-    pub handoff_id: String,
-    pub agent: String,
-    pub managed_ref: String,
-    pub state: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub commit: Option<String>,
-    pub created_unix_seconds: u64,
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum HandoffSentDto {
+    Sent {
+        handoff_id: String,
+        agent: String,
+        managed_ref: String,
+        state: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
+        created_unix_seconds: u64,
+    },
+    Unreadable {
+        handoff_id: String,
+        reason: &'static str,
+    },
 }
 
 /// `handoff_list_sent`'s payload: this project's sent handoffs, ascending.
@@ -4360,26 +4372,36 @@ pub struct HandoffSentListDto {
 impl HandoffSentListDto {
     /// The wire form of `sent`.
     #[must_use]
-    pub fn from_sent(sent: &[omnifrons_app::handoff::SentSummary]) -> Self {
+    pub fn from_sent(sent: &[omnifrons_app::handoff::SentItem]) -> Self {
+        use omnifrons_app::handoff::SentItem;
         use omnifrons_domain::handoff::ids::ManagedRef;
         Self {
             schema: "omnifrons.handoff-sent/1".to_string(),
             handoffs: sent
                 .iter()
-                .map(|summary| HandoffSentDto {
-                    handoff_id: summary.handoff.as_str().to_string(),
-                    agent: summary.agent.as_str().to_string(),
-                    managed_ref: ManagedRef::new(summary.agent.clone(), summary.handoff.clone())
+                .map(|item| match item {
+                    SentItem::Ready(summary) => HandoffSentDto::Sent {
+                        handoff_id: summary.handoff.as_str().to_string(),
+                        agent: summary.agent.as_str().to_string(),
+                        managed_ref: ManagedRef::new(
+                            summary.agent.clone(),
+                            summary.handoff.clone(),
+                        )
                         .to_string(),
-                    state: summary.state.as_str(),
-                    reason: summary
-                        .reason
-                        .map(omnifrons_app::handoff::UncertainReason::as_str),
-                    commit: summary
-                        .commit
-                        .as_ref()
-                        .map(|commit| commit.as_str().to_string()),
-                    created_unix_seconds: summary.created_unix_seconds,
+                        state: summary.state.as_str(),
+                        reason: summary
+                            .reason
+                            .map(omnifrons_app::handoff::UncertainReason::as_str),
+                        commit: summary
+                            .commit
+                            .as_ref()
+                            .map(|commit| commit.as_str().to_string()),
+                        created_unix_seconds: summary.created_unix_seconds,
+                    },
+                    SentItem::Unreadable(entry) => HandoffSentDto::Unreadable {
+                        handoff_id: entry.handoff.as_str().to_string(),
+                        reason: entry.reason.as_str(),
+                    },
                 })
                 .collect(),
         }

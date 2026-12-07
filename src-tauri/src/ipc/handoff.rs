@@ -3200,7 +3200,7 @@ mod tests {
     fn the_receive_preview_and_listings_carry_every_field() {
         use omnifrons_app::handoff::{
             Cancelled, Published, ReceivePreview, RefCleanup, RemoteHandoff, RemoteListing,
-            SentSummary,
+            SentItem, SentSummary, UnreadableReason, UnreadableSent,
         };
         use omnifrons_domain::handoff::ids::{LogicalAgentId, ManagedRef, ProjectIdentity};
 
@@ -3316,27 +3316,41 @@ mod tests {
             })
         );
 
-        let sent = [SentSummary {
-            handoff: handoff_id(),
-            agent: agent.clone(),
-            state: HandoffState::Uncertain,
-            reason: Some(UncertainReason::RemoteRefElsewhere),
-            commit: Some(oid('c')),
-            created_unix_seconds: 1_790_000_000,
-        }];
+        let sent = [
+            SentItem::Ready(SentSummary {
+                handoff: handoff_id(),
+                agent: agent.clone(),
+                state: HandoffState::Uncertain,
+                reason: Some(UncertainReason::RemoteRefElsewhere),
+                commit: Some(oid('c')),
+                created_unix_seconds: 1_790_000_000,
+            }),
+            SentItem::Unreadable(UnreadableSent {
+                handoff: handoff_id(),
+                reason: UnreadableReason::RecordUnreadable,
+            }),
+        ];
         assert_eq!(
             json_of(&HandoffSentListDto::from_sent(&sent)),
             json!({
                 "schema": "omnifrons.handoff-sent/1",
-                "handoffs": [{
-                    "handoffId": handoff_id().as_str(),
-                    "agent": "claude-code",
-                    "managedRef": ref_name,
-                    "state": "uncertain",
-                    "reason": "remote-ref-elsewhere",
-                    "commit": "c".repeat(40),
-                    "createdUnixSeconds": 1_790_000_000,
-                }],
+                "handoffs": [
+                    {
+                        "kind": "sent",
+                        "handoffId": handoff_id().as_str(),
+                        "agent": "claude-code",
+                        "managedRef": ref_name,
+                        "state": "uncertain",
+                        "reason": "remote-ref-elsewhere",
+                        "commit": "c".repeat(40),
+                        "createdUnixSeconds": 1_790_000_000,
+                    },
+                    {
+                        "kind": "unreadable",
+                        "handoffId": handoff_id().as_str(),
+                        "reason": "record-unreadable",
+                    },
+                ],
             })
         );
 

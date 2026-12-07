@@ -142,6 +142,7 @@ const SENT: HandoffSentList = {
   schema: 'omnifrons.handoff-sent/1',
   handoffs: [
     {
+      kind: 'sent',
       handoffId: HID,
       agent: 'claude-code',
       managedRef: REF,
@@ -150,7 +151,7 @@ const SENT: HandoffSentList = {
       commit: COMMIT,
       createdUnixSeconds: 1_796_126_400,
     },
-    { handoffId: OLD_HID, agent: 'claude-code', managedRef: OLD_REF, state: 'prepared', createdUnixSeconds: 1_795_165_200 },
+    { kind: 'sent', handoffId: OLD_HID, agent: 'claude-code', managedRef: OLD_REF, state: 'prepared', createdUnixSeconds: 1_795_165_200 },
   ],
 }
 
@@ -558,9 +559,28 @@ describe('handoffListSent', () => {
     expect(calls).toEqual([{ cmd: 'handoff_list_sent', args: {} }])
   })
 
+  it('accepts an unreadable row next to a sent one', async () => {
+    const mixed: HandoffSentList = {
+      ...SENT,
+      handoffs: [...SENT.handoffs, { kind: 'unreadable', handoffId: '20261201T130000Z-0000000000000001', reason: 'record-unreadable' }],
+    }
+    answer('handoff_list_sent', mixed)
+
+    await expect(handoffListSent()).resolves.toEqual(mixed)
+  })
+
   it.each([
     ['handoffs[0].reason', broken(SENT, (copy) => ((copy.handoffs as Record<string, unknown>[])[0]!.reason = 'lost'))],
     ['handoffs[1].createdUnixSeconds', broken(SENT, (copy) => ((copy.handoffs as Record<string, unknown>[])[1]!.createdUnixSeconds = 1.5))],
+    ['handoffs[0].kind', broken(SENT, (copy) => ((copy.handoffs as Record<string, unknown>[])[0]!.kind = 'lost'))],
+    [
+      'handoffs[2].reason',
+      broken(SENT, (copy) => (copy.handoffs as unknown[]).push({ kind: 'unreadable', handoffId: HID, reason: 'worktree-not-recorded' })),
+    ],
+    [
+      'handoffs[2].handoffId',
+      broken(SENT, (copy) => (copy.handoffs as unknown[]).push({ kind: 'unreadable', handoffId: 'nope', reason: 'record-unreadable' })),
+    ],
     ['handoffs', broken(SENT, (copy) => (copy.handoffs = {}))],
   ])('refuses an answer malformed at %s', async (field, value) => {
     answer('handoff_list_sent', value)

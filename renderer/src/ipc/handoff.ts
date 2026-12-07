@@ -263,6 +263,7 @@ export interface HandoffDiscard {
 
 /** One handoff this device prepared. */
 export interface HandoffSent {
+  kind: 'sent'
   handoffId: string
   agent: string
   managedRef: string
@@ -273,9 +274,16 @@ export interface HandoffSent {
   createdUnixSeconds: number
 }
 
+/** A sent record this version cannot use: it is shown with its id and reason, and offers no action. */
+export interface HandoffSentUnreadable {
+  kind: 'unreadable'
+  handoffId: string
+  reason: 'record-unreadable'
+}
+
 export interface HandoffSentList {
   schema: 'omnifrons.handoff-sent/1'
-  handoffs: HandoffSent[]
+  handoffs: (HandoffSent | HandoffSentUnreadable)[]
 }
 
 /**
@@ -1030,7 +1038,16 @@ export async function handoffListSent(): Promise<HandoffSentList> {
       schema: 'omnifrons.handoff-sent/1' as const,
       handoffs: r.list(body.handoffs, 'handoffs', (value, field) => {
         const sent = r.object(value, field)
+        const kind = r.token(sent.kind, at(field, 'kind'), ['sent', 'unreadable'] as const)
+        if (kind === 'unreadable') {
+          return {
+            kind,
+            handoffId: r.text(sent.handoffId, at(field, 'handoffId'), isHandoffId),
+            reason: r.token(sent.reason, at(field, 'reason'), ['record-unreadable'] as const),
+          }
+        }
         return compact({
+          kind,
           handoffId: r.text(sent.handoffId, at(field, 'handoffId'), isHandoffId),
           agent: r.text(sent.agent, at(field, 'agent'), isAgent),
           managedRef: r.text(sent.managedRef, at(field, 'managedRef'), isManagedRef),

@@ -73,9 +73,9 @@ pub use resume::{
     record_resume, release_resume,
 };
 pub use sender::{
-    Cancelled, HarnessRun, PrepareRequest, Prepared, Published, RefCleanup, SentSummary, approve,
-    approve_with_task, cancel, check_consent, confirm_public_remote, grant_consent, list_sent,
-    prepare, publish,
+    Cancelled, HarnessRun, PrepareRequest, Prepared, Published, RefCleanup, SentItem, SentSummary,
+    UnreadableSent, approve, approve_with_task, cancel, check_consent, confirm_public_remote,
+    grant_consent, list_sent, prepare, publish,
 };
 pub use store::{HandoffStore, HandoffStoreError, Role, Terminal};
 

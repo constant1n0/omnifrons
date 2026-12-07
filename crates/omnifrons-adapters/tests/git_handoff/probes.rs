@@ -18,8 +18,8 @@ use omnifrons_adapters::{FsHandoffStore, GitCli, Sha2Hasher};
 use omnifrons_app::clock::Clock;
 use omnifrons_app::handoff::{
     ClaimRequest, ConsentCheck, HandoffError, HandoffPorts, HarnessRun, PrepareRequest, Prepared,
-    Published, RefCleanup, RemoteRejection, StaleCleanup, UncertainReason, approve, cancel,
-    check_consent, claim, cleanup_stale, confirm_public_remote, grant_consent, list_remote,
+    Published, RefCleanup, RemoteRejection, SentItem, StaleCleanup, UncertainReason, approve,
+    cancel, check_consent, claim, cleanup_stale, confirm_public_remote, grant_consent, list_remote,
     list_sent, prepare, publish, receive_preview,
 };
 use omnifrons_domain::handoff::ids::{LogicalAgentId, ManagedRef};
@@ -221,7 +221,10 @@ fn sent_state(dev: &Device<'_>) -> Vec<(HandoffState, Option<UncertainReason>)> 
     list_sent(&dev.ports(), &dev.repo)
         .expect("list sent")
         .into_iter()
-        .map(|s| (s.state, s.reason))
+        .filter_map(|item| match item {
+            SentItem::Ready(s) => Some((s.state, s.reason)),
+            SentItem::Unreadable(_) => None,
+        })
         .collect()
 }
 
@@ -876,8 +879,10 @@ fn probe_publish_interruptions() {
     let state3 = list_sent(&dev.ports(), &dev.repo)
         .expect("list")
         .into_iter()
-        .find(|s| s.handoff == id3)
-        .map(|s| (s.state, s.reason));
+        .find_map(|item| match item {
+            SentItem::Ready(s) if s.handoff == id3 => Some((s.state, s.reason)),
+            _ => None,
+        });
     assert_eq!(
         state3,
         Some((

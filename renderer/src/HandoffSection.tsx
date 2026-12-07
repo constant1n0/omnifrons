@@ -921,7 +921,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
             : {
                 ...list,
                 handoffs: list.handoffs.map((sentHandoff) =>
-                  sentHandoff.handoffId === result.handoffId
+                  sentHandoff.kind === 'sent' && sentHandoff.handoffId === result.handoffId
                     ? { ...sentHandoff, state: result.state, reason: undefined }
                     : sentHandoff,
                 ),
@@ -1274,25 +1274,29 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
       {sent !== null && (
         <section aria-label="Sent handoffs">
           <FactList label="Sent handoff list">
-            {sent.handoffs.map((handoff) => (
-              <li key={handoff.handoffId}>
-                {`${handoff.handoffId} (${handoff.agent}, ${formatInstant(handoff.createdUnixSeconds)}${
-                  handoff.commit === undefined ? '' : `, commit ${shortCommit(handoff.commit)}`
-                }): ${handoff.state} — ${STATE_SENTENCES[handoff.state]}${
-                  handoff.reason === undefined ? '' : `; ${UNCERTAIN_SENTENCES[handoff.reason]} (${handoff.reason})`
-                }`}
-                {!ENDED.has(handoff.state) && (
-                  <button
-                    type="button"
-                    aria-label={`Cancel ${handoff.handoffId}`}
-                    onClick={() => handleCancel(handoff.handoffId, true)}
-                    disabled={busy || runActive}
-                  >
-                    Cancel
-                  </button>
-                )}
-              </li>
-            ))}
+            {sent.handoffs.map((handoff) =>
+              handoff.kind === 'unreadable' ? (
+                <li key={handoff.handoffId}>{`${handoff.handoffId}: ${UNREADABLE_SENTENCES[handoff.reason]}.`}</li>
+              ) : (
+                <li key={handoff.handoffId}>
+                  {`${handoff.handoffId} (${handoff.agent}, ${formatInstant(handoff.createdUnixSeconds)}${
+                    handoff.commit === undefined ? '' : `, commit ${shortCommit(handoff.commit)}`
+                  }): ${handoff.state} — ${STATE_SENTENCES[handoff.state]}${
+                    handoff.reason === undefined ? '' : `; ${UNCERTAIN_SENTENCES[handoff.reason]} (${handoff.reason})`
+                  }`}
+                  {!ENDED.has(handoff.state) && (
+                    <button
+                      type="button"
+                      aria-label={`Cancel ${handoff.handoffId}`}
+                      onClick={() => handleCancel(handoff.handoffId, true)}
+                      disabled={busy || runActive}
+                    >
+                      Cancel
+                    </button>
+                  )}
+                </li>
+              ),
+            )}
           </FactList>
           {sentCancel !== null && <CancelledLine cancelled={sentCancel} />}
         </section>

@@ -19,10 +19,12 @@ use omnifrons_domain::switch_checkpoint::Unproven;
 
 use super::git_port::{PushResult, RefCreated, RefDeleted, RemoteDeleted, RemoteRejection};
 use super::record::{SentRecord, UncertainReason};
+use super::resume::UnreadableReason;
 use super::store::{Role, Terminal};
 use super::{
-    ConsentCheck, HandoffError, HandoffPorts, Preview, candidate, checked_remote, consent_key,
-    consent_request, message, new_handoff_id, project_of, repository, require_consent,
+    ConsentCheck, HandoffError, HandoffPorts, HandoffStoreError, Preview, candidate,
+    checked_remote, consent_key, consent_request, message, new_handoff_id, project_of, repository,
+    require_consent,
 };
 
 /// The harness run as the shell observed it after stopping it: the same
@@ -554,30 +556,81 @@ pub fn cancel(
     })
 }
 
-/// Every handoff this device prepared in `repo`'s project, ascending.
+/// A prepared handoff whose record cannot be used: it is shown with its
+/// id, and offers no action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableSent {
+    /// The handoff, from the record's file name.
+    pub handoff: HandoffId,
+    /// Why it cannot be used.
+    pub reason: UnreadableReason,
+}
+
+/// One row of [`list_sent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SentItem {
+    /// A handoff of this project.
+    Ready(SentSummary),
+    /// A record that cannot be read or decoded, or whose terminal state
+    /// cannot be read.
+    Unreadable(UnreadableSent),
+}
+
+/// Every handoff this device prepared in `repo`'s project, ascending. A
+/// record that cannot be loaded or decoded, or whose terminal state cannot
+/// be read, is a row of its own ([`SentItem::Unreadable`]) and the others
+/// are still listed. Another project's record is skipped from what its text
+/// says of its project, readable or not beyond that.
 ///
 /// # Errors
-/// [`HandoffError::NotRepositoryRoot`], or a Git or store failure.
-pub fn list_sent(ports: &HandoffPorts<'_>, repo: &Path) -> Result<Vec<SentSummary>, HandoffError> {
+/// [`HandoffError::NotRepositoryRoot`], or a Git failure or a store that
+/// cannot list.
+pub fn list_sent(ports: &HandoffPorts<'_>, repo: &Path) -> Result<Vec<SentItem>, HandoffError> {
     let facts = repository(ports, repo)?;
     let Some(project) = project_of(&facts.root_commits) else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for handoff in ports.store.list(Role::Sender)? {
-        let record = load(ports, &handoff)?;
+        let unreadable = |handoff: HandoffId| {
+            SentItem::Unreadable(UnreadableSent {
+                handoff,
+                reason: UnreadableReason::RecordUnreadable,
+            })
+        };
+        let text = match ports.store.load(Role::Sender, &handoff) {
+            Ok(text) => Some(text),
+            Err(HandoffStoreError::NotFound) => continue,
+            Err(_) => None,
+        };
+        if let Some(other) = text.as_deref().and_then(SentRecord::peek_project)
+            && other != project
+        {
+            continue;
+        }
+        let Some(Ok(record)) = text.as_deref().map(SentRecord::decode) else {
+            out.push(unreadable(handoff));
+            continue;
+        };
         if record.project != project {
             continue;
         }
-        let terminal = ports.store.terminal(Role::Sender, &handoff)?;
-        out.push(SentSummary {
+        let terminal = match ports.store.terminal(Role::Sender, &handoff) {
+            Ok(terminal) => terminal,
+            Err(HandoffStoreError::NotFound) => continue,
+            Err(_) => {
+                out.push(unreadable(handoff));
+                continue;
+            }
+        };
+        out.push(SentItem::Ready(SentSummary {
             created_unix_seconds: handoff.unix_seconds(),
             handoff,
             agent: record.agent,
             state: terminal.map_or(record.state, Terminal::state),
             reason: record.reason,
             commit: record.commit,
-        });
+        }));
     }
     Ok(out)
 }
