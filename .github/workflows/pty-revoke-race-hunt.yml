@@ -15,6 +15,11 @@
 #     error classified (revoked / fd0_invalid / setsid / ebadf_plain).
 # `hold_master=1` sets OMNIFRONS_HUNT_HOLD_MASTER so the supervisor keeps the
 # master open until the child is reaped (the candidate fix, hunt-only).
+#
+# Second run: the probe step is dropped, because on macOS the master gets no
+# EOF while the session leader is alive, so it cannot reproduce the race (first
+# run, 500/500 rounds timed out). macOS runs 20 shards per arm (1,280,000
+# launches each) so the before/after difference can carry statistical weight.
 name: pty revoke race hunt
 
 on:
@@ -40,7 +45,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest]
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
         hold_master: [0, 1]
         include:
           # Linux control: expected to show no revoked terminal at all.
@@ -66,18 +71,6 @@ jobs:
         run: |
           cargo test -p omnifrons-supervisor \
             --test pty_revoke_race_probe --test pty_revoke_race_volume --no-run
-
-      - name: Probe
-        run: |
-          set +e
-          cargo test -p omnifrons-supervisor --test pty_revoke_race_probe \
-            -- --ignored --test-threads=1 --nocapture 2>&1 | tee probe.log
-          echo "probe exit status: ${PIPESTATUS[0]}"
-          echo "=================== PROBE SUMMARY ==================="
-          grep -E "^pty-revoke-probe os=" probe.log || echo "(no summary line)"
-          echo "--- rounds where something was not ok ---"
-          grep -E "^pty-revoke-probe-round" probe.log | head -n 200 || echo "(none)"
-          exit 0
 
       - name: Volume
         run: |
