@@ -1,9 +1,10 @@
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import App, { DEFAULT_UNTRUSTED_CONTENT } from './App'
 import type { AdapterDescriptor } from './ipc/harness'
+import type { Vault } from './ipc/vault'
 
 /**
  * The three built-in adapter descriptors `adapters_list` returns as of
@@ -40,6 +41,26 @@ const BUILT_IN_ADAPTERS: AdapterDescriptor[] = [
   },
 ]
 
+/** A vault answer, with the fields a test does not care about filled in. */
+function vaultAnswer(overrides: Partial<Vault>): Vault {
+  return {
+    schema: 'omnifrons.vault/1',
+    displayPath: '/home/someone/vault',
+    state: 'clear',
+    notes: [],
+    totalNotes: 0,
+    incomplete: null,
+    unavailable: null,
+    ...overrides,
+  }
+}
+
+/** No vault is configured: nothing is blocked, and no banner shows. */
+const NO_VAULT = vaultAnswer({ displayPath: null, state: 'not-configured' })
+
+// `App` itself reads the vault with `vault_status` on mount (T2 of
+// `odd/tasks/vault-diagnostics.md`), and every mock below answers it.
+//
 // `ApprovalSurface` and `AgentPanel` (both mounted by `App`) each call
 // `approvals_list` on mount, and `AgentPanel` also calls `workspace_current`,
 // `adapters_list`, `outbox_status`, `publications_list`, -- since slice
@@ -55,6 +76,7 @@ const BUILT_IN_ADAPTERS: AdapterDescriptor[] = [
 beforeEach(() => {
   mockIPC((cmd) => {
     if (cmd === 'approvals_list') return []
+    if (cmd === 'vault_status') return NO_VAULT
     if (cmd === 'workspace_current') return null
     if (cmd === 'adapters_list') return BUILT_IN_ADAPTERS
     // No workspace is active in this mock, so the four project-scoped
@@ -204,6 +226,7 @@ describe('App', () => {
     clearMocks()
     mockIPC((cmd) => {
       if (cmd === 'approvals_list') return []
+      if (cmd === 'vault_status') return NO_VAULT
       if (cmd === 'workspace_current') return null
       if (cmd === 'adapters_list') return 'not a list at all'
       if (cmd === 'misplaced_list') return []
@@ -246,6 +269,7 @@ describe('App', () => {
     clearMocks()
     mockIPC((cmd) => {
       if (cmd === 'approvals_list') return 'not a list at all'
+      if (cmd === 'vault_status') return NO_VAULT
       if (cmd === 'workspace_current') return null
       if (cmd === 'adapters_list') return BUILT_IN_ADAPTERS
       if (cmd === 'misplaced_list') return []
@@ -278,5 +302,146 @@ describe('App', () => {
     expect(screen.getByRole('region', { name: 'Executable approval' })).toBeTruthy()
     expect(screen.getByRole('region', { name: 'Agent' })).toBeTruthy()
     consoleErrorSpy.mockRestore()
+  })
+})
+
+describe('App vault banner', () => {
+  const BLOCKED = vaultAnswer({
+    state: 'blocked',
+    notes: [
+      { path: 'journal/2026-12-01.md', reason: 'cloud-only' },
+      { path: 'broken.md', reason: 'unreadable' },
+    ],
+    totalNotes: 2,
+  })
+
+  /** Answers the vault commands from `answers`, in order per command, the last one repeating. */
+  function mockVault(answers: Partial<Record<'vault_status' | 'vault_check' | 'vault_pick', unknown[]>>): string[] {
+    const calls: string[] = []
+    const seen: Record<string, number> = {}
+    mockIPC((cmd) => {
+      if (cmd.startsWith('vault_')) {
+        calls.push(cmd)
+        const queue = answers[cmd as 'vault_status'] ?? [NO_VAULT]
+        const answer = queue[Math.min(seen[cmd] ?? 0, queue.length - 1)]
+        seen[cmd] = (seen[cmd] ?? 0) + 1
+        return answer instanceof Error ? Promise.reject(answer) : answer
+      }
+      if (cmd === 'approvals_list' || cmd === 'misplaced_list') return []
+      if (cmd === 'workspace_current') return null
+      if (cmd === 'adapters_list') return BUILT_IN_ADAPTERS
+      if (cmd === 'wrongroot_status') {
+        return { outputDiscipline: 'advisory', scopeMode: 'advisory', disclosures: [], scanned: false, findings: 0 }
+      }
+      return Promise.reject({ code: 'workspace-unavailable', message: 'no workspace' })
+    })
+    return calls
+  }
+
+  it('shows nothing and sends one vault_status when no vault is configured', async () => {
+    const calls = mockVault({})
+
+    render(<App />)
+
+    await waitFor(() =>
+      expect(screen.getByLabelText('Vault state').textContent).toBe('Not configured: nothing is blocked.'),
+    )
+    expect(calls).toEqual(['vault_status'])
+    expect(screen.queryByRole('button', { name: 'Check again' })).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('shows the blocking list at startup without any user action, once the check that was running ends', async () => {
+    // S3 "Al arrancar muestra un aviso bloqueante con la lista de
+    // archivos": the vault is `checking` when the app opens, and the
+    // renderer reads it again until the shell has an answer.
+    const calls = mockVault({
+      vault_status: [vaultAnswer({ state: 'checking' }), vaultAnswer({ state: 'checking' }), BLOCKED],
+    })
+
+    render(<App />)
+
+    const banner = await screen.findByRole('alert', {}, { timeout: 4000 })
+    expect(banner.textContent).toContain('Vault blocked')
+    expect(banner.textContent).toContain('journal/2026-12-01.md: cloud-only, not downloaded')
+    expect(banner.textContent).toContain('broken.md: unreadable')
+    expect(calls).toEqual(['vault_status', 'vault_status', 'vault_status'])
+    expect(screen.getByLabelText('Vault state').textContent).toBe('Blocked: 2 notes are not local and readable.')
+  })
+
+  it('stops reading once the vault has an answer', async () => {
+    const calls = mockVault({ vault_status: [BLOCKED] })
+
+    render(<App />)
+    await screen.findByRole('alert')
+    await new Promise((resolve) => {
+      setTimeout(resolve, 1200)
+    })
+
+    expect(calls).toEqual(['vault_status'])
+  })
+
+  it('keeps the banner until Check again finds the vault clear, then lifts it', async () => {
+    const calls = mockVault({
+      vault_status: [BLOCKED],
+      vault_check: [BLOCKED, vaultAnswer({ state: 'clear' })],
+    })
+
+    render(<App />)
+    await screen.findByRole('alert')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }))
+    await waitFor(() => expect(calls).toContain('vault_check'))
+    // Still blocked: nothing was fixed.
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Check again' }) as HTMLButtonElement).disabled).toBe(false))
+    expect(screen.getByRole('alert').textContent).toContain('broken.md: unreadable')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+    expect(calls.filter((cmd) => cmd === 'vault_check')).toHaveLength(2)
+    expect(screen.getByLabelText('Vault state').textContent).toBe('Clear: every note is local and readable.')
+  })
+
+  it('shows an unavailable vault and a read failure as blocks, never as clear', async () => {
+    mockVault({ vault_status: [vaultAnswer({ state: 'unavailable', unavailable: 'not-usable' })] })
+    const first = render(<App />)
+    expect((await screen.findByRole('alert')).textContent).toContain('The vault folder is missing')
+    first.unmount()
+
+    mockVault({ vault_status: [new Error('boom')] })
+    render(<App />)
+    expect((await screen.findByRole('alert')).textContent).toContain('The vault state could not be read')
+  })
+
+  it('adopts the answer of a picked folder, so a blocked pick shows its banner', async () => {
+    mockVault({ vault_status: [NO_VAULT], vault_pick: [BLOCKED] })
+
+    render(<App />)
+    await screen.findByRole('button', { name: 'Choose vault folder' })
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Choose vault folder' }))
+
+    expect((await screen.findByRole('alert')).textContent).toContain('journal/2026-12-01.md')
+  })
+
+  it('leaves the agent panels in place while the vault is blocked (S3: the agents keep working)', async () => {
+    mockVault({ vault_status: [BLOCKED] })
+
+    render(<App />)
+    await screen.findByRole('alert')
+
+    expect(screen.getByRole('region', { name: 'Agent' })).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Executable approval' })).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Demo harness' })).toBeTruthy()
+  })
+
+  it('puts the banner before everything else on the page', async () => {
+    mockVault({ vault_status: [BLOCKED] })
+
+    const { container } = render(<App />)
+    await screen.findByRole('alert')
+
+    expect(container.firstElementChild?.getAttribute('role')).toBe('alert')
   })
 })
