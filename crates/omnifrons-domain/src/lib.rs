@@ -27,5 +27,6 @@ pub mod switch_check;
 pub mod switch_checkpoint;
 pub mod terminal;
 pub mod terminal_input;
+pub mod vault;
 pub mod warnings;
 pub mod wrong_root;
