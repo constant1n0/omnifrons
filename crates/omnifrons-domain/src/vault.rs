@@ -55,7 +55,8 @@ pub struct BlockingEntry {
 pub enum Incomplete {
     /// The walk stopped at its entry bound.
     EntryCapReached,
-    /// A directory could not be listed, so notes below it are unseen.
+    /// A directory could not be listed, or one of its entries could not be
+    /// examined, so notes there are unseen.
     DirectoryUnreadable,
     /// A Markdown file's name cannot be carried as a vault path.
     UnrepresentableName,

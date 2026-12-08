@@ -439,6 +439,27 @@ fn a_directory_that_cannot_be_listed_makes_the_listing_incomplete() {
 }
 
 #[test]
+fn a_listable_directory_whose_entries_cannot_be_examined_makes_the_listing_incomplete() {
+    if is_root_user() {
+        return;
+    }
+    let fixture = Fixture::new("dir-unsearchable");
+    fixture.write("kept.md", b"k");
+    fixture.write("unsearchable/hidden.md", b"h");
+    let unsearchable = fixture.vault().join("unsearchable");
+    // Readable but not searchable: its names list, but every entry's
+    // `lstat` fails with a permission error.
+    std::fs::set_permissions(&unsearchable, std::fs::Permissions::from_mode(0o444)).expect("chmod");
+
+    let listing = fixture.list();
+    std::fs::set_permissions(&unsearchable, std::fs::Permissions::from_mode(0o755))
+        .expect("restore");
+
+    assert_eq!(states(&listing), vec![local("kept.md")]);
+    assert_eq!(listing.incomplete, Some(Incomplete::DirectoryUnreadable));
+}
+
+#[test]
 fn a_markdown_name_that_is_not_utf8_makes_the_listing_incomplete() {
     let fixture = Fixture::new("non-utf8");
     fixture.write("kept.md", b"k");

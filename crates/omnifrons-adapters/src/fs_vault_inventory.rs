@@ -182,8 +182,18 @@ impl Walk {
     fn visit(&mut self, dir: &Path, relative: &str, name: &OsString) -> Option<(PathBuf, String)> {
         let path = dir.join(name);
         // `symlink_metadata` never follows: a link is neither a file nor a
-        // directory here, and is skipped.
-        let kind = std::fs::symlink_metadata(&path).ok()?.file_type();
+        // directory here, and is skipped. A name that vanished since the
+        // listing is skipped too; any other failure (a directory that lists
+        // but is not searchable, an I/O error from a placeholder mount) may
+        // hide a note, so the listing is marked incomplete, never clean.
+        let kind = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata.file_type(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => {
+                self.note(Incomplete::DirectoryUnreadable);
+                return None;
+            }
+        };
         if !kind.is_dir() && !kind.is_file() {
             return None;
         }
