@@ -15633,7 +15633,7 @@ describe('a refused or accepted launch and the outgoing run\'s late answers', ()
             settle = { resolve, reject }
           })
         }
-        if (cmd === 'harness_stop') return { state: 'killed', code: null }
+        if (cmd === 'harness_stop') return extra?.(cmd, args) ?? { state: 'killed', code: null }
         if (cmd === 'candidates_list') {
           listCalls.push(args)
           return listAnswer()
@@ -15842,15 +15842,29 @@ describe('a refused or accepted launch and the outgoing run\'s late answers', ()
   }
 
   it("keeps the error of the outgoing run's candidates fetch that fails while the launch is pending, and shows it below the refusal's message when the launch is refused (S2)", async () => {
-    const p = await heldPanel(() => Promise.reject(LIST_FAILURE))
+    let rejectList: (reason: unknown) => void = () => {}
+    const p = await heldPanel(
+      () =>
+        new Promise<Candidate[]>((_resolve, reject) => {
+          rejectList = reject
+        }),
+    )
     await startStopAndHoldNext()
     deliverCandidates(p.channels[0]!)
     await waitFor(() => {
       expect(p.listCalls).toHaveLength(1)
     })
-    await tick()
-    // Kept with the outgoing run, like its transcript: no banner over the launch.
+    // The fetch fails while the launch is still pending: the error exists
+    // before the refusal, and is kept with the outgoing run, like its
+    // transcript -- no banner over the launch, no line in the transcript.
+    await act(async () => {
+      rejectList(LIST_FAILURE)
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+    })
     expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByLabelText('Agent transcript').textContent).toBe('you: do the thing')
 
     await refuse(p)
 
@@ -16009,6 +16023,225 @@ describe('a refused or accepted launch and the outgoing run\'s late answers', ()
 
     expect(screen.getByRole('alert').textContent).toBe(PUBLISH_FAILURE_LINE)
     expect(actionCell(REPORT_NAME)).toBe(APPROVED_REPORT_CELL)
+  })
+
+  const APPROVE_FAILURE = { code: 'refused', message: "the candidate's digest does not match the approval request" }
+  const APPROVE_FAILURE_LINE = "refused: the candidate's digest does not match the approval request"
+  const STOP_FAILURE = { code: 'invalid-request', message: 'stop was rejected' }
+  const STOP_FAILURE_LINE = 'invalid-request: stop was rejected'
+
+  /**
+   * Run 7 lists its inventory and ends; report.pdf's approval is confirmed,
+   * the `artifact_approve` held until the test rejects it.
+   */
+  async function heldApproval(): Promise<{ p: HeldPanel; rejectApprove: (reason: unknown) => void }> {
+    let rejectApprove: (reason: unknown) => void = () => {}
+    const p = await heldPanel(
+      () => SAMPLE_CANDIDATES,
+      (cmd) => {
+        if (cmd === 'artifact_approve') {
+          return new Promise<ArtifactApproval>((_resolve, reject) => {
+            rejectApprove = reject
+          })
+        }
+        return undefined
+      },
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    deliverCandidates(p.channels[0]!)
+    await screen.findByRole('region', { name: 'Candidates' })
+    await endRun(p.channels[0]!)
+    await openApproval(REPORT_NAME)
+    confirmReportApproval()
+    await waitFor(() => {
+      expect(confirmButton().disabled).toBe(true)
+    })
+    return { p, rejectApprove: (reason) => rejectApprove(reason) }
+  }
+
+  /**
+   * Run 7 runs and Stop is clicked, the `harness_stop` held until the test
+   * rejects it; the run then ends on its own channel, which enables Start.
+   */
+  async function heldStop(): Promise<{ p: HeldPanel; rejectStop: (reason: unknown) => void }> {
+    let rejectStop: (reason: unknown) => void = () => {}
+    const p = await heldPanel(
+      () => SAMPLE_CANDIDATES,
+      (cmd) => {
+        if (cmd === 'harness_stop') {
+          return new Promise((_resolve, reject) => {
+            rejectStop = reject
+          })
+        }
+        return undefined
+      },
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    await endRun(p.channels[0]!)
+    return { p, rejectStop: (reason) => rejectStop(reason) }
+  }
+
+  const flush = () =>
+    new Promise((resolve) => {
+      setTimeout(resolve, 0)
+    })
+
+  it("shows the error of an Approve that fails after the launch was refused, as the error of the run the refusal put back (S2)", async () => {
+    const { p, rejectApprove } = await heldApproval()
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await refuse(p)
+    expect((await screen.findByRole('alert')).textContent).toBe(REFUSAL_LINE)
+
+    await act(async () => {
+      rejectApprove(APPROVE_FAILURE)
+      await flush()
+    })
+
+    expect(screen.getByRole('alert').textContent).toBe(APPROVE_FAILURE_LINE)
+    expect(actionCell(REPORT_NAME)).toBe('Approve')
+  })
+
+  it("keeps the error of an Approve that fails while the launch is pending, and shows it below the refusal's message when the launch is refused (S2)", async () => {
+    const { p, rejectApprove } = await heldApproval()
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await act(async () => {
+      rejectApprove(APPROVE_FAILURE)
+      await flush()
+    })
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    await refuse(p)
+
+    await screen.findByRole('alert')
+    expect(bannerLines()).toEqual([REFUSAL_LINE, APPROVE_FAILURE_LINE])
+  })
+
+  it('drops the error of an Approve that fails after an accepted launch replaced its run, as Publish does (S2)', async () => {
+    const { p, rejectApprove } = await heldApproval()
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await act(async () => {
+      p.settle().resolve(8)
+      await flush()
+    })
+    await screen.findByText('running')
+
+    await act(async () => {
+      rejectApprove(APPROVE_FAILURE)
+      await flush()
+    })
+
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it("shows the error of a Stop that fails after the launch was refused, as the error of the run the refusal put back (S2)", async () => {
+    const { p, rejectStop } = await heldStop()
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await refuse(p)
+    expect((await screen.findByRole('alert')).textContent).toBe(REFUSAL_LINE)
+
+    await act(async () => {
+      rejectStop(STOP_FAILURE)
+      await flush()
+    })
+
+    expect(screen.getByRole('alert').textContent).toBe(STOP_FAILURE_LINE)
+  })
+
+  it("keeps the error of a Stop that fails while the launch is pending, and shows it below the refusal's message when the launch is refused (S2)", async () => {
+    const { p, rejectStop } = await heldStop()
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await act(async () => {
+      rejectStop(STOP_FAILURE)
+      await flush()
+    })
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    await refuse(p)
+
+    await screen.findByRole('alert')
+    expect(bannerLines()).toEqual([REFUSAL_LINE, STOP_FAILURE_LINE])
+  })
+
+  it('drops the error of a Stop that fails after an accepted launch replaced its run (S2)', async () => {
+    const { p, rejectStop } = await heldStop()
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await act(async () => {
+      p.settle().resolve(8)
+      await flush()
+    })
+    await screen.findByText('running')
+
+    await act(async () => {
+      rejectStop(STOP_FAILURE)
+      await flush()
+    })
+
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('shows an unexpected error kept while the launch is pending as the second line of the refusal banner, and never its message (S3)', async () => {
+    const p = await heldPanel(() => Promise.reject(new Error('journal path /secret/work-area')))
+    await startStopAndHoldNext()
+    deliverCandidates(p.channels[0]!)
+    await waitFor(() => {
+      expect(p.listCalls).toHaveLength(1)
+    })
+    await tick()
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    await refuse(p)
+
+    const banner = await screen.findByRole('alert')
+    expect(bannerLines()).toEqual([REFUSAL_LINE, 'unexpected error'])
+    expect(banner.textContent).not.toContain('/secret/work-area')
+  })
+
+  it("ignores a candidates answer of a run an accepted launch replaced, even when it lands after the new run's own answer (S3, R3-run-request-map-pruning)", async () => {
+    const answers: ((rows: Candidate[]) => void)[] = []
+    const p = await heldPanel(
+      () =>
+        new Promise<Candidate[]>((resolve) => {
+          answers.push(resolve)
+        }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await screen.findByText('running')
+    deliverCandidates(p.channels[0]!)
+    await waitFor(() => {
+      expect(p.listCalls).toHaveLength(1)
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    await screen.findByText('killed')
+    fireEvent.click(screen.getByRole('button', { name: 'Start' }))
+    await act(async () => {
+      p.settle().resolve(8)
+      await flush()
+    })
+    await screen.findByText('running')
+    act(() => {
+      p.channels[1]!.onmessage({
+        stream: 'event',
+        body: { id: 8, seq: 1, droppedBefore: 0, kind: 'candidates', payload: CANDIDATES_SUMMARY },
+      })
+    })
+    await waitFor(() => {
+      expect(p.listCalls).toHaveLength(2)
+    })
+    await act(async () => {
+      answers[1]!(SAMPLE_CANDIDATES.slice(0, 1))
+      await flush()
+    })
+    expect(candidateRows().map((cells) => cells[0])).toEqual([SAMPLE_CANDIDATES[0]!.name])
+
+    await act(async () => {
+      answers[0]!(SAMPLE_CANDIDATES)
+      await flush()
+    })
+
+    expect(candidateRows().map((cells) => cells[0])).toEqual([SAMPLE_CANDIDATES[0]!.name])
   })
 
   it('refreshes the wrong-root findings on a misplaced frame from the outgoing run while the launch is pending, and from the run a refusal put back (S3)', async () => {

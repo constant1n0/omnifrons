@@ -4003,6 +4003,10 @@ export function AgentPanel() {
     if (activeId === null) return
     setError(null)
     const generation = spawnGenerationRef.current
+    // The run whose transcript is on screen at the click, as `runPublish`
+    // holds it: a failure landing after a launch went where that run's
+    // errors go ({@link showRunError}), not nowhere.
+    const errorGeneration = screenGeneration()
     try {
       const state = await harnessStop(activeId, STOP_DEADLINE_MS)
       if (!mountedRef.current) return
@@ -4018,8 +4022,7 @@ export function AgentPanel() {
       // Stop still enabled -- rather than pretending the process ended
       // (R3-006): the supervisor never confirmed a terminal state.
       if (!mountedRef.current) return
-      if (generation !== spawnGenerationRef.current) return
-      setError(isShellError(stopError) ? stopError : 'unexpected')
+      showRunError(errorGeneration, isShellError(stopError) ? stopError : 'unexpected')
     }
   }
 
@@ -4536,7 +4539,10 @@ export function AgentPanel() {
     const name = row.name
     const sha256 = row.sha256
     const inventory = appliedInventoryRef.current
-    const generation = spawnGenerationRef.current
+    // The run whose transcript is on screen at the click, as `runPublish`
+    // holds it: a failure landing after a launch went where that run's
+    // errors go ({@link showRunError}), not nowhere.
+    const errorGeneration = screenGeneration()
     setError(null)
     setIsApproving(true)
     try {
@@ -4549,8 +4555,7 @@ export function AgentPanel() {
     } catch (approveError: unknown) {
       if (!mountedRef.current) return
       if (inventory !== appliedInventoryRef.current) return
-      if (generation !== spawnGenerationRef.current) return
-      setError(isShellError(approveError) ? approveError : 'unexpected')
+      showRunError(errorGeneration, isShellError(approveError) ? approveError : 'unexpected')
     } finally {
       if (mountedRef.current) setIsApproving(false)
     }
