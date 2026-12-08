@@ -329,4 +329,83 @@ mod windows_containment {
             "the descendant left behind must be terminated"
         );
     }
+
+    /// A child that exited by itself, with no descendant, and is then
+    /// stopped: the stop reports its exit, with its code, not `Killed`.
+    #[test]
+    fn windows_a_stop_after_a_self_exit_reports_the_exit_code() {
+        let scratch = Scratch::new("job-stop-after-exit");
+        let go = scratch.file("exit-now");
+        let mut supervisor = TokioProcessSupervisor::new();
+        let id = supervisor
+            .spawn(
+                ProcessSpec::new(env!("CARGO_BIN_EXE_fake-agent")).with_args([
+                    "--exit-when".to_string(),
+                    go.display().to_string(),
+                    "--exit-code".to_string(),
+                    "7".to_string(),
+                ]),
+            )
+            .expect("spawn must succeed");
+        // Held by handle while the child is alive, so its exit is read from
+        // that very process.
+        let child = Process::open(id.0);
+        std::fs::write(&go, "go").expect("the go file must be writable");
+        assert!(
+            child.exits_within(BOUND),
+            "the fixture must exit once told to"
+        );
+
+        let state = supervisor
+            .stop(id, Duration::from_secs(10))
+            .expect("stop must succeed");
+
+        assert_eq!(state, ProcessTerminalState::Exited { code: Some(7) });
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Terminal(state)),
+            "the entry holds the same recorded state"
+        );
+        assert!(supervisor.running_ids().is_empty());
+    }
+
+    /// A stop whose deadline is already over cannot wait for the job to
+    /// empty. Whether the OS has finished the termination by the first
+    /// check is not controllable (no descendant can outlive
+    /// `TerminateJobObject`), so this pins what must hold either way: the
+    /// answer is `Killed` or `OrphanRiskUncertain`, never a panic or an
+    /// error, and a later stop with room settles the entry.
+    #[test]
+    fn windows_a_stop_with_no_time_left_never_fails_and_can_be_repeated() {
+        let scratch = Scratch::new("job-stop-zero");
+        let mut supervisor = TokioProcessSupervisor::new();
+        let run = spawn_with_grandchild(&mut supervisor, &scratch, &[]);
+
+        let first = supervisor
+            .stop(run.id, Duration::ZERO)
+            .expect("a stop past its deadline still answers");
+        assert!(
+            matches!(
+                first,
+                ProcessTerminalState::Killed | ProcessTerminalState::OrphanRiskUncertain
+            ),
+            "unexpected state {first:?}"
+        );
+
+        supervisor
+            .stop(run.id, Duration::from_secs(10))
+            .expect("a repeated stop with room must succeed");
+        assert!(
+            run.grandchild.exits_within(Duration::from_secs(10)),
+            "the grandchild must be gone"
+        );
+        let began = Instant::now();
+        while !matches!(supervisor.observe(run.id), Some(ProcessStatus::Terminal(_))) {
+            assert!(
+                began.elapsed() < BOUND,
+                "the entry never reached a terminal state"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }

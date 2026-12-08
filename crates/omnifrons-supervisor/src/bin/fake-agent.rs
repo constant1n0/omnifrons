@@ -116,7 +116,9 @@
 //! as `<path>` exists (or at the lifetime bound), leaving the grandchild
 //! running -- a child that exits by itself with a descendant still alive,
 //! at a moment the test chooses. Both are self-bounding like every mode
-//! here.
+//! here. `--exit-when <path>` on its own (no `--spawn-grandchild`) waits
+//! the same way and then exits with `--exit-code`, with no descendant at
+//! all: a child that exits by itself at a moment the test chooses.
 //!
 //! `--spawn-late-descendant` (unix): blocks `SIGTERM`, prints `ready`,
 //! waits for the process group's `SIGTERM` to actually arrive, and only
@@ -330,8 +332,8 @@ fn main() -> ExitCode {
         return ExitCode::from(exit_code);
     }
 
-    if let Some(pidfile) = &flags.spawn_grandchild {
-        run_spawn_grandchild(&mut stdout, pidfile, flags.exit_when.as_deref());
+    if flags.spawn_grandchild.is_some() || flags.exit_when.is_some() {
+        run_spawn_grandchild(&mut stdout, &flags);
         return ExitCode::from(exit_code);
     }
 
@@ -555,16 +557,24 @@ fn run_spawn_late_descendant(stdout: &mut impl Write) {
 /// `--spawn-grandchild <pidfile>`: spawn a descendant, record its pid in
 /// `pidfile`, then sleep out this process's lifetime -- or, with
 /// `exit_when`, only until that path exists, and then return, leaving the
-/// descendant running.
-fn run_spawn_grandchild(stdout: &mut impl Write, pidfile: &Path, exit_when: Option<&Path>) {
-    let pid = spawn_descendant(stdout, "--ignore-sigterm-sleep");
-    let staging = pidfile.with_extension("tmp");
-    std::fs::write(&staging, pid.to_string()).expect("the pid file must be writable");
-    std::fs::rename(&staging, pidfile).expect("the pid file must be renamed into place");
-    let Some(path) = exit_when else {
+/// descendant running. Without a `pidfile` (`--exit-when` alone) no
+/// descendant is spawned at all.
+fn run_spawn_grandchild(stdout: &mut impl Write, flags: &Flags) {
+    if let Some(pidfile) = flags.spawn_grandchild.as_deref() {
+        let pid = spawn_descendant(stdout, "--ignore-sigterm-sleep");
+        let staging = pidfile.with_extension("tmp");
+        std::fs::write(&staging, pid.to_string()).expect("the pid file must be writable");
+        std::fs::rename(&staging, pidfile).expect("the pid file must be renamed into place");
+    }
+    let Some(path) = flags.exit_when.as_deref() else {
         sleep_out_lifetime();
         return;
     };
+    wait_for_path(path);
+}
+
+/// Wait until `path` exists, or out this process's lifetime bound.
+fn wait_for_path(path: &Path) {
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(DESCENDANT_LIFETIME_SECS);
     while !path.exists() && std::time::Instant::now() < deadline {

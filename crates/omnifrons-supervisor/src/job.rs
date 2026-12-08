@@ -23,6 +23,7 @@ use std::io;
 use std::mem;
 use std::os::windows::io::RawHandle;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
@@ -46,6 +47,10 @@ fn size_u32<T>() -> u32 {
 /// tree it contains.
 pub(crate) struct Job {
     handle: HANDLE,
+    /// Set when the child exited before it could be assigned to this job
+    /// (`windows::contain`): the job then holds nothing, yet it proves
+    /// nothing about what that child may have started before it exited.
+    unproven: AtomicBool,
 }
 
 // SAFETY: a Job Object handle is a kernel object reference, usable from any
@@ -69,7 +74,10 @@ impl Job {
             return Err(io::Error::last_os_error());
         }
         // From here `Drop` closes the handle on every early return.
-        let job = Self { handle };
+        let job = Self {
+            handle,
+            unproven: AtomicBool::new(false),
+        };
 
         // SAFETY: an all-zero `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is a
         // valid value (integers and a plain struct of integers).
@@ -89,6 +97,17 @@ impl Job {
             return Err(io::Error::last_os_error());
         }
         Ok(job)
+    }
+
+    /// Record that the child left before it was assigned: this job cannot
+    /// vouch for its descendants, so the run's verdict is never a clean exit.
+    pub(crate) fn mark_unproven(&self) {
+        self.unproven.store(true, Ordering::Release);
+    }
+
+    /// Whether [`mark_unproven`](Self::mark_unproven) was called.
+    pub(crate) fn is_unproven(&self) -> bool {
+        self.unproven.load(Ordering::Acquire)
     }
 
     /// Put the process `process` (a handle with `PROCESS_SET_QUOTA` and
