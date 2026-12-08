@@ -106,6 +106,18 @@
 //! `--ignore-sigterm-sleep`, so it stays inside the process group and
 //! simply refuses the group's `SIGTERM`.
 //!
+//! `--spawn-grandchild <pidfile>` (`tests/child_termination.rs`, the
+//! Windows Job Object tests): spawns this same binary in
+//! `--ignore-sigterm-sleep` mode (which on Windows is simply a bounded
+//! sleep), waits for its handshake, writes its pid into `<pidfile>` (to a
+//! sibling temporary file first, then renamed, so a reader never sees a
+//! partial pid), prints `descendant-pid <pid>`, then sleeps out its own
+//! lifetime. With `--exit-when <path>` this process instead exits as soon
+//! as `<path>` exists (or at the lifetime bound), leaving the grandchild
+//! running -- a child that exits by itself with a descendant still alive,
+//! at a moment the test chooses. Both are self-bounding like every mode
+//! here.
+//!
 //! `--spawn-late-descendant` (unix): blocks `SIGTERM`, prints `ready`,
 //! waits for the process group's `SIGTERM` to actually arrive, and only
 //! then spawns an `--ignore-sigterm-sleep` descendant -- one that by
@@ -190,6 +202,8 @@ struct Flags {
     spawn_escaping_descendant: bool,
     spawn_stubborn_descendant: bool,
     spawn_late_descendant: bool,
+    spawn_grandchild: Option<PathBuf>,
+    exit_when: Option<PathBuf>,
     setsid_sleep: bool,
     ignore_sigterm_sleep: bool,
     report_output_dir: bool,
@@ -220,6 +234,18 @@ fn parse_flags(args: &[String]) -> Flags {
             "--spawn-escaping-descendant" => flags.spawn_escaping_descendant = true,
             "--spawn-stubborn-descendant" => flags.spawn_stubborn_descendant = true,
             "--spawn-late-descendant" => flags.spawn_late_descendant = true,
+            "--spawn-grandchild" => {
+                i += 1;
+                flags.spawn_grandchild = Some(PathBuf::from(
+                    args.get(i).expect("--spawn-grandchild requires a path"),
+                ));
+            }
+            "--exit-when" => {
+                i += 1;
+                flags.exit_when = Some(PathBuf::from(
+                    args.get(i).expect("--exit-when requires a path"),
+                ));
+            }
             "--setsid-sleep" => flags.setsid_sleep = true,
             "--ignore-sigterm-sleep" => flags.ignore_sigterm_sleep = true,
             "--report-output-dir" => flags.report_output_dir = true,
@@ -301,6 +327,11 @@ fn main() -> ExitCode {
 
     if flags.spawn_late_descendant {
         run_spawn_late_descendant(&mut stdout);
+        return ExitCode::from(exit_code);
+    }
+
+    if let Some(pidfile) = &flags.spawn_grandchild {
+        run_spawn_grandchild(&mut stdout, pidfile, flags.exit_when.as_deref());
         return ExitCode::from(exit_code);
     }
 
@@ -521,9 +552,29 @@ fn run_spawn_late_descendant(stdout: &mut impl Write) {
     spawn_descendant(stdout, "--ignore-sigterm-sleep");
 }
 
+/// `--spawn-grandchild <pidfile>`: spawn a descendant, record its pid in
+/// `pidfile`, then sleep out this process's lifetime -- or, with
+/// `exit_when`, only until that path exists, and then return, leaving the
+/// descendant running.
+fn run_spawn_grandchild(stdout: &mut impl Write, pidfile: &Path, exit_when: Option<&Path>) {
+    let pid = spawn_descendant(stdout, "--ignore-sigterm-sleep");
+    let staging = pidfile.with_extension("tmp");
+    std::fs::write(&staging, pid.to_string()).expect("the pid file must be writable");
+    std::fs::rename(&staging, pidfile).expect("the pid file must be renamed into place");
+    let Some(path) = exit_when else {
+        sleep_out_lifetime();
+        return;
+    };
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(DESCENDANT_LIFETIME_SECS);
+    while !path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Spawn this same binary once more in `mode` and announce its pid, once
-/// the descendant has reported that it is ready.
-fn spawn_descendant(stdout: &mut impl Write, mode: &str) {
+/// the descendant has reported that it is ready. Returns that pid.
+fn spawn_descendant(stdout: &mut impl Write, mode: &str) -> u32 {
     let executable = std::env::current_exe().expect("this fixture must know its own path");
     // Deliberately never waited on: this process is about to be stopped,
     // and whether its descendant outlives it is exactly what the test
@@ -551,7 +602,9 @@ fn spawn_descendant(stdout: &mut impl Write, mode: &str) {
         DESCENDANT_READY_LINE,
         "the descendant must announce itself with the agreed handshake line"
     );
-    emit(stdout, &format!("descendant-pid {}", descendant.id()));
+    let pid = descendant.id();
+    emit(stdout, &format!("descendant-pid {pid}"));
+    pid
 }
 
 /// `--pty-report`: whether each standard stream is a terminal, the three

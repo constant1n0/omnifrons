@@ -1,16 +1,20 @@
 //! Rust process supervisor: implements `omnifrons_app::ProcessSupervisor`
-//! over `tokio::process`, with Unix process-group termination and a
-//! Windows Job Object stub.
+//! over `tokio::process`, with Unix process-group termination and Windows
+//! Job Object containment.
 //!
 //! Containment is platform-specific and "must be proven in the planned
 //! desktop verification plan" (docs/adr/0002-desktop-technology-stack.md §
 //! Process supervision). On Unix this crate spawns each child in its own
 //! process group and terminates the whole group (SIGTERM, then SIGKILL
-//! after the deadline). On Windows, group termination is not yet proven --
-//! that requires a Job Object policy (VP-001 VP-S5) -- so `stop` reports
-//! [`ProcessTerminalState::OrphanRiskUncertain`] there rather than a false
-//! "cleanly stopped" (docs/target-architecture.md § Required failure
-//! states).
+//! after the deadline). On Windows it spawns each child into its own Job
+//! Object (`KILL_ON_JOB_CLOSE`, no breakaway) and `stop` terminates the
+//! whole job, reporting [`ProcessTerminalState::Killed`] only once the child
+//! is reaped and the job is empty, and
+//! [`ProcessTerminalState::OrphanRiskUncertain`] when that is not confirmed
+//! by the deadline rather than a false "cleanly stopped"
+//! (docs/target-architecture.md § Required failure states). That the
+//! containment holds on a real Windows host is evidence the Windows CI job
+//! provides (VP-001 VP-S5), not something this crate asserts by itself.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -35,6 +39,13 @@ pub mod demo;
 /// that a stopped child left nothing running behind it.
 #[cfg(target_os = "linux")]
 mod descendants;
+/// Windows Job Object containment: the only `unsafe` code of the Windows
+/// build, every call isolated behind the safe [`job::Job`] type and
+/// documented in `job.rs`. The workspace denies `unsafe_code`; this module
+/// is the one explicit exception on Windows, like `pty.rs` on unix.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod job;
 mod lock_recovery;
 mod output_capture;
 #[cfg(unix)]
@@ -945,7 +956,7 @@ impl SelfExitReaper {
             let Some(tracked) = children.get_mut(&self.id) else {
                 return ReapAttempt::Finished;
             };
-            let Tracked::Running(child, ..) = tracked else {
+            let Tracked::Running(child, .., contained) = tracked else {
                 return ReapAttempt::ReapedElsewhere;
             };
             // Checked with `children` held (the only nesting of the two
@@ -956,9 +967,7 @@ impl SelfExitReaper {
             }
             match reap_after_exit_census(child, exit) {
                 Ok(Some((status, members))) => {
-                    let state = ProcessTerminalState::Exited {
-                        code: status.code(),
-                    };
+                    let state = reaped_state(self.id, status, contained);
                     // Registered in the same critical section as the flip,
                     // so no `observe`/`stop` can see the `Terminal` entry
                     // without also seeing that its verdict is still owed.
@@ -1175,8 +1184,9 @@ impl Census {
     // Takes `&self` it does not read, so this stub keeps the exact shape
     // the Linux census has and `stop` stays one platform-independent call
     // site (`clippy::unused_self` would have it an associated function).
-    // The call sites are unix-only: `windows::stop` never settles, so
-    // on Windows the stub is compiled but never used.
+    // The call sites are unix-only: `windows::stop` proves its stop with the
+    // child's job, not a census, so on Windows the stub is compiled but
+    // never used.
     #[allow(clippy::unused_self)]
     #[cfg_attr(not(unix), allow(dead_code))]
     fn settle<P>(&self, _pgid: P, reaped: ProcessTerminalState) -> ProcessTerminalState {
@@ -2075,6 +2085,9 @@ enum Tracked {
             expect(dead_code, reason = "held for its drop at reap, never read")
         )]
         KeptMaster,
+        // The child's Job Object on Windows (`()` elsewhere): read by `stop`
+        // and the reap, and closing it with the entry kills the tree.
+        Contained,
     ),
     /// Confirmed terminal: the `Child` handle has been dropped, and this
     /// state is returned directly to any later `stop`/`observe` call.
@@ -2155,6 +2168,81 @@ impl Drop for Refreshing {
         *refreshing = refreshing.saturating_sub(1);
         drop(refreshing);
         self.0.idle.notify_all();
+    }
+}
+
+/// What contains a running child's descendants: its Job Object on Windows,
+/// held by the child's entry so that evicting or dropping the entry closes
+/// the job and kills whatever is left in it (`KILL_ON_JOB_CLOSE`). Nothing on
+/// unix, where the process group the child leads does that job
+/// (`unix::stop`).
+#[cfg(windows)]
+type Contained = job::Job;
+/// No job off Windows: the process group contains the child.
+#[cfg(not(windows))]
+type Contained = ();
+
+/// The containment for a child about to be spawned ([`Contained`]).
+#[cfg(windows)]
+fn new_contained() -> Result<Contained, SupervisorError> {
+    job::Job::new()
+        .map_err(|error| SupervisorError::Spawn(format!("could not create a job object: {error}")))
+}
+
+/// Nothing to create off Windows.
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)]
+const fn new_contained() -> Result<Contained, SupervisorError> {
+    Ok(())
+}
+
+/// Whether the job of a child that was just reaped still holds a process,
+/// terminating those that remain: the child exited by itself, and a
+/// descendant outlived it. Such a run is settled orphan-risk/uncertain, as a
+/// descendant left running after a self-exit is on unix; the job is
+/// terminated here because the entry's eviction to `Terminal` closes it
+/// anyway and nothing could then be checked. A job that cannot be queried is
+/// treated as not empty.
+#[cfg(windows)]
+fn contained_leftovers(id: ProcessId, contained: &Contained) -> bool {
+    let remaining = match contained.active_processes() {
+        Ok(0) => return false,
+        Ok(remaining) => remaining.to_string(),
+        Err(error) => format!("an unknown number ({error})"),
+    };
+    tracing::warn!(
+        pid = id.0,
+        remaining,
+        "a self-exited child's job still holds processes; terminating them, orphan-risk/uncertain"
+    );
+    if let Err(error) = contained.terminate(1) {
+        tracing::warn!(pid = id.0, %error, "terminating a self-exited child's job failed");
+    }
+    true
+}
+
+/// Nothing outlives a reaped child unseen off Windows: the process-group
+/// census decides that (`self_exit_verdict`).
+#[cfg(not(windows))]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn contained_leftovers(_id: ProcessId, _contained: &Contained) -> bool {
+    false
+}
+
+/// The reap-derived state of a child that exited with `status`: its exit,
+/// unless its job still held a process ([`contained_leftovers`]).
+#[cfg_attr(not(windows), allow(clippy::trivially_copy_pass_by_ref))]
+fn reaped_state(
+    id: ProcessId,
+    status: std::process::ExitStatus,
+    contained: &Contained,
+) -> ProcessTerminalState {
+    if contained_leftovers(id, contained) {
+        ProcessTerminalState::OrphanRiskUncertain
+    } else {
+        ProcessTerminalState::Exited {
+            code: status.code(),
+        }
     }
 }
 
@@ -2693,6 +2781,11 @@ impl TokioProcessSupervisor {
         #[cfg(not(unix))]
         let kept_master: KeptMaster = ();
 
+        // On Windows the job is created before the spawn, so a failure to
+        // make one refuses the launch with nothing running.
+        #[cfg_attr(not(windows), allow(clippy::let_unit_value))]
+        let contained: Contained = new_contained()?;
+
         // Best-effort safety net: if this supervisor is dropped without an
         // explicit `stop` for this child (a panicking test, an early
         // return), `Drop` below still tries to signal it, but `kill_on_drop`
@@ -2728,6 +2821,13 @@ impl TokioProcessSupervisor {
         {
             tracing::error!(%error, "close-on-exec restore on sealed memfd failed");
         }
+        // Assigned to its job at once, still under the lock
+        // ([`windows::contain`] documents the window before it).
+        #[cfg(windows)]
+        let containment = spawned
+            .as_ref()
+            .ok()
+            .map(|child| windows::contain(child, &contained));
         drop(guard);
 
         let mut child = spawned.map_err(|error| {
@@ -2735,6 +2835,14 @@ impl TokioProcessSupervisor {
             tracing::warn!(%program, %error, "failed to spawn process");
             SupervisorError::Spawn(error.to_string())
         })?;
+        #[cfg(windows)]
+        if let Some(Err(error)) = containment {
+            return Err(windows::refuse_uncontained(
+                &mut child,
+                program_label,
+                &error,
+            ));
+        }
         let pid = child
             .id()
             .ok_or_else(|| SupervisorError::Spawn("spawned child reported no pid".to_string()))?;
@@ -2780,7 +2888,13 @@ impl TokioProcessSupervisor {
         let recorded = RecordedCensus::default();
         lock_recovery::lock(&self.inner.children, "children").insert(
             id,
-            Tracked::Running(Box::new(child), started, Arc::clone(&recorded), kept_master),
+            Tracked::Running(
+                Box::new(child),
+                started,
+                Arc::clone(&recorded),
+                kept_master,
+                contained,
+            ),
         );
 
         // From spawn, not from the readers' end: a descendant that inherited
@@ -3131,7 +3245,13 @@ impl ProcessSupervisor for TokioProcessSupervisor {
         }
         #[cfg(windows)]
         {
-            windows::stop(&self.inner.children, &self.inner.outputs, id, deadline)
+            windows::stop(
+                &self.inner.children,
+                &self.inner.terminal_order,
+                &self.inner.outputs,
+                id,
+                deadline,
+            )
         }
     }
 
@@ -3220,12 +3340,10 @@ impl ProcessSupervisor for TokioProcessSupervisor {
             }
             Tracked::Running(..) if reaper_active => Some(ProcessStatus::Running),
             // Without a census taken above, nothing is reaped.
-            Tracked::Running(child, ..) => {
+            Tracked::Running(child, .., contained) => {
                 match reap_after_exit_census(child, exit.take().unwrap_or(ExitCensus::Running)) {
                     Ok(Some((status, members))) => {
-                        let state = ProcessTerminalState::Exited {
-                            code: status.code(),
-                        };
+                        let state = reaped_state(id, status, contained);
                         // Confirmed reaped: evict now, so nothing ever touches
                         // this pid/pgid again.
                         *tracked = Tracked::Terminal(state);
@@ -3314,9 +3432,12 @@ impl Drop for Inner {
     /// still knows its process is un-reaped, so its own drop signals a pid
     /// that is still its own.
     ///
-    /// This does not attempt Windows containment (the Job Object policy
-    /// VP-001 VP-S5 needs is not yet implemented there, matching `stop`'s
-    /// own honesty about that gap).
+    /// On Windows this terminates the job of every entry still `Running`
+    /// (`windows::terminate_all`), killing each child with whatever it
+    /// spawned. That is no more than what dropping the entries does next
+    /// (`KILL_ON_JOB_CLOSE` closes each job with its entry, and the OS closes
+    /// them if the process itself crashes), done here first so the readers
+    /// the driver thread still runs see the pipes end before it is stopped.
     ///
     /// ## Order: kill and reap *before* stopping the driver thread
     ///
@@ -3390,6 +3511,9 @@ impl Drop for Inner {
                 }
             }
         }
+
+        #[cfg(windows)]
+        windows::terminate_all(&self.children);
 
         if let Some(shutdown) = self.driver_shutdown.take() {
             // The driver thread's receiver can only already be gone if the
@@ -3481,7 +3605,7 @@ mod unix {
                         .cloned(),
                     None,
                 ),
-                Some(Tracked::Running(_, _, kept, _)) => (None, None, Some(Arc::clone(kept))),
+                Some(Tracked::Running(_, _, kept, ..)) => (None, None, Some(Arc::clone(kept))),
             }
         };
         // Already confirmed terminal: report the same recorded state again.
@@ -3925,46 +4049,178 @@ mod unix {
     }
 }
 
+/// Windows containment: a Job Object per child ([`job`]), created and
+/// assigned at spawn ([`contain`]), terminated whole by `stop` and by the
+/// supervisor's drop, with `KILL_ON_JOB_CLOSE` as the backstop when the entry
+/// is evicted or this process dies.
+///
+/// A job holds the child's descendants wherever they go: unlike a unix
+/// process group, a descendant cannot leave it (no breakaway is allowed), so
+/// "the child is reaped and the job is empty" is a proof of containment
+/// where the unix side needs a `/proc` census. `stop` reports
+/// [`ProcessTerminalState::Killed`] on exactly that proof, evicts the entry
+/// to `Terminal`, and so frees the running cap and lets output capture send
+/// its final `State` frame. Otherwise (the deadline passed with the child
+/// unreaped or the job not empty) it reports `OrphanRiskUncertain` and
+/// leaves the entry `Running`, as the unix side does for an unconfirmed
+/// stop: the `Child` is still live, so its pid cannot have been recycled.
+///
+/// What this cannot cover: the instants between a child's creation and its
+/// assignment to the job ([`contain`]), and a Windows host that refuses
+/// nested jobs (assignment then fails and the spawn is refused).
 #[cfg(windows)]
 mod windows {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
+    use std::io;
     use std::sync::Mutex;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use omnifrons_app::{ProcessId, ProcessTerminalState, SupervisorError};
+    use tokio::process::Child;
 
-    use crate::Tracked;
-    use crate::output_capture::OutputTable;
+    use crate::job::Job;
+    use crate::output_capture::{self, OutputTable};
+    use crate::{Tracked, record_terminal_order};
 
-    /// Stub pending the Job Object implementation (VP-001 VP-S5).
+    /// How often `stop` re-checks the child and its job.
+    const POLL_INTERVAL: Duration = Duration::from_millis(20);
+    /// How long a refused spawn waits for its killed child to be reapable.
+    const REFUSED_REAP_BUDGET: Duration = Duration::from_millis(500);
+    /// The exit code the job's processes are terminated with.
+    const TERMINATED_EXIT_CODE: u32 = 1;
+
+    /// Assign `child` to `job`. Called under the spawn lock, right after the
+    /// spawn.
     ///
-    /// Windows process-group termination is not yet proven: without a Job
-    /// Object policy, a breakaway-attempting descendant may survive
-    /// unnoticed. Until that is implemented and verified, this always
-    /// reports `OrphanRiskUncertain` rather than a containment claim this
-    /// crate cannot back (docs/target-architecture.md § Required failure
-    /// states; docs/adr/0002-desktop-technology-stack.md § Process
-    /// supervision). Because containment is unproven, a confirmed reap
-    /// never happens here either, so the entry is deliberately never
-    /// evicted to `Terminal`: every call, including a repeat one, takes the
-    /// same honest, unproven path. Output capture's final `State` frame is
-    /// consequently never sent on Windows either -- the same, already-
-    /// documented gap, not a new one (`output_capture`'s own doc comment).
+    /// The child starts running at `spawn`, so for the instants between its
+    /// creation and this call it is outside the job: a child that spawns a
+    /// descendant in that window leaves it uncontained. That is the price of
+    /// assigning from this side (a suspended start needs a different spawn
+    /// API than Tokio's); in practice an agent has not got far enough through
+    /// its start-up to launch anything by then. If the assignment fails the
+    /// spawn is refused ([`refuse_uncontained`]): nothing may run
+    /// uncontained.
+    pub(crate) fn contain(child: &Child, job: &Job) -> io::Result<()> {
+        let handle = child.raw_handle().ok_or_else(|| {
+            io::Error::other("the child already exited, so there is no process handle")
+        })?;
+        job.assign(handle)
+    }
+
+    /// Refuse a spawn whose child could not be assigned to its job: kill the
+    /// child and give its reap a brief, bounded chance, so nothing is left
+    /// running (the `Child`'s `kill_on_drop` is the backstop), and return the
+    /// error the launch fails with.
+    pub(crate) fn refuse_uncontained(
+        child: &mut Child,
+        program_label: &str,
+        cause: &io::Error,
+    ) -> SupervisorError {
+        tracing::warn!(
+            program = %crate::program_log_name(program_label),
+            error = %cause,
+            "refusing a process that could not be contained in a job object"
+        );
+        if let Err(error) = child.start_kill() {
+            tracing::warn!(%error, "killing a process that could not be contained failed");
+        } else {
+            let began = Instant::now();
+            while began.elapsed() < REFUSED_REAP_BUDGET {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        }
+        SupervisorError::Spawn(format!(
+            "could not contain the process in a job object: {cause}"
+        ))
+    }
+
+    /// Terminate the job of every entry still `Running`: the supervisor is
+    /// being dropped. Best effort, as `Drop` is: the entries' own drop closes
+    /// each job next.
+    pub(crate) fn terminate_all(children: &Mutex<HashMap<ProcessId, Tracked>>) {
+        let guard = crate::lock_recovery::lock(children, "children");
+        for (id, tracked) in guard.iter() {
+            if let Tracked::Running(.., job) = tracked
+                && let Err(error) = job.terminate(TERMINATED_EXIT_CODE)
+            {
+                tracing::warn!(
+                    pid = id.0,
+                    %error,
+                    "best-effort job termination on supervisor drop failed"
+                );
+            }
+        }
+    }
+
+    /// Terminate the job of `id`, then wait up to `deadline` for the child to
+    /// be reaped and the job to be empty.
+    ///
+    /// Returns `Killed` when both are confirmed, evicting the entry to
+    /// `Terminal` and recording it as the unix side records a reap
+    /// (`record_terminal_order`, then the final `State` frame).
+    /// `OrphanRiskUncertain` when the termination failed or the deadline
+    /// passed first; the entry then stays `Running`.
     pub(crate) fn stop(
         children: &Mutex<HashMap<ProcessId, Tracked>>,
-        _outputs: &OutputTable,
+        terminal_order: &Mutex<VecDeque<ProcessId>>,
+        outputs: &OutputTable,
         id: ProcessId,
-        _deadline: Duration,
+        deadline: Duration,
     ) -> Result<ProcessTerminalState, SupervisorError> {
-        let mut guard = crate::lock_recovery::lock(children, "children");
-        match guard.get_mut(&id).ok_or(SupervisorError::UnknownProcess)? {
-            Tracked::Terminal(state) => Ok(*state),
-            Tracked::Running(child, ..) => {
-                // Best-effort direct-child termination; containment of any
-                // descendant it spawned is unproven without a Job Object.
-                let _ = child.start_kill();
-                Ok(ProcessTerminalState::OrphanRiskUncertain)
+        {
+            let guard = crate::lock_recovery::lock(children, "children");
+            match guard.get(&id).ok_or(SupervisorError::UnknownProcess)? {
+                // Already confirmed terminal: the same recorded state again.
+                Tracked::Terminal(state) => return Ok(*state),
+                Tracked::Running(.., job) => {
+                    tracing::debug!(pid = id.0, "terminating the child's job object");
+                    // A failure is not final: the job may be empty already
+                    // (the child exited on its own), which the poll below
+                    // confirms or does not.
+                    if let Err(error) = job.terminate(TERMINATED_EXIT_CODE) {
+                        tracing::warn!(pid = id.0, %error, "TerminateJobObject failed");
+                    }
+                }
             }
+        }
+
+        let start = Instant::now();
+        loop {
+            {
+                let mut guard = crate::lock_recovery::lock(children, "children");
+                let tracked = guard.get_mut(&id).expect("checked present above");
+                let Tracked::Running(child, .., job) = tracked else {
+                    // Settled meanwhile (`observe`): report that state.
+                    let Tracked::Terminal(state) = tracked else {
+                        unreachable!("the entry is not Running, so it is Terminal")
+                    };
+                    return Ok(*state);
+                };
+                // `try_wait` keeps answering with the status once it reaped.
+                if matches!(child.try_wait(), Ok(Some(_)))
+                    && matches!(job.active_processes(), Ok(0))
+                {
+                    let state = ProcessTerminalState::Killed;
+                    *tracked = Tracked::Terminal(state);
+                    drop(guard);
+                    record_terminal_order(children, terminal_order, id);
+                    output_capture::record_confirmed_state(outputs, id, state);
+                    return Ok(state);
+                }
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= deadline {
+                tracing::warn!(
+                    pid = id.0,
+                    ?deadline,
+                    "the child or its job was not gone by the deadline; orphan-risk/uncertain"
+                );
+                return Ok(ProcessTerminalState::OrphanRiskUncertain);
+            }
+            std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_sub(elapsed)));
         }
     }
 }

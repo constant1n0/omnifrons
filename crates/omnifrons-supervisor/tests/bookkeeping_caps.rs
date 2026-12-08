@@ -117,27 +117,22 @@ fn a_17th_concurrently_running_process_is_refused() {
         }
     }
 
-    // On Windows, `stop` is the honest Job Object placeholder (VP-001
-    // VP-S5, `crates/omnifrons-supervisor/src/lib.rs` `windows::stop`): it
-    // cannot prove descendant containment, so its immediate result is
-    // `OrphanRiskUncertain`. A later `observe` may still confirm that the
-    // direct child reaped and move the entry to `Terminal`; that confirmed
-    // terminal state releases the running-process quota.
+    // On Windows, `stop` terminates the child's Job Object and confirms the
+    // reap and the empty job (`crates/omnifrons-supervisor/src/lib.rs`
+    // `windows::stop`), so it reports `Killed` and evicts the entry itself:
+    // the running-process quota is free as soon as `stop` returns, with no
+    // later `observe` needed.
     #[cfg(windows)]
     {
         for &id in &spawned {
             let stopped = supervisor
                 .stop(id, Duration::from_secs(3))
-                .expect("stop must still succeed (best-effort direct-child kill) even though containment is unproven");
+                .expect("stop must succeed");
             assert_eq!(
                 stopped,
-                ProcessTerminalState::OrphanRiskUncertain,
-                "Windows stop must honestly report OrphanRiskUncertain, never a confirmed reap"
+                ProcessTerminalState::Killed,
+                "Windows stop confirms the reap and the empty job"
             );
-        }
-
-        for &id in &spawned {
-            wait_for_terminal(&supervisor, id);
         }
 
         let after_cleanup =

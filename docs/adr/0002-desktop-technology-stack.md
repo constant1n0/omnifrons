@@ -54,7 +54,7 @@ The supervisor owns process start, stdout/stderr draining, framing, bounded queu
 
 Containment is platform-specific and must be proven in the planned desktop verification plan:
 
-- Windows: Job Object policy and breakaway behavior.
+- Windows: Job Object policy and breakaway behavior. The supervisor now runs each child in its own Job Object (`KILL_ON_JOB_CLOSE`, no breakaway; see `docs/spike-log.md` § Windows Job Objects); the proof on a Windows host is still this plan's.
 - Linux: supported cgroup/process-group/watchdog mechanism and documented fallback.
 - macOS: process-group/watchdog behavior and explicit daemonization limits.
 

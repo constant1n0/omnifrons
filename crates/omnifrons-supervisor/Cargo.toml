@@ -30,6 +30,23 @@ tracing.workspace = true
 # "signal" already enables.
 nix = { version = "0.31.3", default-features = false, features = ["signal", "fs", "term"] }
 
+[target.'cfg(windows)'.dependencies]
+# Job Object containment (`src/job.rs`, the one place that calls these):
+# "Win32_System_JobObjects" for `CreateJobObjectW`, `SetInformationJobObject`,
+# `AssignProcessToJobObject`, `TerminateJobObject` and
+# `QueryInformationJobObject`; "Win32_System_Threading" because the extended
+# limit record embeds `IO_COUNTERS` (the feature gate on that struct);
+# "Win32_Foundation" for `HANDLE` and `CloseHandle`; "Win32_Security" for the
+# `SECURITY_ATTRIBUTES` pointer `CreateJobObjectW` takes. Verified against
+# the vendored 0.61.2 source, the version `Cargo.lock` already holds through
+# tokio. The integration tests use the same crate to probe a grandchild.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 omnifrons-app = { path = "../omnifrons-app", features = ["contract-tests"] }
 # Added for spike slice 5's `tests/outbox_launch.rs`, which checks the

@@ -11,23 +11,19 @@
 //! portably is exactly the kind of platform-specific proof VP-001 owns,
 //! not this skeleton contract test.
 //!
-//! Gated `#[cfg(unix)]`/`#[cfg(windows)]` per test, like
-//! `child_termination.rs`: on Windows, `TokioProcessSupervisor::stop`
-//! always reports `OrphanRiskUncertain` (Job Object containment is not yet
-//! proven, VP-001 VP-S5), which would violate `process_supervisor_contract`
-//! -- so Windows instead runs
-//! `unproven_descendants_yield_orphan_risk_uncertain`, asserting that
-//! honest-uncertainty behaviour directly.
+//! Gated `#[cfg(unix)]`: the contract's probe process is a unix program
+//! (`sleep`). Windows has no counterpart here: Windows `stop` proves its
+//! descendants stopped through the child's Job Object, and
+//! `child_termination.rs` asserts that against a real grandchild.
 //!
 //! No local `contract-tests` feature gate is needed here: the
 //! `omnifrons-app` dev-dependency below always enables its own
 //! `contract-tests` feature (see this crate's `Cargo.toml`), so
 //! `omnifrons_app::contract` is available to every test in this crate.
 
+#[cfg(unix)]
 use omnifrons_supervisor::TokioProcessSupervisor;
 
-#[cfg(windows)]
-use omnifrons_app::contract::process_supervisor::unproven_descendants_yield_orphan_risk_uncertain;
 #[cfg(unix)]
 use omnifrons_app::contract::process_supervisor::{
     process_supervisor_contract, stop_is_idempotent_after_terminal_state,
@@ -45,8 +41,8 @@ fn real_supervisor_stop_is_idempotent_after_terminal_state() {
     stop_is_idempotent_after_terminal_state(TokioProcessSupervisor::new);
 }
 
-#[cfg(windows)]
-#[test]
-fn windows_stub_reports_orphan_risk_uncertain_on_stop() {
-    unproven_descendants_yield_orphan_risk_uncertain(TokioProcessSupervisor::new);
-}
+// No Windows counterpart of `unproven_descendants_yield_orphan_risk_uncertain`:
+// that contract describes a supervisor that cannot prove its descendants
+// stopped, which was the Windows stub. Windows `stop` now proves it through
+// the child's Job Object, and `tests/child_termination.rs` asserts `Killed`
+// against a real grandchild there.

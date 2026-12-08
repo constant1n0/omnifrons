@@ -6,10 +6,11 @@
 //! and that the PID is actually gone (unix: `kill(pid, 0)` fails with
 //! `ESRCH`) -- not just that our own bookkeeping says so.
 
-// Everything below (imports included) is `#[cfg(unix)]`-only: the only
-// active test on Windows is the stub further down, which uses none of it,
-// and an unconditional import/const here would otherwise be an unused-item
-// warning on that platform -- denied as an error by `-D warnings`.
+// Everything below (imports included) is `#[cfg(unix)]`-only: the Windows
+// tests live in `windows_containment` further down, which imports what it
+// needs itself, and an unconditional import/const here would otherwise be
+// an unused-item warning on that platform -- denied as an error by
+// `-D warnings`.
 
 #[cfg(unix)]
 use std::time::Duration;
@@ -109,9 +110,223 @@ fn dropping_the_supervisor_kills_running_children() {
     }
 }
 
+/// Windows Job Object containment (`docs/spike-log.md` § Windows Job
+/// Objects, VP-001 VP-S5), against a real grandchild: the `fake-agent`
+/// fixture spawns a bounded-lifetime copy of itself and records its pid
+/// (`--spawn-grandchild`), and each test holds a handle to that grandchild
+/// opened while it is alive, so "gone" is read from that very process and
+/// never from a pid the OS may have reused.
+///
+/// The one `unsafe` in this file is the handful of Win32 calls of the
+/// [`Process`] helper below, each with its `SAFETY` note, as
+/// `pty_exit_drain_probe.rs` does for its own.
 #[cfg(windows)]
-#[test]
-#[ignore = "VP-001 VP-S5: Job Object containment not yet implemented"]
-fn windows_job_object_containment_terminates_descendants() {
-    unimplemented!("Job Object containment pending VP-001 VP-S5 evidence")
+#[allow(unsafe_code)]
+mod windows_containment {
+    use std::io;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use omnifrons_app::{
+        ProcessId, ProcessSpec, ProcessStatus, ProcessSupervisor as _, ProcessTerminalState,
+    };
+    use omnifrons_supervisor::TokioProcessSupervisor;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    /// Generous: these tests spawn and reap real processes on a loaded CI
+    /// runner, and nothing here waits this long unless it is about to fail.
+    const BOUND: Duration = Duration::from_secs(30);
+
+    /// A handle to one process, opened while it was alive.
+    struct Process(HANDLE);
+
+    impl Process {
+        fn open(pid: u32) -> Self {
+            // SAFETY: plain call; the result is checked before use.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            assert!(
+                !handle.is_null(),
+                "opening process {pid} failed: {}",
+                io::Error::last_os_error()
+            );
+            Self(handle)
+        }
+
+        /// Whether the process ends within `bound`.
+        fn exits_within(&self, bound: Duration) -> bool {
+            let millis = u32::try_from(bound.as_millis()).expect("the bound fits in u32");
+            // SAFETY: `self.0` is a live handle with SYNCHRONIZE access.
+            unsafe { WaitForSingleObject(self.0, millis) == WAIT_OBJECT_0 }
+        }
+    }
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned by this value and closed once.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// A scratch directory under the system temp dir, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("omnifrons-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("the scratch directory must be creatable");
+            Self(dir)
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A run of the fixture with a live grandchild, both held by handle.
+    struct Run {
+        id: ProcessId,
+        child: Process,
+        grandchild: Process,
+    }
+
+    /// Spawn the fixture with `--spawn-grandchild`, wait for the grandchild's
+    /// pid file, and open both processes.
+    fn spawn_with_grandchild(
+        supervisor: &mut TokioProcessSupervisor,
+        scratch: &Scratch,
+        extra: &[String],
+    ) -> Run {
+        let pidfile = scratch.file("grandchild.pid");
+        let mut args = vec![
+            "--spawn-grandchild".to_string(),
+            pidfile.display().to_string(),
+        ];
+        args.extend(extra.iter().cloned());
+        let id = supervisor
+            .spawn(ProcessSpec::new(env!("CARGO_BIN_EXE_fake-agent")).with_args(args))
+            .expect("spawn must succeed");
+
+        let began = Instant::now();
+        let pid = loop {
+            // Renamed into place by the fixture, so never a partial pid.
+            if let Some(pid) = std::fs::read_to_string(&pidfile)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            assert!(
+                began.elapsed() < BOUND,
+                "the fixture never reported its grandchild's pid"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let run = Run {
+            id,
+            child: Process::open(id.0),
+            grandchild: Process::open(pid),
+        };
+        assert!(
+            !run.grandchild.exits_within(Duration::ZERO),
+            "the grandchild must be alive before anything is stopped"
+        );
+        run
+    }
+
+    /// `stop` terminates the whole job: the grandchild dies with the child,
+    /// the stop is confirmed `Killed`, and the entry leaves `running_ids`.
+    #[test]
+    fn windows_job_object_containment_terminates_descendants() {
+        let scratch = Scratch::new("job-stop");
+        let mut supervisor = TokioProcessSupervisor::new();
+        let run = spawn_with_grandchild(&mut supervisor, &scratch, &[]);
+        assert_eq!(supervisor.running_ids(), vec![run.id]);
+
+        let state = supervisor
+            .stop(run.id, Duration::from_secs(10))
+            .expect("stop must succeed");
+
+        assert_eq!(state, ProcessTerminalState::Killed);
+        assert!(
+            run.grandchild.exits_within(Duration::from_secs(10)),
+            "the grandchild must be gone once stop reports Killed"
+        );
+        assert!(run.child.exits_within(Duration::ZERO), "so must the child");
+        assert!(supervisor.running_ids().is_empty());
+        assert_eq!(
+            supervisor.observe(run.id),
+            Some(ProcessStatus::Terminal(ProcessTerminalState::Killed))
+        );
+        assert_eq!(
+            supervisor
+                .stop(run.id, Duration::from_secs(10))
+                .expect("a repeat stop succeeds"),
+            ProcessTerminalState::Killed,
+            "a repeat stop reports the recorded state"
+        );
+    }
+
+    /// Dropping the supervisor without a `stop` kills the tree too: the job
+    /// handle closes with the entry (`KILL_ON_JOB_CLOSE`).
+    #[test]
+    fn windows_dropping_the_supervisor_kills_the_job() {
+        let scratch = Scratch::new("job-drop");
+        let mut supervisor = TokioProcessSupervisor::new();
+        let run = spawn_with_grandchild(&mut supervisor, &scratch, &[]);
+
+        drop(supervisor);
+
+        assert!(
+            run.grandchild.exits_within(Duration::from_secs(10)),
+            "the grandchild must not outlive the supervisor"
+        );
+        assert!(
+            run.child.exits_within(Duration::from_secs(10)),
+            "nor the child"
+        );
+    }
+
+    /// A child that exits by itself while its grandchild still runs ends
+    /// `OrphanRiskUncertain`, and the grandchild is terminated.
+    #[test]
+    fn windows_a_self_exit_with_a_live_descendant_is_uncertain_and_kills_it() {
+        let scratch = Scratch::new("job-self-exit");
+        let go = scratch.file("exit-now");
+        let mut supervisor = TokioProcessSupervisor::new();
+        let run = spawn_with_grandchild(
+            &mut supervisor,
+            &scratch,
+            &["--exit-when".to_string(), go.display().to_string()],
+        );
+
+        // Only now, with the grandchild held by handle, may the child exit.
+        std::fs::write(&go, "go").expect("the go file must be writable");
+
+        let began = Instant::now();
+        let state = loop {
+            if let Some(ProcessStatus::Terminal(state)) = supervisor.observe(run.id) {
+                break state;
+            }
+            assert!(
+                began.elapsed() < BOUND,
+                "the self-exited run never reached a terminal state"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        assert_eq!(state, ProcessTerminalState::OrphanRiskUncertain);
+        assert!(
+            run.grandchild.exits_within(Duration::from_secs(10)),
+            "the descendant left behind must be terminated"
+        );
+    }
 }

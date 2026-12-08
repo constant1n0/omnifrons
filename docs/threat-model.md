@@ -241,7 +241,7 @@ A missing device-local binding for a required credential renders `unprovisioned-
 
 ProcessSupervisor owns process lifecycle; descendants are proven stopped or rendered `orphan-risk/uncertain`. PTY is a degraded fallback whose bytes are never authorization. The renderer has no generic shell or filesystem capability. Third-party apps run inside the same boundaries with declared capabilities and no ambient authority. Resource exhaustion by a harness or app is monitored, and hard limits are deferred (open decision D3).
 
-Containment mechanism is platform-specific — Job Object policy on Windows, cgroup/process-group/watchdog on Linux, process-group/watchdog on macOS — and its proof is the planned [desktop stack verification plan](desktop-stack-verification-plan.md)'s job, not this document's; TM-001 states only the threat each containment gap leaves and the honest-labelling fallback when containment cannot be proven.
+Containment mechanism is platform-specific — Job Object policy on Windows, cgroup/process-group/watchdog on Linux, process-group/watchdog on macOS — and its proof is the planned [desktop stack verification plan](desktop-stack-verification-plan.md)'s job, not this document's; TM-001 states only the threat each containment gap leaves and the honest-labelling fallback when containment cannot be proven. On Windows the mechanism now exists (a Job Object per run, `KILL_ON_JOB_CLOSE`, no breakaway: [spike log § Windows Job Objects](spike-log.md#windows-job-objects)); that it holds on a real Windows host is still evidence the verification plan has to produce.
 
 | ID | Threat | Impact | Mitigation (owning contract) | Residual risk |
 | --- | --- | --- | --- | --- |

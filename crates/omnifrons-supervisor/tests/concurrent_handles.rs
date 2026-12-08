@@ -90,21 +90,16 @@ fn observe_on_another_handle_is_not_blocked_by_a_concurrent_stop() {
         "the SIGTERM-ignoring process must have been escalated to SIGKILL"
     );
 
-    // Windows: `windows::stop` (crates/omnifrons-supervisor/src/lib.rs) is
-    // a stub pending the Job Object implementation (VP-001 VP-S5) -- it
-    // never signals the process group or waits out a deadline at all, it
-    // just calls `start_kill` best-effort and reports `OrphanRiskUncertain`
-    // immediately. That also means the concurrency assertion above is
-    // trivially true on this platform: `stop` returns almost instantly, so
-    // there is no multi-second window for `observe` to actually race
-    // against -- this test still runs unconditionally on Windows so that
-    // fact stays documented here rather than the test being silently
-    // skipped.
+    // Windows: `windows::stop` terminates the child's Job Object and waits
+    // for the reap and the empty job, so `Killed` is a proven outcome there
+    // too. The child is not a SIGTERM-ignorer on this platform (there is no
+    // grace period to escalate), so `stop` returns quickly and the
+    // concurrency assertion above is weaker here; the test still runs
+    // unconditionally so that fact stays documented.
     #[cfg(windows)]
     assert_eq!(
         terminal,
-        omnifrons_app::ProcessTerminalState::OrphanRiskUncertain,
-        "the Windows stop stub (VP-001 VP-S5 Job Object placeholder) always reports \
-         OrphanRiskUncertain, never a proven Killed"
+        omnifrons_app::ProcessTerminalState::Killed,
+        "the Windows stop terminates the whole job and confirms the reap"
     );
 }
