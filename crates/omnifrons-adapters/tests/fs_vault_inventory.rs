@@ -406,6 +406,25 @@ fn a_walk_past_its_entry_bound_says_so() {
 }
 
 #[test]
+fn a_subdirectory_past_the_bound_is_walked_in_name_order_and_says_so() {
+    let fixture = Fixture::new("cap-subdirectory");
+    fixture.write("a.md", b"x");
+    for index in (0..10).rev() {
+        fixture.write(&format!("sub/n{index}.md"), b"x");
+    }
+
+    let listing = FsVaultInventory::with_max_entries(Some(fixture.cli()), 4)
+        .list(&fixture.root)
+        .expect("listing");
+
+    assert_eq!(
+        states(&listing),
+        vec![local("a.md"), local("sub/n0.md"), local("sub/n1.md")]
+    );
+    assert_eq!(listing.incomplete, Some(Incomplete::EntryCapReached));
+}
+
+#[test]
 fn a_walk_that_ends_exactly_at_its_bound_is_complete() {
     let fixture = Fixture::new("cap-exact");
     for name in ["a.md", "b.md", "c.md"] {

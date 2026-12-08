@@ -48,7 +48,7 @@
 //! reports `Incomplete::UnrepresentableName`. A partial listing is
 //! never reported as clean.
 
-use std::collections::HashSet;
+use std::collections::{BinaryHeap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -86,10 +86,16 @@ impl FsVaultInventory {
 
     /// The paths Git ignores in the repository at `root`, as it reports
     /// them: `/`-separated, a wholly ignored directory once with a
-    /// trailing `/`. Empty when `root` is not a Git repository root.
+    /// trailing `/`. Empty when `root` has no `.git` entry; a `.git` entry
+    /// that cannot be examined leaves the ignore rules unknown, never
+    /// assumed absent.
     fn ignored_paths(&self, root: &Path) -> Result<HashSet<String>, VaultInventoryError> {
-        if std::fs::symlink_metadata(root.join(".git")).is_err() {
-            return Ok(HashSet::new());
+        match std::fs::symlink_metadata(root.join(".git")) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(HashSet::new());
+            }
+            Err(_) => return Err(VaultInventoryError::IgnoreRulesUnavailable),
         }
         let git = self
             .git
@@ -116,9 +122,14 @@ impl VaultInventoryPort for FsVaultInventory {
             examined: 0,
             max_entries: self.max_entries,
         };
-        let root_names = names_of(root.path()).ok_or(VaultInventoryError::RootUnreadable)?;
-        let mut pending = vec![(root.path().to_path_buf(), String::new(), root_names)];
-        while let Some((dir, relative, names)) = pending.pop() {
+        let root_names =
+            names_of(root.path(), walk.readable()).ok_or(VaultInventoryError::RootUnreadable)?;
+        // Directories still to walk hold only their path: a directory's
+        // names are read when it is reached, so at most one directory's
+        // (bounded) names are held at a time.
+        let mut pending: Vec<(PathBuf, String)> = Vec::new();
+        let mut next = Some((root.path().to_path_buf(), String::new(), root_names));
+        while let Some((dir, relative, names)) = next.take() {
             let mut subdirectories = Vec::new();
             for name in names {
                 if walk.examined >= walk.max_entries {
@@ -134,11 +145,13 @@ impl VaultInventoryPort for FsVaultInventory {
             }
             // Pushed in name order; the stack pops the last pushed first,
             // so reverse to walk subdirectories in name order too.
-            for (path, relative) in subdirectories.into_iter().rev() {
-                match names_of(&path) {
-                    Some(names) => pending.push((path, relative, names)),
-                    None => walk.note(Incomplete::DirectoryUnreadable),
+            pending.extend(subdirectories.into_iter().rev());
+            while let Some((path, relative)) = pending.pop() {
+                if let Some(names) = names_of(&path, walk.readable()) {
+                    next = Some((path, relative, names));
+                    break;
                 }
+                walk.note(Incomplete::DirectoryUnreadable);
             }
         }
         Ok(VaultListing {
@@ -148,15 +161,20 @@ impl VaultInventoryPort for FsVaultInventory {
     }
 }
 
-/// The names in `dir`, sorted; `None` when it cannot be listed or a name
-/// cannot be read.
-fn names_of(dir: &Path) -> Option<Vec<OsString>> {
-    let mut names = Vec::new();
+/// The first `limit` names in `dir` in name order, sorted; `None` when it
+/// cannot be listed or a name cannot be read. Only the `limit` smallest
+/// names are kept while the directory is read, so a huge directory is never
+/// held whole in memory, and the walk passes one more than it can still
+/// examine, so a directory cut short here always reaches the walk's bound.
+fn names_of(dir: &Path, limit: usize) -> Option<Vec<OsString>> {
+    let mut smallest = BinaryHeap::new();
     for entry in std::fs::read_dir(dir).ok()? {
-        names.push(entry.ok()?.file_name());
+        smallest.push(entry.ok()?.file_name());
+        if smallest.len() > limit {
+            smallest.pop();
+        }
     }
-    names.sort_unstable();
-    Some(names)
+    Some(smallest.into_sorted_vec())
 }
 
 /// One listing's running state.
@@ -169,6 +187,14 @@ struct Walk {
 }
 
 impl Walk {
+    /// How many names to read from the next directory: one more than the
+    /// walk can still examine, so a longer directory reaches the bound.
+    fn readable(&self) -> usize {
+        self.max_entries
+            .saturating_sub(self.examined)
+            .saturating_add(1)
+    }
+
     /// Record why the listing may be partial; the first reason stays.
     fn note(&mut self, reason: Incomplete) {
         if self.incomplete.is_none() {
