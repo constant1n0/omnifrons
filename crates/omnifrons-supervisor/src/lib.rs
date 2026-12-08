@@ -2853,6 +2853,10 @@ impl TokioProcessSupervisor {
         {
             tracing::error!(%error, "close-on-exec restore on sealed memfd failed");
         }
+        // The pid is read before anything can reap the child: on Windows,
+        // `contain` reaps a child that exited before its job assignment,
+        // and Tokio forgets a reaped child's pid.
+        let spawned_pid = spawned.as_ref().ok().and_then(tokio::process::Child::id);
         // Assigned to its job at once, still under the lock
         // ([`windows::contain`] documents the window before it).
         #[cfg(windows)]
@@ -2875,8 +2879,7 @@ impl TokioProcessSupervisor {
                 &error,
             ));
         }
-        let pid = child
-            .id()
+        let pid = spawned_pid
             .ok_or_else(|| SupervisorError::Spawn("spawned child reported no pid".to_string()))?;
         let id = ProcessId(pid);
         // Read before anything else can happen to the child: until this
