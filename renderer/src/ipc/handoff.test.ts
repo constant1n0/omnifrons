@@ -1116,12 +1116,16 @@ describe('handoffFailure', () => {
 })
 
 describe('HANDOFF_ERROR_CODES, read against the shell', () => {
-  /** The kebab-case tokens of `dto.rs`'s `ShellErrorCode` variants from `GitUnavailable` on: the handoff's own. */
+  /**
+   * The kebab-case tokens of `dto.rs`'s `ShellErrorCode` variants from
+   * `GitUnavailable` to `FilterDriverUnsupported`: the handoff's own. The
+   * vault's codes follow them (`./vault.ts`'s `VAULT_SHELL_CODES`).
+   */
   function shellHandoffCodes(source: string): string[] {
     const start = source.indexOf('pub enum ShellErrorCode {')
     const end = source.indexOf('\n}', start)
     const body = source.slice(start, end)
-    const handoff = body.slice(body.indexOf('    GitUnavailable,'))
+    const handoff = body.slice(body.indexOf('    GitUnavailable,'), body.indexOf('    FilterDriverUnsupported,') + '    FilterDriverUnsupported,'.length)
     return [...handoff.matchAll(/^\s{4}([A-Z]\w*),$/gm)].map((match) =>
       (match[1] ?? '').replace(/(?<!^)([A-Z])/g, '-$1').toLowerCase(),
     )

@@ -1,6 +1,7 @@
 /**
- * With `./handoff.ts` (the portable-work handoff's wrappers), the
- * renderer's only import of `@tauri-apps/api/core`. Every other renderer
+ * With `./handoff.ts` (the portable-work handoff's wrappers) and
+ * `./vault.ts` (the Markdown vault's), the renderer's only import of
+ * `@tauri-apps/api/core`. Every other renderer
  * module reaches the demo-harness and executable-approval IPC surface
  * through this module's typed wrappers, never `invoke` directly
  * (`docs/spike-log.md` § IPC contract).
@@ -25,6 +26,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 
 import type { HandoffDetailCode, HandoffDetailShellError, HandoffShellCode } from './handoff'
+import type { VaultShellCode } from './vault'
 
 /**
  * The closed set of harness kinds a caller may request, as it crosses IPC.
@@ -536,6 +538,11 @@ export type ShellErrorCode =
    * wrappers answer them, with their details there too.
    */
   | HandoffShellCode
+  /**
+   * The Markdown vault's own codes (`vault_pick`'s refusals and the gate's
+   * `vault-blocked`): declared once in `./vault.ts`.
+   */
+  | VaultShellCode
 
 /** `changed-since-approval`'s detail: both digests as short hex prefixes. */
 export interface ChangedSinceApprovalDetail {

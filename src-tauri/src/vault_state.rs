@@ -1,0 +1,1063 @@
+//! Managed state for the Markdown vault (`crate::ipc::vault`; spike log §
+//! Vault diagnostics): which directory is this user's vault, and what the
+//! last diagnostic of it said.
+//!
+//! **One vault per user (S2).** The chosen directory is stored in one
+//! owner-only file, `<app local data dir>/vault.json`, a versioned schema
+//! written atomically (a temporary file in the same directory, synced, then
+//! renamed over the target). The path is device configuration only: it is
+//! never a record, an event, a log field or an IPC payload value other than
+//! the display path the renderer shows beside the picker (HAP-001-R5;
+//! `crate::ipc::dto::VaultDto::display_path`, which mirrors
+//! `WorkspaceDto::display_path`).
+//!
+//! **Fail closed.** A configured vault starts as `Checking`, never `Clear`:
+//! the startup diagnostic ([`crate::ipc::vault`]) is what moves it on. A
+//! stored file this version cannot read leaves the vault `Unavailable`
+//! rather than "not configured", so a damaged file never silently lifts the
+//! block; picking a vault again replaces it. Every state but `NotConfigured`
+//! and `Clear` blocks the gated commands ([`VaultState::gate`]), and a
+//! `Clear` vault is re-validated against the current workspace and work
+//! area on every read, so a workspace picked over it afterwards is noticed
+//! at the next command, not at the next check.
+//!
+//! **One answer per check.** Each check holds a [`CheckRun`]; a vault picked
+//! while it runs makes its answer stale and it is dropped, and a run that
+//! ends without an answer (a panic) leaves the vault `Unavailable`, not
+//! `Checking` for good.
+
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use omnifrons_app::WorkspaceRoot;
+use omnifrons_app::vault::{
+    VaultInventoryError, VaultInventoryPort, VaultRoot, VaultRootError, diagnose,
+};
+use omnifrons_app::work_area::{WorkAreaError, WorkAreaRoot};
+use omnifrons_domain::vault::{BlockingEntry, Incomplete, VaultDiagnostic};
+use serde::{Deserialize, Serialize};
+
+/// The device configuration file's name under the application-data
+/// directory.
+pub const VAULT_CONFIG_FILE: &str = "vault.json";
+
+/// The configuration file's schema token. A file that names another schema
+/// is not read.
+pub const VAULT_CONFIG_SCHEMA: &str = "omnifrons.vault-config/1";
+
+/// The most bytes the configuration file may hold: one path and a schema
+/// token fit in a few hundred.
+const MAX_CONFIG_BYTES: u64 = 16 * 1024;
+
+/// Why the device configuration could not be read or written. Closed, so
+/// no I/O error text (which can carry the path) crosses a boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultConfigError {
+    /// The file could not be read.
+    Unreadable,
+    /// The file is not a vault configuration this version reads: not JSON,
+    /// another schema, over the size bound, or a path that is not absolute.
+    Corrupt,
+    /// The vault's path is not valid UTF-8, so it cannot be stored.
+    NotStorable,
+    /// The file could not be written.
+    WriteFailed,
+}
+
+impl std::fmt::Display for VaultConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unreadable => "the vault configuration could not be read",
+            Self::Corrupt => "the vault configuration is not one this version reads",
+            Self::NotStorable => "the vault location cannot be stored",
+            Self::WriteFailed => "the vault configuration could not be written",
+        })
+    }
+}
+
+impl std::error::Error for VaultConfigError {}
+
+/// The stored shape.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredConfig {
+    schema: String,
+    path: String,
+}
+
+/// The vault's device configuration file.
+#[derive(Debug, Clone)]
+pub struct VaultConfigStore {
+    file: PathBuf,
+}
+
+impl VaultConfigStore {
+    /// The store whose file is under `dir`; nothing is created until a
+    /// vault is saved.
+    #[must_use]
+    pub fn under(dir: &Path) -> Self {
+        Self {
+            file: dir.join(VAULT_CONFIG_FILE),
+        }
+    }
+
+    /// The configured vault path, or `None` when no vault was ever saved.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultConfigError::Unreadable`] when the file exists and cannot be
+    /// read, [`VaultConfigError::Corrupt`] when it is not a configuration
+    /// this version reads.
+    pub fn load(&self) -> Result<Option<PathBuf>, VaultConfigError> {
+        let file = match std::fs::File::open(&self.file) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(VaultConfigError::Unreadable),
+        };
+        let mut bytes = Vec::new();
+        std::io::Read::take(file, MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| VaultConfigError::Unreadable)?;
+        if bytes.len() as u64 > MAX_CONFIG_BYTES {
+            return Err(VaultConfigError::Corrupt);
+        }
+        let stored: StoredConfig =
+            serde_json::from_slice(&bytes).map_err(|_| VaultConfigError::Corrupt)?;
+        let path = PathBuf::from(stored.path);
+        if stored.schema != VAULT_CONFIG_SCHEMA || !path.is_absolute() {
+            return Err(VaultConfigError::Corrupt);
+        }
+        Ok(Some(path))
+    }
+
+    /// Store `vault` as the configured vault, replacing any earlier one
+    /// atomically: the new content is written and synced to a temporary
+    /// file beside the target, then renamed over it, so a crash leaves
+    /// either the old file or the new one, never a partial one.
+    ///
+    /// # Errors
+    ///
+    /// [`VaultConfigError::NotStorable`] for a path that is not UTF-8,
+    /// [`VaultConfigError::WriteFailed`] when the file cannot be written;
+    /// the earlier configuration is then untouched.
+    pub fn save(&self, vault: &Path) -> Result<(), VaultConfigError> {
+        let path = vault.to_str().ok_or(VaultConfigError::NotStorable)?;
+        let text = serde_json::to_vec_pretty(&StoredConfig {
+            schema: VAULT_CONFIG_SCHEMA.to_string(),
+            path: path.to_string(),
+        })
+        .map_err(|_| VaultConfigError::WriteFailed)?;
+        let dir = self.file.parent().ok_or(VaultConfigError::WriteFailed)?;
+        create_owner_only_dir(dir).map_err(|_| VaultConfigError::WriteFailed)?;
+        let temp = dir.join(format!(".{VAULT_CONFIG_FILE}.{}.tmp", std::process::id()));
+        let written = write_owner_only(&temp, &text)
+            .and_then(|()| std::fs::rename(&temp, &self.file))
+            .map_err(|_| VaultConfigError::WriteFailed);
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temp);
+            return written;
+        }
+        sync_dir(dir);
+        Ok(())
+    }
+}
+
+/// Create `dir` (and its parents) owner-only where the platform has modes.
+fn create_owner_only_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Write `bytes` to a new owner-only file at `path` and sync it. A stale
+/// file of the same name (an earlier run of this process id that crashed)
+/// is replaced.
+fn write_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Sync `dir` so a rename survives a crash. Best effort: not every
+/// platform lets a directory be opened for it.
+fn sync_dir(dir: &Path) {
+    if let Ok(handle) = std::fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+}
+
+/// Why the vault cannot be used at all, as a closed token set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unavailable {
+    /// The stored configuration cannot be read.
+    ConfigUnreadable,
+    /// The stored directory is missing or is not a directory.
+    NotUsable,
+    /// The vault now lies inside a registered workspace.
+    InsideWorkspace,
+    /// The vault now lies inside the product work area.
+    InsideWorkArea,
+    /// A registered workspace now lies inside the vault.
+    ContainsWorkspace,
+    /// The product work area lies inside the vault.
+    ContainsWorkArea,
+    /// The product work area could not be opened, so the vault cannot be
+    /// checked against it.
+    WorkAreaUnusable,
+    /// The vault could not be listed.
+    RootUnreadable,
+    /// The vault is a Git repository and Git's ignore rules could not be
+    /// read.
+    IgnoreRulesUnreadable,
+    /// The check ended without an answer.
+    CheckFailed,
+}
+
+impl From<VaultRootError> for Unavailable {
+    fn from(error: VaultRootError) -> Self {
+        match error {
+            VaultRootError::Unusable => Self::NotUsable,
+            VaultRootError::InsideWorkspace => Self::InsideWorkspace,
+            VaultRootError::InsideWorkArea => Self::InsideWorkArea,
+            VaultRootError::ContainsWorkspace => Self::ContainsWorkspace,
+            VaultRootError::ContainsWorkArea => Self::ContainsWorkArea,
+        }
+    }
+}
+
+impl From<VaultInventoryError> for Unavailable {
+    fn from(error: VaultInventoryError) -> Self {
+        match error {
+            VaultInventoryError::RootUnreadable => Self::RootUnreadable,
+            VaultInventoryError::IgnoreRulesUnavailable => Self::IgnoreRulesUnreadable,
+        }
+    }
+}
+
+/// What the shell knows about the vault right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultStatus {
+    /// No vault is chosen: nothing is blocked.
+    NotConfigured,
+    /// A diagnostic is running (or has not started yet).
+    Checking,
+    /// The last diagnostic found every note local and readable.
+    Clear,
+    /// The last diagnostic found blocking notes, or a partial listing.
+    Blocked {
+        /// The notes that block, sorted.
+        entries: Vec<BlockingEntry>,
+        /// Set when the listing may be missing notes.
+        incomplete: Option<Incomplete>,
+    },
+    /// The vault cannot be checked.
+    Unavailable(Unavailable),
+}
+
+/// Why a gated command is refused: the vault state that blocks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateRefusal {
+    /// A diagnostic is running.
+    Checking,
+    /// Notes block the vault.
+    Blocked,
+    /// The vault cannot be checked.
+    Unavailable(Unavailable),
+}
+
+/// The location checks a diagnostic starts with: the work area opened (the
+/// publication surface re-opens it at every use the same way) and the
+/// chosen directory validated against the workspace and the work area.
+///
+/// # Errors
+///
+/// The [`Unavailable`] reason naming the first check that failed.
+fn validate_root(
+    path: &Path,
+    workspace: Option<&WorkspaceRoot>,
+    work_area: &Path,
+) -> Result<VaultRoot, Unavailable> {
+    let workspaces: Vec<&WorkspaceRoot> = workspace.into_iter().collect();
+    let work_area = WorkAreaRoot::open(work_area, &workspaces)
+        .map_err(|_: WorkAreaError| Unavailable::WorkAreaUnusable)?;
+    VaultRoot::new(path, &workspaces, &work_area).map_err(Unavailable::from)
+}
+
+/// Run the diagnostic of the vault at `path`: validate its location
+/// against `workspace` and `work_area`, list its notes through `inventory`
+/// and decide. Never answers `Checking`.
+#[must_use]
+pub fn diagnose_vault(
+    path: &Path,
+    workspace: Option<&WorkspaceRoot>,
+    work_area: &Path,
+    inventory: &dyn VaultInventoryPort,
+) -> VaultStatus {
+    let root = match validate_root(path, workspace, work_area) {
+        Ok(root) => root,
+        Err(reason) => return VaultStatus::Unavailable(reason),
+    };
+    match diagnose(inventory, &root) {
+        Ok(VaultDiagnostic::Clear) => VaultStatus::Clear,
+        Ok(VaultDiagnostic::Blocked {
+            entries,
+            incomplete,
+        }) => VaultStatus::Blocked {
+            entries,
+            incomplete,
+        },
+        Err(error) => VaultStatus::Unavailable(Unavailable::from(error)),
+    }
+}
+
+/// The configured vault and its status.
+struct Slot {
+    path: Option<PathBuf>,
+    status: VaultStatus,
+    /// Bumped by everything that makes a running check's answer stale.
+    epoch: u64,
+}
+
+/// The shell's managed vault state.
+pub struct VaultState {
+    store: VaultConfigStore,
+    slot: Mutex<Slot>,
+}
+
+impl VaultState {
+    /// Read the stored configuration under `dir`. A configured vault starts
+    /// `Checking`; a stored file that cannot be read starts `Unavailable`.
+    #[must_use]
+    pub fn open(dir: &Path) -> Self {
+        let store = VaultConfigStore::under(dir);
+        let (path, status) = match store.load() {
+            Ok(None) => (None, VaultStatus::NotConfigured),
+            Ok(Some(path)) => (Some(path), VaultStatus::Checking),
+            Err(_) => (
+                None,
+                VaultStatus::Unavailable(Unavailable::ConfigUnreadable),
+            ),
+        };
+        Self {
+            store,
+            slot: Mutex::new(Slot {
+                path,
+                status,
+                epoch: 0,
+            }),
+        }
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
+        crate::lock_recovery::lock(&self.slot, "vault")
+    }
+
+    /// The configured vault's path. Device configuration: for display
+    /// beside the picker and for the check, never for a log.
+    #[must_use]
+    pub fn path(&self) -> Option<PathBuf> {
+        self.slot().path.clone()
+    }
+
+    /// The status as last recorded, without re-validating anything.
+    #[must_use]
+    pub fn recorded(&self) -> VaultStatus {
+        self.slot().status.clone()
+    }
+
+    /// Make `root` the vault: stored first, so a failed write changes
+    /// nothing, then `Checking` until a diagnostic answers. A check that was
+    /// running for the earlier vault is made stale.
+    ///
+    /// # Errors
+    ///
+    /// The [`VaultConfigError`] of the failed write.
+    pub fn configure(&self, root: &VaultRoot) -> Result<(), VaultConfigError> {
+        let mut slot = self.slot();
+        self.store.save(root.path())?;
+        slot.path = Some(root.path().to_path_buf());
+        slot.status = VaultStatus::Checking;
+        slot.epoch += 1;
+        Ok(())
+    }
+
+    /// Start a diagnostic of the configured vault: the status becomes
+    /// `Checking` and the returned run carries the path to check. `None`
+    /// when no vault is configured; the status is left as it is.
+    #[must_use]
+    pub fn begin_check(&self) -> Option<CheckRun<'_>> {
+        let mut slot = self.slot();
+        let path = slot.path.clone()?;
+        slot.status = VaultStatus::Checking;
+        slot.epoch += 1;
+        Some(CheckRun {
+            state: self,
+            epoch: slot.epoch,
+            path,
+            answered: false,
+        })
+    }
+
+    /// The status for a reader: as recorded, except that a `Clear` vault is
+    /// re-validated against `workspace` and `work_area` first, so a
+    /// workspace picked over it since the last check makes it
+    /// `Unavailable` now.
+    #[must_use]
+    pub fn current(&self, workspace: Option<&WorkspaceRoot>, work_area: &Path) -> VaultStatus {
+        let (path, epoch) = {
+            let slot = self.slot();
+            match (&slot.status, &slot.path) {
+                (VaultStatus::Clear, Some(path)) => (path.clone(), slot.epoch),
+                _ => return slot.status.clone(),
+            }
+        };
+        match validate_root(&path, workspace, work_area) {
+            Ok(_) => VaultStatus::Clear,
+            Err(reason) => {
+                let mut slot = self.slot();
+                // A pick or a check that ran meanwhile has the last word.
+                if slot.epoch == epoch {
+                    slot.status = VaultStatus::Unavailable(reason);
+                    slot.epoch += 1;
+                }
+                slot.status.clone()
+            }
+        }
+    }
+
+    /// Whether a vault feature or a gated handoff command may run: the
+    /// vault is not configured, or it is `Clear` after
+    /// [`Self::current`]'s re-validation.
+    ///
+    /// # Errors
+    ///
+    /// The [`GateRefusal`] naming the state that blocks.
+    pub fn gate(
+        &self,
+        workspace: Option<&WorkspaceRoot>,
+        work_area: &Path,
+    ) -> Result<(), GateRefusal> {
+        match self.current(workspace, work_area) {
+            VaultStatus::NotConfigured | VaultStatus::Clear => Ok(()),
+            VaultStatus::Checking => Err(GateRefusal::Checking),
+            VaultStatus::Blocked { .. } => Err(GateRefusal::Blocked),
+            VaultStatus::Unavailable(reason) => Err(GateRefusal::Unavailable(reason)),
+        }
+    }
+}
+
+/// One running diagnostic. [`Self::finish`] records its answer unless a
+/// newer pick made it stale; a run dropped without one (a panic) records
+/// [`Unavailable::CheckFailed`], so the vault never stays `Checking` for
+/// good.
+pub struct CheckRun<'a> {
+    state: &'a VaultState,
+    epoch: u64,
+    path: PathBuf,
+    answered: bool,
+}
+
+impl CheckRun<'_> {
+    /// The vault this run checks.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Record `status` as this run's answer, and return the status the
+    /// vault holds now (the answer, or the newer state that made it stale).
+    pub fn finish(mut self, status: VaultStatus) -> VaultStatus {
+        self.answered = true;
+        self.record(status)
+    }
+
+    fn record(&self, status: VaultStatus) -> VaultStatus {
+        let mut slot = self.state.slot();
+        if slot.epoch == self.epoch {
+            slot.status = status;
+        }
+        slot.status.clone()
+    }
+}
+
+impl Drop for CheckRun<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.record(VaultStatus::Unavailable(Unavailable::CheckFailed));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use omnifrons_app::WorkspaceRoot;
+    use omnifrons_app::vault::{VaultInventoryError, VaultInventoryPort, VaultListing, VaultRoot};
+    use omnifrons_domain::handoff::manifest::RepoPath;
+    use omnifrons_domain::vault::{
+        BlockReason, BlockingEntry, Incomplete, MarkdownEntry, MarkdownState,
+    };
+
+    use super::{
+        GateRefusal, Unavailable, VAULT_CONFIG_FILE, VAULT_CONFIG_SCHEMA, VaultConfigError,
+        VaultConfigStore, VaultState, VaultStatus, diagnose_vault,
+    };
+
+    /// A scratch directory under the system temporary directory, removed on
+    /// drop.
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "omnifrons-vault-{label}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).expect("scratch directory");
+            Self(path.canonicalize().expect("canonical scratch"))
+        }
+
+        fn dir(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::create_dir_all(&path).expect("subdirectory");
+            path
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A port that answers what it was given and records nothing else.
+    struct Listing(Result<VaultListing, VaultInventoryError>);
+
+    impl VaultInventoryPort for Listing {
+        fn list(&self, _root: &VaultRoot) -> Result<VaultListing, VaultInventoryError> {
+            self.0.clone()
+        }
+    }
+
+    fn note(path: &str, state: MarkdownState) -> MarkdownEntry {
+        MarkdownEntry {
+            path: RepoPath::new(path).expect("path"),
+            state,
+        }
+    }
+
+    fn empty_listing() -> Listing {
+        Listing(Ok(VaultListing::default()))
+    }
+
+    /// The vault, a workspace, and the work area, as sibling directories.
+    struct Layout {
+        scratch: TestDir,
+        vault: PathBuf,
+        workspace: WorkspaceRoot,
+        work_area: PathBuf,
+    }
+
+    impl Layout {
+        fn new() -> Self {
+            let scratch = TestDir::new("layout");
+            let vault = scratch.dir("vault");
+            let workspace = WorkspaceRoot::new(scratch.dir("workspace")).expect("workspace");
+            let work_area = scratch.0.join("work-area");
+            Self {
+                scratch,
+                vault,
+                workspace,
+                work_area,
+            }
+        }
+
+        fn app_data(&self) -> PathBuf {
+            self.scratch.dir("app-data")
+        }
+
+        /// A state with the vault configured and a diagnostic that found
+        /// it clear.
+        fn clear_state(&self) -> VaultState {
+            let state = VaultState::open(&self.app_data());
+            let root = VaultRoot::new(&self.vault, &[&self.workspace], &open_work_area(self))
+                .expect("root");
+            state.configure(&root).expect("configure");
+            let run = state.begin_check().expect("a vault is configured");
+            run.finish(VaultStatus::Clear);
+            state
+        }
+    }
+
+    fn open_work_area(layout: &Layout) -> omnifrons_app::work_area::WorkAreaRoot {
+        omnifrons_app::work_area::WorkAreaRoot::open(&layout.work_area, &[&layout.workspace])
+            .expect("work area")
+    }
+
+    // ---- The device configuration file ------------------------------------
+
+    /// S2 "queda guardada en la configuración de la app": a saved path reads
+    /// back, under the schema token, in an owner-only file with no
+    /// temporary file left beside it.
+    #[test]
+    fn a_saved_vault_reads_back_from_an_owner_only_versioned_file() {
+        let scratch = TestDir::new("config");
+        let store = VaultConfigStore::under(&scratch.0);
+        assert_eq!(store.load(), Ok(None), "nothing stored yet");
+        let vault = scratch.dir("somewhere");
+        store.save(&vault).expect("save");
+        assert_eq!(store.load(), Ok(Some(vault.clone())));
+        let text = std::fs::read_to_string(scratch.0.join(VAULT_CONFIG_FILE)).expect("file");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(value["schema"], VAULT_CONFIG_SCHEMA);
+        assert_eq!(value["path"], vault.to_str().expect("utf-8"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(scratch.0.join(VAULT_CONFIG_FILE))
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "owner-only file");
+        }
+        let names: Vec<_> = std::fs::read_dir(&scratch.0)
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(names.is_empty(), "no temporary file is left: {names:?}");
+    }
+
+    /// The write is atomic: a save replaces the whole file, and a save that
+    /// fails leaves the earlier configuration readable.
+    #[test]
+    fn a_save_replaces_the_file_whole_and_a_failed_save_keeps_the_old_one() {
+        let scratch = TestDir::new("atomic");
+        let store = VaultConfigStore::under(&scratch.0);
+        let first = scratch.dir("first");
+        let second = scratch.dir("second");
+        store.save(&first).expect("first");
+        store.save(&second).expect("second");
+        assert_eq!(store.load(), Ok(Some(second.clone())));
+
+        // A directory sitting at the temporary file's name makes the write
+        // fail before the rename.
+        let temp = scratch
+            .0
+            .join(format!(".{VAULT_CONFIG_FILE}.{}.tmp", std::process::id()));
+        std::fs::create_dir(&temp).expect("blocking directory");
+        std::fs::write(temp.join("keep"), b"x").expect("non-empty directory");
+        assert_eq!(store.save(&first), Err(VaultConfigError::WriteFailed));
+        assert_eq!(store.load(), Ok(Some(second)), "the earlier file stands");
+    }
+
+    /// A stored file this version cannot read is an error, never "no
+    /// vault": every shape that is not a current, absolute-path file.
+    #[test]
+    fn an_unreadable_configuration_is_an_error_not_an_absent_vault() {
+        let scratch = TestDir::new("corrupt");
+        let store = VaultConfigStore::under(&scratch.0);
+        let file = scratch.0.join(VAULT_CONFIG_FILE);
+        let cases: [(&str, Vec<u8>); 6] = [
+            ("not json", b"not json".to_vec()),
+            (
+                "another schema",
+                br#"{"schema":"omnifrons.vault-config/2","path":"/x"}"#.to_vec(),
+            ),
+            (
+                "a relative path",
+                br#"{"schema":"omnifrons.vault-config/1","path":"x/y"}"#.to_vec(),
+            ),
+            (
+                "an unknown field",
+                br#"{"schema":"omnifrons.vault-config/1","path":"/x","extra":1}"#.to_vec(),
+            ),
+            (
+                "no path",
+                br#"{"schema":"omnifrons.vault-config/1"}"#.to_vec(),
+            ),
+            ("over the size bound", vec![b' '; 20 * 1024]),
+        ];
+        for (label, bytes) in cases {
+            std::fs::write(&file, bytes).expect("write");
+            assert_eq!(store.load(), Err(VaultConfigError::Corrupt), "{label}");
+        }
+    }
+
+    // ---- The state ---------------------------------------------------------
+
+    /// No stored vault: nothing is configured and nothing is checked.
+    #[test]
+    fn a_state_with_no_stored_vault_is_not_configured() {
+        let scratch = TestDir::new("none");
+        let state = VaultState::open(&scratch.0);
+        assert_eq!(state.recorded(), VaultStatus::NotConfigured);
+        assert_eq!(state.path(), None);
+        assert!(state.begin_check().is_none(), "nothing to check");
+        assert_eq!(state.recorded(), VaultStatus::NotConfigured);
+    }
+
+    /// A stored vault starts `Checking`, never `Clear`: the startup check
+    /// is what moves it on.
+    #[test]
+    fn a_stored_vault_starts_checking() {
+        let scratch = TestDir::new("stored");
+        let vault = scratch.dir("vault");
+        VaultConfigStore::under(&scratch.0)
+            .save(&vault)
+            .expect("save");
+        let state = VaultState::open(&scratch.0);
+        assert_eq!(state.recorded(), VaultStatus::Checking);
+        assert_eq!(state.path(), Some(vault));
+    }
+
+    /// A damaged file fails closed: unavailable, and nothing to check, so a
+    /// re-check cannot clear it; picking a vault again replaces it.
+    #[test]
+    fn a_damaged_configuration_fails_closed_until_a_vault_is_picked_again() {
+        let layout = Layout::new();
+        let dir = layout.app_data();
+        std::fs::write(dir.join(VAULT_CONFIG_FILE), b"garbage").expect("write");
+        let state = VaultState::open(&dir);
+        assert_eq!(
+            state.recorded(),
+            VaultStatus::Unavailable(Unavailable::ConfigUnreadable)
+        );
+        assert!(state.begin_check().is_none());
+        assert_eq!(
+            state.gate(None, &layout.work_area),
+            Err(GateRefusal::Unavailable(Unavailable::ConfigUnreadable))
+        );
+        let root = VaultRoot::new(
+            &layout.vault,
+            &[&layout.workspace],
+            &open_work_area(&layout),
+        )
+        .expect("root");
+        state.configure(&root).expect("configure");
+        assert_eq!(state.recorded(), VaultStatus::Checking);
+    }
+
+    /// Configuring stores the vault (a new state over the same directory
+    /// finds it) and makes it `Checking`.
+    #[test]
+    fn configuring_stores_the_vault_and_starts_a_check() {
+        let layout = Layout::new();
+        let dir = layout.app_data();
+        let state = VaultState::open(&dir);
+        let root = VaultRoot::new(
+            &layout.vault,
+            &[&layout.workspace],
+            &open_work_area(&layout),
+        )
+        .expect("root");
+        state.configure(&root).expect("configure");
+        assert_eq!(state.recorded(), VaultStatus::Checking);
+        assert_eq!(state.path(), Some(root.path().to_path_buf()));
+        let reopened = VaultState::open(&dir);
+        assert_eq!(reopened.path(), Some(root.path().to_path_buf()));
+    }
+
+    /// A configuration that cannot be stored changes nothing.
+    #[test]
+    fn a_failed_configuration_write_changes_nothing() {
+        let layout = Layout::new();
+        let dir = layout.app_data();
+        let state = VaultState::open(&dir);
+        let root = VaultRoot::new(
+            &layout.vault,
+            &[&layout.workspace],
+            &open_work_area(&layout),
+        )
+        .expect("root");
+        // A non-empty directory at the temporary file's name makes the
+        // write fail.
+        let temp = dir.join(format!(".{VAULT_CONFIG_FILE}.{}.tmp", std::process::id()));
+        std::fs::create_dir(&temp).expect("blocking directory");
+        std::fs::write(temp.join("keep"), b"x").expect("non-empty directory");
+        assert_eq!(state.configure(&root), Err(VaultConfigError::WriteFailed));
+        assert_eq!(state.recorded(), VaultStatus::NotConfigured);
+        assert_eq!(state.path(), None);
+        assert!(!dir.join(VAULT_CONFIG_FILE).exists(), "nothing was stored");
+    }
+
+    /// A check records its answer and returns what the vault holds.
+    #[test]
+    fn a_check_records_its_answer() {
+        let layout = Layout::new();
+        let state = layout.clear_state();
+        let run = state.begin_check().expect("configured");
+        assert_eq!(state.recorded(), VaultStatus::Checking);
+        assert_eq!(run.path(), layout.vault.canonicalize().expect("canonical"));
+        let blocked = VaultStatus::Blocked {
+            entries: vec![BlockingEntry {
+                path: RepoPath::new("a.md").expect("path"),
+                reason: BlockReason::CloudOnly,
+            }],
+            incomplete: None,
+        };
+        assert_eq!(run.finish(blocked.clone()), blocked);
+        assert_eq!(state.recorded(), blocked);
+    }
+
+    /// A vault picked while a check runs makes its answer stale: the old
+    /// answer is dropped and the new vault stays `Checking`.
+    #[test]
+    fn a_pick_during_a_check_makes_the_old_answer_stale() {
+        let layout = Layout::new();
+        let state = layout.clear_state();
+        let run = state.begin_check().expect("configured");
+        let other = layout.scratch.dir("other-vault");
+        let root =
+            VaultRoot::new(&other, &[&layout.workspace], &open_work_area(&layout)).expect("root");
+        state.configure(&root).expect("configure");
+        assert_eq!(run.finish(VaultStatus::Clear), VaultStatus::Checking);
+        assert_eq!(state.recorded(), VaultStatus::Checking);
+    }
+
+    /// A check that ends without an answer (a panic unwinding through it)
+    /// leaves the vault unavailable, not `Checking` for good.
+    #[test]
+    fn a_check_that_never_answers_leaves_the_vault_unavailable() {
+        let layout = Layout::new();
+        let state = layout.clear_state();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _run = state.begin_check().expect("configured");
+            panic!("the diagnostic panics");
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(
+            state.recorded(),
+            VaultStatus::Unavailable(Unavailable::CheckFailed)
+        );
+    }
+
+    // ---- The diagnostic ------------------------------------------------------
+
+    /// A vault with only local notes is clear.
+    #[test]
+    fn a_vault_with_only_local_notes_is_clear() {
+        let layout = Layout::new();
+        let port = Listing(Ok(VaultListing {
+            entries: vec![note("a.md", MarkdownState::Local)],
+            incomplete: None,
+        }));
+        assert_eq!(
+            diagnose_vault(
+                &layout.vault,
+                Some(&layout.workspace),
+                &layout.work_area,
+                &port
+            ),
+            VaultStatus::Clear
+        );
+    }
+
+    /// The blocking notes and the incomplete notice come through as the
+    /// domain decided them.
+    #[test]
+    fn blocking_notes_and_an_incomplete_listing_come_through() {
+        let layout = Layout::new();
+        let port = Listing(Ok(VaultListing {
+            entries: vec![
+                note("b.md", MarkdownState::Unreadable),
+                note("a.md", MarkdownState::CloudOnly),
+                note("c.md", MarkdownState::Local),
+            ],
+            incomplete: Some(Incomplete::EntryCapReached),
+        }));
+        let VaultStatus::Blocked {
+            entries,
+            incomplete,
+        } = diagnose_vault(
+            &layout.vault,
+            Some(&layout.workspace),
+            &layout.work_area,
+            &port,
+        )
+        else {
+            panic!("blocked");
+        };
+        let found: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.path.as_str().to_string(), entry.reason))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("a.md".to_string(), BlockReason::CloudOnly),
+                ("b.md".to_string(), BlockReason::Unreadable)
+            ]
+        );
+        assert_eq!(incomplete, Some(Incomplete::EntryCapReached));
+    }
+
+    /// Every way the vault can fail its location or its listing is its own
+    /// unavailable reason.
+    #[test]
+    fn each_location_and_listing_failure_has_its_own_reason() {
+        let layout = Layout::new();
+        let check = |path: &Path, port: &Listing| {
+            diagnose_vault(path, Some(&layout.workspace), &layout.work_area, port)
+        };
+        assert_eq!(
+            check(&layout.scratch.0.join("missing"), &empty_listing()),
+            VaultStatus::Unavailable(Unavailable::NotUsable)
+        );
+        assert_eq!(
+            check(&layout.workspace.path().join("inside"), &empty_listing()),
+            VaultStatus::Unavailable(Unavailable::NotUsable),
+            "a path that does not exist is not usable, whatever it is under"
+        );
+        let inside = layout.workspace.path().join("notes");
+        std::fs::create_dir(&inside).expect("dir");
+        assert_eq!(
+            check(&inside, &empty_listing()),
+            VaultStatus::Unavailable(Unavailable::InsideWorkspace)
+        );
+        assert_eq!(
+            check(&layout.scratch.0, &empty_listing()),
+            VaultStatus::Unavailable(Unavailable::ContainsWorkspace)
+        );
+        // The work area is created under the scratch directory by the check.
+        assert_eq!(
+            check(&layout.work_area, &empty_listing()),
+            VaultStatus::Unavailable(Unavailable::InsideWorkArea)
+        );
+        assert_eq!(
+            check(
+                &layout.vault,
+                &Listing(Err(VaultInventoryError::RootUnreadable))
+            ),
+            VaultStatus::Unavailable(Unavailable::RootUnreadable)
+        );
+        assert_eq!(
+            check(
+                &layout.vault,
+                &Listing(Err(VaultInventoryError::IgnoreRulesUnavailable))
+            ),
+            VaultStatus::Unavailable(Unavailable::IgnoreRulesUnreadable)
+        );
+        // A work area that resolves inside the workspace cannot be opened,
+        // so the vault cannot be checked against it.
+        let in_workspace = layout.workspace.path().join("work-area");
+        assert_eq!(
+            diagnose_vault(
+                &layout.vault,
+                Some(&layout.workspace),
+                &in_workspace,
+                &empty_listing()
+            ),
+            VaultStatus::Unavailable(Unavailable::WorkAreaUnusable)
+        );
+    }
+
+    /// The vault holding the work area is its own reason.
+    #[test]
+    fn a_vault_that_holds_the_work_area_is_refused() {
+        let layout = Layout::new();
+        let holder = layout.scratch.dir("holder");
+        let work_area = holder.join("work-area");
+        assert_eq!(
+            diagnose_vault(&holder, None, &work_area, &empty_listing()),
+            VaultStatus::Unavailable(Unavailable::ContainsWorkArea)
+        );
+    }
+
+    // ---- Re-validation and the gate -------------------------------------------
+
+    /// A `Clear` vault is re-validated on every read: a deleted directory,
+    /// then a workspace picked over it, each make it unavailable at once.
+    #[test]
+    fn a_clear_vault_is_revalidated_against_the_current_workspace() {
+        let layout = Layout::new();
+        let state = layout.clear_state();
+        assert_eq!(
+            state.current(Some(&layout.workspace), &layout.work_area),
+            VaultStatus::Clear
+        );
+        let over = WorkspaceRoot::new(layout.vault.clone()).expect("workspace over the vault");
+        assert_eq!(
+            state.current(Some(&over), &layout.work_area),
+            VaultStatus::Unavailable(Unavailable::InsideWorkspace)
+        );
+        assert_eq!(
+            state.recorded(),
+            VaultStatus::Unavailable(Unavailable::InsideWorkspace),
+            "the finding is kept"
+        );
+
+        let layout = Layout::new();
+        let state = layout.clear_state();
+        std::fs::remove_dir_all(&layout.vault).expect("remove");
+        assert_eq!(
+            state.current(Some(&layout.workspace), &layout.work_area),
+            VaultStatus::Unavailable(Unavailable::NotUsable)
+        );
+    }
+
+    /// S3 "bloqueadas hasta que lo arregles y vuelvas a comprobar": the gate
+    /// lets `not-configured` and `clear` through and refuses every other
+    /// state, `checking` included.
+    #[test]
+    fn the_gate_passes_not_configured_and_clear_and_refuses_the_rest() {
+        let layout = Layout::new();
+        let none = VaultState::open(&layout.app_data());
+        assert_eq!(
+            none.gate(Some(&layout.workspace), &layout.work_area),
+            Ok(())
+        );
+
+        let state = layout.clear_state();
+        assert_eq!(
+            state.gate(Some(&layout.workspace), &layout.work_area),
+            Ok(())
+        );
+
+        let run = state.begin_check().expect("configured");
+        assert_eq!(
+            state.gate(Some(&layout.workspace), &layout.work_area),
+            Err(GateRefusal::Checking),
+            "checking fails closed"
+        );
+        run.finish(VaultStatus::Blocked {
+            entries: Vec::new(),
+            incomplete: Some(Incomplete::DirectoryUnreadable),
+        });
+        assert_eq!(
+            state.gate(Some(&layout.workspace), &layout.work_area),
+            Err(GateRefusal::Blocked)
+        );
+        let run = state.begin_check().expect("configured");
+        run.finish(VaultStatus::Unavailable(Unavailable::RootUnreadable));
+        assert_eq!(
+            state.gate(Some(&layout.workspace), &layout.work_area),
+            Err(GateRefusal::Unavailable(Unavailable::RootUnreadable))
+        );
+        // The way out is a check that finds the vault clear.
+        let run = state.begin_check().expect("configured");
+        run.finish(VaultStatus::Clear);
+        assert_eq!(
+            state.gate(Some(&layout.workspace), &layout.work_area),
+            Ok(())
+        );
+    }
+}

@@ -15,6 +15,7 @@ mod ipc;
 mod lock_recovery;
 mod outbox_state;
 mod publication_state;
+mod vault_state;
 mod wrong_root_state;
 
 use adapter_state::AdapterState;
@@ -46,12 +47,14 @@ use ipc::handoff::{
 use ipc::publication::{artifact_approve, artifact_publish, publications_list};
 use ipc::recovery::{recovery_approve, recovery_list};
 use ipc::switch::{SwitchCheckpoints, switch_cancel, switch_prepare, switch_restart};
+use ipc::vault::{vault_check, vault_pick, vault_status};
 use ipc::wrong_root::{misplaced_list, misplaced_remedy, wrongroot_scan, wrongroot_status};
 use omnifrons_supervisor::TokioProcessSupervisor;
 use outbox_state::OutboxState;
 use publication_state::PublicationState;
 use std::io::Write as _;
 use tauri::Manager as _;
+use vault_state::VaultState;
 use wrong_root_state::WrongRootState;
 
 /// Typed IPC command: the renderer's only way to read this shell's
@@ -140,6 +143,12 @@ pub fn run() {
             // record; Git is located on the first handoff command, so a
             // device without Git still starts.
             app.manage(handoff_state::HandoffShellState::under(&store_dir));
+            // The Markdown vault's device configuration sits in the same
+            // directory (`crate::vault_state`). It is read here and the
+            // diagnostic of a configured vault starts at the end of setup,
+            // so a stored vault is `checking`, and the gated handoff
+            // commands are refused, until it answers.
+            app.manage(VaultState::open(&store_dir));
             app.manage(ExecutableState::open(store_dir)?);
 
             // The closed, built-in adapter catalog and the single active-
@@ -155,6 +164,10 @@ pub fn run() {
             // scan for the active workspace, recomputed and never
             // persisted (`docs/spike-log.md` § Slice 5d).
             app.manage(std::sync::Arc::new(WrongRootState::new()));
+
+            // The startup diagnostic of the vault, off the setup thread:
+            // the app does not wait for it (`ipc::vault::start_startup_check`).
+            ipc::vault::start_startup_check(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -221,6 +234,9 @@ pub fn run() {
             handoff_resume_release_preview,
             handoff_resume_release,
             handoff_discard_unreadable,
+            vault_pick,
+            vault_status,
+            vault_check,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Omnifrons Tauri application");

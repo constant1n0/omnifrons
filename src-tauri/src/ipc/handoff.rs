@@ -1203,6 +1203,9 @@ where
 /// active adapter (the logical agent); `selected` the untracked and binary
 /// paths the user opted in (S3).
 ///
+/// First refused with `vault-blocked` while the Markdown vault is checking,
+/// blocked or unavailable (S3), before anything is read or written.
+///
 /// # Errors
 ///
 /// `unknown-adapter`, `invalid-request`, `run-active` (the slot is taken
@@ -1216,6 +1219,7 @@ pub async fn handoff_prepare(
     selected: Vec<String>,
 ) -> Result<HandoffPrepareDto, ShellError> {
     use omnifrons_app::outbox_policy::OutboxPolicyStore as _;
+    crate::ipc::vault::require_usable(&app)?;
     let agent = parse_agent(&adapter_id)?;
     let selected = parse_selection(selected)?;
     let tracker = app.state::<AdapterState>().runs.clone();
@@ -1241,6 +1245,9 @@ pub async fn handoff_prepare(
 /// refused while a block remains or on any drift from the preview. `task`
 /// is the edited task that travels, or `null` for none.
 ///
+/// First refused with `vault-blocked` while the Markdown vault is checking,
+/// blocked or unavailable (S3), before anything is read or written.
+///
 /// # Errors
 ///
 /// `invalid-request`, `run-active`, `workspace-unavailable`,
@@ -1254,6 +1261,7 @@ pub async fn handoff_approve(
     handoff_id: String,
     task: Option<String>,
 ) -> Result<HandoffApproveDto, ShellError> {
+    crate::ipc::vault::require_usable(&app)?;
     let handoff = parse_handoff_id(&handoff_id)?;
     let tracker = app.state::<AdapterState>().runs.clone();
     let slot = begin_step(&tracker)?;
@@ -1337,6 +1345,9 @@ pub async fn handoff_confirm_public_remote(
 /// commit, the create-only local ref, the exact non-forced push, then
 /// `published-unverified` (S5).
 ///
+/// First refused with `vault-blocked` while the Markdown vault is checking,
+/// blocked or unavailable (S3), before anything is read or written.
+///
 /// # Errors
 ///
 /// `invalid-request`, `workspace-unavailable`, `git-unavailable`,
@@ -1347,6 +1358,7 @@ pub async fn handoff_publish(
     app: AppHandle,
     handoff_id: String,
 ) -> Result<HandoffPublishDto, ShellError> {
+    crate::ipc::vault::require_usable(&app)?;
     let handoff = parse_handoff_id(&handoff_id)?;
     let workspace = workspace(&app)?;
     with_ports(app, "the handoff could not be published", move |ports| {
@@ -1451,6 +1463,9 @@ pub async fn handoff_receive_preview(
 /// `<repo>-handoffs/<handoff-id>` beside the repository, then the remote
 /// ref deleted under a lease (S8).
 ///
+/// First refused with `vault-blocked` while the Markdown vault is checking,
+/// blocked or unavailable (S3), before anything is read or written.
+///
 /// # Errors
 ///
 /// `invalid-request`, `workspace-unavailable`, `git-unavailable`,
@@ -1463,6 +1478,7 @@ pub async fn handoff_claim(
     managed_ref: String,
     worktree: Option<String>,
 ) -> Result<HandoffClaimDto, ShellError> {
+    crate::ipc::vault::require_usable(&app)?;
     let managed_ref = parse_managed_ref(&managed_ref)?;
     let worktree = parse_worktree(worktree)?;
     let workspace = workspace(&app)?;
@@ -1504,6 +1520,9 @@ pub async fn handoff_cleanup_stale(
 /// claimed worktree the active workspace (`changesActiveWorkspace`).
 /// Nothing is started, recorded or changed.
 ///
+/// First refused with `vault-blocked` while the Markdown vault is checking,
+/// blocked or unavailable (S3), before anything is read or written.
+///
 /// # Errors
 ///
 /// `invalid-request`, `unknown-adapter`, `workspace-unavailable`,
@@ -1518,6 +1537,7 @@ pub async fn handoff_resume_prepare(
     target_adapter: String,
     chosen_host: Option<String>,
 ) -> Result<HandoffResumePrepareDto, ShellError> {
+    crate::ipc::vault::require_usable(&app)?;
     let managed_ref = parse_managed_ref(&managed_ref)?;
     let target = parse_target(&target_adapter)?;
     if chosen_host.as_deref().is_some_and(host_is_malformed) {
@@ -1552,6 +1572,9 @@ pub async fn handoff_resume_prepare(
 /// over `on_frame` like any run, and record the outcome. Held for review,
 /// nothing changes and nothing is recorded.
 ///
+/// First refused with `vault-blocked` while the Markdown vault is checking,
+/// blocked or unavailable (S3), before anything is read or written.
+///
 /// # Errors
 ///
 /// `invalid-request`, `unknown-adapter`, the prompt's own errors,
@@ -1563,6 +1586,7 @@ pub async fn handoff_resume_prepare(
 /// when a process may have existed, or `not-started` (nothing recorded, the
 /// resume open, the worktree still active) when none did.
 #[tauri::command]
+#[allow(clippy::too_many_lines)] // one resume: plan, preflight, begin, activate, spawn, record
 pub async fn handoff_resume_start(
     app: AppHandle,
     managed_ref: String,
@@ -1572,6 +1596,7 @@ pub async fn handoff_resume_start(
     start_anyway: bool,
     on_frame: tauri::ipc::Channel<HarnessFrame>,
 ) -> Result<HandoffResumeStartDto, ShellError> {
+    crate::ipc::vault::require_usable(&app)?;
     let managed_ref = parse_managed_ref(&managed_ref)?;
     let target = parse_target(&target_adapter)?;
     let prompt = AgentPrompt::new(prompt)?;

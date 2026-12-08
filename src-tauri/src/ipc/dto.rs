@@ -172,6 +172,155 @@ pub enum WorkAreaStateTag {
     WorkAreaInvalid,
 }
 
+/// The `schema` of [`VaultDto`], spelled once for the command and its tests.
+pub const VAULT_SCHEMA: &str = "omnifrons.vault/1";
+
+/// The most blocking notes one [`VaultDto`] lists; `total_notes` says how
+/// many there are, so the renderer can say "and N more".
+pub const VAULT_NOTES_MAX: usize = 200;
+
+/// The vault's state, as it crosses IPC: `not-configured` blocks nothing;
+/// `checking`, `blocked` and `unavailable` block the gated commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VaultStateTag {
+    NotConfigured,
+    Checking,
+    Clear,
+    Blocked,
+    Unavailable,
+}
+
+/// Why one note blocks the vault, as it crosses IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VaultBlockReasonTag {
+    CloudOnly,
+    Unreadable,
+}
+
+/// Why the vault listing may be missing notes, as it crosses IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VaultIncompleteTag {
+    EntryCapReached,
+    DirectoryUnreadable,
+    UnrepresentableName,
+}
+
+/// Why the vault cannot be checked, as it crosses IPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VaultUnavailableTag {
+    ConfigUnreadable,
+    NotUsable,
+    InsideWorkspace,
+    InsideWorkArea,
+    ContainsWorkspace,
+    ContainsWorkArea,
+    WorkAreaUnusable,
+    RootUnreadable,
+    IgnoreRulesUnavailable,
+    CheckFailed,
+}
+
+/// One blocking note. `path` is relative to the vault root and is the
+/// user's own file name: untrusted text the renderer shows as plain text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VaultNoteDto {
+    pub path: String,
+    pub reason: VaultBlockReasonTag,
+}
+
+/// The vault and its state, as `vault_pick`, `vault_status` and
+/// `vault_check` answer. `display_path` is the vault's canonical
+/// filesystem path, for display beside the picker only -- the same
+/// exception to RCS-001-R14's no-raw-path rule as
+/// [`WorkspaceDto::display_path`], never a reference the renderer sends
+/// back. It is `None` when no vault is configured or the stored
+/// configuration cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultDto {
+    pub schema: String,
+    pub display_path: Option<String>,
+    pub state: VaultStateTag,
+    /// The first [`VAULT_NOTES_MAX`] blocking notes, in path order; empty
+    /// unless `state` is `blocked`.
+    pub notes: Vec<VaultNoteDto>,
+    /// How many notes block, which may exceed `notes`.
+    pub total_notes: usize,
+    /// Set when the listing may be missing notes.
+    pub incomplete: Option<VaultIncompleteTag>,
+    /// Set when `state` is `unavailable`.
+    pub unavailable: Option<VaultUnavailableTag>,
+}
+
+impl VaultDto {
+    /// The wire form of `status` for the vault at `path`.
+    #[must_use]
+    pub fn new(path: Option<&std::path::Path>, status: &crate::vault_state::VaultStatus) -> Self {
+        use crate::vault_state::{Unavailable, VaultStatus};
+        use omnifrons_domain::vault::{BlockReason, Incomplete};
+
+        let mut dto = Self {
+            schema: VAULT_SCHEMA.to_string(),
+            display_path: path.map(|path| path.to_string_lossy().into_owned()),
+            state: VaultStateTag::NotConfigured,
+            notes: Vec::new(),
+            total_notes: 0,
+            incomplete: None,
+            unavailable: None,
+        };
+        match status {
+            VaultStatus::NotConfigured => {}
+            VaultStatus::Checking => dto.state = VaultStateTag::Checking,
+            VaultStatus::Clear => dto.state = VaultStateTag::Clear,
+            VaultStatus::Blocked {
+                entries,
+                incomplete,
+            } => {
+                dto.state = VaultStateTag::Blocked;
+                dto.total_notes = entries.len();
+                dto.notes = entries
+                    .iter()
+                    .take(VAULT_NOTES_MAX)
+                    .map(|entry| VaultNoteDto {
+                        path: entry.path.as_str().to_string(),
+                        reason: match entry.reason {
+                            BlockReason::CloudOnly => VaultBlockReasonTag::CloudOnly,
+                            BlockReason::Unreadable => VaultBlockReasonTag::Unreadable,
+                        },
+                    })
+                    .collect();
+                dto.incomplete = incomplete.map(|incomplete| match incomplete {
+                    Incomplete::EntryCapReached => VaultIncompleteTag::EntryCapReached,
+                    Incomplete::DirectoryUnreadable => VaultIncompleteTag::DirectoryUnreadable,
+                    Incomplete::UnrepresentableName => VaultIncompleteTag::UnrepresentableName,
+                });
+            }
+            VaultStatus::Unavailable(reason) => {
+                dto.state = VaultStateTag::Unavailable;
+                dto.unavailable = Some(match reason {
+                    Unavailable::ConfigUnreadable => VaultUnavailableTag::ConfigUnreadable,
+                    Unavailable::NotUsable => VaultUnavailableTag::NotUsable,
+                    Unavailable::InsideWorkspace => VaultUnavailableTag::InsideWorkspace,
+                    Unavailable::InsideWorkArea => VaultUnavailableTag::InsideWorkArea,
+                    Unavailable::ContainsWorkspace => VaultUnavailableTag::ContainsWorkspace,
+                    Unavailable::ContainsWorkArea => VaultUnavailableTag::ContainsWorkArea,
+                    Unavailable::WorkAreaUnusable => VaultUnavailableTag::WorkAreaUnusable,
+                    Unavailable::RootUnreadable => VaultUnavailableTag::RootUnreadable,
+                    Unavailable::IgnoreRulesUnreadable => {
+                        VaultUnavailableTag::IgnoreRulesUnavailable
+                    }
+                    Unavailable::CheckFailed => VaultUnavailableTag::CheckFailed,
+                });
+            }
+        }
+        dto
+    }
+}
+
 /// [`omnifrons_domain::adapter::TransportClass`], as it crosses IPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -2107,6 +2256,33 @@ pub enum ShellErrorCode {
     /// so the call was refused rather than run it: S4's filter block for
     /// the whole repository. Carries [`ShellErrorDetail::HandoffGit`].
     FilterDriverUnsupported,
+    /// A vault feature or a gated handoff command was refused because the
+    /// Markdown vault is not usable: a diagnostic is running, notes block
+    /// it, or it cannot be checked (S3). `vault_check` is the way out.
+    /// Nothing was read or written.
+    VaultBlocked,
+    /// `vault_pick`: the chosen folder lies inside a registered workspace
+    /// (S2). Nothing was stored.
+    VaultInsideWorkspace,
+    /// `vault_pick`: the chosen folder lies inside the product work area
+    /// (HAP-001-R7). Nothing was stored.
+    VaultInsideWorkArea,
+    /// `vault_pick`: a registered workspace lies inside the chosen folder.
+    /// Nothing was stored.
+    VaultContainsWorkspace,
+    /// `vault_pick`: the product work area lies inside the chosen folder
+    /// (HAP-001-R7). Nothing was stored.
+    VaultContainsWorkArea,
+    /// `vault_pick`: the chosen folder cannot be used as a vault (not a
+    /// directory, cannot be resolved, or its path cannot be stored).
+    /// Nothing was stored.
+    VaultUnusable,
+    /// `vault_pick`'s folder dialog returned nothing (canceled, or its
+    /// path could not be resolved). The vault is unchanged.
+    NoVaultSelected,
+    /// The vault's device configuration could not be written, or the
+    /// folder picker's task panicked. The vault is unchanged.
+    VaultConfigUnavailable,
 }
 
 /// Structured detail for a [`ShellError`], carrying values a fixed
@@ -8190,5 +8366,149 @@ mod tests {
             json(&SwitchConsistencyDto::Unproven),
             serde_json::json!({"kind": "unproven"})
         );
+    }
+
+    /// The vault's error codes cross as kebab-case tokens the renderer's
+    /// catalogue names.
+    #[test]
+    fn vault_error_codes_serialize_as_kebab_case() {
+        for (code, token) in [
+            (ShellErrorCode::VaultBlocked, "vault-blocked"),
+            (
+                ShellErrorCode::VaultInsideWorkspace,
+                "vault-inside-workspace",
+            ),
+            (
+                ShellErrorCode::VaultInsideWorkArea,
+                "vault-inside-work-area",
+            ),
+            (
+                ShellErrorCode::VaultContainsWorkspace,
+                "vault-contains-workspace",
+            ),
+            (
+                ShellErrorCode::VaultContainsWorkArea,
+                "vault-contains-work-area",
+            ),
+            (ShellErrorCode::VaultUnusable, "vault-unusable"),
+            (ShellErrorCode::NoVaultSelected, "no-vault-selected"),
+            (
+                ShellErrorCode::VaultConfigUnavailable,
+                "vault-config-unavailable",
+            ),
+        ] {
+            assert_eq!(
+                json(&ShellError::new(code, "m")),
+                serde_json::json!({"code": token, "message": "m"})
+            );
+        }
+    }
+
+    /// Every vault state has its own wire shape: no vault shows no path and
+    /// nothing else; a blocked vault lists its notes (vault-relative) with
+    /// their reasons, the incomplete notice and the total.
+    #[test]
+    fn the_vault_dto_has_one_shape_per_state() {
+        use super::VaultDto;
+        use crate::vault_state::{Unavailable, VaultStatus};
+        use omnifrons_domain::handoff::manifest::RepoPath;
+        use omnifrons_domain::vault::{BlockReason, BlockingEntry, Incomplete};
+
+        assert_eq!(
+            json(&VaultDto::new(None, &VaultStatus::NotConfigured)),
+            serde_json::json!({
+                "schema": "omnifrons.vault/1", "displayPath": null, "state": "not-configured",
+                "notes": [], "totalNotes": 0, "incomplete": null, "unavailable": null
+            })
+        );
+        let path = std::path::Path::new("/home/someone/vault");
+        for (status, state) in [
+            (VaultStatus::Checking, "checking"),
+            (VaultStatus::Clear, "clear"),
+        ] {
+            assert_eq!(
+                json(&VaultDto::new(Some(path), &status)),
+                serde_json::json!({
+                    "schema": "omnifrons.vault/1", "displayPath": "/home/someone/vault",
+                    "state": state, "notes": [], "totalNotes": 0,
+                    "incomplete": null, "unavailable": null
+                })
+            );
+        }
+        let blocked = VaultStatus::Blocked {
+            entries: vec![
+                BlockingEntry {
+                    path: RepoPath::new("a/one.md").expect("path"),
+                    reason: BlockReason::CloudOnly,
+                },
+                BlockingEntry {
+                    path: RepoPath::new("two.md").expect("path"),
+                    reason: BlockReason::Unreadable,
+                },
+            ],
+            incomplete: Some(Incomplete::EntryCapReached),
+        };
+        assert_eq!(
+            json(&VaultDto::new(Some(path), &blocked)),
+            serde_json::json!({
+                "schema": "omnifrons.vault/1", "displayPath": "/home/someone/vault",
+                "state": "blocked",
+                "notes": [
+                    {"path": "a/one.md", "reason": "cloud-only"},
+                    {"path": "two.md", "reason": "unreadable"}
+                ],
+                "totalNotes": 2, "incomplete": "entry-cap-reached", "unavailable": null
+            })
+        );
+        for (reason, token) in [
+            (Unavailable::ConfigUnreadable, "config-unreadable"),
+            (Unavailable::NotUsable, "not-usable"),
+            (Unavailable::InsideWorkspace, "inside-workspace"),
+            (Unavailable::InsideWorkArea, "inside-work-area"),
+            (Unavailable::ContainsWorkspace, "contains-workspace"),
+            (Unavailable::ContainsWorkArea, "contains-work-area"),
+            (Unavailable::WorkAreaUnusable, "work-area-unusable"),
+            (Unavailable::RootUnreadable, "root-unreadable"),
+            (
+                Unavailable::IgnoreRulesUnreadable,
+                "ignore-rules-unavailable",
+            ),
+            (Unavailable::CheckFailed, "check-failed"),
+        ] {
+            let value = json(&VaultDto::new(None, &VaultStatus::Unavailable(reason)));
+            assert_eq!(value["state"], "unavailable");
+            assert_eq!(value["unavailable"], token);
+            assert_eq!(value["displayPath"], serde_json::Value::Null);
+        }
+    }
+
+    /// The blocked list is bounded: the first notes cross, the total says
+    /// how many there are.
+    #[test]
+    fn a_long_blocked_list_is_bounded_with_its_total() {
+        use super::{VAULT_NOTES_MAX, VaultDto};
+        use crate::vault_state::VaultStatus;
+        use omnifrons_domain::handoff::manifest::RepoPath;
+        use omnifrons_domain::vault::{BlockReason, BlockingEntry};
+
+        let entries: Vec<BlockingEntry> = (0..VAULT_NOTES_MAX + 25)
+            .map(|index| BlockingEntry {
+                path: RepoPath::new(format!("note-{index:04}.md")).expect("path"),
+                reason: BlockReason::CloudOnly,
+            })
+            .collect();
+        let value = json(&VaultDto::new(
+            None,
+            &VaultStatus::Blocked {
+                entries,
+                incomplete: None,
+            },
+        ));
+        assert_eq!(
+            value["notes"].as_array().expect("notes").len(),
+            VAULT_NOTES_MAX
+        );
+        assert_eq!(value["notes"][0]["path"], "note-0000.md");
+        assert_eq!(value["totalNotes"], VAULT_NOTES_MAX + 25);
     }
 }

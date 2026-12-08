@@ -68,6 +68,8 @@ const ERROR_SENTENCES: Record<HandoffErrorCode, string> = {
   'project-mismatch': 'This handoff belongs to another project.',
   'outbox-invalid':
     'The outbox policy could not be loaded, so the outbox cannot be left out. Fix the outbox declaration, then try again.',
+  'vault-blocked':
+    'The vault is being checked, has notes that are cloud-only or unreadable, or cannot be checked. Fix it and check the vault again, then try once more.',
   'git-unavailable': 'Git could not be used: it is not installed, is too old, or did not answer.',
   'harness-not-stopped': 'The agent run is not proven stopped. Stop it and let it end before handing off.',
   'not-repository-root': 'The workspace is not the root of a Git worktree.',

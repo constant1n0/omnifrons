@@ -573,7 +573,9 @@ export type HandoffShellCode = (typeof HANDOFF_SHELL_CODES)[number]
  * ({@link HANDOFF_SHELL_CODES}) and the existing codes they reuse
  * (`run-active`, `workspace-unavailable`, `unknown-adapter`,
  * `invalid-request`, `project-mismatch`, and `outbox-invalid` from the
- * outbox policy `handoff_prepare` loads).
+ * outbox policy `handoff_prepare` loads), and `vault-blocked`, which the
+ * Markdown vault's gate answers first on the six commands that create,
+ * apply or resume a handoff (`./vault.ts`).
  */
 export const HANDOFF_ERROR_CODES = [
   'run-active',
@@ -582,6 +584,7 @@ export const HANDOFF_ERROR_CODES = [
   'invalid-request',
   'project-mismatch',
   'outbox-invalid',
+  'vault-blocked',
   ...HANDOFF_SHELL_CODES,
 ] as const
 export type HandoffErrorCode = (typeof HANDOFF_ERROR_CODES)[number]

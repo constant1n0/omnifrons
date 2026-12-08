@@ -538,6 +538,45 @@ describe('HandoffSection publish (S5)', () => {
   })
 })
 
+describe('HandoffSection with a blocked vault (S3)', () => {
+  const VAULT_BLOCKED_LINE =
+    'vault-blocked: The vault is being checked, has notes that are cloud-only or unreadable, or cannot be checked. Fix it and check the vault again, then try once more.'
+  const refusal = () => Promise.reject({ code: 'vault-blocked', message: 'SHELL TEXT' })
+
+  it('shows the refusal of an approve, and keeps the preview so the user can try again once the vault is fixed', async () => {
+    mount(answers({ handoff_prepare: CLEAN, handoff_approve: refusal }))
+    await prepare()
+
+    fireEvent.click(button('Approve handoff'))
+
+    expect(await alertText()).toBe(VAULT_BLOCKED_LINE)
+    expect(button('Approve handoff').disabled).toBe(false)
+    expect(screen.queryByText('Approve needs: a new preparation.')).toBeNull()
+  })
+
+  it('shows the refusal of a claim, and leaves the preview open', async () => {
+    mount(answers({ handoff_list_remote: REMOTE_LIST, handoff_receive_preview: RECEIVED, handoff_claim: refusal }))
+    await listRemote()
+    fireEvent.click(button(`Preview ${HID}`))
+    await screen.findByRole('region', { name: 'Received handoff' })
+
+    fireEvent.click(button('Claim handoff'))
+
+    expect(await alertText()).toBe(VAULT_BLOCKED_LINE)
+    expect(screen.getByRole('region', { name: 'Received handoff' })).toBeTruthy()
+  })
+
+  it('still lists, so the read-only listings stay usable while the gated steps are refused', async () => {
+    const calls = mount(answers({ handoff_list_remote: REMOTE_LIST, handoff_prepare: refusal }))
+
+    fireEvent.click(button('Prepare handoff'))
+    expect(await alertText()).toBe(VAULT_BLOCKED_LINE)
+    await listRemote()
+
+    expect(argsOf(calls, 'handoff_list_remote')).toEqual([{}])
+  })
+})
+
 describe('HandoffSection cancel (S8)', () => {
   it('cancels the open handoff and says what became of each ref', async () => {
     const cancelled = { schema: 'omnifrons.handoff-cancel/1', handoffId: HID, localRef: 'deleted', remoteRef: 'absent', state: 'aborted' }
@@ -899,6 +938,7 @@ const SENTENCES: [string, string][] = [
   ['invalid-request', 'The shell refused the request as malformed.'],
   ['project-mismatch', 'This handoff belongs to another project.'],
   ['outbox-invalid', 'The outbox policy could not be loaded, so the outbox cannot be left out. Fix the outbox declaration, then try again.'],
+  ['vault-blocked', 'The vault is being checked, has notes that are cloud-only or unreadable, or cannot be checked. Fix it and check the vault again, then try once more.'],
   ['git-unavailable', 'Git could not be used: it is not installed, is too old, or did not answer.'],
   ['harness-not-stopped', 'The agent run is not proven stopped. Stop it and let it end before handing off.'],
   ['not-repository-root', 'The workspace is not the root of a Git worktree.'],

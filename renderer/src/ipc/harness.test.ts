@@ -1848,6 +1848,14 @@ describe('slice 5b closed sets', () => {
         case 'handoff-store-unavailable':
         case 'git-failed':
         case 'filter-driver-unsupported':
+        case 'vault-blocked':
+        case 'vault-inside-workspace':
+        case 'vault-inside-work-area':
+        case 'vault-contains-workspace':
+        case 'vault-contains-work-area':
+        case 'vault-unusable':
+        case 'no-vault-selected':
+        case 'vault-config-unavailable':
           return code
         default: {
           const unreachable: never = code
@@ -1961,8 +1969,16 @@ describe('slice 5b closed sets', () => {
       'handoff-store-unavailable',
       'git-failed',
       'filter-driver-unsupported',
+      'vault-blocked',
+      'vault-inside-workspace',
+      'vault-inside-work-area',
+      'vault-contains-workspace',
+      'vault-contains-work-area',
+      'vault-unusable',
+      'no-vault-selected',
+      'vault-config-unavailable',
     ]
-    expect(new Set(codes).size).toBe(104)
+    expect(new Set(codes).size).toBe(112)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -4028,6 +4044,14 @@ const SHELL_ERROR_CODES = [
   'handoff-store-unavailable',
   'git-failed',
   'filter-driver-unsupported',
+  'vault-blocked',
+  'vault-inside-workspace',
+  'vault-inside-work-area',
+  'vault-contains-workspace',
+  'vault-contains-work-area',
+  'vault-unusable',
+  'no-vault-selected',
+  'vault-config-unavailable',
 ] as const
 /** Every token {@link ApprovalStatus} declares. */
 const APPROVAL_STATUSES = ['active', 'revoked'] as const

@@ -10,4 +10,5 @@ pub mod handoff;
 pub mod publication;
 pub mod recovery;
 pub mod switch;
+pub mod vault;
 pub mod wrong_root;

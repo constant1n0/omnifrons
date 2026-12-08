@@ -1,0 +1,614 @@
+//! The Markdown vault's IPC commands (`vault_pick`, `vault_status`,
+//! `vault_check`) and the gate the handoff commands that create, apply or
+//! resume a handoff run first ([`require_usable`]); the state they share is
+//! `crate::vault_state` and `docs/spike-log.md` § Vault diagnostics.
+//!
+//! The vault logic is in plain functions over the managed states
+//! ([`register`], [`run_check`], [`gate_error`]), so it is tested without a
+//! Tauri runtime; each command is a thin wrapper that fetches the states.
+//! No answer or log line carries the vault's path other than
+//! [`VaultDto::display_path`]; the blocking notes cross as vault-relative
+//! paths, for the renderer to show as plain text.
+
+use std::path::Path;
+
+use omnifrons_adapters::git_cli::GitCliOptions;
+use omnifrons_adapters::{FsVaultInventory, GitCli};
+use omnifrons_app::WorkspaceRoot;
+use omnifrons_app::vault::{VaultInventoryPort, VaultRoot, VaultRootError};
+use omnifrons_app::work_area::WorkAreaRoot;
+use tauri::{AppHandle, Manager as _};
+use tauri_plugin_dialog::DialogExt as _;
+
+use crate::adapter_state::AdapterState;
+use crate::ipc::commands::{run_blocking, task_panicked};
+use crate::ipc::dto::{ShellError, ShellErrorCode, VaultDto};
+use crate::publication_state::PublicationState;
+use crate::vault_state::{GateRefusal, VaultConfigError, VaultState, VaultStatus, diagnose_vault};
+
+/// The refusal of a gated command: the vault's state says why. The
+/// sentences name no path.
+pub(crate) fn gate_error(refusal: GateRefusal) -> ShellError {
+    let message = match refusal {
+        GateRefusal::Checking => "the vault is being checked; try again once the check ends",
+        GateRefusal::Blocked => {
+            "the vault has notes that are cloud-only or unreadable, or its listing is incomplete; \
+             fix them and check the vault again"
+        }
+        GateRefusal::Unavailable(_) => {
+            "the vault cannot be checked; fix it or choose another vault, then check again"
+        }
+    };
+    ShellError::new(ShellErrorCode::VaultBlocked, message)
+}
+
+/// The refusal for a location the vault may not have.
+fn root_refused(error: VaultRootError) -> ShellError {
+    let (code, message) = match error {
+        VaultRootError::Unusable => (
+            ShellErrorCode::VaultUnusable,
+            "that folder cannot be used as the vault",
+        ),
+        VaultRootError::InsideWorkspace => (
+            ShellErrorCode::VaultInsideWorkspace,
+            "the vault cannot be inside a workspace",
+        ),
+        VaultRootError::InsideWorkArea => (
+            ShellErrorCode::VaultInsideWorkArea,
+            "the vault cannot be inside the product work area",
+        ),
+        VaultRootError::ContainsWorkspace => (
+            ShellErrorCode::VaultContainsWorkspace,
+            "the vault cannot contain a workspace",
+        ),
+        VaultRootError::ContainsWorkArea => (
+            ShellErrorCode::VaultContainsWorkArea,
+            "the vault cannot contain the product work area",
+        ),
+    };
+    ShellError::new(code, message)
+}
+
+/// Validate `candidate` as the vault against the active workspace and the
+/// work area, then make it the vault.
+///
+/// # Errors
+///
+/// `vault-unusable`, `vault-inside-workspace`, `vault-inside-work-area`,
+/// `vault-contains-workspace`, `vault-contains-work-area`,
+/// `work-area-invalid` (the work area cannot be opened, so the vault
+/// cannot be validated against it) and `vault-config-unavailable`; nothing
+/// is stored and the earlier vault stands.
+pub(crate) fn register(
+    vault: &VaultState,
+    candidate: &Path,
+    workspace: Option<&WorkspaceRoot>,
+    work_area: &Path,
+) -> Result<(), ShellError> {
+    let workspaces: Vec<&WorkspaceRoot> = workspace.into_iter().collect();
+    let work_area = WorkAreaRoot::open(work_area, &workspaces).map_err(|error| {
+        tracing::debug!(%error, "the product work area could not be opened for the vault");
+        ShellError::new(
+            ShellErrorCode::WorkAreaInvalid,
+            "the product work area could not be used, so the vault cannot be validated",
+        )
+    })?;
+    let root = VaultRoot::new(candidate, &workspaces, &work_area).map_err(root_refused)?;
+    vault.configure(&root).map_err(|error| match error {
+        VaultConfigError::NotStorable => root_refused(VaultRootError::Unusable),
+        VaultConfigError::Unreadable
+        | VaultConfigError::Corrupt
+        | VaultConfigError::WriteFailed => ShellError::new(
+            ShellErrorCode::VaultConfigUnavailable,
+            "the vault could not be saved to the app configuration",
+        ),
+    })
+}
+
+/// Run one diagnostic of the configured vault and record its answer. With
+/// no vault configured nothing runs and the recorded status is returned.
+pub(crate) fn run_check(
+    vault: &VaultState,
+    workspace: Option<&WorkspaceRoot>,
+    work_area: &Path,
+    inventory: &dyn VaultInventoryPort,
+) -> VaultStatus {
+    let Some(run) = vault.begin_check() else {
+        return vault.recorded();
+    };
+    let status = diagnose_vault(run.path(), workspace, work_area, inventory);
+    run.finish(status)
+}
+
+/// The vault's state as the renderer sees it, re-validated first.
+pub(crate) fn vault_dto(
+    vault: &VaultState,
+    workspace: Option<&WorkspaceRoot>,
+    work_area: &Path,
+) -> VaultDto {
+    let status = vault.current(workspace, work_area);
+    VaultDto::new(vault.path().as_deref(), &status)
+}
+
+/// The real inventory: Git is located now, for a vault that is a Git
+/// repository (its ignore rules, S5); a device without a usable Git lists
+/// such a vault as unavailable rather than guess.
+fn real_inventory() -> FsVaultInventory {
+    FsVaultInventory::new(GitCli::locate(GitCliOptions::default()).ok())
+}
+
+/// The active workspace of `app`'s shell state, if any.
+fn active_workspace(app: &AppHandle) -> Option<WorkspaceRoot> {
+    crate::lock_recovery::lock(
+        &app.state::<AdapterState>().active_workspace,
+        "active_workspace",
+    )
+    .clone()
+}
+
+/// The vault state as the renderer sees it now. Cheap: a clear vault is
+/// re-validated by path only.
+fn current_dto(app: &AppHandle) -> VaultDto {
+    let workspace = active_workspace(app);
+    let publication = app.state::<PublicationState>();
+    vault_dto(
+        &app.state::<VaultState>(),
+        workspace.as_ref(),
+        &publication.work_area,
+    )
+}
+
+/// Run a diagnostic of the vault now, on the calling (blocking) thread, and
+/// answer the state it leaves. Only the state token is logged: never a path
+/// or a note name.
+fn check_now(app: &AppHandle) -> VaultDto {
+    let workspace = active_workspace(app);
+    let publication = app.state::<PublicationState>();
+    let vault = app.state::<VaultState>();
+    run_check(
+        &vault,
+        workspace.as_ref(),
+        &publication.work_area,
+        &real_inventory(),
+    );
+    let dto = vault_dto(&vault, workspace.as_ref(), &publication.work_area);
+    tracing::debug!(state = ?dto.state, notes = dto.total_notes, "the vault was checked");
+    dto
+}
+
+/// Start the startup diagnostic of a configured vault on a blocking
+/// thread, without delaying the app: the vault stays `checking` (so the
+/// gated commands are refused) until it answers, and the renderer reads the
+/// answer with `vault_status`.
+pub(crate) fn start_startup_check(app: &AppHandle) {
+    if app.state::<VaultState>().path().is_none() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        check_now(&app);
+    });
+}
+
+/// Refuse a vault feature or a handoff command that creates, applies or
+/// resumes a handoff while the vault is anything but `not-configured` or
+/// `clear` (S3). The first statement of each such command.
+///
+/// # Errors
+///
+/// `vault-blocked`.
+pub(crate) fn require_usable(app: &AppHandle) -> Result<(), ShellError> {
+    let workspace = active_workspace(app);
+    let publication = app.state::<PublicationState>();
+    app.state::<VaultState>()
+        .gate(workspace.as_ref(), &publication.work_area)
+        .map_err(gate_error)
+}
+
+/// Open the native folder picker and make the folder chosen the user's
+/// vault (S2), then check it. Run on a blocking thread like
+/// `workspace_pick`: `blocking_pick_folder` would deadlock on the async
+/// executor's own thread.
+///
+/// # Errors
+///
+/// `no-vault-selected` when the dialog returned nothing,
+/// `vault-config-unavailable` when the picker's task panicked,
+/// [`register`]'s codes otherwise. The earlier vault stands on any error.
+#[tauri::command]
+pub async fn vault_pick(app: AppHandle) -> Result<VaultDto, ShellError> {
+    let dialog_app = app.clone();
+    let picked = run_blocking(
+        task_panicked(
+            ShellErrorCode::VaultConfigUnavailable,
+            "the folder picker could not be shown",
+        ),
+        move || dialog_app.dialog().file().blocking_pick_folder(),
+    )
+    .await?;
+    let no_vault = || ShellError::new(ShellErrorCode::NoVaultSelected, "no folder was selected");
+    let candidate = picked
+        .ok_or_else(no_vault)?
+        .into_path()
+        .map_err(|_| no_vault())?;
+    let work_app = app.clone();
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::VaultConfigUnavailable,
+            "the vault could not be registered",
+        ),
+        move || {
+            let workspace = active_workspace(&work_app);
+            let publication = work_app.state::<PublicationState>();
+            register(
+                &work_app.state::<VaultState>(),
+                &candidate,
+                workspace.as_ref(),
+                &publication.work_area,
+            )?;
+            Ok(check_now(&work_app))
+        },
+    )
+    .await?
+}
+
+/// The vault and its state, without running a diagnostic: the renderer
+/// reads it at startup and while a check runs. Never fails.
+///
+/// `app` is taken by value for the same reason as `workspace_current`'s.
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command]
+pub fn vault_status(app: AppHandle) -> VaultDto {
+    current_dto(&app)
+}
+
+/// Check the vault again and answer the state it is in: the only way out
+/// of a blocked vault (S3). A check whose task panicked answers the state
+/// it left, `unavailable`, never an error that hides it.
+#[tauri::command]
+pub async fn vault_check(app: AppHandle) -> VaultDto {
+    let fallback_app = app.clone();
+    run_blocking(move || current_dto(&fallback_app), move || check_now(&app))
+        .await
+        .unwrap_or_else(|dto| dto)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use omnifrons_app::WorkspaceRoot;
+    use omnifrons_app::vault::{VaultInventoryError, VaultInventoryPort, VaultListing, VaultRoot};
+    use omnifrons_domain::handoff::manifest::RepoPath;
+    use omnifrons_domain::vault::{MarkdownEntry, MarkdownState};
+
+    use super::{gate_error, register, run_check, vault_dto};
+    use crate::ipc::dto::{ShellErrorCode, VaultStateTag};
+    use crate::vault_state::{
+        GateRefusal, Unavailable, VAULT_CONFIG_FILE, VaultState, VaultStatus,
+    };
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "omnifrons-vault-ipc-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).expect("scratch");
+            Self(path.canonicalize().expect("canonical"))
+        }
+
+        fn dir(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::create_dir_all(&path).expect("directory");
+            path
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The listing the diagnostic reads, changeable between checks.
+    struct Notes(std::sync::Mutex<Vec<MarkdownEntry>>);
+
+    impl Notes {
+        fn new(entries: Vec<MarkdownEntry>) -> Self {
+            Self(std::sync::Mutex::new(entries))
+        }
+    }
+
+    impl VaultInventoryPort for Notes {
+        fn list(&self, _root: &VaultRoot) -> Result<VaultListing, VaultInventoryError> {
+            Ok(VaultListing {
+                entries: self.0.lock().expect("notes").clone(),
+                incomplete: None,
+            })
+        }
+    }
+
+    fn cloud_only(path: &str) -> MarkdownEntry {
+        MarkdownEntry {
+            path: RepoPath::new(path).expect("path"),
+            state: MarkdownState::CloudOnly,
+        }
+    }
+
+    struct Setup {
+        scratch: TestDir,
+        vault_dir: PathBuf,
+        app_data: PathBuf,
+        work_area: PathBuf,
+        workspace: WorkspaceRoot,
+    }
+
+    fn setup() -> Setup {
+        let scratch = TestDir::new();
+        let vault_dir = scratch.dir("vault");
+        let app_data = scratch.dir("app-data");
+        let workspace = WorkspaceRoot::new(scratch.dir("workspace")).expect("workspace");
+        let work_area = scratch.0.join("work-area");
+        Setup {
+            scratch,
+            vault_dir,
+            app_data,
+            work_area,
+            workspace,
+        }
+    }
+
+    fn stored(setup: &Setup) -> Option<String> {
+        std::fs::read_to_string(setup.app_data.join(VAULT_CONFIG_FILE)).ok()
+    }
+
+    // ---- Registration (S2) ------------------------------------------------------
+
+    /// S2: a folder outside every workspace and the work area becomes the
+    /// vault: stored, and `checking` until a diagnostic answers.
+    #[test]
+    fn a_valid_folder_is_stored_as_the_vault() {
+        let s = setup();
+        let vault = VaultState::open(&s.app_data);
+        register(&vault, &s.vault_dir, Some(&s.workspace), &s.work_area).expect("register");
+        assert_eq!(vault.path(), Some(s.vault_dir.clone()));
+        assert_eq!(vault.recorded(), VaultStatus::Checking);
+        let text = stored(&s).expect("stored");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(value["schema"], "omnifrons.vault-config/1");
+        assert_eq!(value["path"], s.vault_dir.to_str().expect("utf-8"));
+    }
+
+    /// S2 "Se rechaza si cae dentro de un espacio de trabajo", and each other
+    /// refusal of the vault location: its own typed code, nothing stored,
+    /// the earlier vault (here none) unchanged.
+    #[test]
+    fn each_refused_location_has_its_own_code_and_stores_nothing() {
+        let s = setup();
+        let vault = VaultState::open(&s.app_data);
+        let inside = s.workspace.path().join("notes");
+        std::fs::create_dir(&inside).expect("dir");
+        let holder = s.scratch.dir("holder");
+        let holder_work_area = holder.join("work-area");
+        let cases: [(&str, PathBuf, PathBuf, ShellErrorCode); 5] = [
+            (
+                "inside a workspace",
+                inside,
+                s.work_area.clone(),
+                ShellErrorCode::VaultInsideWorkspace,
+            ),
+            (
+                "inside the work area",
+                s.work_area.clone(),
+                s.work_area.clone(),
+                ShellErrorCode::VaultInsideWorkArea,
+            ),
+            (
+                "holding a workspace",
+                s.scratch.0.clone(),
+                s.work_area.clone(),
+                ShellErrorCode::VaultContainsWorkspace,
+            ),
+            (
+                "holding the work area",
+                holder.clone(),
+                holder_work_area,
+                ShellErrorCode::VaultContainsWorkArea,
+            ),
+            (
+                "not there",
+                s.scratch.0.join("missing"),
+                s.work_area.clone(),
+                ShellErrorCode::VaultUnusable,
+            ),
+        ];
+        for (label, candidate, work_area, code) in cases {
+            // The work area must exist for the check to open it.
+            let workspace = if code == ShellErrorCode::VaultContainsWorkArea {
+                None
+            } else {
+                Some(&s.workspace)
+            };
+            let refused = register(&vault, &candidate, workspace, &work_area).expect_err(label);
+            assert_eq!(refused.code, code, "{label}");
+            assert!(
+                !refused.message.contains('/'),
+                "{label}: {}",
+                refused.message
+            );
+            assert_eq!(vault.recorded(), VaultStatus::NotConfigured, "{label}");
+            assert_eq!(stored(&s), None, "{label}: nothing is stored");
+        }
+    }
+
+    /// A refused pick keeps the vault that was configured.
+    #[test]
+    fn a_refused_pick_keeps_the_earlier_vault() {
+        let s = setup();
+        let vault = VaultState::open(&s.app_data);
+        register(&vault, &s.vault_dir, Some(&s.workspace), &s.work_area).expect("register");
+        let before = stored(&s);
+        let inside = s.workspace.path().join("notes");
+        std::fs::create_dir(&inside).expect("dir");
+        register(&vault, &inside, Some(&s.workspace), &s.work_area).expect_err("refused");
+        assert_eq!(vault.path(), Some(s.vault_dir.clone()));
+        assert_eq!(stored(&s), before);
+    }
+
+    /// A work area that cannot be opened (it resolves inside the workspace)
+    /// refuses the pick as `work-area-invalid`: the vault cannot be
+    /// validated against it.
+    #[test]
+    fn an_unusable_work_area_refuses_the_pick() {
+        let s = setup();
+        let vault = VaultState::open(&s.app_data);
+        let work_area = s.workspace.path().join("work-area");
+        let refused =
+            register(&vault, &s.vault_dir, Some(&s.workspace), &work_area).expect_err("refused");
+        assert_eq!(refused.code, ShellErrorCode::WorkAreaInvalid);
+        assert_eq!(stored(&s), None);
+    }
+
+    /// A configuration that cannot be written refuses the pick.
+    #[test]
+    fn an_unwritable_configuration_refuses_the_pick() {
+        let s = setup();
+        let vault = VaultState::open(&s.app_data);
+        let temp = s
+            .app_data
+            .join(format!(".{VAULT_CONFIG_FILE}.{}.tmp", std::process::id()));
+        std::fs::create_dir(&temp).expect("blocking directory");
+        std::fs::write(temp.join("keep"), b"x").expect("non-empty");
+        let refused =
+            register(&vault, &s.vault_dir, Some(&s.workspace), &s.work_area).expect_err("refused");
+        assert_eq!(refused.code, ShellErrorCode::VaultConfigUnavailable);
+        assert_eq!(vault.recorded(), VaultStatus::NotConfigured);
+    }
+
+    // ---- Checks (S3) --------------------------------------------------------------
+
+    /// S3 "Al arrancar muestra un aviso bloqueante con la lista de
+    /// archivos": a stored vault starts `checking`, the startup diagnostic
+    /// answers `blocked` with the notes, and the DTO lists them.
+    #[test]
+    fn the_startup_diagnostic_answers_with_the_blocking_notes() {
+        let s = setup();
+        {
+            let vault = VaultState::open(&s.app_data);
+            register(&vault, &s.vault_dir, Some(&s.workspace), &s.work_area).expect("register");
+        }
+        // A new run of the app: the stored vault is `checking`.
+        let vault = VaultState::open(&s.app_data);
+        let dto = vault_dto(&vault, None, &s.work_area);
+        assert_eq!(dto.state, VaultStateTag::Checking);
+        let notes = Notes::new(vec![cloud_only("a/cloud.md")]);
+        let status = run_check(&vault, None, &s.work_area, &notes);
+        assert!(matches!(status, VaultStatus::Blocked { .. }), "{status:?}");
+        let dto = vault_dto(&vault, None, &s.work_area);
+        assert_eq!(dto.state, VaultStateTag::Blocked);
+        assert_eq!(dto.notes.len(), 1);
+        assert_eq!(dto.notes[0].path, "a/cloud.md");
+        assert_eq!(dto.total_notes, 1);
+    }
+
+    /// S3 "vuelvas a comprobar": the re-check clears a blocked vault once the
+    /// notes are local, and not before.
+    #[test]
+    fn the_recheck_clears_a_blocked_vault_once_it_is_fixed() {
+        let s = setup();
+        let vault = VaultState::open(&s.app_data);
+        register(&vault, &s.vault_dir, Some(&s.workspace), &s.work_area).expect("register");
+        let notes = Notes::new(vec![cloud_only("a.md")]);
+        assert!(matches!(
+            run_check(&vault, Some(&s.workspace), &s.work_area, &notes),
+            VaultStatus::Blocked { .. }
+        ));
+        assert!(
+            matches!(
+                run_check(&vault, Some(&s.workspace), &s.work_area, &notes),
+                VaultStatus::Blocked { .. }
+            ),
+            "still blocked while nothing changed"
+        );
+        notes.0.lock().expect("notes").clear();
+        assert_eq!(
+            run_check(&vault, Some(&s.workspace), &s.work_area, &notes),
+            VaultStatus::Clear
+        );
+        assert_eq!(
+            vault_dto(&vault, Some(&s.workspace), &s.work_area).state,
+            VaultStateTag::Clear
+        );
+    }
+
+    /// With no vault configured a check runs nothing and answers
+    /// `not-configured`.
+    #[test]
+    fn a_check_with_no_vault_answers_not_configured() {
+        let s = setup();
+        let vault = VaultState::open(&s.app_data);
+        let notes = Notes::new(vec![cloud_only("a.md")]);
+        assert_eq!(
+            run_check(&vault, None, &s.work_area, &notes),
+            VaultStatus::NotConfigured
+        );
+        let dto = vault_dto(&vault, None, &s.work_area);
+        assert_eq!(dto.state, VaultStateTag::NotConfigured);
+        assert_eq!(dto.display_path, None);
+    }
+
+    /// A workspace picked over a clear vault shows as unavailable on the
+    /// next read, with the path still shown for display.
+    #[test]
+    fn a_workspace_picked_over_a_clear_vault_makes_it_unavailable() {
+        let s = setup();
+        let vault = VaultState::open(&s.app_data);
+        register(&vault, &s.vault_dir, Some(&s.workspace), &s.work_area).expect("register");
+        run_check(
+            &vault,
+            Some(&s.workspace),
+            &s.work_area,
+            &Notes::new(Vec::new()),
+        );
+        let over = WorkspaceRoot::new(s.vault_dir.clone()).expect("workspace");
+        let dto = vault_dto(&vault, Some(&over), &s.work_area);
+        assert_eq!(dto.state, VaultStateTag::Unavailable);
+        assert_eq!(
+            vault.recorded(),
+            VaultStatus::Unavailable(Unavailable::InsideWorkspace)
+        );
+        assert_eq!(dto.display_path.as_deref(), s.vault_dir.to_str());
+    }
+
+    // ---- The gate's refusal -------------------------------------------------------------
+
+    /// Every refusing state answers `vault-blocked` with a fixed sentence
+    /// that names no path; each says what to do.
+    #[test]
+    fn every_gate_refusal_is_vault_blocked_with_a_path_free_message() {
+        let refusals = [
+            GateRefusal::Checking,
+            GateRefusal::Blocked,
+            GateRefusal::Unavailable(Unavailable::NotUsable),
+            GateRefusal::Unavailable(Unavailable::IgnoreRulesUnreadable),
+        ];
+        let mut messages = std::collections::BTreeSet::new();
+        for refusal in refusals {
+            let error = gate_error(refusal);
+            assert_eq!(error.code, ShellErrorCode::VaultBlocked);
+            assert!(!error.message.contains('/'), "{}", error.message);
+            assert!(error.detail.is_none());
+            messages.insert(error.message);
+        }
+        assert!(
+            messages.len() >= 3,
+            "checking, blocked and unavailable differ"
+        );
+    }
+}
