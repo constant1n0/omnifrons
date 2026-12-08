@@ -258,6 +258,63 @@ impl ProviderState {
     }
 }
 
+/// Whether this device holds the verified bytes of a published asset
+/// (HAP-001-R27, target-architecture.md invariant 12). Computed per device;
+/// never a Catalog record field, so the record format is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Availability {
+    /// The bytes on this device were verified against the record's digest.
+    Local,
+    /// The provider holds the bytes (`synced`) and this device has not
+    /// verified a copy.
+    RemoteOnly,
+    /// Neither fact holds: not verified here, and the provider is not
+    /// `synced`.
+    Unknown,
+}
+
+impl Availability {
+    /// Every availability, for exhaustive iteration.
+    pub const ALL: [Self; 3] = [Self::Local, Self::RemoteOnly, Self::Unknown];
+
+    /// This availability's stable token.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::RemoteOnly => "remote-only",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parse a token produced by [`Self::as_str`].
+    #[must_use]
+    pub fn parse(token: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|availability| availability.as_str() == token)
+    }
+}
+
+/// The R27 rule: `local` only when the bytes were verified by digest on
+/// this device; otherwise `remote-only` when the provider state is
+/// `synced`, and `unknown` when it is not. The provider state alone never
+/// yields `local`, and a record or the existence of a local file is never
+/// an input.
+#[must_use]
+pub const fn derive_availability(
+    provider_state: ProviderState,
+    verified_on_this_device: bool,
+) -> Availability {
+    if verified_on_this_device {
+        Availability::Local
+    } else if matches!(provider_state, ProviderState::Synced) {
+        Availability::RemoteOnly
+    } else {
+        Availability::Unknown
+    }
+}
+
 /// The artifact states this slice exposes, spelled as HAP-001's signal
 /// mapping spells them (HAP-001-R26: no other token reaches a product
 /// surface). The four publication states are distinct facts, never

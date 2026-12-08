@@ -21,6 +21,7 @@ pub mod guidance;
 pub mod handoff;
 pub mod harness_adapter;
 mod harness_catalog;
+pub mod hydration;
 pub mod ignore_ledger;
 pub mod launch_gate;
 pub mod managed_file;
