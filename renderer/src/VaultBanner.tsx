@@ -26,6 +26,8 @@ const UNAVAILABLE_SENTENCES: Record<VaultUnavailable, string> = {
   'root-unreadable': 'The vault folder could not be listed.',
   'ignore-rules-unavailable': "The vault is a Git repository and Git's ignore rules could not be read.",
   'check-failed': 'The check ended without an answer.',
+  'check-timed-out':
+    'The check was still running after a minute, so the vault is treated as blocked. Check again once the vault folder responds.',
 }
 
 interface VaultBannerProps {
@@ -42,7 +44,8 @@ interface VaultBannerProps {
 /**
  * The blocking vault banner (S3): shown at the top of the app, with no way
  * to dismiss it, while the vault is `blocked` or `unavailable` (or its
- * state could not be read). It lists the notes that block, each with its
+ * state could not be read), and, as a quieter status notice, while it is
+ * `checking` (handoffs wait for the check). It lists the notes that block, each with its
  * reason, and offers one thing to do: check again once they are fixed.
  * Agents in the workspaces are not affected, and the banner says so.
  *
@@ -50,6 +53,19 @@ interface VaultBannerProps {
  * {@link PlainTextLine}, never as markup.
  */
 export function VaultBanner({ vault, readFailed, busy, onCheck }: VaultBannerProps) {
+  if (!readFailed && vault?.state === 'checking') {
+    // Not an alert: nothing is wrong yet and there is nothing to do but wait.
+    // Still not dismissible, so the user sees why a handoff is refused
+    // meanwhile.
+    return (
+      <div role="status">
+        <h2>Checking the vault…</h2>
+        <p>
+          Handoffs wait until the check ends. Agents in your workspaces keep working.
+        </p>
+      </div>
+    )
+  }
   const blocked = vault?.state === 'blocked'
   const unavailable = vault?.state === 'unavailable'
   if (!readFailed && !blocked && !unavailable) return null

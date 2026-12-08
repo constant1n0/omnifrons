@@ -29,6 +29,7 @@
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use omnifrons_app::WorkspaceRoot;
 use omnifrons_app::vault::{
@@ -45,6 +46,14 @@ pub const VAULT_CONFIG_FILE: &str = "vault.json";
 /// The configuration file's schema token. A file that names another schema
 /// is not read.
 pub const VAULT_CONFIG_SCHEMA: &str = "omnifrons.vault-config/1";
+
+/// How long one walk of the vault may run before the vault is reported
+/// `Unavailable` ([`Unavailable::CheckTimedOut`]) instead of `Checking`: a
+/// cloud-synced or network-mounted folder can stall a read for as long as
+/// the mount does, and the gate must not refuse every handoff for good
+/// while it does. The walk itself is not cancelled (a blocking read cannot
+/// be); it is the only walk, and its late answer still counts.
+pub const VAULT_CHECK_DEADLINE: Duration = Duration::from_secs(60);
 
 /// The most bytes the configuration file may hold: one path and a schema
 /// token fit in a few hundred.
@@ -200,8 +209,12 @@ fn sync_dir(dir: &Path) {
     }
 }
 
-/// Why the vault cannot be used at all, as a closed token set.
+/// Why the vault cannot be used at all, as a closed token set. Each variant
+/// is its wire token in `UpperCamelCase` (`ignore-rules-unavailable` is
+/// `IgnoreRulesUnavailable`), which is why the lint on a variant that ends
+/// with the enum's name is allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum Unavailable {
     /// The stored configuration cannot be read.
     ConfigUnreadable,
@@ -222,9 +235,12 @@ pub enum Unavailable {
     RootUnreadable,
     /// The vault is a Git repository and Git's ignore rules could not be
     /// read.
-    IgnoreRulesUnreadable,
+    IgnoreRulesUnavailable,
     /// The check ended without an answer.
     CheckFailed,
+    /// The check was still running at [`VAULT_CHECK_DEADLINE`]. Its answer,
+    /// if it comes, is still recorded.
+    CheckTimedOut,
 }
 
 impl From<VaultRootError> for Unavailable {
@@ -243,7 +259,7 @@ impl From<VaultInventoryError> for Unavailable {
     fn from(error: VaultInventoryError) -> Self {
         match error {
             VaultInventoryError::RootUnreadable => Self::RootUnreadable,
-            VaultInventoryError::IgnoreRulesUnavailable => Self::IgnoreRulesUnreadable,
+            VaultInventoryError::IgnoreRulesUnavailable => Self::IgnoreRulesUnavailable,
         }
     }
 }
@@ -330,12 +346,17 @@ struct Slot {
     status: VaultStatus,
     /// Bumped by everything that makes a running check's answer stale.
     epoch: u64,
+    /// When the walk that is running now started, whichever check it
+    /// belongs to: at most one walk runs at a time, so a check asked for
+    /// meanwhile starts nothing.
+    walk_started: Option<Instant>,
 }
 
 /// The shell's managed vault state.
 pub struct VaultState {
     store: VaultConfigStore,
     slot: Mutex<Slot>,
+    deadline: Duration,
 }
 
 impl VaultState {
@@ -343,6 +364,13 @@ impl VaultState {
     /// `Checking`; a stored file that cannot be read starts `Unavailable`.
     #[must_use]
     pub fn open(dir: &Path) -> Self {
+        Self::open_with_deadline(dir, VAULT_CHECK_DEADLINE)
+    }
+
+    /// [`Self::open`] with a check deadline of `deadline` (tests pass a
+    /// short one or a long one instead of waiting for the real one).
+    #[must_use]
+    pub fn open_with_deadline(dir: &Path, deadline: Duration) -> Self {
         let store = VaultConfigStore::under(dir);
         let (path, status) = match store.load() {
             Ok(None) => (None, VaultStatus::NotConfigured),
@@ -358,7 +386,9 @@ impl VaultState {
                 path,
                 status,
                 epoch: 0,
+                walk_started: None,
             }),
+            deadline,
         }
     }
 
@@ -397,13 +427,19 @@ impl VaultState {
 
     /// Start a diagnostic of the configured vault: the status becomes
     /// `Checking` and the returned run carries the path to check. `None`
-    /// when no vault is configured; the status is left as it is.
+    /// when no vault is configured, or when a walk is still running (a
+    /// stalled one included: it is the only walk, and it records its
+    /// answer when it ends); the status is left as it is.
     #[must_use]
     pub fn begin_check(&self) -> Option<CheckRun<'_>> {
         let mut slot = self.slot();
         let path = slot.path.clone()?;
+        if slot.walk_started.is_some() {
+            return None;
+        }
         slot.status = VaultStatus::Checking;
         slot.epoch += 1;
+        slot.walk_started = Some(Instant::now());
         Some(CheckRun {
             state: self,
             epoch: slot.epoch,
@@ -415,13 +451,25 @@ impl VaultState {
     /// The status for a reader: as recorded, except that a `Clear` vault is
     /// re-validated against `workspace` and `work_area` first, so a
     /// workspace picked over it since the last check makes it
-    /// `Unavailable` now.
+    /// `Unavailable` now, and a `Checking` vault whose walk has run past
+    /// the deadline is `Unavailable` ([`Unavailable::CheckTimedOut`]). The
+    /// timeout leaves the epoch alone: the walk's late answer is applied
+    /// unless a newer pick or check superseded it.
     #[must_use]
     pub fn current(&self, workspace: Option<&WorkspaceRoot>, work_area: &Path) -> VaultStatus {
         let (path, epoch) = {
-            let slot = self.slot();
+            let mut slot = self.slot();
             match (&slot.status, &slot.path) {
                 (VaultStatus::Clear, Some(path)) => (path.clone(), slot.epoch),
+                (VaultStatus::Checking, _) => {
+                    let overdue = slot
+                        .walk_started
+                        .is_some_and(|started| started.elapsed() >= self.deadline);
+                    if overdue {
+                        slot.status = VaultStatus::Unavailable(Unavailable::CheckTimedOut);
+                    }
+                    return slot.status.clone();
+                }
                 _ => return slot.status.clone(),
             }
         };
@@ -487,6 +535,7 @@ impl CheckRun<'_> {
 
     fn record(&self, status: VaultStatus) -> VaultStatus {
         let mut slot = self.state.slot();
+        slot.walk_started = None;
         if slot.epoch == self.epoch {
             slot.status = status;
         }
@@ -515,8 +564,8 @@ mod tests {
     };
 
     use super::{
-        GateRefusal, Unavailable, VAULT_CONFIG_FILE, VAULT_CONFIG_SCHEMA, VaultConfigError,
-        VaultConfigStore, VaultState, VaultStatus, diagnose_vault,
+        GateRefusal, Unavailable, VAULT_CHECK_DEADLINE, VAULT_CONFIG_FILE, VAULT_CONFIG_SCHEMA,
+        VaultConfigError, VaultConfigStore, VaultState, VaultStatus, diagnose_vault,
     };
 
     /// A scratch directory under the system temporary directory, removed on
@@ -597,7 +646,12 @@ mod tests {
         /// A state with the vault configured and a diagnostic that found
         /// it clear.
         fn clear_state(&self) -> VaultState {
-            let state = VaultState::open(&self.app_data());
+            self.clear_state_within(VAULT_CHECK_DEADLINE)
+        }
+
+        /// The same, with a check deadline of `deadline`.
+        fn clear_state_within(&self, deadline: std::time::Duration) -> VaultState {
+            let state = VaultState::open_with_deadline(&self.app_data(), deadline);
             let root = VaultRoot::new(&self.vault, &[&self.workspace], &open_work_area(self))
                 .expect("root");
             state.configure(&root).expect("configure");
@@ -850,6 +904,98 @@ mod tests {
         );
     }
 
+    // ---- The check deadline --------------------------------------------------
+
+    /// R4 (T2 review): a walk that stalls must not leave the vault
+    /// `Checking`, and so every gated command refused, for good. A walk
+    /// still running at its deadline turns the vault `Unavailable` with its
+    /// own reason, and the gate names it.
+    #[test]
+    fn a_walk_past_its_deadline_makes_the_vault_unavailable() {
+        let layout = Layout::new();
+        let state = layout.clear_state_within(std::time::Duration::ZERO);
+        let _run = state.begin_check().expect("configured");
+        assert_eq!(
+            state.current(Some(&layout.workspace), &layout.work_area),
+            VaultStatus::Unavailable(Unavailable::CheckTimedOut)
+        );
+        assert_eq!(
+            state.gate(Some(&layout.workspace), &layout.work_area),
+            Err(GateRefusal::Unavailable(Unavailable::CheckTimedOut))
+        );
+    }
+
+    /// A walk inside its deadline is still `Checking`, as before.
+    #[test]
+    fn a_walk_inside_its_deadline_stays_checking() {
+        let layout = Layout::new();
+        let state = layout.clear_state_within(std::time::Duration::from_secs(3600));
+        let _run = state.begin_check().expect("configured");
+        assert_eq!(
+            state.current(Some(&layout.workspace), &layout.work_area),
+            VaultStatus::Checking
+        );
+    }
+
+    /// At most one walk runs at a time: a check asked for while one is
+    /// still running, timed out or not, starts nothing and leaves the
+    /// status as it is; once the walk ends a check can start again.
+    #[test]
+    fn a_check_does_not_start_while_a_walk_is_still_running() {
+        let layout = Layout::new();
+        let state = layout.clear_state_within(std::time::Duration::ZERO);
+        let run = state.begin_check().expect("configured");
+        assert!(state.begin_check().is_none(), "the walk is running");
+        let timed_out = VaultStatus::Unavailable(Unavailable::CheckTimedOut);
+        assert_eq!(
+            state.current(Some(&layout.workspace), &layout.work_area),
+            timed_out
+        );
+        assert!(
+            state.begin_check().is_none(),
+            "still running after the deadline"
+        );
+        assert_eq!(
+            state.recorded(),
+            timed_out,
+            "the refused check changed nothing"
+        );
+        run.finish(VaultStatus::Clear);
+        assert!(state.begin_check().is_some(), "the walk ended");
+    }
+
+    /// The late answer of the walk that timed out is applied when no newer
+    /// check superseded it: the vault was checked after all.
+    #[test]
+    fn the_late_answer_of_a_timed_out_walk_is_applied() {
+        let layout = Layout::new();
+        let state = layout.clear_state_within(std::time::Duration::ZERO);
+        let run = state.begin_check().expect("configured");
+        let _ = state.current(Some(&layout.workspace), &layout.work_area);
+        assert_eq!(run.finish(VaultStatus::Clear), VaultStatus::Clear);
+        assert_eq!(state.recorded(), VaultStatus::Clear);
+    }
+
+    /// A vault picked after the timeout supersedes the late answer, which
+    /// is dropped; the new vault is `Checking` and its check can start
+    /// once the old walk ended.
+    #[test]
+    fn a_pick_after_the_timeout_makes_the_late_answer_stale() {
+        let layout = Layout::new();
+        let state = layout.clear_state_within(std::time::Duration::from_secs(3600));
+        let run = state.begin_check().expect("configured");
+        let other = layout.scratch.dir("other-vault");
+        let root =
+            VaultRoot::new(&other, &[&layout.workspace], &open_work_area(&layout)).expect("root");
+        state.configure(&root).expect("configure");
+        assert!(state.begin_check().is_none(), "the old walk still runs");
+        assert_eq!(run.finish(VaultStatus::Clear), VaultStatus::Checking);
+        assert!(
+            state.begin_check().is_some(),
+            "the new vault can be checked"
+        );
+    }
+
     // ---- The diagnostic ------------------------------------------------------
 
     /// A vault with only local notes is clear.
@@ -954,7 +1100,7 @@ mod tests {
                 &layout.vault,
                 &Listing(Err(VaultInventoryError::IgnoreRulesUnavailable))
             ),
-            VaultStatus::Unavailable(Unavailable::IgnoreRulesUnreadable)
+            VaultStatus::Unavailable(Unavailable::IgnoreRulesUnavailable)
         );
         // A work area that resolves inside the workspace cannot be opened,
         // so the vault cannot be checked against it.

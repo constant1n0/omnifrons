@@ -1219,7 +1219,7 @@ pub async fn handoff_prepare(
     selected: Vec<String>,
 ) -> Result<HandoffPrepareDto, ShellError> {
     use omnifrons_app::outbox_policy::OutboxPolicyStore as _;
-    crate::ipc::vault::require_usable(&app)?;
+    crate::ipc::vault::require_usable(&app).await?;
     let agent = parse_agent(&adapter_id)?;
     let selected = parse_selection(selected)?;
     let tracker = app.state::<AdapterState>().runs.clone();
@@ -1261,7 +1261,7 @@ pub async fn handoff_approve(
     handoff_id: String,
     task: Option<String>,
 ) -> Result<HandoffApproveDto, ShellError> {
-    crate::ipc::vault::require_usable(&app)?;
+    crate::ipc::vault::require_usable(&app).await?;
     let handoff = parse_handoff_id(&handoff_id)?;
     let tracker = app.state::<AdapterState>().runs.clone();
     let slot = begin_step(&tracker)?;
@@ -1358,7 +1358,7 @@ pub async fn handoff_publish(
     app: AppHandle,
     handoff_id: String,
 ) -> Result<HandoffPublishDto, ShellError> {
-    crate::ipc::vault::require_usable(&app)?;
+    crate::ipc::vault::require_usable(&app).await?;
     let handoff = parse_handoff_id(&handoff_id)?;
     let workspace = workspace(&app)?;
     with_ports(app, "the handoff could not be published", move |ports| {
@@ -1478,7 +1478,7 @@ pub async fn handoff_claim(
     managed_ref: String,
     worktree: Option<String>,
 ) -> Result<HandoffClaimDto, ShellError> {
-    crate::ipc::vault::require_usable(&app)?;
+    crate::ipc::vault::require_usable(&app).await?;
     let managed_ref = parse_managed_ref(&managed_ref)?;
     let worktree = parse_worktree(worktree)?;
     let workspace = workspace(&app)?;
@@ -1537,7 +1537,7 @@ pub async fn handoff_resume_prepare(
     target_adapter: String,
     chosen_host: Option<String>,
 ) -> Result<HandoffResumePrepareDto, ShellError> {
-    crate::ipc::vault::require_usable(&app)?;
+    crate::ipc::vault::require_usable(&app).await?;
     let managed_ref = parse_managed_ref(&managed_ref)?;
     let target = parse_target(&target_adapter)?;
     if chosen_host.as_deref().is_some_and(host_is_malformed) {
@@ -1596,7 +1596,7 @@ pub async fn handoff_resume_start(
     start_anyway: bool,
     on_frame: tauri::ipc::Channel<HarnessFrame>,
 ) -> Result<HandoffResumeStartDto, ShellError> {
-    crate::ipc::vault::require_usable(&app)?;
+    crate::ipc::vault::require_usable(&app).await?;
     let managed_ref = parse_managed_ref(&managed_ref)?;
     let target = parse_target(&target_adapter)?;
     let prompt = AgentPrompt::new(prompt)?;

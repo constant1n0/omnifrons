@@ -1856,6 +1856,7 @@ describe('slice 5b closed sets', () => {
         case 'vault-unusable':
         case 'no-vault-selected':
         case 'vault-config-unavailable':
+        case 'vault-picker-unavailable':
           return code
         default: {
           const unreachable: never = code
@@ -1977,8 +1978,9 @@ describe('slice 5b closed sets', () => {
       'vault-unusable',
       'no-vault-selected',
       'vault-config-unavailable',
+      'vault-picker-unavailable',
     ]
-    expect(new Set(codes).size).toBe(112)
+    expect(new Set(codes).size).toBe(113)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -4052,6 +4054,7 @@ const SHELL_ERROR_CODES = [
   'vault-unusable',
   'no-vault-selected',
   'vault-config-unavailable',
+  'vault-picker-unavailable',
 ] as const
 /** Every token {@link ApprovalStatus} declares. */
 const APPROVAL_STATUSES = ['active', 'revoked'] as const

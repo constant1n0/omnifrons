@@ -3,15 +3,20 @@ import { useState } from 'react'
 import { PlainTextLine } from './PlainTextLine'
 import { vaultFailure, vaultPick, type Vault, type VaultShellCode } from './ipc/vault'
 
-/** The fixed sentence for each vault code a pick can answer: the shell's own message is never shown for these. */
-const PICK_SENTENCES: Record<VaultShellCode, string> = {
+/**
+ * The fixed sentence for each vault code a pick can answer: the shell's own
+ * message is never shown for these. `vault-blocked` is the handoff gate's,
+ * which `vault_pick` never returns, so it has no entry.
+ */
+const PICK_SENTENCES: Record<Exclude<VaultShellCode, 'vault-blocked'>, string> = {
   'vault-inside-workspace': 'That folder is inside a workspace. Choose a folder outside every workspace.',
   'vault-inside-work-area': 'That folder is inside the Omnifrons work area. Choose another folder.',
   'vault-contains-workspace': 'That folder holds a workspace. Choose a folder that holds none.',
   'vault-contains-work-area': 'That folder holds the Omnifrons work area. Choose another folder.',
   'vault-unusable': 'That folder cannot be used as a vault.',
   'vault-config-unavailable': 'The vault could not be saved to the app configuration. Try again.',
-  'vault-blocked': 'The vault is blocked.',
+  'vault-picker-unavailable':
+    'The folder picker or the registration did not finish, so no vault was chosen. Try again.',
   'no-vault-selected': 'No folder was chosen. The vault is unchanged.',
 }
 
@@ -45,9 +50,13 @@ function pickNote(error: unknown): PickNote {
   const failure = vaultFailure(error)
   switch (failure.kind) {
     case 'vault':
-      return failure.code === 'no-vault-selected'
-        ? { kind: 'closed' }
-        : { kind: 'refused', text: `${failure.code}: ${PICK_SENTENCES[failure.code]}` }
+      if (failure.code === 'no-vault-selected') return { kind: 'closed' }
+      return {
+        kind: 'refused',
+        text: `${failure.code}: ${
+          failure.code === 'vault-blocked' ? 'The vault folder could not be chosen.' : PICK_SENTENCES[failure.code]
+        }`,
+      }
     case 'shell':
       return { kind: 'refused', text: `${failure.code}: ${failure.message}` }
     case 'malformed':

@@ -37,9 +37,19 @@ function mount(state: Vault | null, options: { readFailed?: boolean; busy?: bool
 }
 
 describe('VaultBanner', () => {
+  it('shows a vault being checked as a status notice that waits for the check, with nothing to dismiss or click', () => {
+    mount(vault({ state: 'checking' }))
+
+    const notice = screen.getByRole('status')
+    expect(within(notice).getByRole('heading').textContent).toBe('Checking the vault…')
+    expect(notice.textContent).toContain('Handoffs wait until the check ends')
+    expect(notice.textContent).toContain('Agents in your workspaces keep working.')
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByRole('button')).toBeNull()
+  })
+
   it.each([
     ['no vault', vault({ state: 'not-configured', displayPath: null })],
-    ['a vault being checked', vault({ state: 'checking' })],
     ['a clear vault', vault({ state: 'clear' })],
     ['a vault not read yet', null],
   ])('shows nothing for %s', (_label, state) => {
@@ -93,6 +103,7 @@ describe('VaultBanner', () => {
     ['root-unreadable', 'The vault folder could not be listed.'],
     ['ignore-rules-unavailable', "The vault is a Git repository and Git's ignore rules could not be read."],
     ['check-failed', 'The check ended without an answer.'],
+    ['check-timed-out', 'The check was still running after a minute, so the vault is treated as blocked. Check again once the vault folder responds.'],
   ] as const)('says why an unavailable vault cannot be checked (%s)', (unavailable, sentence) => {
     mount(vault({ state: 'unavailable', unavailable }))
 

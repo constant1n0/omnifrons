@@ -49,6 +49,7 @@ import {
   type HandoffResumeStart,
   type HandoffSentList,
 } from './handoff'
+import { onVaultBlocked } from './vault'
 
 const HID = '20261201T120000Z-0123456789abcdef'
 const OLD_HID = '20261120T090000Z-fedcba9876543210'
@@ -1137,5 +1138,43 @@ describe('HANDOFF_ERROR_CODES, read against the shell', () => {
 
     expect(codes.length).toBe(42)
     expect(codes.filter((code) => !(HANDOFF_ERROR_CODES as readonly string[]).includes(code))).toEqual([])
+  })
+})
+
+describe('a handoff command that answers vault-blocked', () => {
+  /** Each gated command, called with arguments of the right shape. */
+  const GATED: [string, () => Promise<unknown>][] = [
+    ['handoff_prepare', () => handoffPrepare('claude-code', [])],
+    ['handoff_approve', () => handoffApprove(HID, 'a task')],
+    ['handoff_publish', () => handoffPublish(HID)],
+    ['handoff_claim', () => handoffClaim(REF, undefined)],
+    ['handoff_resume_prepare', () => handoffResumePrepare(REF, 'claude-code')],
+    ['handoff_resume_start', () => handoffResumeStart(REF, 'claude-code', 'go', '000000000000002a', false, () => {})],
+  ]
+
+  it.each(GATED)('tells the vault listeners once, and rejects as before, from %s', async (_command, run) => {
+    const refusal = { code: 'vault-blocked', message: 'the vault is being checked' }
+    mockIPC(() => Promise.reject(refusal))
+    let notified = 0
+    const off = onVaultBlocked(() => {
+      notified += 1
+    })
+    await expect(run()).rejects.toBe(refusal)
+    off()
+    expect(notified).toBe(1)
+  })
+
+  it('does not tell them about any other refusal, or about an answer', async () => {
+    let notified = 0
+    const off = onVaultBlocked(() => {
+      notified += 1
+    })
+    const refusal = { code: 'run-active', message: 'm' }
+    mockIPC(() => Promise.reject(refusal))
+    await expect(handoffPublish(HID)).rejects.toBe(refusal)
+    mockIPC(() => PREPARED)
+    await expect(handoffPrepare('claude-code', [])).resolves.toEqual(PREPARED)
+    off()
+    expect(notified).toBe(0)
   })
 })

@@ -222,6 +222,7 @@ pub enum VaultUnavailableTag {
     RootUnreadable,
     IgnoreRulesUnavailable,
     CheckFailed,
+    CheckTimedOut,
 }
 
 /// One blocking note. `path` is relative to the vault root and is the
@@ -310,10 +311,11 @@ impl VaultDto {
                     Unavailable::ContainsWorkArea => VaultUnavailableTag::ContainsWorkArea,
                     Unavailable::WorkAreaUnusable => VaultUnavailableTag::WorkAreaUnusable,
                     Unavailable::RootUnreadable => VaultUnavailableTag::RootUnreadable,
-                    Unavailable::IgnoreRulesUnreadable => {
+                    Unavailable::IgnoreRulesUnavailable => {
                         VaultUnavailableTag::IgnoreRulesUnavailable
                     }
                     Unavailable::CheckFailed => VaultUnavailableTag::CheckFailed,
+                    Unavailable::CheckTimedOut => VaultUnavailableTag::CheckTimedOut,
                 });
             }
         }
@@ -2258,8 +2260,10 @@ pub enum ShellErrorCode {
     FilterDriverUnsupported,
     /// A vault feature or a gated handoff command was refused because the
     /// Markdown vault is not usable: a diagnostic is running, notes block
-    /// it, or it cannot be checked (S3). `vault_check` is the way out.
-    /// Nothing was read or written.
+    /// it, or it cannot be checked (S3). `vault_check` is the way out, except when
+    /// the stored configuration could not be read: with no stored path a
+    /// check has nothing to check, and only picking a vault again lifts
+    /// it. Nothing was read or written.
     VaultBlocked,
     /// `vault_pick`: the chosen folder lies inside a registered workspace
     /// (S2). Nothing was stored.
@@ -2280,9 +2284,13 @@ pub enum ShellErrorCode {
     /// `vault_pick`'s folder dialog returned nothing (canceled, or its
     /// path could not be resolved). The vault is unchanged.
     NoVaultSelected,
-    /// The vault's device configuration could not be written, or the
-    /// folder picker's task panicked. The vault is unchanged.
+    /// The vault's device configuration could not be written. The vault
+    /// is unchanged.
     VaultConfigUnavailable,
+    /// `vault_pick`: the folder picker's task, or the task that registers
+    /// the folder, panicked, so no write was attempted. The vault is
+    /// unchanged.
+    VaultPickerUnavailable,
 }
 
 /// Structured detail for a [`ShellError`], carrying values a fixed
@@ -8396,6 +8404,10 @@ mod tests {
                 ShellErrorCode::VaultConfigUnavailable,
                 "vault-config-unavailable",
             ),
+            (
+                ShellErrorCode::VaultPickerUnavailable,
+                "vault-picker-unavailable",
+            ),
         ] {
             assert_eq!(
                 json(&ShellError::new(code, "m")),
@@ -8470,10 +8482,11 @@ mod tests {
             (Unavailable::WorkAreaUnusable, "work-area-unusable"),
             (Unavailable::RootUnreadable, "root-unreadable"),
             (
-                Unavailable::IgnoreRulesUnreadable,
+                Unavailable::IgnoreRulesUnavailable,
                 "ignore-rules-unavailable",
             ),
             (Unavailable::CheckFailed, "check-failed"),
+            (Unavailable::CheckTimedOut, "check-timed-out"),
         ] {
             let value = json(&VaultDto::new(None, &VaultStatus::Unavailable(reason)));
             assert_eq!(value["state"], "unavailable");

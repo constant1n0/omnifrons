@@ -14,7 +14,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 
-const GATE_CALL: &str = "crate::ipc::vault::require_usable(&app)?;";
+const GATE_CALL: &str = "crate::ipc::vault::require_usable(&app).await?;";
 
 /// The handoff commands refused while the vault is checking, blocked or
 /// unavailable: they create (`prepare`, `approve`, `publish`), apply
@@ -54,22 +54,43 @@ fn source(relative: &str) -> String {
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {path}: {e}"))
 }
 
-/// Each `#[tauri::command] pub async fn` of `handoff.rs` with its body: the
-/// text from its opening brace to the closing brace at column zero. Other
-/// attributes (`#[allow(..)]`) may sit between the two.
+/// Each `#[tauri::command]` function of `handoff.rs` with its body: the
+/// text from its opening brace to the closing brace at column zero.
 fn handoff_commands() -> Vec<(String, String)> {
-    let text = source("src/ipc/handoff.rs");
+    commands_in(&source("src/ipc/handoff.rs"))
+}
+
+/// Each `#[tauri::command]` function in `text`, async or not, with its
+/// body. Other attributes (`#[allow(..)]`) and doc lines may sit between
+/// the command attribute and the function; anything else there, or an
+/// attribute with no function after it, fails loudly so that no command is
+/// ever skipped silently.
+fn commands_in(text: &str) -> Vec<(String, String)> {
+    const ATTRIBUTE: &str = "#[tauri::command]\n";
     let mut found = Vec::new();
-    let mut rest = text.as_str();
-    while let Some(at) = rest.find("#[tauri::command]\n") {
-        let after = &rest[at..];
-        let signature =
-            after.find("\npub async fn ").expect("a command is async") + "\npub async fn ".len();
-        let after = &after[signature..];
+    let mut rest = text;
+    while let Some(at) = rest.find(ATTRIBUTE) {
+        let after = &rest[at + ATTRIBUTE.len()..];
+        let mut offset = 0;
+        let mut signature = None;
+        for line in after.split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("#[") || trimmed.starts_with("///") {
+                offset += line.len();
+                continue;
+            }
+            signature = trimmed
+                .strip_prefix("pub async fn ")
+                .or_else(|| trimmed.strip_prefix("pub fn "))
+                .map(|_| offset);
+            break;
+        }
+        let start = signature.expect("a #[tauri::command] attribute is followed by a function");
+        let after = &after[start..];
+        let name_start = after.find("fn ").expect("a function") + "fn ".len();
         let name_end = after.find('(').expect("a command has parameters");
-        let name = after[..name_end].to_string();
-        let marker = "ShellError> {\n";
-        let open = after.find(marker).expect("a command returns ShellError") + marker.len();
+        let name = after[name_start..name_end].to_string();
+        let open = after.find("{\n").expect("a command has a body") + "{\n".len();
         let close = after.find("\n}\n").expect("a command ends at column zero");
         found.push((name, after[open..close].to_string()));
         rest = &after[close..];
@@ -138,5 +159,61 @@ fn the_vault_commands_are_registered() {
             lib.contains(&format!("            {command},\n")),
             "{command} is registered"
         );
+    }
+}
+
+/// R2/R3 (T2 review): the source pin must see every command, not only the
+/// async ones. A synchronous command is listed (so a new one cannot slip
+/// past the decided set), the attributes and doc lines between the command
+/// attribute and the function are skipped, and the bodies stay apart.
+#[test]
+fn the_command_parser_lists_synchronous_commands_too() {
+    let text = "\
+/// Doc.
+#[allow(clippy::needless_pass_by_value)]
+#[tauri::command]
+/// Doc between.
+#[allow(clippy::x)]
+pub fn handoff_sync(app: AppHandle) -> Vec<String> {
+    app.thing();
+}
+
+#[tauri::command]
+pub async fn handoff_async(
+    app: AppHandle,
+) -> Result<(), ShellError> {
+    crate::ipc::vault::require_usable(&app).await?;
+}
+";
+    let found = commands_in(text);
+    let names: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["handoff_sync", "handoff_async"]);
+    assert_eq!(found[0].1.trim(), "app.thing();");
+    assert_eq!(found[1].1.trim(), GATE_CALL);
+}
+
+/// A command attribute that no function follows is an error, never a
+/// command quietly attached to the next function.
+#[test]
+#[should_panic(expected = "is followed by a function")]
+fn the_command_parser_refuses_an_attribute_with_no_function() {
+    let _ = commands_in("#[tauri::command]\nconst NOT_A_FUNCTION: u8 = 1;\n");
+}
+
+/// R2 (T2 review): a panic of the picker or registration task is its own
+/// code, `vault-picker-unavailable`, never the configuration's
+/// `vault-config-unavailable`, which says a write failed.
+#[test]
+fn a_panicked_picker_task_is_not_reported_as_a_configuration_failure() {
+    let text = source("src/ipc/vault.rs");
+    let production = text
+        .split("#[cfg(test)]")
+        .next()
+        .expect("production code comes first");
+    let panicked: Vec<&str> = production.split("task_panicked(").skip(1).collect();
+    assert_eq!(panicked.len(), 2, "the picker and the registration");
+    for call in panicked {
+        let code = call.lines().nth(1).expect("the code argument").trim();
+        assert_eq!(code, "ShellErrorCode::VaultPickerUnavailable,");
     }
 }

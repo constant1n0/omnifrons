@@ -24,7 +24,9 @@ use crate::adapter_state::AdapterState;
 use crate::ipc::commands::{run_blocking, task_panicked};
 use crate::ipc::dto::{ShellError, ShellErrorCode, VaultDto};
 use crate::publication_state::PublicationState;
-use crate::vault_state::{GateRefusal, VaultConfigError, VaultState, VaultStatus, diagnose_vault};
+use crate::vault_state::{
+    GateRefusal, Unavailable, VaultConfigError, VaultState, VaultStatus, diagnose_vault,
+};
 
 /// The refusal of a gated command: the vault's state says why. The
 /// sentences name no path.
@@ -105,19 +107,33 @@ pub(crate) fn register(
     })
 }
 
-/// Run one diagnostic of the configured vault and record its answer. With
-/// no vault configured nothing runs and the recorded status is returned.
+/// Run one diagnostic of the configured vault and record its answer.
+///
+/// With no vault configured, or while another walk is still running (at
+/// most one walk runs at a time, a stalled one included), nothing starts
+/// and the state as it is now is returned. A walk whose answer a newer pick
+/// made stale ends with the vault still `Checking`; the same thread then
+/// walks the vault that was picked, so that pick is never left unchecked.
 pub(crate) fn run_check(
     vault: &VaultState,
     workspace: Option<&WorkspaceRoot>,
     work_area: &Path,
     inventory: &dyn VaultInventoryPort,
 ) -> VaultStatus {
-    let Some(run) = vault.begin_check() else {
-        return vault.recorded();
+    let Some(mut run) = vault.begin_check() else {
+        return vault.current(workspace, work_area);
     };
-    let status = diagnose_vault(run.path(), workspace, work_area, inventory);
-    run.finish(status)
+    loop {
+        let status = diagnose_vault(run.path(), workspace, work_area, inventory);
+        let answer = run.finish(status);
+        if answer != VaultStatus::Checking {
+            return answer;
+        }
+        match vault.begin_check() {
+            Some(next) => run = next,
+            None => return answer,
+        }
+    }
 }
 
 /// The vault's state as the renderer sees it, re-validated first.
@@ -146,8 +162,8 @@ fn active_workspace(app: &AppHandle) -> Option<WorkspaceRoot> {
     .clone()
 }
 
-/// The vault state as the renderer sees it now. Cheap: a clear vault is
-/// re-validated by path only.
+/// The vault state as the renderer sees it now: a clear vault is
+/// re-validated against the filesystem, so call it on a blocking thread.
 fn current_dto(app: &AppHandle) -> VaultDto {
     let workspace = active_workspace(app);
     let publication = app.state::<PublicationState>();
@@ -156,6 +172,13 @@ fn current_dto(app: &AppHandle) -> VaultDto {
         workspace.as_ref(),
         &publication.work_area,
     )
+}
+
+/// The vault state as last recorded, with no filesystem access: what a read
+/// answers when its blocking task panicked.
+fn recorded_dto(app: &AppHandle) -> VaultDto {
+    let vault = app.state::<VaultState>();
+    VaultDto::new(vault.path().as_deref(), &vault.recorded())
 }
 
 /// Run a diagnostic of the vault now, on the calling (blocking) thread, and
@@ -194,15 +217,28 @@ pub(crate) fn start_startup_check(app: &AppHandle) {
 /// resumes a handoff while the vault is anything but `not-configured` or
 /// `clear` (S3). The first statement of each such command.
 ///
+/// A `clear` vault is re-validated against the filesystem, so the gate runs
+/// on a blocking thread and never stalls the async executor; a gate whose
+/// task panicked refuses (`unavailable`/`check-failed`), never lets the
+/// command through.
+///
 /// # Errors
 ///
 /// `vault-blocked`.
-pub(crate) fn require_usable(app: &AppHandle) -> Result<(), ShellError> {
-    let workspace = active_workspace(app);
-    let publication = app.state::<PublicationState>();
-    app.state::<VaultState>()
-        .gate(workspace.as_ref(), &publication.work_area)
-        .map_err(gate_error)
+pub(crate) async fn require_usable(app: &AppHandle) -> Result<(), ShellError> {
+    let gate_app = app.clone();
+    run_blocking(
+        || gate_error(GateRefusal::Unavailable(Unavailable::CheckFailed)),
+        move || {
+            let workspace = active_workspace(&gate_app);
+            let publication = gate_app.state::<PublicationState>();
+            gate_app
+                .state::<VaultState>()
+                .gate(workspace.as_ref(), &publication.work_area)
+                .map_err(gate_error)
+        },
+    )
+    .await?
 }
 
 /// Open the native folder picker and make the folder chosen the user's
@@ -213,14 +249,15 @@ pub(crate) fn require_usable(app: &AppHandle) -> Result<(), ShellError> {
 /// # Errors
 ///
 /// `no-vault-selected` when the dialog returned nothing,
-/// `vault-config-unavailable` when the picker's task panicked,
+/// `vault-picker-unavailable` when the picker's task, or the task that
+/// registers the folder, panicked (no write was attempted),
 /// [`register`]'s codes otherwise. The earlier vault stands on any error.
 #[tauri::command]
 pub async fn vault_pick(app: AppHandle) -> Result<VaultDto, ShellError> {
     let dialog_app = app.clone();
     let picked = run_blocking(
         task_panicked(
-            ShellErrorCode::VaultConfigUnavailable,
+            ShellErrorCode::VaultPickerUnavailable,
             "the folder picker could not be shown",
         ),
         move || dialog_app.dialog().file().blocking_pick_folder(),
@@ -234,7 +271,7 @@ pub async fn vault_pick(app: AppHandle) -> Result<VaultDto, ShellError> {
     let work_app = app.clone();
     run_blocking(
         task_panicked(
-            ShellErrorCode::VaultConfigUnavailable,
+            ShellErrorCode::VaultPickerUnavailable,
             "the vault could not be registered",
         ),
         move || {
@@ -253,22 +290,31 @@ pub async fn vault_pick(app: AppHandle) -> Result<VaultDto, ShellError> {
 }
 
 /// The vault and its state, without running a diagnostic: the renderer
-/// reads it at startup and while a check runs. Never fails.
-///
-/// `app` is taken by value for the same reason as `workspace_current`'s.
-#[allow(clippy::needless_pass_by_value)]
+/// reads it at startup, while a check runs and when the window regains
+/// focus. Never fails: a read whose task panicked answers the state as
+/// recorded. A `clear` vault is re-validated against the filesystem, so the
+/// read runs on a blocking thread.
 #[tauri::command]
-pub fn vault_status(app: AppHandle) -> VaultDto {
-    current_dto(&app)
+pub async fn vault_status(app: AppHandle) -> VaultDto {
+    let fallback_app = app.clone();
+    run_blocking(
+        move || recorded_dto(&fallback_app),
+        move || current_dto(&app),
+    )
+    .await
+    .unwrap_or_else(|dto| dto)
 }
 
-/// Check the vault again and answer the state it is in: the only way out
-/// of a blocked vault (S3). A check whose task panicked answers the state
-/// it left, `unavailable`, never an error that hides it.
+/// Check the vault again and answer the state it is in: the way out of a
+/// blocked vault (S3), except for an unreadable stored configuration, which
+/// has no path to check and only picking a vault again replaces. While a
+/// walk is still running (a stalled one included) no second walk starts and
+/// the answer is the state as it is. A check whose task panicked answers
+/// the state as recorded, never an error that hides it.
 #[tauri::command]
 pub async fn vault_check(app: AppHandle) -> VaultDto {
     let fallback_app = app.clone();
-    run_blocking(move || current_dto(&fallback_app), move || check_now(&app))
+    run_blocking(move || recorded_dto(&fallback_app), move || check_now(&app))
         .await
         .unwrap_or_else(|dto| dto)
 }
@@ -284,7 +330,7 @@ mod tests {
     use omnifrons_domain::vault::{MarkdownEntry, MarkdownState};
 
     use super::{gate_error, register, run_check, vault_dto};
-    use crate::ipc::dto::{ShellErrorCode, VaultStateTag};
+    use crate::ipc::dto::{ShellErrorCode, VaultStateTag, VaultUnavailableTag};
     use crate::vault_state::{
         GateRefusal, Unavailable, VAULT_CONFIG_FILE, VaultState, VaultStatus,
     };
@@ -586,6 +632,111 @@ mod tests {
         assert_eq!(dto.display_path.as_deref(), s.vault_dir.to_str());
     }
 
+    // ---- The check deadline and the single walk --------------------------------------
+
+    /// A listing that blocks until released and counts how often it was
+    /// asked, so a test can hold a walk open without sleeping.
+    struct Stalled {
+        started: std::sync::mpsc::Sender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl VaultInventoryPort for Stalled {
+        fn list(&self, _root: &VaultRoot) -> Result<VaultListing, VaultInventoryError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.started.send(()).expect("test is listening");
+            self.release
+                .lock()
+                .expect("release")
+                .recv()
+                .expect("test releases the walk");
+            Ok(VaultListing::default())
+        }
+    }
+
+    /// The stalled listing, with the channel ends the test drives it by.
+    fn stalled() -> (
+        Stalled,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (started, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        (
+            Stalled {
+                started,
+                release: std::sync::Mutex::new(release),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            },
+            started_rx,
+            release_tx,
+        )
+    }
+
+    /// R4 (T2 review): a walk that stalls leaves the vault `unavailable`
+    /// (`check-timed-out`) at its deadline, not `checking` for good; a
+    /// check asked for meanwhile starts no second walk; and the stalled
+    /// walk's late answer is still recorded when it ends.
+    #[test]
+    fn a_stalled_walk_times_out_and_blocks_a_second_walk() {
+        let s = setup();
+        let vault = VaultState::open_with_deadline(&s.app_data, std::time::Duration::ZERO);
+        register(&vault, &s.vault_dir, Some(&s.workspace), &s.work_area).expect("register");
+        let (inventory, started, release) = stalled();
+        std::thread::scope(|scope| {
+            let walk =
+                scope.spawn(|| run_check(&vault, Some(&s.workspace), &s.work_area, &inventory));
+            started.recv().expect("the walk started");
+            let dto = vault_dto(&vault, Some(&s.workspace), &s.work_area);
+            assert_eq!(dto.state, VaultStateTag::Unavailable);
+            assert_eq!(dto.unavailable, Some(VaultUnavailableTag::CheckTimedOut));
+            let again = run_check(&vault, Some(&s.workspace), &s.work_area, &inventory);
+            assert_eq!(
+                again,
+                VaultStatus::Unavailable(Unavailable::CheckTimedOut),
+                "a check while the walk runs answers the state it is in"
+            );
+            assert_eq!(inventory.calls.load(Ordering::SeqCst), 1, "one walk only");
+            release.send(()).expect("release");
+            assert_eq!(walk.join().expect("walk"), VaultStatus::Clear);
+        });
+        assert_eq!(
+            vault.recorded(),
+            VaultStatus::Clear,
+            "the late answer counts"
+        );
+    }
+
+    /// A vault picked while a walk runs is checked as soon as that walk
+    /// ends: its stale answer is dropped, then one more walk, for the new
+    /// vault, runs on the same thread, so there is still one walk at a time.
+    #[test]
+    fn a_pick_during_a_walk_is_checked_once_that_walk_ends() {
+        let s = setup();
+        let vault = VaultState::open(&s.app_data);
+        register(&vault, &s.vault_dir, Some(&s.workspace), &s.work_area).expect("register");
+        let (inventory, started, release) = stalled();
+        std::thread::scope(|scope| {
+            let walk =
+                scope.spawn(|| run_check(&vault, Some(&s.workspace), &s.work_area, &inventory));
+            started.recv().expect("the walk started");
+            let other = s.scratch.dir("other-vault");
+            register(&vault, &other, Some(&s.workspace), &s.work_area).expect("register");
+            assert_eq!(
+                run_check(&vault, Some(&s.workspace), &s.work_area, &inventory),
+                VaultStatus::Checking,
+                "the running walk is not joined by a second one"
+            );
+            release.send(()).expect("release the first walk");
+            started.recv().expect("the second walk started");
+            release.send(()).expect("release the second walk");
+            assert_eq!(walk.join().expect("walk"), VaultStatus::Clear);
+        });
+        assert_eq!(inventory.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(vault.recorded(), VaultStatus::Clear);
+    }
+
     // ---- The gate's refusal -------------------------------------------------------------
 
     /// Every refusing state answers `vault-blocked` with a fixed sentence
@@ -596,7 +747,7 @@ mod tests {
             GateRefusal::Checking,
             GateRefusal::Blocked,
             GateRefusal::Unavailable(Unavailable::NotUsable),
-            GateRefusal::Unavailable(Unavailable::IgnoreRulesUnreadable),
+            GateRefusal::Unavailable(Unavailable::IgnoreRulesUnavailable),
         ];
         let mut messages = std::collections::BTreeSet::new();
         for refusal in refusals {

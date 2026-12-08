@@ -8,6 +8,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import {
   VAULT_SHELL_CODES,
+  onVaultBlocked,
+  reportVaultBlocked,
   VaultPayloadError,
   vaultCheck,
   vaultFailure,
@@ -94,6 +96,7 @@ describe('the vault wrappers', () => {
       'root-unreadable',
       'ignore-rules-unavailable',
       'check-failed',
+      'check-timed-out',
     ]) {
       answering({ ...CLEAR_WIRE, displayPath: null, state: 'unavailable', unavailable: reason })
       const vault = await vaultStatus()
@@ -102,6 +105,16 @@ describe('the vault wrappers', () => {
     }
     answering({ ...CLEAR_WIRE, displayPath: null, state: 'not-configured' })
     expect((await vaultStatus()).state).toBe('not-configured')
+  })
+
+  it.each([
+    ['a path with spaces and non-ASCII letters', 'Diario/2026 ñandú.md'],
+    ['a path whose segment only looks like a drive', 'ab:c/x.md'],
+    ['a path that merely contains .git in a name', 'notes/.github/x.md'],
+    ['a path of exactly 4096 bytes', `${'a'.repeat(4093)}.md`],
+  ])('reads %s, as the shell\'s RepoPath admits it', async (_label, path) => {
+    answering({ ...BLOCKED_WIRE, notes: [{ path, reason: 'cloud-only' }], totalNotes: 1 })
+    expect((await vaultStatus()).notes).toEqual([{ path, reason: 'cloud-only' }])
   })
 
   it('drops fields it does not know', async () => {
@@ -118,6 +131,12 @@ describe('the vault wrappers', () => {
     ['a note without a path', { ...BLOCKED_WIRE, notes: [{ reason: 'cloud-only' }] }, 'notes[0].path'],
     ['an absolute note path', { ...BLOCKED_WIRE, notes: [{ path: '/etc/x.md', reason: 'cloud-only' }] }, 'notes[0].path'],
     ['a note path with a parent segment', { ...BLOCKED_WIRE, notes: [{ path: '../x.md', reason: 'cloud-only' }] }, 'notes[0].path'],
+    ['a note path with a control character', { ...BLOCKED_WIRE, notes: [{ path: 'a\u0007b.md', reason: 'cloud-only' }] }, 'notes[0].path'],
+    ['a note path with a drive prefix', { ...BLOCKED_WIRE, notes: [{ path: 'C:x.md', reason: 'cloud-only' }] }, 'notes[0].path'],
+    ['a note path with a bidirectional control', { ...BLOCKED_WIRE, notes: [{ path: 'a\u202Eb.md', reason: 'cloud-only' }] }, 'notes[0].path'],
+    ['a note path with a line separator', { ...BLOCKED_WIRE, notes: [{ path: 'a\u2028b.md', reason: 'cloud-only' }] }, 'notes[0].path'],
+    ['a note path with a .git component', { ...BLOCKED_WIRE, notes: [{ path: 'x/.GIT/y.md', reason: 'cloud-only' }] }, 'notes[0].path'],
+    ['a note path longer than 4096 bytes', { ...BLOCKED_WIRE, notes: [{ path: `${'a'.repeat(4094)}.md`, reason: 'cloud-only' }] }, 'notes[0].path'],
     ['a total below the listed notes', { ...BLOCKED_WIRE, totalNotes: 1 }, 'totalNotes'],
     ['a negative total', { ...BLOCKED_WIRE, totalNotes: -1 }, 'totalNotes'],
     ['an unknown notice', { ...BLOCKED_WIRE, incomplete: 'odd' }, 'incomplete'],
@@ -159,6 +178,7 @@ describe('vaultFailure', () => {
         'vault-contains-workspace',
         'vault-inside-work-area',
         'vault-inside-workspace',
+        'vault-picker-unavailable',
         'vault-unusable',
       ].sort(),
     )
@@ -187,11 +207,32 @@ describe('VAULT_SHELL_CODES, read against the shell', () => {
     const { default: source } = await import('../../../src-tauri/src/ipc/dto.rs?raw')
     const start = source.indexOf('pub enum ShellErrorCode {')
     const body = source.slice(start, source.indexOf('\n}', start))
-    const vault = body.slice(body.indexOf('    VaultBlocked,'))
+    // The vault's codes are the variants from `VaultBlocked` to
+    // `VaultPickerUnavailable`, inclusive, in that contiguous run: bounded on
+    // both ends so a code a later feature appends after them is not read as a
+    // vault code (the same bound `handoff.test.ts` puts on the handoff's).
+    const vault = body.slice(
+      body.indexOf('    VaultBlocked,'),
+      body.indexOf('    VaultPickerUnavailable,') + '    VaultPickerUnavailable,'.length,
+    )
     const codes = [...vault.matchAll(/^\s{4}([A-Z]\w*),$/gm)].map((match) =>
       (match[1] ?? '').replace(/(?<!^)([A-Z])/g, '-$1').toLowerCase(),
     )
 
     expect(codes.sort()).toEqual([...VAULT_SHELL_CODES].sort())
+  })
+})
+
+describe('the vault-blocked notice', () => {
+  it('reaches every listener until it is removed', () => {
+    const heard: string[] = []
+    const offA = onVaultBlocked(() => heard.push('a'))
+    const offB = onVaultBlocked(() => heard.push('b'))
+    reportVaultBlocked()
+    offA()
+    reportVaultBlocked()
+    offB()
+    reportVaultBlocked()
+    expect(heard).toEqual(['a', 'b', 'b'])
   })
 })

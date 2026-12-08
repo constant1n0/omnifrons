@@ -119,7 +119,7 @@ describe('VaultSection', () => {
     ['vault-contains-work-area', 'That folder holds the Omnifrons work area. Choose another folder.'],
     ['vault-unusable', 'That folder cannot be used as a vault.'],
     ['vault-config-unavailable', 'The vault could not be saved to the app configuration. Try again.'],
-    ['vault-blocked', 'The vault is blocked.'],
+    ['vault-picker-unavailable', 'The folder picker or the registration did not finish, so no vault was chosen. Try again.'],
   ])('refuses %s with its fixed sentence and keeps the earlier vault shown', async (code, sentence) => {
     mockIPC(() => Promise.reject({ code, message: 'SHELL TEXT' }))
     const onPicked = mount(vault({ state: 'clear' }))
@@ -129,6 +129,15 @@ describe('VaultSection', () => {
     expect((await screen.findByRole('alert')).textContent).toBe(`${code}: ${sentence}`)
     expect(onPicked).not.toHaveBeenCalled()
     expect(screen.getByLabelText('Vault folder').textContent).toBe('/home/someone/vault')
+  })
+
+  it('reads a vault-blocked answer, which a pick never gives, as a folder that could not be chosen', async () => {
+    mockIPC(() => Promise.reject({ code: 'vault-blocked', message: 'SHELL TEXT' }))
+    mount(NONE)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Choose vault folder' }))
+
+    expect((await screen.findByRole('alert')).textContent).toBe('vault-blocked: The vault folder could not be chosen.')
   })
 
   it('says a closed dialog changed nothing, without an alert', async () => {

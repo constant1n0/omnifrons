@@ -29,6 +29,7 @@ import {
   type SwitchOutcome,
   type Workspace,
 } from './harness'
+import { reportVaultBlocked } from './vault'
 
 /** HTP-001-R1's handoff states. */
 export const HANDOFF_STATES = [
@@ -871,13 +872,24 @@ function readConsent(r: Reader, value: unknown, field: string): HandoffConsent {
 const isHandoffId = (id: string) => HANDOFF_ID.test(id)
 const isAgent = (agent: string) => AGENT.test(agent)
 
-/** Invokes `command` and reads its answer with `read`; a rejection passes through untouched. */
+/**
+ * Invokes `command` and reads its answer with `read`; a rejection passes
+ * through untouched. A `vault-blocked` rejection (the vault's gate, on the
+ * six commands that create, apply or resume a handoff) is also reported to
+ * `./vault.ts`, so the vault state is read again and the banner shows why.
+ */
 async function call<T>(
   command: string,
   args: Record<string, unknown> | undefined,
   read: (r: Reader, body: Json) => T,
 ): Promise<T> {
-  const answer: unknown = await invoke(command, args)
+  let answer: unknown
+  try {
+    answer = await invoke(command, args)
+  } catch (error) {
+    if (isShellError(error) && error.code === 'vault-blocked') reportVaultBlocked()
+    throw error
+  }
   const r = reader(command)
   return read(r, r.object(answer, 'payload'))
 }

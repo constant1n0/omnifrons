@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { AgentPanel } from './AgentPanel'
 import { ApprovalSurface } from './ApprovalSurface'
 import { HarnessPanel } from './HarnessPanel'
-import { vaultCheck, vaultStatus, type Vault } from './ipc/vault'
+import { onVaultBlocked, vaultCheck, vaultStatus, type Vault } from './ipc/vault'
 import { PanelErrorBoundary } from './PanelErrorBoundary'
 import { UntrustedText } from './UntrustedText'
 import { VaultBanner } from './VaultBanner'
@@ -29,45 +29,79 @@ const VAULT_POLL_MS = 500
 
 /**
  * The vault as the shell last said it, kept current without user action:
- * read at mount, and read again every {@link VAULT_POLL_MS} while the shell
- * reports it `checking` (the startup diagnostic runs off the app's start;
- * S3), so the banner appears as soon as the answer is known. A read that
- * fails stops the polling and is shown as a block, never as clear.
+ *
+ * - read at mount, and again every {@link VAULT_POLL_MS} while the shell
+ *   reports it `checking` (the startup diagnostic runs off the app's start;
+ *   S3), so the banner appears as soon as the answer is known;
+ * - read again when a handoff command answers `vault-blocked` and when the
+ *   window regains focus: the shell re-validates a clear vault on every
+ *   gated call, so it can refuse one the renderer still holds as `clear`,
+ *   and the banner must say why.
+ *
+ * A read that fails is shown as a block, never as clear, and the polling
+ * goes on at the same interval, so a read that comes back ends the block.
+ * Only the newest read counts: an older answer that arrives after a newer
+ * one (or after a pick or a check) is dropped.
  */
 function useVault() {
   const [vault, setVault] = useState<Vault | null>(null)
   const [readFailed, setReadFailed] = useState(false)
   const [busy, setBusy] = useState(false)
+  /** Bumped by every read and every adopted answer; an answer applies only if it is still the latest. */
+  const latest = useRef(0)
 
-  const adopt = (next: Vault) => {
+  const adopt = useCallback((next: Vault) => {
+    latest.current += 1
     setVault(next)
     setReadFailed(false)
-  }
+  }, [])
+
+  /** Read the vault's state; `applied` when the answer was adopted, else `stale` or `failed`. */
+  const read = useCallback(async (): Promise<'applied' | 'stale' | 'failed'> => {
+    latest.current += 1
+    const mine = latest.current
+    try {
+      const next = await vaultStatus()
+      if (mine !== latest.current) return 'stale'
+      setVault(next)
+      setReadFailed(false)
+      return 'applied'
+    } catch {
+      if (mine !== latest.current) return 'stale'
+      setReadFailed(true)
+      return 'failed'
+    }
+  }, [])
 
   useEffect(() => {
     if (vault !== null && vault.state !== 'checking') return undefined
-    let current = true
-    const timer = setTimeout(
-      () => {
-        vaultStatus().then(
-          (next) => {
-            if (current) {
-              setVault(next)
-              setReadFailed(false)
-            }
-          },
-          () => {
-            if (current) setReadFailed(true)
-          },
-        )
-      },
-      vault === null ? 0 : VAULT_POLL_MS,
-    )
+    let alive = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const tick = () => {
+      void read().then((outcome) => {
+        // An applied answer changes `vault`, which restarts this effect; a
+        // failed or superseded read leaves it as it was, so schedule again.
+        if (alive && outcome !== 'applied') timer = setTimeout(tick, VAULT_POLL_MS)
+      })
+    }
+    timer = setTimeout(tick, vault === null ? 0 : VAULT_POLL_MS)
     return () => {
-      current = false
+      alive = false
       clearTimeout(timer)
     }
-  }, [vault])
+  }, [vault, read])
+
+  useEffect(() => {
+    const refresh = () => {
+      void read()
+    }
+    window.addEventListener('focus', refresh)
+    const stopListening = onVaultBlocked(refresh)
+    return () => {
+      window.removeEventListener('focus', refresh)
+      stopListening()
+    }
+  }, [read])
 
   const check = () => {
     setBusy(true)

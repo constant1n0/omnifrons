@@ -42,6 +42,7 @@ export const VAULT_UNAVAILABLE_REASONS = [
   'root-unreadable',
   'ignore-rules-unavailable',
   'check-failed',
+  'check-timed-out',
 ] as const
 export type VaultUnavailable = (typeof VAULT_UNAVAILABLE_REASONS)[number]
 
@@ -51,8 +52,8 @@ export const VAULT_NOTES_MAX = 200
 /**
  * The vault's own error codes: `vault_pick`'s refusals, the gate's
  * `vault-blocked` (which a handoff command also answers, so
- * `./handoff.ts` knows it too), and the two that say the folder or the
- * configuration could not be used.
+ * `./handoff.ts` knows it too), and the ones that say the folder, the
+ * configuration or the picker could not be used.
  */
 export const VAULT_SHELL_CODES = [
   'vault-blocked',
@@ -63,8 +64,31 @@ export const VAULT_SHELL_CODES = [
   'vault-unusable',
   'no-vault-selected',
   'vault-config-unavailable',
+  'vault-picker-unavailable',
 ] as const
 export type VaultShellCode = (typeof VAULT_SHELL_CODES)[number]
+
+/**
+ * Who wants to know that the shell's gate refused a command because of the
+ * vault. The gate can refuse while the renderer still holds `clear` (the
+ * shell re-validates a clear vault on every gated call), so the handoff
+ * wrappers report each `vault-blocked` answer here and the vault state
+ * re-reads itself. A plain listener set: the shell emits no events.
+ */
+const vaultBlockedListeners = new Set<() => void>()
+
+/** Listen for `vault-blocked` answers; returns the function that stops listening. */
+export function onVaultBlocked(listener: () => void): () => void {
+  vaultBlockedListeners.add(listener)
+  return () => {
+    vaultBlockedListeners.delete(listener)
+  }
+}
+
+/** Tell every listener that a command was refused with `vault-blocked`. */
+export function reportVaultBlocked(): void {
+  for (const listener of [...vaultBlockedListeners]) listener()
+}
 
 /** One blocking note: its vault-relative path (untrusted text) and why it blocks. */
 export interface VaultNote {
@@ -127,10 +151,40 @@ function count(command: string, value: unknown, field: string): number {
   throw new VaultPayloadError(command, field)
 }
 
-/** A note path: relative, `/`-separated, with no empty, `.` or `..` segment. */
+/** The longest note path the shell emits, in bytes (`RepoPath::MAX_BYTES`). */
+const NOTE_PATH_MAX_BYTES = 4096
+
+/** Control characters (`Cc`), bidirectional controls and the line and paragraph separators. */
+function isForbiddenInNotePath(code: number): boolean {
+  return (
+    code <= 0x1f ||
+    (code >= 0x7f && code <= 0x9f) ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069) ||
+    code === 0x2028 ||
+    code === 0x2029
+  )
+}
+
+/**
+ * A note path, by the grammar of the shell's `RepoPath` (the type `VaultDto`
+ * emits the notes' paths from), so the two agree on what a note may be
+ * called: at most {@link NOTE_PATH_MAX_BYTES} bytes; relative, with no drive
+ * prefix (`C:x`), no backslash, and no empty, `.` or `..` segment; no control
+ * character (Unicode `Cc`), bidirectional control (U+202A-202E,
+ * U+2066-2069) or line/paragraph separator (U+2028, U+2029); and no
+ * `.git` segment in any ASCII letter case. A stricter rule would drop a
+ * diagnostic the shell sent; a looser one would show a name it never emits.
+ */
 function isRelativePath(path: string): boolean {
-  if (path.length === 0 || path.startsWith('/') || path.includes('\\')) return false
-  return path.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..')
+  if (path.length === 0 || new TextEncoder().encode(path).length > NOTE_PATH_MAX_BYTES) return false
+  if (path.startsWith('/') || path.includes('\\') || /^[A-Za-z]:/.test(path)) return false
+  for (const character of path) {
+    if (isForbiddenInNotePath(character.codePointAt(0) ?? 0)) return false
+  }
+  return path
+    .split('/')
+    .every((segment) => segment !== '' && segment !== '.' && segment !== '..' && segment.replace(/[A-Z]/g, (letter) => letter.toLowerCase()) !== '.git')
 }
 
 function readNote(command: string, value: unknown, index: number): VaultNote {
@@ -195,7 +249,8 @@ export async function vaultStatus(): Promise<Vault> {
  * `no-vault-selected` when the dialog returned nothing,
  * `vault-inside-workspace`, `vault-inside-work-area`,
  * `vault-contains-workspace`, `vault-contains-work-area`, `vault-unusable`,
- * `work-area-invalid`, `vault-config-unavailable`. The earlier vault stands.
+ * `work-area-invalid`, `vault-config-unavailable`,
+ * `vault-picker-unavailable`. The earlier vault stands.
  */
 export async function vaultPick(): Promise<Vault> {
   return call('vault_pick')

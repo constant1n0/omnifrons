@@ -1,10 +1,10 @@
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import App, { DEFAULT_UNTRUSTED_CONTENT } from './App'
 import type { AdapterDescriptor } from './ipc/harness'
-import type { Vault } from './ipc/vault'
+import { reportVaultBlocked, type Vault } from './ipc/vault'
 
 /**
  * The three built-in adapter descriptors `adapters_list` returns as of
@@ -434,6 +434,95 @@ describe('App vault banner', () => {
     expect(screen.getByRole('region', { name: 'Agent' })).toBeTruthy()
     expect(screen.getByRole('heading', { name: 'Executable approval' })).toBeTruthy()
     expect(screen.getByRole('heading', { name: 'Demo harness' })).toBeTruthy()
+  })
+
+  it('shows the checking notice, which waits for the check and has nothing to click, while the shell checks', async () => {
+    mockVault({ vault_status: [vaultAnswer({ state: 'checking' })] })
+
+    render(<App />)
+
+    const heading = await screen.findByRole('heading', { name: 'Checking the vault…' })
+    const notice = heading.closest('[role="status"]')
+    expect(notice).not.toBeNull()
+    expect(notice?.textContent).toContain('Handoffs wait until the check ends')
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Check again' })).toBeNull()
+  })
+
+  it('keeps polling after a failed read and lifts the block once the answer is clear', async () => {
+    // R3 (T2 review): one failed read while `checking` must not stop the
+    // polling; the failure shows as a block, and the next good answer ends it.
+    const calls = mockVault({
+      vault_status: [vaultAnswer({ state: 'checking' }), new Error('boom'), vaultAnswer({ state: 'clear' })],
+    })
+
+    render(<App />)
+
+    await waitFor(() => expect(screen.getByLabelText('Vault state').textContent).toBe('Clear: every note is local and readable.'), {
+      timeout: 4000,
+    })
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(calls).toEqual(['vault_status', 'vault_status', 'vault_status'])
+  })
+
+  it('reads the vault again when a handoff command answers vault-blocked, so the banner shows why', async () => {
+    // R4 (T2 review): the shell re-validates a clear vault on every gated
+    // call, so it can refuse while the renderer still holds `clear`.
+    const calls = mockVault({ vault_status: [vaultAnswer({ state: 'clear' }), BLOCKED] })
+    render(<App />)
+    await waitFor(() => expect(screen.getByLabelText('Vault state').textContent).toBe('Clear: every note is local and readable.'))
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    act(() => {
+      reportVaultBlocked()
+    })
+
+    expect((await screen.findByRole('alert')).textContent).toContain('broken.md: unreadable')
+    expect(calls).toEqual(['vault_status', 'vault_status'])
+  })
+
+  it('reads the vault again when the window regains focus', async () => {
+    const calls = mockVault({
+      vault_status: [vaultAnswer({ state: 'clear' }), vaultAnswer({ state: 'unavailable', unavailable: 'not-usable' })],
+    })
+    render(<App />)
+    await waitFor(() => expect(screen.getByLabelText('Vault state').textContent).toBe('Clear: every note is local and readable.'))
+
+    act(() => {
+      window.dispatchEvent(new Event('focus'))
+    })
+
+    expect((await screen.findByRole('alert')).textContent).toContain('The vault folder is missing')
+    expect(calls).toEqual(['vault_status', 'vault_status'])
+  })
+
+  it('drops an older read that answers after a newer one', async () => {
+    const answers: ((vault: Vault) => void)[] = []
+    mockIPC((cmd) => {
+      if (cmd === 'vault_status') return new Promise<Vault>((resolve) => answers.push(resolve))
+      if (cmd === 'approvals_list' || cmd === 'misplaced_list') return []
+      if (cmd === 'workspace_current') return null
+      if (cmd === 'adapters_list') return BUILT_IN_ADAPTERS
+      return Promise.reject({ code: 'workspace-unavailable', message: 'no workspace' })
+    })
+    render(<App />)
+    await waitFor(() => expect(answers).toHaveLength(1))
+    act(() => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    await waitFor(() => expect(answers).toHaveLength(2))
+
+    await act(async () => {
+      answers[1]?.(BLOCKED)
+      await Promise.resolve()
+    })
+    await screen.findByRole('alert')
+    await act(async () => {
+      answers[0]?.(vaultAnswer({ state: 'clear' }))
+      await Promise.resolve()
+    })
+
+    expect(screen.getByRole('alert').textContent).toContain('broken.md: unreadable')
   })
 
   it('puts the banner before everything else on the page', async () => {
