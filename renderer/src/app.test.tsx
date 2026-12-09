@@ -782,3 +782,17 @@ describe('App vault banner', () => {
     expect(container.firstElementChild?.getAttribute('role')).toBe('alert')
   })
 })
+
+describe('App provider section (issue #269)', () => {
+  it('mounts the Proton Drive provider section beside the vault and reads its state without raising an alert', async () => {
+    render(<App />)
+
+    expect(await screen.findByRole('region', { name: 'Proton Drive provider' })).toBeTruthy()
+    // This file's mock rejects commands it does not know, so the read fails
+    // quietly: a sentence, never an alert.
+    await waitFor(() =>
+      expect(screen.getByLabelText('Provider state').textContent).toBe('The provider state could not be read.'),
+    )
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+})

@@ -4772,6 +4772,7 @@ const REGISTERED_PUBLICATION: Publication = {
   state: 'registered',
   reference: { kind: 'artifact', id: PUBLICATION_ID, locator: CATALOG_ID },
   providerState: 'pending',
+  providerReason: 'no-remote',
   catalogId: CATALOG_ID,
   names: ['report.pdf', 'report-copy.pdf'],
   availability: 'local',
@@ -4786,6 +4787,7 @@ const PENDING_PUBLICATION: Publication = {
   state: 'registration-pending',
   reference: null,
   providerState: null,
+  providerReason: null,
   catalogId: null,
   names: ['stray.png'],
   availability: 'local',
@@ -5864,6 +5866,7 @@ const PUBLISHED_STRAY: Publication = {
     locator: `main/${STRAY_PUBLICATION_ID}`,
   },
   providerState: 'pending',
+  providerReason: 'no-remote',
   catalogId: `main/${STRAY_PUBLICATION_ID}`,
   names: ['stray.png'],
   availability: 'local',
@@ -16900,5 +16903,77 @@ describe('AgentPanel hosts the portable-work handoff (task T6)', () => {
     expect(within(handoff).queryByLabelText('Resume not started')).toBeNull()
     expect(within(handoff).getByLabelText('Outcome').textContent).toContain('Outcome: claimed')
     expect(frames).toBeDefined()
+  })
+})
+
+describe('AgentPanel publication actions (issue #269)', () => {
+  const REMOTE_ONLY_PUBLICATION: Publication = {
+    ...REGISTERED_PUBLICATION,
+    state: 'provider-synced',
+    providerState: 'synced',
+    providerReason: null,
+    availability: 'remote-only',
+  }
+
+  /** The publications table's header cells, as text. */
+  function headers(): (string | null)[] {
+    const region = screen.getByRole('region', { name: 'Publications' })
+    return Array.from(region.querySelectorAll('th')).map((header) => header.textContent)
+  }
+
+  it('shows remote-only in the availability column and keeps the table to the record facts, with the actions in their own list inside the region', async () => {
+    mockMountWithPublications(() => [REMOTE_ONLY_PUBLICATION])
+
+    render(<AgentPanel />)
+
+    const region = await screen.findByRole('region', { name: 'Publications' })
+    expect(headers()).toEqual(PUBLICATION_HEADERS)
+    expect(publicationRows()[0]?.[5]).toBe('remote-only')
+    const actions = within(region).getByRole('region', { name: 'Publication actions' })
+    expect(within(actions).getByRole('button', { name: 'Download' })).toBeTruthy()
+    expect(region.querySelector('table button')).toBeNull()
+  })
+
+  it('a Download replaces the row with the shell answer: remote-only becomes local and the button goes', async () => {
+    const hydrated: Publication = { ...REMOTE_ONLY_PUBLICATION, availability: 'local' }
+    const calls: string[] = []
+    mockMountWithPublications(
+      () => [REMOTE_ONLY_PUBLICATION],
+      (cmd, args) => {
+        calls.push(cmd)
+        if (cmd === 'artifact_hydrate') {
+          expect(args).toEqual({ publicationId: PUBLICATION_ID })
+          return hydrated
+        }
+        throw new Error(`unexpected command: ${cmd}`)
+      },
+    )
+    render(<AgentPanel />)
+    await screen.findByRole('region', { name: 'Publications' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Download' }))
+
+    await waitFor(() => expect(publicationRows()[0]?.[5]).toBe('local'))
+    expect(screen.queryByRole('button', { name: 'Download' })).toBeNull()
+    expect(calls.filter((cmd) => cmd.startsWith('artifact_'))).toEqual(['artifact_hydrate'])
+  })
+
+  it('a pending record offers Retry upload, and an unprovisioned retry keeps its sign-in sentence on the row', async () => {
+    const unprovisioned: Publication = { ...REGISTERED_PUBLICATION, providerReason: 'unprovisioned-secret' }
+    mockMountWithPublications(
+      () => [REGISTERED_PUBLICATION],
+      (cmd) => {
+        if (cmd === 'artifact_retry_upload') return unprovisioned
+        throw new Error(`unexpected command: ${cmd}`)
+      },
+    )
+    render(<AgentPanel />)
+    await screen.findByRole('region', { name: 'Publications' })
+    expect(screen.getByText('Not uploaded: no Proton Drive provider has confirmed this file.')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry upload' }))
+
+    await screen.findByText(/Run "proton-drive auth login" yourself in a terminal, then retry\./)
+    expect(screen.getByRole('button', { name: 'Retry upload' })).toBeTruthy()
   })
 })

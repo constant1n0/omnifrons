@@ -62,6 +62,7 @@ import {
   type ArtifactState,
   type ArtifactStateFrame,
   type Availability,
+  type ProviderReason,
   type Candidate,
   type CandidateState,
   type CatalogRepairPreview,
@@ -1394,6 +1395,7 @@ const REGISTERED_PUBLICATION: Publication = {
   state: 'registered',
   reference: { kind: 'artifact', id: PUBLICATION_ID, locator: `main/${PUBLICATION_ID}` },
   providerState: 'pending',
+  providerReason: 'no-remote',
   catalogId: `main/${PUBLICATION_ID}`,
   names: ['report.pdf'],
   availability: 'local',
@@ -1405,6 +1407,7 @@ const PENDING_PUBLICATION: Publication = {
   state: 'registration-pending',
   reference: null,
   providerState: null,
+  providerReason: null,
   catalogId: null,
   names: ['report.pdf'],
   availability: 'local',
@@ -1535,6 +1538,7 @@ describe('artifactPublish (slice 5b)', () => {
       'availability',
       'catalogId',
       'names',
+      'providerReason',
       'providerState',
       'publicationId',
       'reference',
@@ -1726,6 +1730,7 @@ describe('slice 5b closed sets', () => {
     function availabilityLabel(availability: Availability): string {
       switch (availability) {
         case 'local':
+        case 'remote-only':
         case 'unknown':
           return availability
         default: {
@@ -1736,7 +1741,7 @@ describe('slice 5b closed sets', () => {
     }
 
     const providerStates: ProviderState[] = ['pending', 'synced', 'failed', 'unavailable']
-    const availabilities: Availability[] = ['local', 'unknown']
+    const availabilities: Availability[] = ['local', 'remote-only', 'unknown']
     expect(providerStates.map(providerLabel)).toEqual(providerStates)
     expect(availabilities.map(availabilityLabel)).toEqual(availabilities)
   })
@@ -1857,6 +1862,15 @@ describe('slice 5b closed sets', () => {
         case 'no-vault-selected':
         case 'vault-config-unavailable':
         case 'vault-picker-unavailable':
+        case 'provider-not-configured':
+        case 'provider-approval-stale':
+        case 'provider-config-unavailable':
+        case 'provider-unprovisioned':
+        case 'provider-unavailable':
+        case 'provider-refused':
+        case 'provider-object-missing':
+        case 'over-limit':
+        case 'observation-unavailable':
           return code
         default: {
           const unreachable: never = code
@@ -1979,8 +1993,17 @@ describe('slice 5b closed sets', () => {
       'no-vault-selected',
       'vault-config-unavailable',
       'vault-picker-unavailable',
+      'provider-not-configured',
+      'provider-approval-stale',
+      'provider-config-unavailable',
+      'provider-unprovisioned',
+      'provider-unavailable',
+      'provider-refused',
+      'provider-object-missing',
+      'over-limit',
+      'observation-unavailable',
     ]
-    expect(new Set(codes).size).toBe(113)
+    expect(new Set(codes).size).toBe(122)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -4055,6 +4078,15 @@ const SHELL_ERROR_CODES = [
   'no-vault-selected',
   'vault-config-unavailable',
   'vault-picker-unavailable',
+  'provider-not-configured',
+  'provider-approval-stale',
+  'provider-config-unavailable',
+  'provider-unprovisioned',
+  'provider-unavailable',
+  'provider-refused',
+  'provider-object-missing',
+  'over-limit',
+  'observation-unavailable',
 ] as const
 /** Every token {@link ApprovalStatus} declares. */
 const APPROVAL_STATUSES = ['active', 'revoked'] as const
@@ -4098,7 +4130,15 @@ const ARTIFACT_STATES = [
 /** Every token {@link ProviderState} declares. */
 const PROVIDER_STATES = ['pending', 'synced', 'failed', 'unavailable'] as const
 /** Every token {@link Availability} declares. */
-const AVAILABILITIES = ['local', 'unknown'] as const
+const AVAILABILITIES = ['local', 'remote-only', 'unknown'] as const
+/** Every token {@link ProviderReason} declares. */
+const PROVIDER_REASONS = [
+  'no-remote',
+  'unprovisioned-secret',
+  'provider-unavailable',
+  'provider-failed',
+  'other',
+] as const
 /** Every token {@link ActAs} declares. */
 const ACT_AS_TOKENS = ['device-local-user'] as const
 /** Every token {@link PortableReference}'s `kind` declares. */
@@ -4201,6 +4241,7 @@ const _assertions: [
   CoversExactly<ArtifactState, typeof ARTIFACT_STATES>,
   CoversExactly<ProviderState, typeof PROVIDER_STATES>,
   CoversExactly<Availability, typeof AVAILABILITIES>,
+  CoversExactly<ProviderReason, typeof PROVIDER_REASONS>,
   CoversExactly<ActAs, typeof ACT_AS_TOKENS>,
   CoversExactly<PortableReference['kind'], typeof REFERENCE_KINDS>,
   CoversExactly<GuidanceKind, typeof GUIDANCE_KINDS>,
@@ -4276,6 +4317,7 @@ const _assertions: [
   true,
   true,
   true,
+  true,
 ]
 
 /**
@@ -4301,6 +4343,7 @@ const MIRRORED_UNIONS: readonly (readonly [string, readonly string[]])[] = [
   ['ArtifactStateTag', ARTIFACT_STATES],
   ['ProviderStateTag', PROVIDER_STATES],
   ['AvailabilityTag', AVAILABILITIES],
+  ['ProviderReasonTag', PROVIDER_REASONS],
   ['ActAsTag', ACT_AS_TOKENS],
   ['ReferenceKindTag', REFERENCE_KINDS],
   ['ManagedFileKindDto', GUIDANCE_KINDS],
@@ -4361,7 +4404,7 @@ describe('closed sets, read out of the shell (slice 5e; re-review R3-102, R3-103
   it('every union this file mirrors from a dto.rs enum is in the table, and the table names no enum twice', () => {
     const enums = MIRRORED_UNIONS.map(([enumName]) => enumName)
     expect(new Set(enums).size).toBe(enums.length)
-    expect(enums).toHaveLength(45)
+    expect(enums).toHaveLength(46)
   })
 })
 
