@@ -263,6 +263,11 @@ impl BlobStorePort for InMemoryBlobStore {
         removed.map(|_| ()).ok_or(BlobStoreError::NotFound)
     }
 
+    fn upload(&self, _locator: &ProviderLocator) -> Result<(), BlobStoreError> {
+        // No remote: there is nothing to send, and the record stays pending.
+        Ok(())
+    }
+
     fn confirm(
         &self,
         _locator: &ProviderLocator,
@@ -732,4 +737,40 @@ pub fn blob_store_contract<B: BlobStorePort>(make: impl Fn() -> B) {
         store.open_published(&locator).map(|_| ()),
         Err(BlobStoreError::NotFound)
     ));
+}
+
+/// The contract of a [`BlobStorePort`] with no remote (HAP-001 § Provider
+/// states): `upload` after a commit is a successful no-op, safe to repeat,
+/// that changes nothing at the locator, and `confirm` still observes
+/// nothing, so a record built on it stays `pending`.
+///
+/// # Panics
+///
+/// Panics on any contract violation.
+pub fn no_remote_blob_store_contract<B: BlobStorePort>(make: impl Fn() -> B) {
+    let store = make();
+    let identity = PublicationIdentity(Sha256Digest([0x33; 32]));
+    let mut staged = store.stage(&identity).expect("stage");
+    staged.write_all(b"%PDF-1.7\nlocal\n").expect("write");
+    let locator = staged.commit().expect("commit");
+
+    store.upload(&locator).expect("upload is a no-op success");
+    store
+        .upload(&locator)
+        .expect("a repeated upload is a no-op success");
+    assert_eq!(
+        store.confirm(&locator).expect("confirm runs"),
+        None,
+        "an upload is never a confirmation"
+    );
+    let mut read_back = Vec::new();
+    store
+        .open_published(&locator)
+        .expect("open")
+        .read_to_end(&mut read_back)
+        .expect("read");
+    assert_eq!(
+        read_back, b"%PDF-1.7\nlocal\n",
+        "upload left the copy as it was"
+    );
 }

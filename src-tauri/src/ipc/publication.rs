@@ -189,6 +189,11 @@ impl From<PublishError> for ShellError {
                     BlobStoreError::ForeignLocator => {
                         "the record's locator was not issued by this device's provider"
                     }
+                    BlobStoreError::Unavailable => "the provider is unavailable; try again later",
+                    BlobStoreError::Unprovisioned => {
+                        "no provider session or credential is available"
+                    }
+                    BlobStoreError::Refused => "the provider refused the object",
                 },
             ),
         }
@@ -2089,12 +2094,49 @@ mod tests {
                 PublishError::Provider(omnifrons_app::blob_store::BlobStoreError::WriteFailed),
                 ShellErrorCode::DestinationInvalid,
             ),
+            (
+                PublishError::Provider(omnifrons_app::blob_store::BlobStoreError::Unavailable),
+                ShellErrorCode::DestinationInvalid,
+            ),
+            (
+                PublishError::Provider(omnifrons_app::blob_store::BlobStoreError::Unprovisioned),
+                ShellErrorCode::DestinationInvalid,
+            ),
+            (
+                PublishError::Provider(omnifrons_app::blob_store::BlobStoreError::Refused),
+                ShellErrorCode::DestinationInvalid,
+            ),
         ];
         for (error, code) in cases {
             let mapped = ShellError::from(error);
             assert_eq!(mapped.code, code);
             assert!(!mapped.message.contains('/'), "{}", mapped.message);
         }
+    }
+
+    /// The three provider failure variants keep their own fixed, path-free
+    /// message on the wire, so a later renderer slice can tell them apart.
+    #[test]
+    fn provider_failure_variants_map_to_distinct_fixed_messages() {
+        use omnifrons_app::blob_store::BlobStoreError;
+        let messages: Vec<String> = [
+            BlobStoreError::Unavailable,
+            BlobStoreError::Unprovisioned,
+            BlobStoreError::Refused,
+        ]
+        .into_iter()
+        .map(|error| {
+            ShellError::from(omnifrons_app::publication::PublishError::Provider(error)).message
+        })
+        .collect();
+        assert_eq!(
+            messages,
+            [
+                "the provider is unavailable; try again later",
+                "no provider session or credential is available",
+                "the provider refused the object",
+            ]
+        );
     }
 
     // -- concurrency (R1-001) and the other project's approval (R3-006) --
