@@ -644,7 +644,27 @@ impl CheckRun<'_> {
 impl Drop for CheckRun<'_> {
     fn drop(&mut self) {
         if !self.answered {
-            let _ = self.record(None);
+            let (_, follow_up) = self.record(None);
+            if follow_up {
+                // A walk that ends by panic has no thread left to start the
+                // follow-up walk a waiting vault needs (walk rule 4), so the
+                // waiting vault records a retryable failure instead of
+                // staying `Checking` with nothing running: the banner then
+                // offers Check again.
+                let mut slot = self.state.slot();
+                let generation = slot.generation;
+                let walking = slot
+                    .running
+                    .iter()
+                    .any(|walk| walk.generation == generation);
+                let unanswered = matches!(
+                    slot.status,
+                    VaultStatus::Checking | VaultStatus::Unavailable(Unavailable::CheckTimedOut)
+                );
+                if slot.path.is_some() && unanswered && !walking {
+                    slot.status = VaultStatus::Unavailable(Unavailable::CheckFailed);
+                }
+            }
         }
     }
 }
@@ -1180,6 +1200,36 @@ mod tests {
         // With its own walk running, the end of another walk asks for nothing.
         let (_, follow_up) = runs.remove(0).finish_with_follow_up(VaultStatus::Clear);
         assert!(!follow_up, "the picked vault is being walked");
+        assert_eq!(picked.finish(VaultStatus::Clear), VaultStatus::Clear);
+    }
+
+    /// Codex P2 (4856738689): a vault picked while an earlier vault's walk
+    /// runs inside its deadline gets no walk of its own; when that earlier
+    /// walk panics, no thread is left to start one, so the waiting vault
+    /// records a retryable failure instead of staying `Checking` with
+    /// nothing running and no Check again.
+    #[test]
+    fn a_vault_waiting_on_an_earlier_walk_that_panics_can_be_checked_again() {
+        let layout = Layout::new();
+        let state = layout.clear_state_within(std::time::Duration::from_hours(1));
+        let earlier = state.begin_check().expect("configured");
+        let other = layout.scratch.dir("other-vault");
+        let root =
+            VaultRoot::new(&other, &[&layout.workspace], &open_work_area(&layout)).expect("root");
+        state.configure(&root).expect("configure");
+        assert!(
+            state.begin_check().is_none(),
+            "the earlier walk is inside its deadline"
+        );
+        // The earlier walk panics: its run is dropped unanswered.
+        drop(earlier);
+        assert_eq!(
+            state.recorded(),
+            VaultStatus::Unavailable(Unavailable::CheckFailed),
+            "the waiting vault offers Check again"
+        );
+        let picked = state.begin_check().expect("Check again starts a walk");
+        assert_eq!(picked.path(), other.as_path());
         assert_eq!(picked.finish(VaultStatus::Clear), VaultStatus::Clear);
     }
 
