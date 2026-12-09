@@ -3,8 +3,9 @@
 //! heavy asset to this device and makes them visible only after they are
 //! verified.
 //!
-//! The bytes stream from a source provider's `open_published` into a staged
-//! copy at this device's destination store. The same pass digests them and
+//! The destination is staged first, so a device that cannot hold the copy
+//! never costs a provider round trip. The bytes then stream from a source
+//! provider's `open_published` into the staged copy. The same pass digests them and
 //! counts them through the [`ContentHasher`] port. The copy is committed --
 //! and so becomes visible at the destination -- only when both the digest
 //! and the size equal the Catalog record's; on any other outcome it is
@@ -47,7 +48,14 @@ pub enum HydrationError {
     /// The record has no locator, or the source does not recognize it.
     #[error("the record has no usable provider locator")]
     BrokenLocator,
-    /// The source could not open the object or failed while it was read.
+    /// The source has no object at the record's locator. Retrying cannot
+    /// help until the provider holds the object again (a re-publication or
+    /// a repair); the asset stays `remote-only`.
+    #[error("the provider no longer holds the asset")]
+    ObjectMissing,
+    /// The source could not open the object, or failed while it was read.
+    /// Transient as far as this use case can tell: worth retrying later.
+    /// The asset stays `remote-only`.
     #[error("the provider could not deliver the asset")]
     ProviderFailed,
     /// The delivered bytes do not match the record's digest or size.
@@ -82,10 +90,20 @@ pub struct HydrationPorts<'a> {
 /// after the bytes verified against the record's digest and size and were
 /// committed at the destination.
 ///
+/// The destination is staged before the source is opened. If the source
+/// cannot be opened, or the bytes do not verify, the staged copy is aborted
+/// here. If verification succeeds but the commit fails,
+/// [`StagedObject::commit`] has already consumed the staged copy and
+/// discarding it is the destination's duty (its contract: "the staged bytes
+/// are discarded in that case"); `hydrate` cannot abort it.
+///
 /// # Errors
 ///
 /// Returns a [`HydrationError`]; nothing is visible at the destination in
 /// that case, and [`HydrationError::availability`] gives the observation.
+/// [`HydrationError::ObjectMissing`] is permanent until the provider holds
+/// the object again; [`HydrationError::ProviderFailed`] is transient and
+/// worth retrying. Both leave the asset `remote-only`.
 pub fn hydrate(
     record: &CatalogRecord,
     ports: &HydrationPorts<'_>,
@@ -98,21 +116,28 @@ pub fn hydrate(
         .locator
         .as_ref()
         .ok_or(HydrationError::BrokenLocator)?;
-    let mut body = ports
-        .source
-        .open_published(locator)
-        .map_err(|error| match error {
-            BlobStoreError::ForeignLocator => HydrationError::BrokenLocator,
-            _ => HydrationError::ProviderFailed,
-        })?;
+    // Stage first: a device that cannot hold the copy fails closed without
+    // paying for a provider round trip.
     let staged = ports
         .destination
         .stage(&record.publication_id)
         .map_err(|_| HydrationError::DestinationFailed)?;
+    let mut body = match ports.source.open_published(locator) {
+        Ok(body) => body,
+        Err(error) => {
+            staged.abort();
+            return Err(match error {
+                BlobStoreError::ForeignLocator => HydrationError::BrokenLocator,
+                BlobStoreError::NotFound => HydrationError::ObjectMissing,
+                _ => HydrationError::ProviderFailed,
+            });
+        }
+    };
 
     let mut tee = Tee::new(&mut *body, staged, record.size);
     let measured = ports.hasher.digest_reader(&mut tee);
-    let (staged, fault) = tee.finish();
+    let provider_read_failed = measured.is_err();
+    let (staged, fault) = tee.finish(provider_read_failed);
     let verdict = match (measured, fault) {
         (_, Some(Fault::Destination)) => Err(HydrationError::DestinationFailed),
         (_, Some(Fault::Oversize)) => Err(HydrationError::IntegrityMismatch),
@@ -165,9 +190,11 @@ impl<'a, 'b> Tee<'a, 'b> {
         }
     }
 
-    /// Flush the copy and hand it back with the fault, if any.
-    fn finish(mut self) -> (Box<dyn StagedObject + 'b>, Option<Fault>) {
-        if self.fault.is_none() && self.staged.flush().is_err() {
+    /// Flush the copy and hand it back with the fault, if any. A copy whose
+    /// source already failed is not flushed: its failure is the provider's,
+    /// and a flush error must not take its place.
+    fn finish(mut self, provider_read_failed: bool) -> (Box<dyn StagedObject + 'b>, Option<Fault>) {
+        if self.fault.is_none() && !provider_read_failed && self.staged.flush().is_err() {
             self.fault = Some(Fault::Destination);
         }
         (self.staged, self.fault)

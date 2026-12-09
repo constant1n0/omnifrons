@@ -37,6 +37,13 @@ enum Script {
 struct FakeSource {
     body: Vec<u8>,
     script: Script,
+    opens: AtomicUsize,
+}
+
+impl FakeSource {
+    fn opens(&self) -> usize {
+        self.opens.load(Ordering::Acquire)
+    }
 }
 
 struct ScriptedRead {
@@ -76,6 +83,7 @@ impl BlobStorePort for FakeSource {
         &self,
         _locator: &ProviderLocator,
     ) -> Result<Box<dyn Read + '_>, BlobStoreError> {
+        self.opens.fetch_add(1, Ordering::AcqRel);
         let fail_after = match self.script {
             Script::OpenFails(error) => return Err(error),
             Script::FailAfter(count) => Some(count),
@@ -104,6 +112,7 @@ fn source(body: &[u8], script: Script) -> FakeSource {
     FakeSource {
         body: body.to_vec(),
         script,
+        opens: AtomicUsize::new(0),
     }
 }
 
@@ -227,19 +236,28 @@ fn a_provider_read_failure_mid_stream_stays_remote_only_and_aborts_the_staged_co
 }
 
 #[test]
-fn a_provider_that_cannot_open_the_object_stays_remote_only_without_staging() {
+fn a_missing_object_and_a_transient_open_failure_are_told_apart() {
     let record = synced_record();
-    let destination = InMemoryBlobStore::new("device");
-    for error in [BlobStoreError::NotFound, BlobStoreError::ReadFailed] {
+    for (error, expected) in [
+        (BlobStoreError::NotFound, HydrationError::ObjectMissing),
+        (BlobStoreError::ReadFailed, HydrationError::ProviderFailed),
+    ] {
+        let destination = InMemoryBlobStore::new("device");
         let result = run(
             &record,
             &source(BODY, Script::OpenFails(error)),
             &destination,
         );
-        assert_eq!(result, Err(HydrationError::ProviderFailed));
+        let failure = result.expect_err("an unopenable object is refused");
+        assert_eq!(failure, expected);
+        assert_eq!(
+            failure.availability(record.provider.state),
+            Availability::RemoteOnly
+        );
+        assert_nothing_visible(&destination);
+        assert_eq!(destination.stage_count(), 1, "the destination staged first");
+        assert_eq!(destination.aborted(), 1, "and the staged copy was aborted");
     }
-    assert_eq!(destination.stage_count(), 0);
-    assert_nothing_visible(&destination);
 }
 
 #[test]
@@ -252,7 +270,8 @@ fn a_locator_the_source_does_not_recognize_is_a_broken_locator() {
         &destination,
     );
     assert_eq!(result, Err(HydrationError::BrokenLocator));
-    assert_eq!(destination.stage_count(), 0);
+    assert_nothing_visible(&destination);
+    assert_eq!(destination.aborted(), 1, "the staged copy was aborted");
 }
 
 #[test]
@@ -287,37 +306,94 @@ fn a_record_that_is_not_synced_is_refused_and_is_unknown() {
     }
 }
 
-/// A destination whose staging or writing fails.
-struct BrokenDestination {
-    stage_fails: bool,
+/// Where the scripted destination fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailAt {
+    Nowhere,
+    Stage,
+    Write,
+    Flush,
+    Commit,
+}
+
+/// A destination that fails at one scripted step and counts what reached it.
+struct ScriptedDestination {
+    fail_at: FailAt,
+    stages: AtomicUsize,
     aborts: AtomicUsize,
+    /// Commits that succeeded: the copies visible at this destination.
+    visible: AtomicUsize,
+    /// Bytes accepted by `write`.
+    written: AtomicUsize,
 }
 
-struct BrokenStaged<'a> {
-    aborts: &'a AtomicUsize,
+impl ScriptedDestination {
+    fn new(fail_at: FailAt) -> Self {
+        Self {
+            fail_at,
+            stages: AtomicUsize::new(0),
+            aborts: AtomicUsize::new(0),
+            visible: AtomicUsize::new(0),
+            written: AtomicUsize::new(0),
+        }
+    }
+
+    fn stages(&self) -> usize {
+        self.stages.load(Ordering::Acquire)
+    }
+
+    fn aborts(&self) -> usize {
+        self.aborts.load(Ordering::Acquire)
+    }
+
+    fn visible(&self) -> usize {
+        self.visible.load(Ordering::Acquire)
+    }
+
+    fn written(&self) -> usize {
+        self.written.load(Ordering::Acquire)
+    }
 }
 
-impl Write for BrokenStaged<'_> {
-    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-        Err(std::io::Error::other("disk full"))
+struct ScriptedStaged<'a> {
+    destination: &'a ScriptedDestination,
+}
+
+impl Write for ScriptedStaged<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.destination.fail_at == FailAt::Write {
+            return Err(std::io::Error::other("disk full"));
+        }
+        self.destination
+            .written
+            .fetch_add(buf.len(), Ordering::AcqRel);
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        if self.destination.fail_at == FailAt::Flush {
+            return Err(std::io::Error::other("flush failed"));
+        }
         Ok(())
     }
 }
 
-impl StagedObject for BrokenStaged<'_> {
+impl StagedObject for ScriptedStaged<'_> {
     fn commit(self: Box<Self>) -> Result<ProviderLocator, BlobStoreError> {
-        panic!("a copy that could not be written is never committed");
+        assert_eq!(
+            self.destination.fail_at,
+            FailAt::Commit,
+            "only a verified copy is committed, and only this script commits"
+        );
+        Err(BlobStoreError::WriteFailed)
     }
 
     fn abort(self: Box<Self>) {
-        self.aborts.fetch_add(1, Ordering::AcqRel);
+        self.destination.aborts.fetch_add(1, Ordering::AcqRel);
     }
 }
 
-impl BlobStorePort for BrokenDestination {
+impl BlobStorePort for ScriptedDestination {
     fn capabilities(&self) -> ProviderCapabilities {
         InMemoryBlobStore::new("device").capabilities()
     }
@@ -326,12 +402,11 @@ impl BlobStorePort for BrokenDestination {
         &self,
         _identity: &PublicationIdentity,
     ) -> Result<Box<dyn StagedObject + '_>, BlobStoreError> {
-        if self.stage_fails {
+        self.stages.fetch_add(1, Ordering::AcqRel);
+        if self.fail_at == FailAt::Stage {
             return Err(BlobStoreError::WriteFailed);
         }
-        Ok(Box::new(BrokenStaged {
-            aborts: &self.aborts,
-        }))
+        Ok(Box::new(ScriptedStaged { destination: self }))
     }
 
     fn open_published(
@@ -356,23 +431,95 @@ impl BlobStorePort for BrokenDestination {
 #[test]
 fn a_destination_that_cannot_stage_or_write_fails_closed() {
     let record = synced_record();
-    let cannot_stage = BrokenDestination {
-        stage_fails: true,
-        aborts: AtomicUsize::new(0),
-    };
+    let cannot_stage = ScriptedDestination::new(FailAt::Stage);
     assert_eq!(
         run(&record, &source(BODY, Script::Serve), &cannot_stage),
         Err(HydrationError::DestinationFailed)
     );
-    let cannot_write = BrokenDestination {
-        stage_fails: false,
-        aborts: AtomicUsize::new(0),
-    };
+    assert_eq!(cannot_stage.visible(), 0);
+    let cannot_write = ScriptedDestination::new(FailAt::Write);
     assert_eq!(
         run(&record, &source(BODY, Script::Serve), &cannot_write),
         Err(HydrationError::DestinationFailed)
     );
-    assert_eq!(cannot_write.aborts.load(Ordering::Acquire), 1);
+    assert_eq!(cannot_write.visible(), 0);
+    assert_eq!(cannot_write.aborts(), 1);
+}
+
+#[test]
+fn a_destination_that_cannot_stage_never_opens_the_source() {
+    let record = synced_record();
+    let cannot_stage = ScriptedDestination::new(FailAt::Stage);
+    let counting = source(BODY, Script::Serve);
+    assert_eq!(
+        run(&record, &counting, &cannot_stage),
+        Err(HydrationError::DestinationFailed)
+    );
+    assert_eq!(cannot_stage.stages(), 1);
+    assert_eq!(counting.opens(), 0, "no provider round trip was paid");
+}
+
+#[test]
+fn a_failed_flush_is_a_destination_failure_and_nothing_is_visible() {
+    let record = synced_record();
+    let destination = ScriptedDestination::new(FailAt::Flush);
+    assert_eq!(
+        run(&record, &source(BODY, Script::Serve), &destination),
+        Err(HydrationError::DestinationFailed)
+    );
+    assert_eq!(destination.visible(), 0);
+    assert_eq!(destination.aborts(), 1, "the staged copy was aborted");
+}
+
+#[test]
+fn a_failed_commit_is_a_destination_failure_and_nothing_is_visible() {
+    let record = synced_record();
+    let destination = ScriptedDestination::new(FailAt::Commit);
+    let error = run(&record, &source(BODY, Script::Serve), &destination)
+        .expect_err("a failed commit is refused");
+    assert_eq!(error, HydrationError::DestinationFailed);
+    assert_eq!(
+        error.availability(record.provider.state),
+        Availability::RemoteOnly
+    );
+    assert_eq!(destination.visible(), 0);
+    assert_eq!(
+        destination.aborts(),
+        0,
+        "commit consumed the staged copy; discarding it is the destination's duty"
+    );
+}
+
+#[test]
+fn a_provider_failure_is_not_masked_by_a_failing_flush() {
+    let record = synced_record();
+    let destination = ScriptedDestination::new(FailAt::Flush);
+    assert_eq!(
+        run(&record, &source(BODY, Script::FailAfter(10)), &destination),
+        Err(HydrationError::ProviderFailed)
+    );
+    assert_eq!(destination.visible(), 0);
+    assert_eq!(destination.aborts(), 1);
+}
+
+#[test]
+fn an_over_long_body_is_cut_off_before_it_can_fill_the_destination() {
+    let record = synced_record();
+    let mut long = BODY.to_vec();
+    long.resize(BODY.len() + 1_000_000, b'x');
+    let destination = ScriptedDestination::new(FailAt::Nowhere);
+    assert_eq!(
+        run(&record, &source(&long, Script::Serve), &destination),
+        Err(HydrationError::IntegrityMismatch)
+    );
+    assert!(
+        destination.written() <= BODY.len() + 1,
+        "{} bytes reached the destination for a {}-byte record",
+        destination.written(),
+        BODY.len()
+    );
+    assert_eq!(destination.visible(), 0);
+    assert_eq!(destination.aborts(), 1);
 }
 
 #[test]

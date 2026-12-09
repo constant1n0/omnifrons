@@ -237,7 +237,7 @@ fn a_missing_source_object_and_a_foreign_locator_stay_remote_only() {
     std::fs::remove_file(dir.path().join("src").join(identity().to_hex())).expect("remove");
     assert_eq!(
         run(&record, &source, &destination),
-        Err(HydrationError::ProviderFailed)
+        Err(HydrationError::ObjectMissing)
     );
     record.provider.locator = Some(ProviderLocator::new("elsewhere:main/not-a-hash"));
     assert_eq!(
@@ -290,4 +290,31 @@ fn a_failed_re_hydration_keeps_the_previous_verified_copy_and_no_staged_file() {
     assert_eq!(entries(&dir, "dst"), [identity().to_hex()]);
     let kept = std::fs::read(dir.path().join("dst").join(identity().to_hex())).expect("copy");
     assert_eq!(kept, BODY, "the previous verified copy is untouched");
+}
+
+#[test]
+fn a_failed_commit_leaves_no_staged_file_and_no_visible_copy() {
+    let dir = TempDir::new("commitfails");
+    let (source, destination) = (store(&dir, "src"), store(&dir, "dst"));
+    let record = seed(&source, BODY);
+    // A non-empty directory squats on the final name, so the commit's
+    // rename of the verified copy onto it fails deterministically.
+    let squatter = dir.path().join("dst").join(identity().to_hex());
+    std::fs::create_dir(&squatter).expect("squat on the final name");
+    std::fs::write(squatter.join("keep"), b"x").expect("make it non-empty");
+    let error = run(&record, &source, &destination).expect_err("the commit fails");
+    assert_eq!(error, HydrationError::DestinationFailed);
+    assert_eq!(
+        error.availability(record.provider.state),
+        Availability::RemoteOnly
+    );
+    assert_eq!(
+        entries(&dir, "dst"),
+        [identity().to_hex()],
+        "only the squatter remains: no .part file"
+    );
+    assert!(
+        squatter.join("keep").exists(),
+        "the destination's own content is untouched"
+    );
 }
