@@ -29,7 +29,7 @@ import {
   type SwitchOutcome,
   type Workspace,
 } from './harness'
-import { reportVaultBlocked } from './vault'
+import { requestVaultRefresh } from './vault'
 
 /** HTP-001-R1's handoff states. */
 export const HANDOFF_STATES = [
@@ -887,7 +887,7 @@ async function call<T>(
   try {
     answer = await invoke(command, args)
   } catch (error) {
-    if (isShellError(error) && error.code === 'vault-blocked') reportVaultBlocked()
+    if (isShellError(error) && error.code === 'vault-blocked') requestVaultRefresh()
     throw error
   }
   const r = reader(command)

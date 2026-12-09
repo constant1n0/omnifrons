@@ -4,7 +4,7 @@
 //! `crate::vault_state` and `docs/spike-log.md` § Vault diagnostics.
 //!
 //! The vault logic is in plain functions over the managed states
-//! ([`register`], [`run_check`], [`gate_error`]), so it is tested without a
+//! ([`register`], [`run_check_signalled`], [`gate_error`]), so it is tested without a
 //! Tauri runtime; each command is a thin wrapper that fetches the states.
 //! No answer or log line carries the vault's path other than
 //! [`VaultDto::display_path`]; the blocking notes cross as vault-relative
@@ -107,7 +107,21 @@ pub(crate) fn register(
     })
 }
 
-/// Run one diagnostic of the configured vault and record its answer.
+/// The signal a walk's thread gives once it has decided whether a walk
+/// starts, so the command that spawned it can answer without waiting for
+/// the walk ([`start_check`]).
+pub(crate) struct CheckStarted(std::sync::mpsc::Sender<()>);
+
+impl CheckStarted {
+    fn notify(self) {
+        // The receiver is gone only when its command stopped waiting.
+        let _ = self.0.send(());
+    }
+}
+
+/// Run one diagnostic of the configured vault and record its answer, giving
+/// `started` its signal right after the first walk is begun (or refused by
+/// the rules), before any directory is read.
 ///
 /// With no vault configured, while a walk is still inside its deadline, or
 /// at the cap of running walks ([`crate::vault_state::MAX_VAULT_WALKS`],
@@ -116,15 +130,20 @@ pub(crate) fn register(
 /// may start beside it, and its answer still counts. When a walk ends and
 /// the vault is still unanswered with no walk of its own (it was picked
 /// while another vault's walk ran, or at the cap), the same thread walks
-/// it, so a pick is never left unchecked. The rules are in the
-/// `crate::vault_state` module docs.
-pub(crate) fn run_check(
+/// it, so a pick is never left unchecked. A panic in a walk is recorded by
+/// the run's drop. The rules are in the `crate::vault_state` module docs.
+pub(crate) fn run_check_signalled(
     vault: &VaultState,
     workspace: Option<&WorkspaceRoot>,
     work_area: &Path,
     inventory: &dyn VaultInventoryPort,
+    started: Option<CheckStarted>,
 ) -> VaultStatus {
-    let Some(mut run) = vault.begin_check() else {
+    let first = vault.begin_check();
+    if let Some(started) = started {
+        started.notify();
+    }
+    let Some(mut run) = first else {
         return vault.current(workspace, work_area);
     };
     loop {
@@ -138,6 +157,19 @@ pub(crate) fn run_check(
             None => return answer,
         }
     }
+}
+
+/// Start a check without waiting for it: `spawn` runs the walk on its own
+/// thread, handing it the [`CheckStarted`] to pass to
+/// [`run_check_signalled`], and this returns once the walk has begun (or the
+/// rules started none, or the thread died before deciding), never when it
+/// ends. The caller then reads the state as it is: `checking` when a walk
+/// was begun.
+pub(crate) fn start_check(spawn: impl FnOnce(CheckStarted)) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    spawn(CheckStarted(sender));
+    // `Err` means the walk's thread ended without signalling: nothing to wait for.
+    let _ = receiver.recv();
 }
 
 /// The vault's state as the renderer sees it, re-validated first.
@@ -185,22 +217,35 @@ fn recorded_dto(app: &AppHandle) -> VaultDto {
     VaultDto::new(vault.path().as_deref(), &vault.recorded())
 }
 
-/// Run a diagnostic of the vault now, on the calling (blocking) thread, and
-/// answer the state it leaves. Only the state token is logged: never a path
-/// or a note name.
-fn check_now(app: &AppHandle) -> VaultDto {
+/// Run a diagnostic of the vault now, on the calling (blocking) thread,
+/// signalling `started` once the walk has begun. Only the state token is
+/// logged: never a path or a note name.
+fn walk_now(app: &AppHandle, started: Option<CheckStarted>) {
     let workspace = active_workspace(app);
     let publication = app.state::<PublicationState>();
     let vault = app.state::<VaultState>();
-    run_check(
+    run_check_signalled(
         &vault,
         workspace.as_ref(),
         &publication.work_area,
         &real_inventory(),
+        started,
     );
     let dto = vault_dto(&vault, workspace.as_ref(), &publication.work_area);
     tracing::debug!(state = ?dto.state, notes = dto.total_notes, "the vault was checked");
-    dto
+}
+
+/// Start a diagnostic of the vault on its own blocking thread and return
+/// once it has begun, never when it ends: the answer is the vault's state
+/// now (`checking` when a walk was begun, else the state the rules left),
+/// and the walk's result is read later with `vault_status`. Call it on a
+/// blocking thread: reading a clear vault's state touches the filesystem.
+fn start_walk(app: &AppHandle) -> VaultDto {
+    start_check(|started| {
+        let walk_app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || walk_now(&walk_app, Some(started)));
+    });
+    current_dto(app)
 }
 
 /// Start the startup diagnostic of a configured vault on a blocking
@@ -213,7 +258,7 @@ pub(crate) fn start_startup_check(app: &AppHandle) {
     }
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        check_now(&app);
+        walk_now(&app, None);
     });
 }
 
@@ -246,9 +291,10 @@ pub(crate) async fn require_usable(app: &AppHandle) -> Result<(), ShellError> {
 }
 
 /// Open the native folder picker and make the folder chosen the user's
-/// vault (S2), then check it. Run on a blocking thread like
-/// `workspace_pick`: `blocking_pick_folder` would deadlock on the async
-/// executor's own thread.
+/// vault (S2), then start its check and return at once with the state it is
+/// in (`checking`): the walk runs on its own thread and its result is read
+/// with `vault_status`. Run on a blocking thread like `workspace_pick`:
+/// `blocking_pick_folder` would deadlock on the async executor's own thread.
 ///
 /// # Errors
 ///
@@ -287,7 +333,7 @@ pub async fn vault_pick(app: AppHandle) -> Result<VaultDto, ShellError> {
                 workspace.as_ref(),
                 &publication.work_area,
             )?;
-            Ok(check_now(&work_app))
+            Ok(start_walk(&work_app))
         },
     )
     .await?
@@ -309,18 +355,25 @@ pub async fn vault_status(app: AppHandle) -> VaultDto {
     .unwrap_or_else(|dto| dto)
 }
 
-/// Check the vault again and answer the state it is in: the way out of a
-/// blocked vault (S3), except for an unreadable stored configuration, which
-/// has no path to check and only picking a vault again replaces. While a
-/// walk is still running (a stalled one included) no second walk starts and
-/// the answer is the state as it is. A check whose task panicked answers
-/// the state as recorded, never an error that hides it.
+/// Start a check of the vault and answer at once with the state it is in:
+/// the way out of a blocked vault (S3), except for an unreadable stored
+/// configuration, which has no path to check and only picking a vault again
+/// replaces. The walk runs on its own blocking thread, so a walk stalled on
+/// the filesystem never holds this command: the answer is `checking` when a
+/// walk was started, else the state as it is (a walk is still inside its
+/// deadline, the cap of running walks is reached, or no vault is
+/// configured), and the renderer reads the result with `vault_status`. A
+/// check whose task panicked answers the state as recorded, never an error
+/// that hides it.
 #[tauri::command]
 pub async fn vault_check(app: AppHandle) -> VaultDto {
     let fallback_app = app.clone();
-    run_blocking(move || recorded_dto(&fallback_app), move || check_now(&app))
-        .await
-        .unwrap_or_else(|dto| dto)
+    run_blocking(
+        move || recorded_dto(&fallback_app),
+        move || start_walk(&app),
+    )
+    .await
+    .unwrap_or_else(|dto| dto)
 }
 
 #[cfg(test)]
@@ -333,11 +386,21 @@ mod tests {
     use omnifrons_domain::handoff::manifest::RepoPath;
     use omnifrons_domain::vault::{MarkdownEntry, MarkdownState};
 
-    use super::{gate_error, register, run_check, vault_dto};
+    use super::{gate_error, register, run_check_signalled, start_check, vault_dto};
     use crate::ipc::dto::{ShellErrorCode, VaultStateTag, VaultUnavailableTag};
     use crate::vault_state::{
         GateRefusal, MAX_VAULT_WALKS, Unavailable, VAULT_CONFIG_FILE, VaultState, VaultStatus,
     };
+
+    /// One check on the calling thread, with no start signal.
+    fn run_check(
+        vault: &VaultState,
+        workspace: Option<&WorkspaceRoot>,
+        work_area: &std::path::Path,
+        inventory: &dyn VaultInventoryPort,
+    ) -> VaultStatus {
+        run_check_signalled(vault, workspace, work_area, inventory, None)
+    }
 
     struct TestDir(PathBuf);
 
@@ -919,6 +982,126 @@ mod tests {
         });
         assert_eq!(inventory.calls.load(Ordering::SeqCst), 2);
         assert_eq!(vault.recorded(), VaultStatus::Clear);
+    }
+
+    // ---- Start, then return (S3, T2d) -------------------------------------------------
+
+    /// A listing that panics, as a walk whose inventory fails hard.
+    struct Panicking;
+
+    impl VaultInventoryPort for Panicking {
+        fn list(&self, _root: &VaultRoot) -> Result<VaultListing, VaultInventoryError> {
+            panic!("the inventory failed");
+        }
+    }
+
+    /// Codex P2 (T2d): `vault_check` and `vault_pick` start the walk and
+    /// return at once. The command returns while the walk is still blocked
+    /// in its listing, with the vault `checking`; the walk's answer is read
+    /// later.
+    #[test]
+    fn starting_a_check_returns_while_the_walk_is_still_blocked() {
+        let s = setup();
+        let vault = VaultState::open(&s.app_data);
+        register(&vault, &s.vault_dir, Some(&s.workspace), &s.work_area).expect("register");
+        let (inventory, started, gates) = gated(1);
+        std::thread::scope(|scope| {
+            let gates = gates;
+            let mut walk = None;
+            start_check(|signal| {
+                walk = Some(scope.spawn(|| {
+                    run_check_signalled(
+                        &vault,
+                        Some(&s.workspace),
+                        &s.work_area,
+                        &inventory,
+                        Some(signal),
+                    )
+                }));
+            });
+            let walk = walk.expect("the walk was spawned");
+            started.recv().expect("the walk reached its listing");
+            assert!(!walk.is_finished(), "the walk is still blocked");
+            assert_eq!(
+                vault_dto(&vault, Some(&s.workspace), &s.work_area).state,
+                VaultStateTag::Checking,
+                "the command answers the state while the walk runs"
+            );
+            gates.release(0);
+            assert_eq!(walk.join().expect("walk"), VaultStatus::Clear);
+        });
+        assert_eq!(vault.recorded(), VaultStatus::Clear);
+    }
+
+    /// When the rules start no walk (one is still inside its deadline), the
+    /// start returns at once, no second walk runs, and the state is the one
+    /// the running walk left.
+    #[test]
+    fn starting_a_check_beside_a_running_walk_starts_nothing() {
+        let s = setup();
+        let vault = VaultState::open(&s.app_data);
+        register(&vault, &s.vault_dir, Some(&s.workspace), &s.work_area).expect("register");
+        let (inventory, started, gates) = gated(1);
+        std::thread::scope(|scope| {
+            let gates = gates;
+            let first =
+                scope.spawn(|| run_check(&vault, Some(&s.workspace), &s.work_area, &inventory));
+            started.recv().expect("the first walk started");
+            let mut second = None;
+            start_check(|signal| {
+                second = Some(scope.spawn(|| {
+                    run_check_signalled(
+                        &vault,
+                        Some(&s.workspace),
+                        &s.work_area,
+                        &inventory,
+                        Some(signal),
+                    )
+                }));
+            });
+            assert_eq!(
+                second.expect("spawned").join().expect("second"),
+                VaultStatus::Checking
+            );
+            assert_eq!(inventory.calls.load(Ordering::SeqCst), 1, "no second walk");
+            gates.release(0);
+            assert_eq!(first.join().expect("first"), VaultStatus::Clear);
+        });
+    }
+
+    /// A walk that panics still ends with a recorded answer, and the start
+    /// that launched it has already returned.
+    #[test]
+    fn a_walk_that_panics_is_recorded_as_check_failed() {
+        let s = setup();
+        let vault = VaultState::open(&s.app_data);
+        register(&vault, &s.vault_dir, Some(&s.workspace), &s.work_area).expect("register");
+        std::thread::scope(|scope| {
+            let mut walk = None;
+            start_check(|signal| {
+                walk = Some(scope.spawn(|| {
+                    run_check_signalled(
+                        &vault,
+                        Some(&s.workspace),
+                        &s.work_area,
+                        &Panicking,
+                        Some(signal),
+                    )
+                }));
+            });
+            assert!(walk.expect("spawned").join().is_err(), "the walk panicked");
+        });
+        assert_eq!(
+            vault.recorded(),
+            VaultStatus::Unavailable(Unavailable::CheckFailed)
+        );
+    }
+
+    /// A start whose walk thread dies before it begins still returns: the
+    /// wait ends when the signal is dropped.
+    #[test]
+    fn a_start_returns_when_its_walk_never_begins() {
+        start_check(drop);
     }
 
     // ---- The gate's refusal -------------------------------------------------------------

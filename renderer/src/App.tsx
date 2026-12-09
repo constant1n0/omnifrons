@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { AgentPanel } from './AgentPanel'
 import { ApprovalSurface } from './ApprovalSurface'
 import { HarnessPanel } from './HarnessPanel'
-import { onVaultBlocked, vaultCheck, vaultStatus, type Vault } from './ipc/vault'
+import { onVaultRefresh, vaultCheck, vaultStatus, type Vault } from './ipc/vault'
 import { PanelErrorBoundary } from './PanelErrorBoundary'
 import { UntrustedText } from './UntrustedText'
 import { VaultBanner } from './VaultBanner'
@@ -128,7 +128,7 @@ function useVault() {
       void read()
     }
     window.addEventListener('focus', refresh)
-    const stopListening = onVaultBlocked(refresh)
+    const stopListening = onVaultRefresh(refresh)
     return () => {
       window.removeEventListener('focus', refresh)
       stopListening()

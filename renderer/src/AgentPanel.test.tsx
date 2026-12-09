@@ -12,6 +12,7 @@ import PANEL_SOURCE from './AgentPanel.tsx?raw'
 import { ApprovalSurface } from './ApprovalSurface'
 import { HarnessPanel } from './HarnessPanel'
 import { executableRevoke } from './ipc/harness'
+import { onVaultRefresh } from './ipc/vault'
 import type {
   AdapterDescriptor,
   Approval,
@@ -318,6 +319,53 @@ describe('AgentPanel', () => {
     await waitFor(() => {
       expect(checks).toBe(2)
     })
+  })
+
+  it('asks the vault to read its state again after a successful workspace pick', async () => {
+    // A workspace picked over a clear vault turns it unavailable in the
+    // shell; nothing else refreshes the renderer's held state.
+    let refreshes = 0
+    const off = onVaultRefresh(() => {
+      refreshes += 1
+    })
+    try {
+      const handlers = defaultHandlers((cmd) => {
+        if (cmd === 'workspace_pick') return { displayPath: '/home/user/project', workArea: 'valid' }
+        return null
+      })
+      mockIPC((cmd, args) => handlers(cmd, args))
+      render(<AgentPanel />)
+      await screen.findByRole('button', { name: 'Pick workspace' })
+      expect(refreshes).toBe(0)
+
+      fireEvent.click(screen.getByRole('button', { name: 'Pick workspace' }))
+      await screen.findByText('/home/user/project')
+
+      expect(refreshes).toBe(1)
+    } finally {
+      off()
+    }
+  })
+
+  it('does not ask the vault to read again when the workspace pick fails', async () => {
+    let refreshes = 0
+    const off = onVaultRefresh(() => {
+      refreshes += 1
+    })
+    try {
+      const handlers = defaultHandlers((cmd) => {
+        if (cmd === 'workspace_pick') return Promise.reject({ code: 'no-workspace', message: 'none' })
+        return null
+      })
+      mockIPC((cmd, args) => handlers(cmd, args))
+      render(<AgentPanel />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Pick workspace' }))
+      await screen.findByText('No workspace selected')
+
+      expect(refreshes).toBe(0)
+    } finally {
+      off()
+    }
   })
 
   it('freezes the switch check host select while a run is active', async () => {

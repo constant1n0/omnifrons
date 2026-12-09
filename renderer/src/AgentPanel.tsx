@@ -89,6 +89,7 @@ import {
 import { DefinitionSection } from './DefinitionSection'
 import { HandoffSection, type HandoffResumeAnswer, type HandoffResumeRequest } from './HandoffSection'
 import { handoffResumeStart } from './ipc/handoff'
+import { requestVaultRefresh } from './ipc/vault'
 import { PlainTextLine } from './PlainTextLine'
 import { PROMPT_MAX_BYTES, promptByteLength } from './promptLimits'
 import { SwitchCheckLine } from './SwitchCheckLine'
@@ -3730,6 +3731,9 @@ export function AgentPanel() {
     setIsPickingWorkspace(true)
     try {
       const picked = await workspacePick()
+      // The workspace changed in the shell whatever this panel does next: a
+      // clear vault inside it is now unavailable, so the page reads it again.
+      requestVaultRefresh()
       if (!mountedRef.current) return
       applyWorkspace(picked, true)
     } catch (pickError: unknown) {

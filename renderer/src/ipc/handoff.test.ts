@@ -49,7 +49,7 @@ import {
   type HandoffResumeStart,
   type HandoffSentList,
 } from './handoff'
-import { onVaultBlocked } from './vault'
+import { onVaultRefresh } from './vault'
 
 const HID = '20261201T120000Z-0123456789abcdef'
 const OLD_HID = '20261120T090000Z-fedcba9876543210'
@@ -1156,7 +1156,7 @@ describe('a handoff command that answers vault-blocked', () => {
     const refusal = { code: 'vault-blocked', message: 'the vault is being checked' }
     mockIPC(() => Promise.reject(refusal))
     let notified = 0
-    const off = onVaultBlocked(() => {
+    const off = onVaultRefresh(() => {
       notified += 1
     })
     await expect(run()).rejects.toBe(refusal)
@@ -1166,7 +1166,7 @@ describe('a handoff command that answers vault-blocked', () => {
 
   it('does not tell them about any other refusal, or about an answer', async () => {
     let notified = 0
-    const off = onVaultBlocked(() => {
+    const off = onVaultRefresh(() => {
       notified += 1
     })
     const refusal = { code: 'run-active', message: 'm' }

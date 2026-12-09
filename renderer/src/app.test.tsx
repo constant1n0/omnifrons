@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import App, { DEFAULT_UNTRUSTED_CONTENT } from './App'
 import type { AdapterDescriptor } from './ipc/harness'
-import { reportVaultBlocked, type Vault } from './ipc/vault'
+import { requestVaultRefresh, type Vault } from './ipc/vault'
 
 /**
  * The three built-in adapter descriptors `adapters_list` returns as of
@@ -329,6 +329,7 @@ describe('App vault banner', () => {
       }
       if (cmd === 'approvals_list' || cmd === 'misplaced_list') return []
       if (cmd === 'workspace_current') return null
+      if (cmd === 'workspace_pick') return { displayPath: '/home/user/project', workArea: 'valid' }
       if (cmd === 'adapters_list') return BUILT_IN_ADAPTERS
       if (cmd === 'wrongroot_status') {
         return { outputDiscipline: 'advisory', scopeMode: 'advisory', disclosures: [], scanned: false, findings: 0 }
@@ -400,6 +401,81 @@ describe('App vault banner', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
     expect(calls.filter((cmd) => cmd === 'vault_check')).toHaveLength(2)
     expect(screen.getByLabelText('Vault state').textContent).toBe('Clear: every note is local and readable.')
+  })
+
+  it('moves a blocked vault to checking when a check starts, and polls until the walk answers', async () => {
+    // The shell starts the walk and answers `checking` at once; the result
+    // is read with `vault_status` under the existing polling.
+    const timeout = { timeout: 4000 }
+    const calls = mockVault({
+      vault_status: [BLOCKED, vaultAnswer({ state: 'checking' }), vaultAnswer({ state: 'clear' })],
+      vault_check: [vaultAnswer({ state: 'checking' })],
+    })
+    render(<App />)
+    await screen.findByRole('alert')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }))
+
+    await screen.findByRole('heading', { name: 'Checking the vault…' })
+    expect(screen.queryByRole('alert')).toBeNull()
+    await waitFor(() => expect(screen.getByLabelText('Vault state').textContent).toBe('Clear: every note is local and readable.'), timeout)
+    expect(calls).toEqual(['vault_status', 'vault_check', 'vault_status', 'vault_status'])
+  })
+
+  it('lets Check again be pressed again while a walk is still pending (the request, not the walk, disables it)', async () => {
+    const timedOut = vaultAnswer({ state: 'unavailable', unavailable: 'check-timed-out' })
+    const calls = mockVault({ vault_status: [timedOut], vault_check: [timedOut] })
+    render(<App />)
+    await screen.findByRole('alert')
+    const button = () => screen.getByRole('button', { name: 'Check again' }) as HTMLButtonElement
+
+    fireEvent.click(button())
+    await waitFor(() => expect(calls.filter((cmd) => cmd === 'vault_check')).toHaveLength(1))
+    await waitFor(() => expect(button().disabled).toBe(false))
+    fireEvent.click(button())
+
+    await waitFor(() => expect(calls.filter((cmd) => cmd === 'vault_check')).toHaveLength(2))
+    await waitFor(() => expect(button().disabled).toBe(false))
+  })
+
+  it('disables Check again only while its own request is in flight', async () => {
+    let settle: (vault: Vault) => void = () => {}
+    mockIPC((cmd) => {
+      if (cmd === 'vault_status') return BLOCKED
+      if (cmd === 'vault_check') return new Promise<Vault>((resolve) => (settle = resolve))
+      if (cmd === 'approvals_list' || cmd === 'misplaced_list') return []
+      if (cmd === 'workspace_current') return null
+      if (cmd === 'adapters_list') return BUILT_IN_ADAPTERS
+      return Promise.reject({ code: 'workspace-unavailable', message: 'no workspace' })
+    })
+    render(<App />)
+    await screen.findByRole('alert')
+    const button = () => screen.getByRole('button', { name: 'Check again' }) as HTMLButtonElement
+
+    fireEvent.click(button())
+    await waitFor(() => expect(button().disabled).toBe(true))
+    await act(async () => {
+      settle(BLOCKED)
+      await Promise.resolve()
+    })
+
+    await waitFor(() => expect(button().disabled).toBe(false))
+  })
+
+  it('reads the vault again after a workspace pick, so a vault inside it shows as unavailable', async () => {
+    // A clear vault stops being read, and the shell turns it `unavailable`
+    // when a workspace is picked over it; the pick asks for a new read.
+    const calls = mockVault({
+      vault_status: [vaultAnswer({ state: 'clear' }), vaultAnswer({ state: 'unavailable', unavailable: 'inside-workspace' })],
+    })
+    render(<App />)
+    await waitFor(() => expect(screen.getByLabelText('Vault state').textContent).toBe('Clear: every note is local and readable.'))
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Pick workspace' }))
+
+    expect((await screen.findByRole('alert')).textContent).toContain('The vault folder is now inside a workspace.')
+    expect(calls).toEqual(['vault_status', 'vault_status'])
   })
 
   it('shows an unavailable vault and a read failure as blocks, never as clear', async () => {
@@ -474,7 +550,7 @@ describe('App vault banner', () => {
     expect(screen.queryByRole('alert')).toBeNull()
 
     act(() => {
-      reportVaultBlocked()
+      requestVaultRefresh()
     })
 
     expect((await screen.findByRole('alert')).textContent).toContain('broken.md: unreadable')

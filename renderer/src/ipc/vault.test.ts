@@ -8,8 +8,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import {
   VAULT_SHELL_CODES,
-  onVaultBlocked,
-  reportVaultBlocked,
+  onVaultRefresh,
+  requestVaultRefresh,
   VaultPayloadError,
   vaultCheck,
   vaultFailure,
@@ -226,13 +226,13 @@ describe('VAULT_SHELL_CODES, read against the shell', () => {
 describe('the vault-blocked notice', () => {
   it('reaches every listener until it is removed', () => {
     const heard: string[] = []
-    const offA = onVaultBlocked(() => heard.push('a'))
-    const offB = onVaultBlocked(() => heard.push('b'))
-    reportVaultBlocked()
+    const offA = onVaultRefresh(() => heard.push('a'))
+    const offB = onVaultRefresh(() => heard.push('b'))
+    requestVaultRefresh()
     offA()
-    reportVaultBlocked()
+    requestVaultRefresh()
     offB()
-    reportVaultBlocked()
+    requestVaultRefresh()
     expect(heard).toEqual(['a', 'b', 'b'])
   })
 })

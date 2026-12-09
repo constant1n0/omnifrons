@@ -69,25 +69,26 @@ export const VAULT_SHELL_CODES = [
 export type VaultShellCode = (typeof VAULT_SHELL_CODES)[number]
 
 /**
- * Who wants to know that the shell's gate refused a command because of the
- * vault. The gate can refuse while the renderer still holds `clear` (the
- * shell re-validates a clear vault on every gated call), so the handoff
- * wrappers report each `vault-blocked` answer here and the vault state
- * re-reads itself. A plain listener set: the shell emits no events.
+ * Who wants the vault state read again. The shell's state can change
+ * without a vault call: its gate refuses a command while the renderer still
+ * holds `clear` (it re-validates a clear vault on every gated call, so the
+ * handoff wrappers request a refresh on each `vault-blocked` answer), and a
+ * workspace picked over a clear vault turns it `unavailable` (the workspace
+ * pick requests one). A plain listener set: the shell emits no events.
  */
-const vaultBlockedListeners = new Set<() => void>()
+const vaultRefreshListeners = new Set<() => void>()
 
-/** Listen for `vault-blocked` answers; returns the function that stops listening. */
-export function onVaultBlocked(listener: () => void): () => void {
-  vaultBlockedListeners.add(listener)
+/** Listen for refresh requests; returns the function that stops listening. */
+export function onVaultRefresh(listener: () => void): () => void {
+  vaultRefreshListeners.add(listener)
   return () => {
-    vaultBlockedListeners.delete(listener)
+    vaultRefreshListeners.delete(listener)
   }
 }
 
-/** Tell every listener that a command was refused with `vault-blocked`. */
-export function reportVaultBlocked(): void {
-  for (const listener of [...vaultBlockedListeners]) listener()
+/** Ask every listener to read the vault state again. */
+export function requestVaultRefresh(): void {
+  for (const listener of [...vaultRefreshListeners]) listener()
 }
 
 /** One blocking note: its vault-relative path (untrusted text) and why it blocks. */
@@ -243,7 +244,8 @@ export async function vaultStatus(): Promise<Vault> {
 
 /**
  * Open the native folder picker and make the folder chosen the user's
- * vault, then check it. Invokes `vault_pick`.
+ * vault, then start its check and answer at once with the state it is in
+ * (`checking`, as for {@link vaultCheck}). Invokes `vault_pick`.
  *
  * # Errors
  * `no-vault-selected` when the dialog returned nothing,
@@ -257,8 +259,11 @@ export async function vaultPick(): Promise<Vault> {
 }
 
 /**
- * Check the vault again and answer the state it is in: the only way out of
- * a blocked vault. Invokes `vault_check`. Never rejects with a shell error.
+ * Start a check of the vault and answer at once with the state it is in:
+ * `checking` when a walk was started, else the state as it is (a walk is
+ * still inside its deadline, or none can start). The walk's result is read
+ * with {@link vaultStatus}. Invokes `vault_check`. Never rejects with a
+ * shell error.
  */
 export async function vaultCheck(): Promise<Vault> {
   return call('vault_check')
