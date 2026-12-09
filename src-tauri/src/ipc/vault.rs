@@ -109,13 +109,15 @@ pub(crate) fn register(
 
 /// Run one diagnostic of the configured vault and record its answer.
 ///
-/// With no vault configured, while the newest walk is still inside its
-/// deadline, or at the cap of running walks ([`crate::vault_state::MAX_VAULT_WALKS`], abandoned
-/// ones included), nothing starts and the state as it is now is returned.
-/// A walk past its deadline is abandoned and a new one may start. A walk
-/// whose answer a newer pick made stale ends with the vault still
-/// unanswered; the same thread then walks the vault that was picked, so
-/// that pick is never left unchecked.
+/// With no vault configured, while a walk is still inside its deadline, or
+/// at the cap of running walks ([`crate::vault_state::MAX_VAULT_WALKS`],
+/// abandoned ones included), nothing starts and the state as it is now is
+/// returned. A walk past its deadline is abandoned, not cancelled: another
+/// may start beside it, and its answer still counts. When a walk ends and
+/// the vault is still unanswered with no walk of its own (it was picked
+/// while another vault's walk ran, or at the cap), the same thread walks
+/// it, so a pick is never left unchecked. The rules are in the
+/// `crate::vault_state` module docs.
 pub(crate) fn run_check(
     vault: &VaultState,
     workspace: Option<&WorkspaceRoot>,
@@ -688,12 +690,66 @@ mod tests {
         }
     }
 
+    /// A listing whose walks are gated one by one: the walk that calls it
+    /// k-th waits for gate k, so a test releases walk k and no other. A call
+    /// past the gates is not held.
+    struct Gated {
+        started: std::sync::mpsc::Sender<()>,
+        gates: std::sync::Mutex<std::collections::VecDeque<std::sync::mpsc::Receiver<()>>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl VaultInventoryPort for Gated {
+        fn list(&self, _root: &VaultRoot) -> Result<VaultListing, VaultInventoryError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let gate = self.gates.lock().expect("gates").pop_front();
+            self.started.send(()).expect("test is listening");
+            if let Some(gate) = gate {
+                gate.recv().expect("test releases the walk");
+            }
+            Ok(VaultListing::default())
+        }
+    }
+
+    /// `count` gated walks, the channel their starts arrive on, and the
+    /// handle that releases them one by one (and all of them when dropped, so
+    /// no walk thread outlives its test).
+    fn gated(count: usize) -> (Gated, std::sync::mpsc::Receiver<()>, Gates) {
+        let (started, started_rx) = std::sync::mpsc::channel();
+        let (senders, receivers): (Vec<_>, std::collections::VecDeque<_>) =
+            (0..count).map(|_| std::sync::mpsc::channel()).unzip();
+        (
+            Gated {
+                started,
+                gates: std::sync::Mutex::new(receivers),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            },
+            started_rx,
+            Gates(senders),
+        )
+    }
+
+    struct Gates(Vec<std::sync::mpsc::Sender<()>>);
+
+    impl Gates {
+        fn release(&self, walk: usize) {
+            self.0[walk].send(()).expect("the walk waits");
+        }
+    }
+
+    impl Drop for Gates {
+        fn drop(&mut self) {
+            for gate in &self.0 {
+                let _ = gate.send(());
+            }
+        }
+    }
+
     /// R4 and R3 (T2 and T2b reviews): a walk that stalls leaves the vault
     /// `unavailable` (`check-timed-out`) at its deadline, not `checking` for
-    /// good; a check after the deadline starts one new walk; running walks
+    /// good; a check after the deadline starts another walk; running walks
     /// are capped, abandoned ones included, and at the cap nothing starts and
-    /// the state stays timed out; the newest walk's answer is the one
-    /// recorded, the abandoned walks' answers are dropped.
+    /// the state stays timed out; every walk ends with the vault's answer.
     #[test]
     fn a_stalled_walk_times_out_new_walks_are_capped_and_the_newest_answer_counts() {
         let s = setup();
@@ -762,6 +818,77 @@ mod tests {
             stalled_walk.join().expect("stalled walk");
         });
         assert_eq!(inventory.calls.load(Ordering::SeqCst), 2, "no third walk");
+        assert_eq!(vault.recorded(), VaultStatus::Clear);
+    }
+
+    /// R3 and R4 (T2c review): pressing Check again after the deadline starts
+    /// a second walk, and the first, slow one that then finishes is applied:
+    /// the banner can clear. The second walk's later answer is newer and
+    /// replaces it; no third walk starts.
+    #[test]
+    fn a_slow_walk_that_finishes_after_a_second_walk_started_is_applied() {
+        let s = setup();
+        let vault = VaultState::open_with_deadline(&s.app_data, std::time::Duration::ZERO);
+        register(&vault, &s.vault_dir, Some(&s.workspace), &s.work_area).expect("register");
+        let (inventory, started, gates) = gated(2);
+        std::thread::scope(|scope| {
+            let slow =
+                scope.spawn(|| run_check(&vault, Some(&s.workspace), &s.work_area, &inventory));
+            started.recv().expect("the slow walk started");
+            let again =
+                scope.spawn(|| run_check(&vault, Some(&s.workspace), &s.work_area, &inventory));
+            started.recv().expect("Check again started a second walk");
+            assert_eq!(inventory.calls.load(Ordering::SeqCst), 2);
+            gates.release(0);
+            assert_eq!(slow.join().expect("slow walk"), VaultStatus::Clear);
+            let dto = vault_dto(&vault, Some(&s.workspace), &s.work_area);
+            assert_eq!(dto.state, VaultStateTag::Clear, "the banner clears");
+            gates.release(1);
+            assert_eq!(again.join().expect("second walk"), VaultStatus::Clear);
+        });
+        assert_eq!(inventory.calls.load(Ordering::SeqCst), 2, "no third walk");
+        assert_eq!(vault.recorded(), VaultStatus::Clear);
+    }
+
+    /// R3 (T2c review): a vault picked while every place is taken is walked
+    /// when an older, abandoned walk ends, even though the newest walk stays
+    /// hung.
+    #[test]
+    fn a_pick_at_the_cap_is_walked_when_an_older_walk_ends() {
+        let s = setup();
+        let vault = VaultState::open_with_deadline(&s.app_data, std::time::Duration::ZERO);
+        register(&vault, &s.vault_dir, Some(&s.workspace), &s.work_area).expect("register");
+        let (inventory, started, gates) = gated(MAX_VAULT_WALKS);
+        std::thread::scope(|scope| {
+            let mut walks = Vec::new();
+            for _ in 0..MAX_VAULT_WALKS {
+                walks.push(
+                    scope.spawn(|| run_check(&vault, Some(&s.workspace), &s.work_area, &inventory)),
+                );
+                started.recv().expect("the walk started");
+            }
+            let other = s.scratch.dir("other-vault");
+            register(&vault, &other, Some(&s.workspace), &s.work_area).expect("register");
+            assert_eq!(
+                run_check(&vault, Some(&s.workspace), &s.work_area, &inventory),
+                VaultStatus::Unavailable(Unavailable::CheckTimedOut),
+                "at the cap the picked vault waits"
+            );
+            assert_eq!(inventory.calls.load(Ordering::SeqCst), MAX_VAULT_WALKS);
+            // The oldest walk ends while the newest stays hung: the picked
+            // vault is walked in its place (a fourth call, which is not gated).
+            gates.release(0);
+            started.recv().expect("the picked vault's walk started");
+            assert_eq!(inventory.calls.load(Ordering::SeqCst), MAX_VAULT_WALKS + 1);
+            assert!(
+                !walks[MAX_VAULT_WALKS - 1].is_finished(),
+                "the newest still hangs"
+            );
+            drop(gates);
+            for walk in walks {
+                walk.join().expect("walk");
+            }
+        });
         assert_eq!(vault.recorded(), VaultStatus::Clear);
     }
 

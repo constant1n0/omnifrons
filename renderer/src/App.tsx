@@ -24,7 +24,7 @@ interface AppProps {
   untrustedContent?: string
 }
 
-/** How often the vault is read again while the shell's check of it is running or timed out. */
+/** How often the vault is read again while the shell's check of it is running. */
 const VAULT_POLL_MS = 500
 
 /** The first retry after a failed read, and the interval's ceiling after repeated failures. */
@@ -36,6 +36,10 @@ function retryDelay(failures: number): number {
   return Math.min(VAULT_RETRY_BASE_MS * 2 ** Math.min(failures - 1, 5), VAULT_RETRY_MAX_MS)
 }
 
+function isTimedOut(vault: Vault | null): boolean {
+  return vault !== null && vault.state === 'unavailable' && vault.unavailable === 'check-timed-out'
+}
+
 /**
  * The vault as the shell last said it, kept current without user action:
  *
@@ -43,7 +47,9 @@ function retryDelay(failures: number): number {
  *   reports it `checking` (the startup diagnostic runs off the app's start;
  *   S3), so the banner appears as soon as the answer is known, and while it
  *   reports `check-timed-out`: the walk that timed out may still answer, and
- *   the shell then replaces the timeout with that answer;
+ *   the shell then replaces the timeout with that answer. A timed-out vault
+ *   is polled with the failed reads' backoff (500 ms, doubling, capped at
+ *   10 s), reset when the state leaves `check-timed-out`;
  * - read again when a handoff command answers `vault-blocked` and when the
  *   window regains focus: the shell re-validates a clear vault on every
  *   gated call, so it can refuse one the renderer still holds as `clear`,
@@ -63,10 +69,13 @@ function useVault() {
   const latest = useRef(0)
   /** Consecutive failed reads; zero after any answer. */
   const failures = useRef(0)
+  /** Consecutive answers that said `check-timed-out`; zero after any other answer. */
+  const timedOut = useRef(0)
 
   const adopt = useCallback((next: Vault) => {
     latest.current += 1
     failures.current = 0
+    timedOut.current = isTimedOut(next) ? timedOut.current + 1 : 0
     setVault(next)
     setReadFailed(false)
   }, [])
@@ -79,6 +88,7 @@ function useVault() {
       const next = await vaultStatus()
       if (mine !== latest.current) return 'stale'
       failures.current = 0
+      timedOut.current = isTimedOut(next) ? timedOut.current + 1 : 0
       setVault(next)
       setReadFailed(false)
       return 'applied'
@@ -91,14 +101,14 @@ function useVault() {
   }, [])
 
   useEffect(() => {
-    const pending =
-      vault === null ||
-      vault.state === 'checking' ||
-      (vault.state === 'unavailable' && vault.unavailable === 'check-timed-out')
+    const pending = vault === null || vault.state === 'checking' || isTimedOut(vault)
     if (!pending && !readFailed) return undefined
     let alive = true
     let timer: ReturnType<typeof setTimeout> | undefined
-    const nextDelay = () => (failures.current > 0 ? retryDelay(failures.current) : VAULT_POLL_MS)
+    const nextDelay = () => {
+      if (failures.current > 0) return retryDelay(failures.current)
+      return timedOut.current > 0 ? retryDelay(timedOut.current) : VAULT_POLL_MS
+    }
     const tick = () => {
       void read().then((outcome) => {
         // An applied answer changes `vault`, which restarts this effect; a

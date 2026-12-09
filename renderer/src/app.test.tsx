@@ -559,13 +559,59 @@ describe('App vault banner', () => {
       expect(calls).toHaveLength(2)
       expect(screen.getByRole('alert').textContent).toContain('The check was still running after a minute')
 
-      await elapse(500)
+      // The second consecutive timed-out answer doubles the wait to 1 s.
+      await elapse(999)
+      expect(calls).toHaveLength(2)
+      await elapse(1)
       expect(calls).toHaveLength(3)
       expect(screen.queryByRole('alert')).toBeNull()
       expect(screen.getByLabelText('Vault state').textContent).toBe('Clear: every note is local and readable.')
 
       await elapse(5000)
       expect(calls).toHaveLength(3)
+    })
+
+    it('backs the timed-out poll off from 500 ms, doubling to a 10 s cap, and resets when the state leaves it', async () => {
+      // R3 (T2c review): a mount that hangs for good was polled at 2 Hz forever.
+      const calls = mockVault({
+        vault_status: [
+          ...Array.from({ length: 8 }, () => TIMED_OUT),
+          vaultAnswer({ state: 'checking' }),
+          TIMED_OUT,
+          vaultAnswer({ state: 'clear' }),
+        ],
+      })
+      render(<App />)
+      await elapse(0)
+      expect(calls).toHaveLength(1)
+
+      // The gaps between the reads: 500, 1000, 2000, 4000, 8000, then 10000 twice.
+      let reads = 1
+      for (const gap of [500, 1000, 2000, 4000, 8000, 10000, 10000]) {
+        await elapse(gap - 1)
+        expect(calls).toHaveLength(reads)
+        await elapse(1)
+        reads += 1
+        expect(calls).toHaveLength(reads)
+      }
+      // The eighth timed-out answer is still capped at 10 s; the read after
+      // it answers `checking`.
+      await elapse(9999)
+      expect(calls).toHaveLength(reads)
+      await elapse(1)
+      reads += 1
+      expect(calls).toHaveLength(reads)
+
+      // `checking` left the timed-out state: its own poll is 500 ms, and the
+      // next timed-out answer starts the backoff again from 500 ms.
+      for (const gap of [500, 500]) {
+        await elapse(gap - 1)
+        expect(calls).toHaveLength(reads)
+        await elapse(1)
+        reads += 1
+        expect(calls).toHaveLength(reads)
+      }
+      expect(screen.queryByRole('alert')).toBeNull()
     })
 
     it('retries a failed focus read of a clear vault, showing the read-failed block until a read succeeds', async () => {
@@ -639,8 +685,14 @@ describe('App vault banner', () => {
       })
       render(<App />)
       await elapse(0)
-      await elapse(500)
-      await elapse(500)
+      expect(calls).toHaveLength(1)
+      await elapse(499)
+      expect(calls).toHaveLength(1)
+      await elapse(1)
+      expect(calls).toHaveLength(2)
+      await elapse(499)
+      expect(calls).toHaveLength(2)
+      await elapse(1)
       expect(calls).toHaveLength(3)
     })
   })

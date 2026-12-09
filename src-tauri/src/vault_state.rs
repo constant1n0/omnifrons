@@ -21,10 +21,30 @@
 //! area on every read, so a workspace picked over it afterwards is noticed
 //! at the next command, not at the next check.
 //!
-//! **One answer per check.** Each check holds a [`CheckRun`]; a vault picked
-//! while it runs makes its answer stale and it is dropped, and a run that
-//! ends without an answer (a panic) leaves the vault `Unavailable`, not
-//! `Checking` for good.
+//! **The walk rules.** A check is a walk of the vault's directory, held as
+//! a [`CheckRun`]. A walk cannot be cancelled, so a slow one is abandoned,
+//! not stopped, and these rules (the only ones) say what its answer does:
+//!
+//! 1. *Start.* A walk starts only when no running walk is inside its
+//!    deadline ([`VAULT_CHECK_DEADLINE`]) and fewer than [`MAX_VAULT_WALKS`]
+//!    run. Past the deadline a check may start another walk of the same
+//!    vault; it does not cancel or supersede the running ones.
+//! 2. *Stale.* An answer is stale only when it is for a different vault (a
+//!    pick since it started), or when a location re-validation of a clear
+//!    vault failed since it started. Never merely because a newer walk of
+//!    the same vault started.
+//! 3. *Order.* Of the answers that are not stale, the first to arrive is
+//!    applied; a later one is applied only if its walk started after the
+//!    walk of the answer already applied (it is the newer observation),
+//!    else it is dropped.
+//! 4. *Follow-up.* When any walk ends, a configured vault that is still
+//!    unanswered (`Checking` or timed out) and has no walk of its own
+//!    running needs one: [`CheckRun::finish_with_follow_up`] says so, and
+//!    the caller starts it under rule 1.
+//! 5. *No answer.* A walk that ends without one (a panic) is applied as
+//!    [`Unavailable::CheckFailed`] under rule 2 only when it is the newest
+//!    walk and newer than the answer applied, so the vault never stays
+//!    `Checking` for good and an older walk never undoes a newer answer.
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -52,9 +72,9 @@ pub const VAULT_CONFIG_SCHEMA: &str = "omnifrons.vault-config/1";
 /// cloud-synced or network-mounted folder can stall a read for as long as
 /// the mount does, and the gate must not refuse every handoff for good
 /// while it does. The walk itself is not cancelled (a blocking read cannot
-/// be); it is abandoned: a check asked for after the deadline may start one
-/// new walk ([`MAX_VAULT_WALKS`] bounds them), and an abandoned walk's late
-/// answer counts only while no newer walk or pick superseded it.
+/// be); it is abandoned: a check asked for after the deadline may start
+/// another walk ([`MAX_VAULT_WALKS`] bounds them), and an abandoned walk's
+/// late answer still counts under the walk rules in the module docs.
 pub const VAULT_CHECK_DEADLINE: Duration = Duration::from_secs(60);
 
 /// The most walks that may be running at once, abandoned ones (a walk past
@@ -353,17 +373,25 @@ pub fn diagnose_vault(
 struct Slot {
     path: Option<PathBuf>,
     status: VaultStatus,
-    /// Bumped by everything that makes a running check's answer stale.
-    epoch: u64,
-    /// When the newest walk started, while it runs. A check asked for
-    /// before it is past the deadline starts nothing.
-    walk_started: Option<Instant>,
-    /// Identifies the newest walk, so an older one's end leaves
-    /// `walk_started` alone.
+    /// Bumped by a pick: walks started before it are for another vault.
+    generation: u64,
+    /// The id of the last walk started (ids rise with start order).
     walk_id: u64,
+    /// The id up to which observations are already applied or superseded:
+    /// an answer of a walk with an id at or below it is dropped. Set by an
+    /// applied answer, and by a failed re-validation (it is newer than every
+    /// walk started so far).
+    observed: u64,
     /// Walks that have not ended, abandoned ones included (at most
-    /// [`MAX_VAULT_WALKS`]).
-    walks_running: usize,
+    /// [`MAX_VAULT_WALKS`]), oldest first.
+    running: Vec<RunningWalk>,
+}
+
+/// A walk that has not ended.
+struct RunningWalk {
+    id: u64,
+    generation: u64,
+    started: Instant,
 }
 
 /// The shell's managed vault state.
@@ -399,10 +427,10 @@ impl VaultState {
             slot: Mutex::new(Slot {
                 path,
                 status,
-                epoch: 0,
-                walk_started: None,
+                generation: 0,
                 walk_id: 0,
-                walks_running: 0,
+                observed: 0,
+                running: Vec::new(),
             }),
             deadline,
         }
@@ -426,8 +454,9 @@ impl VaultState {
     }
 
     /// Make `root` the vault: stored first, so a failed write changes
-    /// nothing, then `Checking` until a diagnostic answers. A check that was
-    /// running for the earlier vault is made stale.
+    /// nothing, then `Checking` until a diagnostic answers. A walk that was
+    /// running for the earlier vault is for another vault now: its answer
+    /// is stale.
     ///
     /// # Errors
     ///
@@ -437,36 +466,41 @@ impl VaultState {
         self.store.save(root.path())?;
         slot.path = Some(root.path().to_path_buf());
         slot.status = VaultStatus::Checking;
-        slot.epoch += 1;
+        slot.generation += 1;
         Ok(())
     }
 
     /// Start a diagnostic of the configured vault: the status becomes
     /// `Checking` and the returned run carries the path to check. `None`
-    /// when no vault is configured, when the newest walk is still inside
-    /// its deadline, or when [`MAX_VAULT_WALKS`] walks are running; the
-    /// status is left as it is. A walk past its deadline is abandoned: the
-    /// new walk supersedes it, and its late answer is dropped.
+    /// when no vault is configured, when a running walk is still inside its
+    /// deadline, or when [`MAX_VAULT_WALKS`] walks are running; the status
+    /// is left as it is. A walk past its deadline is abandoned, not
+    /// cancelled: the new walk runs beside it, and its late answer still
+    /// counts (module docs, the walk rules).
     #[must_use]
     pub fn begin_check(&self) -> Option<CheckRun<'_>> {
         let mut slot = self.slot();
         let path = slot.path.clone()?;
         if slot
-            .walk_started
-            .is_some_and(|started| started.elapsed() < self.deadline)
-            || slot.walks_running >= MAX_VAULT_WALKS
+            .running
+            .iter()
+            .any(|walk| walk.started.elapsed() < self.deadline)
+            || slot.running.len() >= MAX_VAULT_WALKS
         {
             return None;
         }
         slot.status = VaultStatus::Checking;
-        slot.epoch += 1;
         slot.walk_id += 1;
-        slot.walks_running += 1;
-        slot.walk_started = Some(Instant::now());
+        let (id, generation) = (slot.walk_id, slot.generation);
+        slot.running.push(RunningWalk {
+            id,
+            generation,
+            started: Instant::now(),
+        });
         Some(CheckRun {
             state: self,
-            epoch: slot.epoch,
-            walk: slot.walk_id,
+            generation,
+            walk: id,
             path,
             answered: false,
         })
@@ -477,18 +511,19 @@ impl VaultState {
     /// workspace picked over it since the last check makes it
     /// `Unavailable` now, and a `Checking` vault whose walk has run past
     /// the deadline is `Unavailable` ([`Unavailable::CheckTimedOut`]). The
-    /// timeout leaves the epoch alone: the walk's late answer is applied
-    /// unless a newer pick or check superseded it.
+    /// timeout leaves the walks alone: a late answer is applied under the
+    /// walk rules.
     #[must_use]
     pub fn current(&self, workspace: Option<&WorkspaceRoot>, work_area: &Path) -> VaultStatus {
-        let (path, epoch) = {
+        let (path, generation, observed) = {
             let mut slot = self.slot();
             match (&slot.status, &slot.path) {
-                (VaultStatus::Clear, Some(path)) => (path.clone(), slot.epoch),
+                (VaultStatus::Clear, Some(path)) => (path.clone(), slot.generation, slot.observed),
                 (VaultStatus::Checking, _) => {
                     let overdue = slot
-                        .walk_started
-                        .is_some_and(|started| started.elapsed() >= self.deadline);
+                        .running
+                        .last()
+                        .is_some_and(|walk| walk.started.elapsed() >= self.deadline);
                     if overdue {
                         slot.status = VaultStatus::Unavailable(Unavailable::CheckTimedOut);
                     }
@@ -501,10 +536,15 @@ impl VaultState {
             Ok(_) => VaultStatus::Clear,
             Err(reason) => {
                 let mut slot = self.slot();
-                // A pick or a check that ran meanwhile has the last word.
-                if slot.epoch == epoch {
+                // A pick, a check or an answer that came meanwhile has the
+                // last word. Otherwise this is the newest observation: the
+                // walks started so far are older than it.
+                if slot.generation == generation
+                    && slot.observed == observed
+                    && slot.status == VaultStatus::Clear
+                {
                     slot.status = VaultStatus::Unavailable(reason);
-                    slot.epoch += 1;
+                    slot.observed = slot.walk_id;
                 }
                 slot.status.clone()
             }
@@ -532,13 +572,14 @@ impl VaultState {
     }
 }
 
-/// One running diagnostic. [`Self::finish`] records its answer unless a
-/// newer pick made it stale; a run dropped without one (a panic) records
-/// [`Unavailable::CheckFailed`], so the vault never stays `Checking` for
-/// good.
+/// One running diagnostic. [`Self::finish`] records its answer under the
+/// walk rules (module docs); a run dropped without one (a panic) records
+/// [`Unavailable::CheckFailed`] under rule 5, so the vault never stays
+/// `Checking` for good.
 pub struct CheckRun<'a> {
     state: &'a VaultState,
-    epoch: u64,
+    /// [`Slot::generation`] at this run's start.
+    generation: u64,
     /// This run's walk id ([`Slot::walk_id`] at its start).
     walk: u64,
     path: PathBuf,
@@ -559,32 +600,40 @@ impl CheckRun<'_> {
         self.finish_with_follow_up(status).0
     }
 
-    /// [`Self::finish`], plus whether the vault still needs a walk: this
-    /// was the newest walk, a pick made its answer stale, and the vault is
-    /// `Checking` (or timed out) with nobody walking it. An older walk that
-    /// a newer one superseded never asks for one, so abandoned walks do not
-    /// start walks of their own.
+    /// [`Self::finish`], plus whether the vault still needs a walk (walk
+    /// rule 4): it is configured, still unanswered (`Checking` or timed
+    /// out), and no walk of its own is running, whichever walk ended.
     pub fn finish_with_follow_up(mut self, status: VaultStatus) -> (VaultStatus, bool) {
         self.answered = true;
-        self.record(status)
+        self.record(Some(status))
     }
 
-    fn record(&self, status: VaultStatus) -> (VaultStatus, bool) {
+    /// `answer` is `None` for a run that ended without one (rule 5).
+    fn record(&self, answer: Option<VaultStatus>) -> (VaultStatus, bool) {
         let mut slot = self.state.slot();
-        slot.walks_running = slot.walks_running.saturating_sub(1);
-        let newest = slot.walk_id == self.walk;
-        if newest {
-            slot.walk_started = None;
-        }
-        let current = slot.epoch == self.epoch;
-        if current {
-            slot.status = status;
+        slot.running.retain(|walk| walk.id != self.walk);
+        if self.generation == slot.generation && self.walk > slot.observed {
+            match answer {
+                Some(status) => {
+                    slot.status = status;
+                    slot.observed = self.walk;
+                }
+                None if self.walk == slot.walk_id => {
+                    slot.status = VaultStatus::Unavailable(Unavailable::CheckFailed);
+                }
+                None => {}
+            }
         }
         let unanswered = matches!(
             slot.status,
             VaultStatus::Checking | VaultStatus::Unavailable(Unavailable::CheckTimedOut)
         );
-        let follow_up = !current && newest && unanswered;
+        let generation = slot.generation;
+        let walking = slot
+            .running
+            .iter()
+            .any(|walk| walk.generation == generation);
+        let follow_up = slot.path.is_some() && unanswered && !walking;
         (slot.status.clone(), follow_up)
     }
 }
@@ -592,7 +641,7 @@ impl CheckRun<'_> {
 impl Drop for CheckRun<'_> {
     fn drop(&mut self) {
         if !self.answered {
-            let _ = self.record(VaultStatus::Unavailable(Unavailable::CheckFailed));
+            let _ = self.record(None);
         }
     }
 }
@@ -1002,10 +1051,13 @@ mod tests {
         assert!(state.begin_check().is_some(), "the walk ended");
     }
 
-    /// R3 (T2b review): a walk past its deadline is abandoned, and a check
-    /// may start one new walk; the abandoned walk's late answer is dropped.
+    /// R3 and R4 (T2c review): a check past the deadline may start another
+    /// walk of the same vault, but the walk it passed over is not discarded:
+    /// the first answer to arrive is applied, so a slow vault whose walk
+    /// takes longer than the deadline still ends up answered however often
+    /// Check again is pressed.
     #[test]
-    fn a_check_after_the_deadline_starts_a_new_walk_and_drops_the_old_answer() {
+    fn a_check_after_the_deadline_starts_a_new_walk_and_the_old_answer_still_counts() {
         let layout = Layout::new();
         let state = layout.clear_state_within(std::time::Duration::ZERO);
         let old = state.begin_check().expect("configured");
@@ -1019,9 +1071,59 @@ mod tests {
             .expect("the old walk is past its deadline");
         assert_eq!(state.recorded(), VaultStatus::Checking);
         let (answer, follow_up) = old.finish_with_follow_up(VaultStatus::Clear);
-        assert_eq!(answer, VaultStatus::Checking, "the stale answer is dropped");
-        assert!(!follow_up, "an abandoned walk starts no walk of its own");
+        assert_eq!(
+            answer,
+            VaultStatus::Clear,
+            "the nearly finished walk counts"
+        );
+        assert!(!follow_up, "the vault is answered");
+        assert_eq!(
+            state.current(Some(&layout.workspace), &layout.work_area),
+            VaultStatus::Clear,
+            "the banner can clear while the newer walk still runs"
+        );
+        let blocked = VaultStatus::Blocked {
+            entries: Vec::new(),
+            incomplete: None,
+        };
+        assert_eq!(
+            new.finish(blocked.clone()),
+            blocked,
+            "a newer observation replaces an older one"
+        );
+        assert_eq!(state.recorded(), blocked);
+    }
+
+    /// An answer of the same vault that was observed before the one already
+    /// applied is dropped: a walk that started earlier and finishes later
+    /// must not undo a newer observation.
+    #[test]
+    fn an_older_answer_arriving_after_a_newer_one_is_dropped() {
+        let layout = Layout::new();
+        let state = layout.clear_state_within(std::time::Duration::ZERO);
+        let old = state.begin_check().expect("configured");
+        let new = state.begin_check().expect("past the deadline");
+        let blocked = VaultStatus::Blocked {
+            entries: Vec::new(),
+            incomplete: None,
+        };
+        assert_eq!(new.finish(blocked.clone()), blocked);
+        let (answer, follow_up) = old.finish_with_follow_up(VaultStatus::Clear);
+        assert_eq!(answer, blocked, "the older observation does not apply");
+        assert!(!follow_up);
+        assert_eq!(state.recorded(), blocked);
+    }
+
+    /// A walk that fails (panics) after a newer walk answered does not undo
+    /// that answer either.
+    #[test]
+    fn a_failed_older_walk_does_not_undo_a_newer_answer() {
+        let layout = Layout::new();
+        let state = layout.clear_state_within(std::time::Duration::ZERO);
+        let old = state.begin_check().expect("configured");
+        let new = state.begin_check().expect("past the deadline");
         assert_eq!(new.finish(VaultStatus::Clear), VaultStatus::Clear);
+        drop(old);
         assert_eq!(state.recorded(), VaultStatus::Clear);
     }
 
@@ -1049,6 +1151,33 @@ mod tests {
         );
         runs.remove(0).finish(VaultStatus::Clear);
         assert!(state.begin_check().is_some(), "an ended walk freed a place");
+    }
+
+    /// R3 (T2c review): a vault picked at the cap has no walk of its own; the
+    /// end of any walk, not only the newest, asks for one, and it starts
+    /// within the cap while the newest walk stays hung.
+    #[test]
+    fn a_pick_at_the_cap_is_walked_when_an_older_walk_ends() {
+        let layout = Layout::new();
+        let state = layout.clear_state_within(std::time::Duration::ZERO);
+        let mut runs: Vec<_> = (0..MAX_VAULT_WALKS)
+            .map(|_| state.begin_check().expect("below the cap"))
+            .collect();
+        let other = layout.scratch.dir("other-vault");
+        let root =
+            VaultRoot::new(&other, &[&layout.workspace], &open_work_area(&layout)).expect("root");
+        state.configure(&root).expect("configure");
+        assert!(state.begin_check().is_none(), "at the cap");
+        // The oldest walk ends; the newest stays hung.
+        let (answer, follow_up) = runs.remove(0).finish_with_follow_up(VaultStatus::Clear);
+        assert_eq!(answer, VaultStatus::Checking, "another vault's answer");
+        assert!(follow_up, "the picked vault has no walk of its own");
+        let picked = state.begin_check().expect("a place is free");
+        assert_eq!(picked.path(), other.as_path());
+        // With its own walk running, the end of another walk asks for nothing.
+        let (_, follow_up) = runs.remove(0).finish_with_follow_up(VaultStatus::Clear);
+        assert!(!follow_up, "the picked vault is being walked");
+        assert_eq!(picked.finish(VaultStatus::Clear), VaultStatus::Clear);
     }
 
     /// The late answer of the walk that timed out is applied when no newer
