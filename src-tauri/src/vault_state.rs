@@ -533,7 +533,10 @@ impl VaultState {
             }
         };
         match validate_root(&path, workspace, work_area) {
-            Ok(_) => VaultStatus::Clear,
+            // The validation ran without the lock, so a pick, a check or an
+            // answer may have changed the state meanwhile: the recorded
+            // state has the last word, never the earlier `Clear` snapshot.
+            Ok(_) => self.slot().status.clone(),
             Err(reason) => {
                 let mut slot = self.slot();
                 // A pick, a check or an answer that came meanwhile has the
