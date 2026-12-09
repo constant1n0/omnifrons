@@ -1043,13 +1043,66 @@ impl From<omnifrons_domain::publication::ProviderState> for ProviderStateTag {
 }
 
 /// This device's own availability observation for a publication
-/// (HAP-001-R27): `local` when this device's journal shows the bytes
-/// verified here, `unknown` otherwise. Never inferred from the record.
+/// (HAP-001-R27, issue #269): `local` when this device verified the bytes
+/// (its journal's `published-local`, or a persisted observation after a
+/// successful hydrate), `remote-only` when the provider holds them
+/// (`synced`) and this device has not verified a copy, `unknown`
+/// otherwise. Never inferred from a file's existence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AvailabilityTag {
     Local,
+    RemoteOnly,
     Unknown,
+}
+
+impl From<omnifrons_domain::publication::Availability> for AvailabilityTag {
+    fn from(availability: omnifrons_domain::publication::Availability) -> Self {
+        use omnifrons_domain::publication::Availability;
+        match availability {
+            Availability::Local => Self::Local,
+            Availability::RemoteOnly => Self::RemoteOnly,
+            Availability::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// Why a record's provider state is not `synced`, as a closed token set:
+/// the adapter's reason token (`docs/heavy-asset-publication.md`
+/// HAP-001-R30, R37) read into the tokens the surface can word, so no
+/// free provider text crosses IPC. `other` is any token this version does
+/// not know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderReasonTag {
+    /// No remote: the local-directory provider never confirms.
+    NoRemote,
+    /// No provider session: sign in with `proton-drive auth login`.
+    UnprovisionedSecret,
+    /// A retryable provider failure.
+    ProviderUnavailable,
+    /// A non-retryable provider refusal.
+    ProviderFailed,
+    /// A token this version does not know.
+    Other,
+}
+
+impl ProviderReasonTag {
+    /// The tag for an adapter's reason token.
+    #[must_use]
+    pub fn from_reason(reason: &str) -> Self {
+        use omnifrons_app::publication::{
+            NO_CONFIRMATION_REASON, PROVIDER_FAILED_REASON, PROVIDER_UNAVAILABLE_REASON,
+            UNPROVISIONED_REASON,
+        };
+        match reason {
+            NO_CONFIRMATION_REASON => Self::NoRemote,
+            UNPROVISIONED_REASON => Self::UnprovisionedSecret,
+            PROVIDER_UNAVAILABLE_REASON => Self::ProviderUnavailable,
+            PROVIDER_FAILED_REASON => Self::ProviderFailed,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// The act-as identity an approval binds (HAP-001-R22): the device-local
@@ -1179,6 +1232,9 @@ pub struct PublicationDto {
     pub state: ArtifactStateTag,
     pub reference: Option<PortableReferenceDto>,
     pub provider_state: Option<ProviderStateTag>,
+    /// Why the provider state is not `synced`; `null` when it is, and
+    /// before a record exists.
+    pub provider_reason: Option<ProviderReasonTag>,
     pub catalog_id: Option<String>,
     pub names: Vec<String>,
     pub availability: AvailabilityTag,
@@ -1199,6 +1255,11 @@ impl PublicationDto {
                 .as_ref()
                 .map(PortableReferenceDto::from_reference),
             provider_state: Some(record.provider.state.into()),
+            provider_reason: record
+                .provider
+                .reason
+                .as_deref()
+                .map(ProviderReasonTag::from_reason),
             catalog_id: Some(record.catalog_id.to_string()),
             names: record
                 .names
@@ -1211,7 +1272,9 @@ impl PublicationDto {
 
     /// A publication as the transaction left it: `registered` with its
     /// record's facts, or `registration-pending` with no reference, no
-    /// provider state, and no Catalog identity yet.
+    /// provider state, and no Catalog identity yet. Step 9's outcome
+    /// (`published.provider`) is what the provider state and reason say:
+    /// the record as written is the pre-upload one.
     #[must_use]
     pub fn from_published(
         published: &omnifrons_app::publication::Published,
@@ -1219,7 +1282,7 @@ impl PublicationDto {
     ) -> Self {
         use omnifrons_domain::publication::ArtifactState;
         let registered = published.state == ArtifactState::Registered;
-        Self {
+        let dto = Self {
             publication_id: published.record.publication_id.to_hex(),
             state: published.state.into(),
             reference: published
@@ -1227,6 +1290,16 @@ impl PublicationDto {
                 .as_ref()
                 .map(PortableReferenceDto::from_reference),
             provider_state: registered.then(|| published.record.provider.state.into()),
+            provider_reason: registered
+                .then(|| {
+                    published
+                        .record
+                        .provider
+                        .reason
+                        .as_deref()
+                        .map(ProviderReasonTag::from_reason)
+                })
+                .flatten(),
             catalog_id: registered.then(|| published.record.catalog_id.to_string()),
             names: published
                 .record
@@ -1235,8 +1308,86 @@ impl PublicationDto {
                 .map(|name| name.as_str().to_string())
                 .collect(),
             availability,
+        };
+        match (&published.provider, registered) {
+            (Some(outcome), true) => dto.with_provider_outcome(outcome),
+            _ => dto,
         }
     }
+
+    /// This publication after step 9 ended as `outcome`: the provider
+    /// state and reason are the outcome's, and a confirmed upload is
+    /// `provider-synced` (the publication states never regress, so no other
+    /// outcome changes `state`).
+    #[must_use]
+    pub fn with_provider_outcome(
+        mut self,
+        outcome: &omnifrons_app::publication::ProviderOutcome,
+    ) -> Self {
+        self.provider_state = Some(outcome.provider_state().into());
+        self.provider_reason = outcome.reason().map(ProviderReasonTag::from_reason);
+        if self.state == ArtifactStateTag::Registered {
+            self.state = outcome.artifact_state().into();
+        }
+        self
+    }
+}
+
+/// Where this device's heavy-asset provider stands (issue #269): the
+/// Proton Drive CLI is `not-configured` until a binary is picked and
+/// approved, `configured` while the approval still covers it, and
+/// `approval-stale` once the file changed, moved or its approval was
+/// revoked (the provider is then refused, never silently replaced).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderStatusTag {
+    NotConfigured,
+    Configured,
+    ApprovalStale,
+}
+
+impl From<crate::provider_state::ProviderStatus> for ProviderStatusTag {
+    fn from(status: crate::provider_state::ProviderStatus) -> Self {
+        use crate::provider_state::ProviderStatus;
+        match status {
+            ProviderStatus::NotConfigured => Self::NotConfigured,
+            ProviderStatus::Configured => Self::Configured,
+            ProviderStatus::ApprovalStale => Self::ApprovalStale,
+        }
+    }
+}
+
+/// `provider_status`'s and `provider_approve`'s payload. Never the
+/// binary's path: it is device configuration (HAP-001-R5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderStatusDto {
+    pub schema: String,
+    pub provider: String,
+    pub state: ProviderStatusTag,
+}
+
+impl ProviderStatusDto {
+    /// The payload for `status`.
+    #[must_use]
+    pub fn new(status: crate::provider_state::ProviderStatus) -> Self {
+        Self {
+            schema: "omnifrons.provider/1".to_string(),
+            provider: crate::provider_state::PROVIDER_NAME.to_string(),
+            state: status.into(),
+        }
+    }
+}
+
+/// `provider_pick_and_probe`'s payload: the candidate to approve and the
+/// two facts the surface shows about the picked file, its short digest and
+/// size. Never its path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderProbeDto {
+    pub candidate_id: CandidateIdDto,
+    pub sha256_short: String,
+    pub size: u64,
 }
 
 /// The proposed AEC-001 kind `artifact.state`, as `artifact_publish`'s
@@ -2291,6 +2442,36 @@ pub enum ShellErrorCode {
     /// the folder, panicked, so no write was attempted. The vault is
     /// unchanged.
     VaultPickerUnavailable,
+    /// A provider command (`artifact_retry_upload`, `artifact_hydrate`)
+    /// needs the Proton Drive provider and no `proton-drive` binary is
+    /// approved on this device (issue #269). Nothing ran.
+    ProviderNotConfigured,
+    /// The approved `proton-drive` binary no longer matches its approval
+    /// (changed, moved, revoked): the provider is refused, so nothing
+    /// ran -- no upload, no download. Approve the binary again.
+    ProviderApprovalStale,
+    /// The provider's device configuration (`provider.json`) could not be
+    /// read or written. The provider is unchanged.
+    ProviderConfigUnavailable,
+    /// The provider has no session: the user signs in with `proton-drive
+    /// auth login`, outside Omnifrons (HAP-001-R37). Blocks the upload or
+    /// the download only.
+    ProviderUnprovisioned,
+    /// The provider could not be reached or failed in a way worth
+    /// retrying later (HAP-001-R30).
+    ProviderUnavailable,
+    /// The provider refused the object or the operation, and a retry
+    /// cannot help until the cause changes (HAP-001-R30).
+    ProviderRefused,
+    /// The provider no longer holds the object a record names
+    /// (`artifact_hydrate`); the asset stays remote-only.
+    ProviderObjectMissing,
+    /// The entry exceeds what the provider accepts; refused before any
+    /// byte was copied (HAP-001-R31).
+    OverLimit,
+    /// A hydrated copy verified, but this device could not remember it
+    /// (the per-device observation file): availability stays as it was.
+    ObservationUnavailable,
 }
 
 /// Structured detail for a [`ShellError`], carrying values a fixed
@@ -6557,6 +6738,7 @@ mod tests {
                 locator: format!("main/{}", "ab".repeat(32)),
             }),
             provider_state: Some(super::ProviderStateTag::Pending),
+            provider_reason: Some(super::ProviderReasonTag::NoRemote),
             catalog_id: Some(format!("main/{}", "ab".repeat(32))),
             names: vec!["report.pdf".to_string()],
             availability: super::AvailabilityTag::Local,
@@ -6568,6 +6750,7 @@ mod tests {
                 "state": "registered",
                 "reference": {"kind": "artifact", "id": "ab".repeat(32), "locator": format!("main/{}", "ab".repeat(32))},
                 "providerState": "pending",
+                "providerReason": "no-remote",
                 "catalogId": format!("main/{}", "ab".repeat(32)),
                 "names": ["report.pdf"],
                 "availability": "local",
@@ -6578,6 +6761,7 @@ mod tests {
             state: super::ArtifactStateTag::RegistrationPending,
             reference: None,
             provider_state: None,
+            provider_reason: None,
             catalog_id: None,
             names: vec!["report.pdf".to_string()],
             availability: super::AvailabilityTag::Unknown,
@@ -8523,5 +8707,145 @@ mod tests {
         );
         assert_eq!(value["notes"][0]["path"], "note-0000.md");
         assert_eq!(value["totalNotes"], VAULT_NOTES_MAX + 25);
+    }
+
+    /// Issue #269: the provider and hydration codes, each its own kebab
+    /// token on the wire, and each message path-free (no `/`).
+    #[test]
+    fn the_provider_codes_have_their_own_wire_tokens_and_path_free_messages() {
+        for (code, token) in [
+            (
+                ShellErrorCode::ProviderNotConfigured,
+                "provider-not-configured",
+            ),
+            (
+                ShellErrorCode::ProviderApprovalStale,
+                "provider-approval-stale",
+            ),
+            (
+                ShellErrorCode::ProviderConfigUnavailable,
+                "provider-config-unavailable",
+            ),
+            (
+                ShellErrorCode::ProviderUnprovisioned,
+                "provider-unprovisioned",
+            ),
+            (ShellErrorCode::ProviderUnavailable, "provider-unavailable"),
+            (ShellErrorCode::ProviderRefused, "provider-refused"),
+            (
+                ShellErrorCode::ProviderObjectMissing,
+                "provider-object-missing",
+            ),
+            (ShellErrorCode::OverLimit, "over-limit"),
+            (
+                ShellErrorCode::ObservationUnavailable,
+                "observation-unavailable",
+            ),
+        ] {
+            assert_eq!(
+                json(&ShellError::new(code, "m")),
+                serde_json::json!({"code": token, "message": "m"})
+            );
+        }
+    }
+
+    /// R27: every availability token the shell can put on the wire,
+    /// including `remote-only`, is the domain's own token.
+    #[test]
+    fn availability_tags_serialize_as_the_domain_tokens() {
+        use omnifrons_domain::publication::Availability;
+        for availability in Availability::ALL {
+            assert_eq!(
+                json(&super::AvailabilityTag::from(availability)),
+                serde_json::json!(availability.as_str())
+            );
+        }
+    }
+
+    /// The adapter's reason tokens read into the closed set; one this
+    /// version does not know is `other`, never the free text.
+    #[test]
+    fn provider_reason_tokens_read_into_a_closed_set() {
+        for (reason, token) in [
+            ("no remote", "no-remote"),
+            ("unprovisioned-secret", "unprovisioned-secret"),
+            ("provider-unavailable", "provider-unavailable"),
+            ("provider-failed", "provider-failed"),
+            ("anything else at /home/user", "other"),
+        ] {
+            assert_eq!(
+                json(&super::ProviderReasonTag::from_reason(reason)),
+                serde_json::json!(token)
+            );
+        }
+    }
+
+    /// A publication after step 9: the provider state and reason are the
+    /// outcome's, a confirmation is `provider-synced`, nothing else moves
+    /// the state, and the shape stays path-free.
+    #[test]
+    fn a_publication_after_step_nine_carries_the_outcomes_state_and_reason() {
+        use omnifrons_app::publication::ProviderOutcome;
+        let base = super::PublicationDto {
+            publication_id: "ab".repeat(32),
+            state: super::ArtifactStateTag::Registered,
+            reference: None,
+            provider_state: Some(super::ProviderStateTag::Pending),
+            provider_reason: Some(super::ProviderReasonTag::NoRemote),
+            catalog_id: None,
+            names: vec![],
+            availability: super::AvailabilityTag::Local,
+        };
+        let synced = base
+            .clone()
+            .with_provider_outcome(&ProviderOutcome::Synced {
+                kind: "list-with-size".to_string(),
+            });
+        assert_eq!(json(&synced)["providerState"], "synced");
+        assert_eq!(json(&synced)["providerReason"], serde_json::Value::Null);
+        assert_eq!(json(&synced)["state"], "provider-synced");
+        let unprovisioned = base
+            .clone()
+            .with_provider_outcome(&ProviderOutcome::Unprovisioned);
+        assert_eq!(json(&unprovisioned)["providerState"], "pending");
+        assert_eq!(
+            json(&unprovisioned)["providerReason"],
+            "unprovisioned-secret"
+        );
+        assert_eq!(json(&unprovisioned)["state"], "registered");
+        let failed = base.clone().with_provider_outcome(&ProviderOutcome::Failed);
+        assert_eq!(json(&failed)["providerState"], "failed");
+        assert_eq!(json(&failed)["providerReason"], "provider-failed");
+        let unavailable = base.with_provider_outcome(&ProviderOutcome::Unavailable);
+        assert_eq!(json(&unavailable)["providerState"], "unavailable");
+        assert_eq!(json(&unavailable)["providerReason"], "provider-unavailable");
+    }
+
+    /// The provider status carries its state and no path.
+    #[test]
+    fn the_provider_status_and_probe_have_no_path() {
+        use crate::provider_state::ProviderStatus;
+        for (status, token) in [
+            (ProviderStatus::NotConfigured, "not-configured"),
+            (ProviderStatus::Configured, "configured"),
+            (ProviderStatus::ApprovalStale, "approval-stale"),
+        ] {
+            assert_eq!(
+                json(&super::ProviderStatusDto::new(status)),
+                serde_json::json!({
+                    "schema": "omnifrons.provider/1",
+                    "provider": "proton-drive",
+                    "state": token,
+                })
+            );
+        }
+        assert_eq!(
+            json(&super::ProviderProbeDto {
+                candidate_id: super::CandidateIdDto(4),
+                sha256_short: "abcd1234".to_string(),
+                size: 10,
+            }),
+            serde_json::json!({"candidateId": 4, "sha256Short": "abcd1234", "size": 10})
+        );
     }
 }

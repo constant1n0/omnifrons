@@ -24,6 +24,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+use crate::provider_state::VerifiedCopiesStore;
+
 /// The work area's directory name under the application-data directory.
 pub const WORK_AREA_DIR: &str = "work-area";
 
@@ -52,6 +54,10 @@ pub struct PublicationState {
     /// re-canonicalized and re-checked against the active workspace at
     /// every use like the work area.
     pub quarantine: PathBuf,
+    /// The publications this device verified a copy of after a hydrate
+    /// (issue #269, HAP-001-R27): device-local, publication ids only,
+    /// never part of the Catalog.
+    pub verified_copies: VerifiedCopiesStore,
     /// The publication surface lock: held across a whole approve, publish,
     /// or list, so the Catalog's replay-then-append is never interleaved.
     surface: Mutex<()>,
@@ -67,6 +73,7 @@ impl PublicationState {
             work_area: app_local_data_dir.join(WORK_AREA_DIR),
             asset_roots: app_local_data_dir.join(ASSET_ROOTS_DIR),
             quarantine: app_local_data_dir.join(QUARANTINE_DIR),
+            verified_copies: VerifiedCopiesStore::under(app_local_data_dir),
             surface: Mutex::new(()),
         }
     }
