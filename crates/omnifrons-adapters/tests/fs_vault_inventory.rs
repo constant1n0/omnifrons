@@ -484,7 +484,13 @@ fn a_markdown_name_that_is_not_utf8_makes_the_listing_incomplete() {
     fixture.write("kept.md", b"k");
     let mut name = b"bad-\xff".to_vec();
     name.extend_from_slice(b".md");
-    std::fs::write(fixture.vault().join(OsString::from_vec(name)), b"x").expect("write");
+    let written = std::fs::write(fixture.vault().join(OsString::from_vec(name)), b"x");
+    if cfg!(target_os = "macos") && written.is_err() {
+        // APFS refuses a name that is not UTF-8, so such a note cannot
+        // exist in a vault there and the case has nothing to prove.
+        return;
+    }
+    written.expect("write");
 
     let listing = fixture.list();
 

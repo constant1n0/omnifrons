@@ -49,9 +49,13 @@ const OPEN: [&str; 13] = [
     "handoff_discard_unreadable",
 ];
 
+/// A shell source file with its line endings normalized to `\n`: a Windows
+/// checkout may carry `\r\n`, and the parsing below matches `\n`.
 fn source(relative: &str) -> String {
     let path = format!("{}/{relative}", env!("CARGO_MANIFEST_DIR"));
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {path}: {e}"))
+    fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {path}: {e}"))
+        .replace("\r\n", "\n")
 }
 
 /// Each `#[tauri::command]` function of `handoff.rs` with its body: the
