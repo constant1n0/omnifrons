@@ -107,6 +107,11 @@ struct BlobStoreState {
     aborted: AtomicUsize,
     discarded: Mutex<Vec<String>>,
     corrupt_next: AtomicBool,
+    object_limit: Mutex<Option<u64>>,
+    upload_script: Mutex<VecDeque<Result<(), BlobStoreError>>>,
+    confirm_script: Mutex<VecDeque<Result<Option<ProviderConfirmation>, BlobStoreError>>>,
+    uploads: AtomicUsize,
+    confirms: AtomicUsize,
 }
 
 impl InMemoryBlobStore {
@@ -121,8 +126,66 @@ impl InMemoryBlobStore {
                 aborted: AtomicUsize::new(0),
                 discarded: Mutex::new(Vec::new()),
                 corrupt_next: AtomicBool::new(false),
+                object_limit: Mutex::new(None),
+                upload_script: Mutex::new(VecDeque::new()),
+                confirm_script: Mutex::new(VecDeque::new()),
+                uploads: AtomicUsize::new(0),
+                confirms: AtomicUsize::new(0),
             }),
         }
+    }
+
+    /// Declare `limit` as the adapter's object limit (HAP-001-R31).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store's mutex was poisoned by a prior panic.
+    pub fn set_object_limit(&self, limit: u64) {
+        *self
+            .inner
+            .object_limit
+            .lock()
+            .expect("limit mutex poisoned") = Some(limit);
+    }
+
+    /// Script the next `upload` call's result; with nothing scripted an
+    /// upload succeeds as a no-op (no remote).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store's mutex was poisoned by a prior panic.
+    pub fn script_upload(&self, result: Result<(), BlobStoreError>) {
+        self.inner
+            .upload_script
+            .lock()
+            .expect("upload script mutex poisoned")
+            .push_back(result);
+    }
+
+    /// Script the next `confirm` call's result; with nothing scripted a
+    /// confirmation is never observed (`Ok(None)`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store's mutex was poisoned by a prior panic.
+    pub fn script_confirm(&self, result: Result<Option<ProviderConfirmation>, BlobStoreError>) {
+        self.inner
+            .confirm_script
+            .lock()
+            .expect("confirm script mutex poisoned")
+            .push_back(result);
+    }
+
+    /// How many `upload` calls were made.
+    #[must_use]
+    pub fn upload_count(&self) -> usize {
+        self.inner.uploads.load(Ordering::Acquire)
+    }
+
+    /// How many `confirm` calls were made.
+    #[must_use]
+    pub fn confirm_count(&self) -> usize {
+        self.inner.confirms.load(Ordering::Acquire)
     }
 
     /// Flip one byte of the next committed copy.
@@ -218,7 +281,11 @@ impl BlobStorePort for InMemoryBlobStore {
             adapter_id: self.inner.adapter_id.clone(),
             publish_mode: PublishMode::Copy,
             confirmation_kind: "in-memory".to_string(),
-            object_limit: None,
+            object_limit: *self
+                .inner
+                .object_limit
+                .lock()
+                .expect("limit mutex poisoned"),
             quota_visibility: QuotaVisibility::Unknown,
             native_placeholder: false,
         }
@@ -264,15 +331,28 @@ impl BlobStorePort for InMemoryBlobStore {
     }
 
     fn upload(&self, _locator: &ProviderLocator) -> Result<(), BlobStoreError> {
-        // No remote: there is nothing to send, and the record stays pending.
-        Ok(())
+        self.inner.uploads.fetch_add(1, Ordering::AcqRel);
+        // Nothing scripted: no remote, a successful no-op; the record stays
+        // pending.
+        self.inner
+            .upload_script
+            .lock()
+            .expect("upload script mutex poisoned")
+            .pop_front()
+            .unwrap_or(Ok(()))
     }
 
     fn confirm(
         &self,
         _locator: &ProviderLocator,
     ) -> Result<Option<ProviderConfirmation>, BlobStoreError> {
-        Ok(None)
+        self.inner.confirms.fetch_add(1, Ordering::AcqRel);
+        self.inner
+            .confirm_script
+            .lock()
+            .expect("confirm script mutex poisoned")
+            .pop_front()
+            .unwrap_or(Ok(None))
     }
 }
 

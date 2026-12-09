@@ -175,6 +175,13 @@ impl From<PublishError> for ShellError {
                     catalog_id: existing.catalog_id.to_string(),
                 },
             ),
+            PublishError::OverLimit { limit, size } => Self::new(
+                ShellErrorCode::Refused,
+                &format!(
+                    "over-limit: the entry is {size} bytes and the provider accepts at most \
+                     {limit} bytes; nothing was copied"
+                ),
+            ),
             PublishError::Journal(error) => Self::from(error),
             PublishError::Catalog(error) => Self::from(error),
             PublishError::Provider(error) => Self::new(
