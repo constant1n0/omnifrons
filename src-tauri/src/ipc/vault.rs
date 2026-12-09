@@ -109,11 +109,13 @@ pub(crate) fn register(
 
 /// Run one diagnostic of the configured vault and record its answer.
 ///
-/// With no vault configured, or while another walk is still running (at
-/// most one walk runs at a time, a stalled one included), nothing starts
-/// and the state as it is now is returned. A walk whose answer a newer pick
-/// made stale ends with the vault still `Checking`; the same thread then
-/// walks the vault that was picked, so that pick is never left unchecked.
+/// With no vault configured, while the newest walk is still inside its
+/// deadline, or at the cap of running walks ([`crate::vault_state::MAX_VAULT_WALKS`], abandoned
+/// ones included), nothing starts and the state as it is now is returned.
+/// A walk past its deadline is abandoned and a new one may start. A walk
+/// whose answer a newer pick made stale ends with the vault still
+/// unanswered; the same thread then walks the vault that was picked, so
+/// that pick is never left unchecked.
 pub(crate) fn run_check(
     vault: &VaultState,
     workspace: Option<&WorkspaceRoot>,
@@ -125,8 +127,8 @@ pub(crate) fn run_check(
     };
     loop {
         let status = diagnose_vault(run.path(), workspace, work_area, inventory);
-        let answer = run.finish(status);
-        if answer != VaultStatus::Checking {
+        let (answer, follow_up) = run.finish_with_follow_up(status);
+        if !follow_up {
             return answer;
         }
         match vault.begin_check() {
@@ -332,7 +334,7 @@ mod tests {
     use super::{gate_error, register, run_check, vault_dto};
     use crate::ipc::dto::{ShellErrorCode, VaultStateTag, VaultUnavailableTag};
     use crate::vault_state::{
-        GateRefusal, Unavailable, VAULT_CONFIG_FILE, VaultState, VaultStatus,
+        GateRefusal, MAX_VAULT_WALKS, Unavailable, VAULT_CONFIG_FILE, VaultState, VaultStatus,
     };
 
     struct TestDir(PathBuf);
@@ -674,38 +676,93 @@ mod tests {
         )
     }
 
-    /// R4 (T2 review): a walk that stalls leaves the vault `unavailable`
-    /// (`check-timed-out`) at its deadline, not `checking` for good; a
-    /// check asked for meanwhile starts no second walk; and the stalled
-    /// walk's late answer is still recorded when it ends.
+    /// Releases a stalled listing when dropped (also on a failed assertion),
+    /// so no walk thread outlives its test.
+    struct ReleaseOnDrop(std::sync::mpsc::Sender<()>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            for _ in 0..8 {
+                let _ = self.0.send(());
+            }
+        }
+    }
+
+    /// R4 and R3 (T2 and T2b reviews): a walk that stalls leaves the vault
+    /// `unavailable` (`check-timed-out`) at its deadline, not `checking` for
+    /// good; a check after the deadline starts one new walk; running walks
+    /// are capped, abandoned ones included, and at the cap nothing starts and
+    /// the state stays timed out; the newest walk's answer is the one
+    /// recorded, the abandoned walks' answers are dropped.
     #[test]
-    fn a_stalled_walk_times_out_and_blocks_a_second_walk() {
+    fn a_stalled_walk_times_out_new_walks_are_capped_and_the_newest_answer_counts() {
         let s = setup();
         let vault = VaultState::open_with_deadline(&s.app_data, std::time::Duration::ZERO);
         register(&vault, &s.vault_dir, Some(&s.workspace), &s.work_area).expect("register");
         let (inventory, started, release) = stalled();
         std::thread::scope(|scope| {
-            let walk =
-                scope.spawn(|| run_check(&vault, Some(&s.workspace), &s.work_area, &inventory));
-            started.recv().expect("the walk started");
-            let dto = vault_dto(&vault, Some(&s.workspace), &s.work_area);
-            assert_eq!(dto.state, VaultStateTag::Unavailable);
-            assert_eq!(dto.unavailable, Some(VaultUnavailableTag::CheckTimedOut));
+            let releaser = ReleaseOnDrop(release);
+            let mut walks = Vec::new();
+            for walk in 1..=MAX_VAULT_WALKS {
+                walks.push(
+                    scope.spawn(|| run_check(&vault, Some(&s.workspace), &s.work_area, &inventory)),
+                );
+                started.recv().expect("the walk started");
+                assert_eq!(inventory.calls.load(Ordering::SeqCst), walk);
+                let dto = vault_dto(&vault, Some(&s.workspace), &s.work_area);
+                assert_eq!(dto.state, VaultStateTag::Unavailable);
+                assert_eq!(dto.unavailable, Some(VaultUnavailableTag::CheckTimedOut));
+            }
             let again = run_check(&vault, Some(&s.workspace), &s.work_area, &inventory);
             assert_eq!(
                 again,
                 VaultStatus::Unavailable(Unavailable::CheckTimedOut),
-                "a check while the walk runs answers the state it is in"
+                "at the cap a check answers the state it is in"
             );
-            assert_eq!(inventory.calls.load(Ordering::SeqCst), 1, "one walk only");
-            release.send(()).expect("release");
-            assert_eq!(walk.join().expect("walk"), VaultStatus::Clear);
+            assert_eq!(
+                inventory.calls.load(Ordering::SeqCst),
+                MAX_VAULT_WALKS,
+                "no walk past the cap"
+            );
+            drop(releaser);
+            let answers: Vec<_> = walks.into_iter().map(|w| w.join().expect("walk")).collect();
+            assert_eq!(
+                answers.last(),
+                Some(&VaultStatus::Clear),
+                "the newest answers"
+            );
         });
-        assert_eq!(
-            vault.recorded(),
-            VaultStatus::Clear,
-            "the late answer counts"
-        );
+        assert_eq!(inventory.calls.load(Ordering::SeqCst), MAX_VAULT_WALKS);
+        assert_eq!(vault.recorded(), VaultStatus::Clear);
+    }
+
+    /// R3 (T2b review): picking a different vault after a walk stalled past
+    /// its deadline gets the new vault walked, instead of reading
+    /// `check-timed-out` for good; the stalled walk's late answer is dropped
+    /// and starts no walk of its own.
+    #[test]
+    fn a_pick_after_a_stalled_walk_is_checked() {
+        let s = setup();
+        let vault = VaultState::open_with_deadline(&s.app_data, std::time::Duration::ZERO);
+        register(&vault, &s.vault_dir, Some(&s.workspace), &s.work_area).expect("register");
+        let (inventory, started, release) = stalled();
+        std::thread::scope(|scope| {
+            let releaser = ReleaseOnDrop(release);
+            let stalled_walk =
+                scope.spawn(|| run_check(&vault, Some(&s.workspace), &s.work_area, &inventory));
+            started.recv().expect("the first walk started");
+            let other = s.scratch.dir("other-vault");
+            register(&vault, &other, Some(&s.workspace), &s.work_area).expect("register");
+            let picked =
+                scope.spawn(|| run_check(&vault, Some(&s.workspace), &s.work_area, &inventory));
+            started.recv().expect("the picked vault was walked");
+            assert_eq!(inventory.calls.load(Ordering::SeqCst), 2);
+            drop(releaser);
+            assert_eq!(picked.join().expect("picked walk"), VaultStatus::Clear);
+            stalled_walk.join().expect("stalled walk");
+        });
+        assert_eq!(inventory.calls.load(Ordering::SeqCst), 2, "no third walk");
+        assert_eq!(vault.recorded(), VaultStatus::Clear);
     }
 
     /// A vault picked while a walk runs is checked as soon as that walk

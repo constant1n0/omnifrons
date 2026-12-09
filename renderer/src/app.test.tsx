@@ -525,6 +525,126 @@ describe('App vault banner', () => {
     expect(screen.getByRole('alert').textContent).toContain('broken.md: unreadable')
   })
 
+  describe('with fake timers', () => {
+    beforeEach(() => {
+      vi.useFakeTimers()
+    })
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    /** Let the timers and the promises they start settle for `ms` of fake time. */
+    async function elapse(ms: number): Promise<void> {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms)
+      })
+    }
+
+    const TIMED_OUT = vaultAnswer({ state: 'unavailable', unavailable: 'check-timed-out' })
+    const READ_FAILED = 'The vault state could not be read'
+
+    it('keeps polling while the vault is timed out, and drops the banner once the late walk answered', async () => {
+      // R4 (T2b review): the shell records the late walk's answer, but a
+      // renderer that stops at `unavailable` never reads it.
+      const calls = mockVault({ vault_status: [TIMED_OUT, TIMED_OUT, vaultAnswer({ state: 'clear' })] })
+
+      render(<App />)
+      await elapse(0)
+      expect(screen.getByRole('alert').textContent).toContain('The check was still running after a minute')
+      expect(calls).toEqual(['vault_status'])
+
+      await elapse(499)
+      expect(calls).toHaveLength(1)
+      await elapse(1)
+      expect(calls).toHaveLength(2)
+      expect(screen.getByRole('alert').textContent).toContain('The check was still running after a minute')
+
+      await elapse(500)
+      expect(calls).toHaveLength(3)
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(screen.getByLabelText('Vault state').textContent).toBe('Clear: every note is local and readable.')
+
+      await elapse(5000)
+      expect(calls).toHaveLength(3)
+    })
+
+    it('retries a failed focus read of a clear vault, showing the read-failed block until a read succeeds', async () => {
+      // R3 and R4 (T2b review): the retry loop used to run only while the
+      // held state was null or checking, so a failed refresh latched.
+      const calls = mockVault({
+        vault_status: [vaultAnswer({ state: 'clear' }), new Error('boom'), vaultAnswer({ state: 'clear' })],
+      })
+      render(<App />)
+      await elapse(0)
+      expect(screen.queryByRole('alert')).toBeNull()
+      await elapse(5000)
+      expect(calls).toHaveLength(1)
+
+      act(() => {
+        window.dispatchEvent(new Event('focus'))
+      })
+      await elapse(0)
+      expect(calls).toHaveLength(2)
+      expect(screen.getByRole('alert').textContent).toContain(READ_FAILED)
+
+      await elapse(499)
+      expect(calls).toHaveLength(2)
+      expect(screen.getByRole('alert').textContent).toContain(READ_FAILED)
+      await elapse(1)
+      expect(calls).toHaveLength(3)
+      expect(screen.queryByRole('alert')).toBeNull()
+      await elapse(20000)
+      expect(calls).toHaveLength(3)
+    })
+
+    it('backs a failing read off from 500 ms, doubling to a 10 s cap, and resets after a success', async () => {
+      // R4 (T2b review): a read that fails for good was retried every 500 ms.
+      const failures = Array.from({ length: 7 }, () => new Error('boom'))
+      const calls = mockVault({
+        vault_status: [...failures, vaultAnswer({ state: 'clear' }), new Error('again'), vaultAnswer({ state: 'clear' })],
+      })
+      render(<App />)
+      await elapse(0)
+      expect(calls).toHaveLength(1)
+
+      // The gaps between the reads: 500, 1000, 2000, 4000, 8000, then 10000 twice.
+      let reads = 1
+      for (const gap of [500, 1000, 2000, 4000, 8000, 10000, 10000]) {
+        await elapse(gap - 1)
+        expect(calls).toHaveLength(reads)
+        await elapse(1)
+        reads += 1
+        expect(calls).toHaveLength(reads)
+      }
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(screen.getByLabelText('Vault state').textContent).toBe('Clear: every note is local and readable.')
+
+      // A success reset the interval: the next failure retries after 500 ms again.
+      act(() => {
+        window.dispatchEvent(new Event('focus'))
+      })
+      await elapse(0)
+      expect(calls).toHaveLength(reads + 1)
+      expect(screen.getByRole('alert').textContent).toContain(READ_FAILED)
+      await elapse(499)
+      expect(calls).toHaveLength(reads + 1)
+      await elapse(1)
+      expect(calls).toHaveLength(reads + 2)
+      expect(screen.queryByRole('alert')).toBeNull()
+    })
+
+    it('keeps the checking poll at 500 ms', async () => {
+      const calls = mockVault({
+        vault_status: [vaultAnswer({ state: 'checking' }), vaultAnswer({ state: 'checking' }), vaultAnswer({ state: 'checking' })],
+      })
+      render(<App />)
+      await elapse(0)
+      await elapse(500)
+      await elapse(500)
+      expect(calls).toHaveLength(3)
+    })
+  })
+
   it('puts the banner before everything else on the page', async () => {
     mockVault({ vault_status: [BLOCKED] })
 

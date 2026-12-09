@@ -52,8 +52,17 @@ pub const VAULT_CONFIG_SCHEMA: &str = "omnifrons.vault-config/1";
 /// cloud-synced or network-mounted folder can stall a read for as long as
 /// the mount does, and the gate must not refuse every handoff for good
 /// while it does. The walk itself is not cancelled (a blocking read cannot
-/// be); it is the only walk, and its late answer still counts.
+/// be); it is abandoned: a check asked for after the deadline may start one
+/// new walk ([`MAX_VAULT_WALKS`] bounds them), and an abandoned walk's late
+/// answer counts only while no newer walk or pick superseded it.
 pub const VAULT_CHECK_DEADLINE: Duration = Duration::from_secs(60);
+
+/// The most walks that may be running at once, abandoned ones (a walk past
+/// [`VAULT_CHECK_DEADLINE`]) included. Each is a blocked thread that cannot
+/// be cancelled, so a hung mount must not be able to pile them up: at the
+/// cap no walk starts and the vault stays `check-timed-out` until one of
+/// them ends.
+pub const MAX_VAULT_WALKS: usize = 3;
 
 /// The most bytes the configuration file may hold: one path and a schema
 /// token fit in a few hundred.
@@ -346,10 +355,15 @@ struct Slot {
     status: VaultStatus,
     /// Bumped by everything that makes a running check's answer stale.
     epoch: u64,
-    /// When the walk that is running now started, whichever check it
-    /// belongs to: at most one walk runs at a time, so a check asked for
-    /// meanwhile starts nothing.
+    /// When the newest walk started, while it runs. A check asked for
+    /// before it is past the deadline starts nothing.
     walk_started: Option<Instant>,
+    /// Identifies the newest walk, so an older one's end leaves
+    /// `walk_started` alone.
+    walk_id: u64,
+    /// Walks that have not ended, abandoned ones included (at most
+    /// [`MAX_VAULT_WALKS`]).
+    walks_running: usize,
 }
 
 /// The shell's managed vault state.
@@ -387,6 +401,8 @@ impl VaultState {
                 status,
                 epoch: 0,
                 walk_started: None,
+                walk_id: 0,
+                walks_running: 0,
             }),
             deadline,
         }
@@ -427,22 +443,30 @@ impl VaultState {
 
     /// Start a diagnostic of the configured vault: the status becomes
     /// `Checking` and the returned run carries the path to check. `None`
-    /// when no vault is configured, or when a walk is still running (a
-    /// stalled one included: it is the only walk, and it records its
-    /// answer when it ends); the status is left as it is.
+    /// when no vault is configured, when the newest walk is still inside
+    /// its deadline, or when [`MAX_VAULT_WALKS`] walks are running; the
+    /// status is left as it is. A walk past its deadline is abandoned: the
+    /// new walk supersedes it, and its late answer is dropped.
     #[must_use]
     pub fn begin_check(&self) -> Option<CheckRun<'_>> {
         let mut slot = self.slot();
         let path = slot.path.clone()?;
-        if slot.walk_started.is_some() {
+        if slot
+            .walk_started
+            .is_some_and(|started| started.elapsed() < self.deadline)
+            || slot.walks_running >= MAX_VAULT_WALKS
+        {
             return None;
         }
         slot.status = VaultStatus::Checking;
         slot.epoch += 1;
+        slot.walk_id += 1;
+        slot.walks_running += 1;
         slot.walk_started = Some(Instant::now());
         Some(CheckRun {
             state: self,
             epoch: slot.epoch,
+            walk: slot.walk_id,
             path,
             answered: false,
         })
@@ -515,6 +539,8 @@ impl VaultState {
 pub struct CheckRun<'a> {
     state: &'a VaultState,
     epoch: u64,
+    /// This run's walk id ([`Slot::walk_id`] at its start).
+    walk: u64,
     path: PathBuf,
     answered: bool,
 }
@@ -528,25 +554,45 @@ impl CheckRun<'_> {
 
     /// Record `status` as this run's answer, and return the status the
     /// vault holds now (the answer, or the newer state that made it stale).
-    pub fn finish(mut self, status: VaultStatus) -> VaultStatus {
+    #[cfg(test)]
+    pub fn finish(self, status: VaultStatus) -> VaultStatus {
+        self.finish_with_follow_up(status).0
+    }
+
+    /// [`Self::finish`], plus whether the vault still needs a walk: this
+    /// was the newest walk, a pick made its answer stale, and the vault is
+    /// `Checking` (or timed out) with nobody walking it. An older walk that
+    /// a newer one superseded never asks for one, so abandoned walks do not
+    /// start walks of their own.
+    pub fn finish_with_follow_up(mut self, status: VaultStatus) -> (VaultStatus, bool) {
         self.answered = true;
         self.record(status)
     }
 
-    fn record(&self, status: VaultStatus) -> VaultStatus {
+    fn record(&self, status: VaultStatus) -> (VaultStatus, bool) {
         let mut slot = self.state.slot();
-        slot.walk_started = None;
-        if slot.epoch == self.epoch {
+        slot.walks_running = slot.walks_running.saturating_sub(1);
+        let newest = slot.walk_id == self.walk;
+        if newest {
+            slot.walk_started = None;
+        }
+        let current = slot.epoch == self.epoch;
+        if current {
             slot.status = status;
         }
-        slot.status.clone()
+        let unanswered = matches!(
+            slot.status,
+            VaultStatus::Checking | VaultStatus::Unavailable(Unavailable::CheckTimedOut)
+        );
+        let follow_up = !current && newest && unanswered;
+        (slot.status.clone(), follow_up)
     }
 }
 
 impl Drop for CheckRun<'_> {
     fn drop(&mut self) {
         if !self.answered {
-            self.record(VaultStatus::Unavailable(Unavailable::CheckFailed));
+            let _ = self.record(VaultStatus::Unavailable(Unavailable::CheckFailed));
         }
     }
 }
@@ -564,8 +610,9 @@ mod tests {
     };
 
     use super::{
-        GateRefusal, Unavailable, VAULT_CHECK_DEADLINE, VAULT_CONFIG_FILE, VAULT_CONFIG_SCHEMA,
-        VaultConfigError, VaultConfigStore, VaultState, VaultStatus, diagnose_vault,
+        GateRefusal, MAX_VAULT_WALKS, Unavailable, VAULT_CHECK_DEADLINE, VAULT_CONFIG_FILE,
+        VAULT_CONFIG_SCHEMA, VaultConfigError, VaultConfigStore, VaultState, VaultStatus,
+        diagnose_vault,
     };
 
     /// A scratch directory under the system temporary directory, removed on
@@ -937,50 +984,99 @@ mod tests {
         );
     }
 
-    /// At most one walk runs at a time: a check asked for while one is
-    /// still running, timed out or not, starts nothing and leaves the
-    /// status as it is; once the walk ends a check can start again.
+    /// A check asked for while the newest walk is still inside its deadline
+    /// starts nothing and leaves the status as it is; once the walk ends a
+    /// check can start again.
     #[test]
-    fn a_check_does_not_start_while_a_walk_is_still_running() {
+    fn a_check_does_not_start_while_a_walk_is_inside_its_deadline() {
         let layout = Layout::new();
-        let state = layout.clear_state_within(std::time::Duration::ZERO);
+        let state = layout.clear_state_within(std::time::Duration::from_secs(3600));
         let run = state.begin_check().expect("configured");
         assert!(state.begin_check().is_none(), "the walk is running");
-        let timed_out = VaultStatus::Unavailable(Unavailable::CheckTimedOut);
-        assert_eq!(
-            state.current(Some(&layout.workspace), &layout.work_area),
-            timed_out
-        );
-        assert!(
-            state.begin_check().is_none(),
-            "still running after the deadline"
-        );
         assert_eq!(
             state.recorded(),
-            timed_out,
+            VaultStatus::Checking,
             "the refused check changed nothing"
         );
         run.finish(VaultStatus::Clear);
         assert!(state.begin_check().is_some(), "the walk ended");
     }
 
-    /// The late answer of the walk that timed out is applied when no newer
-    /// check superseded it: the vault was checked after all.
+    /// R3 (T2b review): a walk past its deadline is abandoned, and a check
+    /// may start one new walk; the abandoned walk's late answer is dropped.
     #[test]
-    fn the_late_answer_of_a_timed_out_walk_is_applied() {
+    fn a_check_after_the_deadline_starts_a_new_walk_and_drops_the_old_answer() {
         let layout = Layout::new();
         let state = layout.clear_state_within(std::time::Duration::ZERO);
-        let run = state.begin_check().expect("configured");
-        let _ = state.current(Some(&layout.workspace), &layout.work_area);
-        assert_eq!(run.finish(VaultStatus::Clear), VaultStatus::Clear);
+        let old = state.begin_check().expect("configured");
+        let timed_out = VaultStatus::Unavailable(Unavailable::CheckTimedOut);
+        assert_eq!(
+            state.current(Some(&layout.workspace), &layout.work_area),
+            timed_out
+        );
+        let new = state
+            .begin_check()
+            .expect("the old walk is past its deadline");
+        assert_eq!(state.recorded(), VaultStatus::Checking);
+        let (answer, follow_up) = old.finish_with_follow_up(VaultStatus::Clear);
+        assert_eq!(answer, VaultStatus::Checking, "the stale answer is dropped");
+        assert!(!follow_up, "an abandoned walk starts no walk of its own");
+        assert_eq!(new.finish(VaultStatus::Clear), VaultStatus::Clear);
         assert_eq!(state.recorded(), VaultStatus::Clear);
     }
 
-    /// A vault picked after the timeout supersedes the late answer, which
-    /// is dropped; the new vault is `Checking` and its check can start
-    /// once the old walk ended.
+    /// R3 (T2b review): running walks, abandoned ones included, are capped
+    /// at [`MAX_VAULT_WALKS`]; at the cap no walk starts and the vault stays
+    /// `check-timed-out`; an ending walk frees a place.
     #[test]
-    fn a_pick_after_the_timeout_makes_the_late_answer_stale() {
+    fn running_walks_are_capped_and_the_vault_stays_timed_out_at_the_cap() {
+        let layout = Layout::new();
+        let state = layout.clear_state_within(std::time::Duration::ZERO);
+        let mut runs: Vec<_> = (0..MAX_VAULT_WALKS)
+            .map(|_| state.begin_check().expect("below the cap"))
+            .collect();
+        assert!(state.begin_check().is_none(), "at the cap");
+        let timed_out = VaultStatus::Unavailable(Unavailable::CheckTimedOut);
+        assert_eq!(
+            state.current(Some(&layout.workspace), &layout.work_area),
+            timed_out
+        );
+        assert!(state.begin_check().is_none(), "still at the cap");
+        assert_eq!(
+            state.recorded(),
+            timed_out,
+            "the refused check changed nothing"
+        );
+        runs.remove(0).finish(VaultStatus::Clear);
+        assert!(state.begin_check().is_some(), "an ended walk freed a place");
+    }
+
+    /// The late answer of the walk that timed out is applied when no newer
+    /// check superseded it, and the next read shows it instead of the
+    /// timeout: the vault was checked after all.
+    #[test]
+    fn the_late_answer_of_a_timed_out_walk_is_applied_and_the_next_read_shows_it() {
+        let layout = Layout::new();
+        let state = layout.clear_state_within(std::time::Duration::ZERO);
+        let run = state.begin_check().expect("configured");
+        assert_eq!(
+            state.current(Some(&layout.workspace), &layout.work_area),
+            VaultStatus::Unavailable(Unavailable::CheckTimedOut)
+        );
+        assert_eq!(run.finish(VaultStatus::Clear), VaultStatus::Clear);
+        assert_eq!(
+            state.current(Some(&layout.workspace), &layout.work_area),
+            VaultStatus::Clear,
+            "the read after the late walk shows its answer"
+        );
+        assert_eq!(state.recorded(), VaultStatus::Clear);
+    }
+
+    /// A vault picked while a walk runs supersedes that walk's answer,
+    /// which is dropped; the new vault's check can start once the old walk
+    /// ended.
+    #[test]
+    fn a_pick_during_a_walk_makes_the_late_answer_stale() {
         let layout = Layout::new();
         let state = layout.clear_state_within(std::time::Duration::from_secs(3600));
         let run = state.begin_check().expect("configured");
@@ -989,11 +1085,41 @@ mod tests {
             VaultRoot::new(&other, &[&layout.workspace], &open_work_area(&layout)).expect("root");
         state.configure(&root).expect("configure");
         assert!(state.begin_check().is_none(), "the old walk still runs");
-        assert_eq!(run.finish(VaultStatus::Clear), VaultStatus::Checking);
+        let (answer, follow_up) = run.finish_with_follow_up(VaultStatus::Clear);
+        assert_eq!(answer, VaultStatus::Checking);
+        assert!(follow_up, "the pick still needs its walk");
         assert!(
             state.begin_check().is_some(),
             "the new vault can be checked"
         );
+    }
+
+    /// R3 (T2b review): a vault picked after the old walk's deadline reads
+    /// `check-timed-out` until it is walked, and the new rule lets it be
+    /// walked now: the pick is not stuck behind the stalled walk.
+    #[test]
+    fn a_pick_after_the_timeout_can_be_walked_at_once() {
+        let layout = Layout::new();
+        let state = layout.clear_state_within(std::time::Duration::ZERO);
+        let old = state.begin_check().expect("configured");
+        let other = layout.scratch.dir("other-vault");
+        let root =
+            VaultRoot::new(&other, &[&layout.workspace], &open_work_area(&layout)).expect("root");
+        state.configure(&root).expect("configure");
+        assert_eq!(
+            state.current(Some(&layout.workspace), &layout.work_area),
+            VaultStatus::Unavailable(Unavailable::CheckTimedOut),
+            "the pick reads timed out until it is walked"
+        );
+        let new = state
+            .begin_check()
+            .expect("the old walk is past its deadline");
+        assert_eq!(new.path(), other.as_path());
+        let (answer, follow_up) = old.finish_with_follow_up(VaultStatus::Clear);
+        assert_eq!(answer, VaultStatus::Checking, "the old answer is dropped");
+        assert!(!follow_up);
+        assert_eq!(new.finish(VaultStatus::Clear), VaultStatus::Clear);
+        assert_eq!(state.recorded(), VaultStatus::Clear);
     }
 
     // ---- The diagnostic ------------------------------------------------------
