@@ -380,12 +380,13 @@ impl Write for ScriptedStaged<'_> {
 
 impl StagedObject for ScriptedStaged<'_> {
     fn commit(self: Box<Self>) -> Result<ProviderLocator, BlobStoreError> {
-        assert_eq!(
-            self.destination.fail_at,
-            FailAt::Commit,
-            "only a verified copy is committed, and only this script commits"
-        );
-        Err(BlobStoreError::WriteFailed)
+        if self.destination.fail_at == FailAt::Commit {
+            return Err(BlobStoreError::WriteFailed);
+        }
+        // Any other script makes the copy visible, so a hydrate that
+        // commits after a failure shows up in `visible`.
+        self.destination.visible.fetch_add(1, Ordering::AcqRel);
+        Ok(ProviderLocator::new("scripted:device/copy"))
     }
 
     fn abort(self: Box<Self>) {
@@ -457,6 +458,18 @@ fn a_destination_that_cannot_stage_never_opens_the_source() {
     );
     assert_eq!(cannot_stage.stages(), 1);
     assert_eq!(counting.opens(), 0, "no provider round trip was paid");
+}
+
+#[test]
+fn a_verified_copy_is_visible_at_a_scripted_destination() {
+    let record = synced_record();
+    let destination = ScriptedDestination::new(FailAt::Nowhere);
+    assert_eq!(
+        run(&record, &source(BODY, Script::Serve), &destination),
+        Ok(Availability::Local)
+    );
+    assert_eq!(destination.visible(), 1, "the verified copy was committed");
+    assert_eq!(destination.aborts(), 0);
 }
 
 #[test]

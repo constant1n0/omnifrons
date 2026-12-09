@@ -239,6 +239,11 @@ fn a_missing_source_object_and_a_foreign_locator_stay_remote_only() {
         run(&record, &source, &destination),
         Err(HydrationError::ObjectMissing)
     );
+    assert_eq!(
+        entries(&dir, "dst"),
+        Vec::<String>::new(),
+        "the copy staged before the failed open was aborted"
+    );
     record.provider.locator = Some(ProviderLocator::new("elsewhere:main/not-a-hash"));
     assert_eq!(
         run(&record, &source, &destination),
