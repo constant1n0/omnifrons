@@ -201,3 +201,55 @@ fn status_reports_a_dirty_submodule_with_its_flags() {
         "{sub:?}"
     );
 }
+
+#[test]
+fn ignored_untracked_lists_ignored_paths_never_tracked_ones_and_reads_no_content() {
+    use std::fs::FileTimes;
+    use std::time::{Duration, SystemTime};
+
+    let sandbox = Sandbox::new("ignored-untracked");
+    let repo = sandbox.init_repo(
+        "repo",
+        &[
+            ("keep.txt", b"keep\n"),
+            ("pinned.log", b"tracked but matches\n"),
+            (".gitignore", b"*.log\nbuild/\n"),
+        ],
+    );
+    // `init_repo` honours `.gitignore`, so a tracked path that matches a
+    // pattern has to be forced in.
+    sandbox.git(&repo, &["add", "-f", "pinned.log"]);
+    sandbox.commit_all(&repo, "track pinned.log");
+    write(&repo, "debug.log", b"ignored\n");
+    write(&repo, "sub/trace.log", b"ignored\n");
+    write(&repo, "sub/other.txt", b"untracked, not ignored\n");
+    write(&repo, "build/out.bin", b"ignored dir\n");
+    write(&repo, "plain.txt", b"untracked, not ignored\n");
+    // Same bytes, new stat data, an access time far in the past: a read of
+    // the tracked file would move it.
+    let year_ago = SystemTime::now() - Duration::from_hours(365 * 24);
+    let hour_ago = SystemTime::now() - Duration::from_hours(1);
+    std::fs::File::options()
+        .write(true)
+        .open(repo.join("keep.txt"))
+        .and_then(|file| {
+            file.set_times(
+                FileTimes::new()
+                    .set_accessed(year_ago)
+                    .set_modified(hour_ago),
+            )
+        })
+        .expect("set times");
+    let index_before = index_bytes(&repo);
+
+    let mut ignored = paths(&sandbox.cli.ignored_untracked(&repo).expect("ignored"));
+    ignored.sort();
+
+    assert_eq!(ignored, ["build/", "debug.log", "sub/trace.log"]);
+    assert_eq!(index_bytes(&repo), index_before, "the index changed");
+    let atime = std::fs::metadata(repo.join("keep.txt"))
+        .expect("stat")
+        .accessed()
+        .expect("atime");
+    assert_eq!(atime, year_ago, "a tracked file was read");
+}

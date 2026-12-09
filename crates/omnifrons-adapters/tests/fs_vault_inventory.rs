@@ -334,6 +334,66 @@ fn a_tracked_note_is_listed_even_when_a_pattern_matches_it() {
     assert_eq!(states(&fixture.list()), vec![local("pinned.md")]);
 }
 
+/// S4: asking Git for the ignore rules must not read a tracked note's
+/// content, or a placeholder filesystem that hydrates on read would
+/// download it before `classify` looks at its allocated blocks. `git
+/// status` hashes a tracked file whose stat data changed, which reads it.
+/// The observable is the note's access time: it is set a year back, so
+/// under `relatime` (and `strictatime`) any read moves it. `.git/index`
+/// would not do, since the status call runs with `GIT_OPTIONAL_LOCKS=0`
+/// and leaves the index alone.
+#[test]
+fn listing_a_git_vault_does_not_read_a_tracked_note() {
+    use std::fs::FileTimes;
+    use std::time::{Duration, SystemTime};
+
+    let fixture = Fixture::new("no-read");
+    fixture.git(&["init", "--quiet"]);
+    let note = fixture.write("tracked.md", b"same bytes\n");
+    fixture.git(&["add", "tracked.md"]);
+    fixture.git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "--quiet",
+        "-m",
+        "one",
+    ]);
+    let year_ago = SystemTime::now() - Duration::from_hours(365 * 24);
+    let hour_ago = SystemTime::now() - Duration::from_hours(1);
+    // Same content, new stat data: Git must hash the file to be sure.
+    std::fs::File::options()
+        .write(true)
+        .open(&note)
+        .and_then(|file| {
+            file.set_times(
+                FileTimes::new()
+                    .set_accessed(year_ago)
+                    .set_modified(hour_ago),
+            )
+        })
+        .expect("set times");
+    let atime_before = std::fs::metadata(&note)
+        .expect("stat")
+        .accessed()
+        .expect("atime");
+    assert_eq!(
+        atime_before, year_ago,
+        "the fixture could not set the access time"
+    );
+
+    let listing = fixture.list();
+
+    assert_eq!(states(&listing), vec![local("tracked.md")]);
+    let atime_after = std::fs::metadata(&note)
+        .expect("stat")
+        .accessed()
+        .expect("atime");
+    assert_eq!(atime_after, atime_before, "listing read the tracked note");
+}
+
 #[test]
 fn a_vault_that_is_not_a_repository_applies_no_ignore_rules() {
     let fixture = Fixture::new("no-repo");
@@ -485,9 +545,14 @@ fn a_markdown_name_that_is_not_utf8_makes_the_listing_incomplete() {
     let mut name = b"bad-\xff".to_vec();
     name.extend_from_slice(b".md");
     let written = std::fs::write(fixture.vault().join(OsString::from_vec(name)), b"x");
-    if cfg!(target_os = "macos") && written.is_err() {
-        // APFS refuses a name that is not UTF-8, so such a note cannot
-        // exist in a vault there and the case has nothing to prove.
+    // APFS refuses a name that is not UTF-8 with EILSEQ (92 on macOS), so
+    // such a note cannot exist in a vault there and the case has nothing
+    // to prove. Any other failure still fails the test.
+    if cfg!(target_os = "macos")
+        && written
+            .as_ref()
+            .is_err_and(|error| error.raw_os_error() == Some(92))
+    {
         return;
     }
     written.expect("write");

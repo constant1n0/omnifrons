@@ -112,6 +112,40 @@ impl GitCli {
     }
 }
 
+impl GitCli {
+    /// The untracked paths Git ignores in `repo`: `ls-files --others
+    /// --ignored --exclude-standard --directory -z`, a wholly ignored
+    /// directory once with its trailing `/`, a tracked path never.
+    ///
+    /// Unlike [`GitCli::status`], this reads no worktree file's content and
+    /// never refreshes or rewrites the index: it walks directories and reads
+    /// the ignore files, and does not compare a tracked file's stat data with
+    /// the index. That is what a caller needs when it must not trigger a
+    /// download on a filesystem that hydrates on read.
+    ///
+    /// # Errors
+    /// A failed `git ls-files`.
+    pub fn ignored_untracked(&self, repo: &Path) -> Result<Vec<GitPath>, GitError> {
+        let stdout = self.exec.run_ok(
+            self.local("ls-files", repo)
+                .args([
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "--directory",
+                    "-z",
+                ])
+                .stdout_limit(LISTING_STDOUT_LIMIT),
+        )?;
+        Ok(stdout
+            .split(|&b| b == 0)
+            .filter(|record| !record.is_empty())
+            .map(GitPath::from_bytes)
+            .collect())
+    }
+}
+
 /// A path removed from the index but still in the worktree (after `git rm
 /// --cached`) comes as two records: a tracked deletion (the index has no
 /// entry, so Git reports no worktree mode) and an untracked file. The

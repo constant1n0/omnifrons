@@ -21,9 +21,13 @@
 //!
 //! **Ignore rules (S5).** The vault's `.gitignore` is asked of Git, never
 //! parsed here. When the vault root holds a `.git` entry, the adapter runs
-//! the hardened `GitCli::status` (filters neutralized, hooks disabled) and
-//! skips every path it reports as ignored: a wholly ignored directory is
-//! not entered, an ignored file is not listed. A tracked note is never
+//! the hardened `GitCli::ignored_untracked` (`git ls-files --others
+//! --ignored --exclude-standard --directory`, hooks disabled) and skips
+//! every path it reports as ignored: a wholly ignored directory is
+//! not entered, an ignored file is not listed. That operation reads no
+//! note's content and never writes the index, so asking for the rules
+//! cannot hydrate a cloud-only note before it is classified (`git status`
+//! hashes tracked files whose stat data changed). A tracked note is never
 //! ignored, as in Git. If Git is not available or fails for a Git
 //! repository, the listing fails with `IgnoreRulesUnavailable` rather than
 //! guess which notes count. When the vault root holds no `.git` entry, no
@@ -101,11 +105,10 @@ impl FsVaultInventory {
             .git
             .as_ref()
             .ok_or(VaultInventoryError::IgnoreRulesUnavailable)?;
-        let status = git
-            .status(root)
+        let ignored = git
+            .ignored_untracked(root)
             .map_err(|_| VaultInventoryError::IgnoreRulesUnavailable)?;
-        Ok(status
-            .ignored
+        Ok(ignored
             .iter()
             .filter_map(|path| path.to_str().map(str::to_owned))
             .collect())
