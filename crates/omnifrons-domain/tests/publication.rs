@@ -8,9 +8,10 @@ use omnifrons_domain::executable::{DeviceLocalUser, Sha256Digest};
 use omnifrons_domain::outbox::{ArtifactClass, Attribution, DetectedType, RunId};
 use omnifrons_domain::publication::{
     ARTIFACT_APPROVAL_ID_DOMAIN, ApprovalSource, ArtifactApproval, ArtifactApprovalId,
-    ArtifactState, AssetRootId, AssetRootIdError, CatalogId, DisplayName, PortableReference,
-    ProjectIdentity, ProviderState, PublicationIdentity, StandingApprovalPolicy,
-    artifact_approval_id_preimage, publication_identity_preimage,
+    ArtifactState, AssetRootId, AssetRootIdError, CatalogId, CatalogRecord, DisplayName,
+    JournalStep, PortableReference, Producer, ProjectIdentity, Provenance, ProviderLocator,
+    ProviderRecord, ProviderState, ProviderStateChange, PublicationIdentity,
+    StandingApprovalPolicy, artifact_approval_id_preimage, publication_identity_preimage,
 };
 use std::time::{Duration, SystemTime};
 
@@ -386,4 +387,105 @@ fn an_approvals_source_names_the_publication_a_recovery_entry_came_from() {
         recovered_from: original,
     };
     assert_eq!(recovered.recovered_from(), Some(original));
+}
+
+// -- provider-state change (L8) --
+
+fn registered_record() -> CatalogRecord {
+    let publication_id = PublicationIdentity(digest(0x44));
+    CatalogRecord {
+        publication_id,
+        catalog_id: CatalogId {
+            asset_root_id: AssetRootId::new("root").expect("root"),
+            publication_id,
+        },
+        class: ArtifactClass::GeneratedHeavy,
+        detected_type: DetectedType::Pdf,
+        size: 3,
+        digest: digest(0x55),
+        names: vec![DisplayName::sanitize("a.pdf")],
+        relationships: Vec::new(),
+        provenance: Provenance {
+            scope_id: ProjectIdentity(digest(0x11)),
+            producer: Producer::Unattributed { found_under: None },
+            transitions: Vec::new(),
+        },
+        provider: ProviderRecord {
+            adapter_id: "local-dir".to_string(),
+            locator: Some(ProviderLocator::new("loc")),
+            confirmation_kind: None,
+            state: ProviderState::Pending,
+            reason: Some("no-confirmation".to_string()),
+        },
+        state: ArtifactState::Registered,
+        record_version: 1,
+    }
+}
+
+/// The step-9 journal token is stable and round-trips.
+#[test]
+fn the_provider_upload_step_has_a_stable_token_that_parses_back() {
+    assert_eq!(JournalStep::ProviderUpload.as_str(), "provider-upload");
+    assert_eq!(
+        JournalStep::parse("provider-upload"),
+        Some(JournalStep::ProviderUpload)
+    );
+    for step in JournalStep::ALL {
+        assert_eq!(JournalStep::parse(step.as_str()), Some(step));
+    }
+}
+
+/// A change replaces the provider fields; a synced one also moves the
+/// record to `provider-synced` with a transition at the change's time.
+#[test]
+fn applying_a_synced_change_replaces_the_provider_fields_and_moves_the_state() {
+    let at = SystemTime::UNIX_EPOCH + Duration::new(9, 0);
+    let mut record = registered_record();
+    record.apply_provider_state(&ProviderStateChange {
+        state: ProviderState::Synced,
+        reason: None,
+        confirmation_kind: Some("remote-listing".to_string()),
+        at,
+    });
+    assert_eq!(record.provider.state, ProviderState::Synced);
+    assert_eq!(record.provider.reason, None);
+    assert_eq!(
+        record.provider.confirmation_kind.as_deref(),
+        Some("remote-listing")
+    );
+    assert_eq!(record.state, ArtifactState::ProviderSynced);
+    assert_eq!(record.provenance.transitions.last().map(|t| t.at), Some(at));
+}
+
+/// A non-synced change never moves the artifact state (publication states
+/// never regress) and leaves the transitions alone.
+#[test]
+fn applying_a_non_synced_change_keeps_the_artifact_state() {
+    let mut record = registered_record();
+    record.apply_provider_state(&ProviderStateChange {
+        state: ProviderState::Unavailable,
+        reason: Some("provider-unavailable".to_string()),
+        confirmation_kind: None,
+        at: SystemTime::UNIX_EPOCH,
+    });
+    assert_eq!(record.provider.state, ProviderState::Unavailable);
+    assert_eq!(record.state, ArtifactState::Registered);
+    assert!(record.provenance.transitions.is_empty());
+}
+
+/// Only a synced change carries a confirmation kind and no reason.
+#[test]
+fn a_change_is_coherent_only_when_synced_means_a_kind_and_no_reason() {
+    let at = SystemTime::UNIX_EPOCH;
+    let change = |state, reason: Option<&str>, kind: Option<&str>| ProviderStateChange {
+        state,
+        reason: reason.map(str::to_string),
+        confirmation_kind: kind.map(str::to_string),
+        at,
+    };
+    assert!(change(ProviderState::Synced, None, Some("k")).is_coherent());
+    assert!(!change(ProviderState::Synced, None, None).is_coherent());
+    assert!(!change(ProviderState::Synced, Some("r"), Some("k")).is_coherent());
+    assert!(change(ProviderState::Pending, Some("r"), None).is_coherent());
+    assert!(!change(ProviderState::Failed, Some("r"), Some("k")).is_coherent());
 }

@@ -15,7 +15,7 @@ use omnifrons_domain::outbox::{ArtifactClass, Attribution, DetectedType, RunId};
 use omnifrons_domain::publication::{
     ArtifactState, AssetRootId, CatalogId, CatalogRecord, DIGEST_ALGORITHM_SHA256, DisplayName,
     Producer, ProjectIdentity, Provenance, ProviderLocator, ProviderRecord, ProviderState,
-    PublicationIdentity, Transition,
+    ProviderStateChange, PublicationIdentity, Transition,
 };
 use serde::{Deserialize, Serialize};
 
@@ -133,6 +133,29 @@ struct ProviderDto {
     confirmation_kind: Option<String>,
     state: String,
     reason: Option<String>,
+}
+
+/// Decode the fields of a `provider-state` catalog line (spike slice 6a):
+/// the closed `state` token, and the same coherence rule the writer
+/// applies ([`ProviderStateChange::is_coherent`]). A line no change could
+/// have written is corrupt.
+pub(crate) fn decode_provider_state(
+    state: &str,
+    reason: Option<String>,
+    confirmation_kind: Option<String>,
+    at: TimestampDto,
+) -> Result<ProviderStateChange, Corrupt> {
+    let change = ProviderStateChange {
+        state: ProviderState::parse(state).ok_or(Corrupt)?,
+        reason,
+        confirmation_kind,
+        at: at.into(),
+    };
+    if change.is_coherent() {
+        Ok(change)
+    } else {
+        Err(Corrupt)
+    }
 }
 
 /// One Catalog record, as it is written to and read from

@@ -19,8 +19,8 @@ use omnifrons_domain::outbox::{ArtifactClass, Attribution, DetectedType, RunId};
 use omnifrons_domain::publication::{
     ApprovalSource, ArtifactApproval, ArtifactApprovalId, ArtifactState, AssetRootId, CatalogId,
     CatalogRecord, DisplayName, JournalEntry, JournalStep, Producer, ProjectIdentity, Provenance,
-    ProviderLocator, ProviderRecord, ProviderState, PublicationIdentity, RECORD_VERSION, StepEntry,
-    StepOutcome,
+    ProviderLocator, ProviderRecord, ProviderState, ProviderStateChange, PublicationIdentity,
+    RECORD_VERSION, StepEntry, StepOutcome,
 };
 
 use crate::blob_store::{
@@ -360,8 +360,9 @@ impl BlobStorePort for InMemoryBlobStore {
 /// next `register` (the HAP-001-R29 interruption fixture).
 #[derive(Debug, Default)]
 pub struct InMemoryCatalogStore {
-    records: Vec<CatalogRecord>,
+    records: Mutex<Vec<CatalogRecord>>,
     fail_next: bool,
+    fail_next_provider_state: AtomicBool,
 }
 
 impl InMemoryCatalogStore {
@@ -375,11 +376,16 @@ impl InMemoryCatalogStore {
     pub const fn fail_next_register(&mut self) {
         self.fail_next = true;
     }
+
+    /// Fail the next `record_provider_state` with `WriteFailed`.
+    pub fn fail_next_record_provider_state(&self) {
+        self.fail_next_provider_state.store(true, Ordering::Release);
+    }
 }
 
 impl CatalogStore for InMemoryCatalogStore {
     fn list(&self) -> Result<Vec<CatalogRecord>, CatalogStoreError> {
-        Ok(self.records.clone())
+        Ok(self.records.lock().expect("catalog mutex poisoned").clone())
     }
 
     fn register(&mut self, record: CatalogRecord) -> Result<(), CatalogStoreError> {
@@ -387,14 +393,14 @@ impl CatalogStore for InMemoryCatalogStore {
             self.fail_next = false;
             return Err(CatalogStoreError::WriteFailed);
         }
-        if self
-            .records
+        let records = self.records.get_mut().expect("catalog mutex poisoned");
+        if records
             .iter()
             .any(|existing| existing.publication_id == record.publication_id)
         {
             return Err(CatalogStoreError::Duplicate);
         }
-        self.records.push(record);
+        records.push(record);
         Ok(())
     }
 
@@ -405,12 +411,32 @@ impl CatalogStore for InMemoryCatalogStore {
     ) -> Result<(), CatalogStoreError> {
         let record = self
             .records
+            .get_mut()
+            .expect("catalog mutex poisoned")
             .iter_mut()
             .find(|record| &record.publication_id == id)
             .ok_or(CatalogStoreError::Unknown)?;
         if !record.names.contains(&name) {
             record.names.push(name);
         }
+        Ok(())
+    }
+
+    fn record_provider_state(
+        &self,
+        id: &PublicationIdentity,
+        change: ProviderStateChange,
+    ) -> Result<(), CatalogStoreError> {
+        if self.fail_next_provider_state.swap(false, Ordering::AcqRel) || !change.is_coherent() {
+            return Err(CatalogStoreError::WriteFailed);
+        }
+        self.records
+            .lock()
+            .expect("catalog mutex poisoned")
+            .iter_mut()
+            .find(|record| &record.publication_id == id)
+            .ok_or(CatalogStoreError::Unknown)?
+            .apply_provider_state(&change);
         Ok(())
     }
 }
@@ -689,6 +715,88 @@ pub fn catalog_store_contract<S: CatalogStore>(make: impl Fn() -> S) {
             DisplayName::sanitize("x")
         ),
         Err(CatalogStoreError::Unknown)
+    );
+
+    provider_state_contract(&store, &publication);
+}
+
+/// The provider-state half of [`catalog_store_contract`], over a store that
+/// already holds the record `publication` with two names.
+fn provider_state_contract<S: CatalogStore>(store: &S, publication: &PublicationIdentity) {
+    // A provider-state change is a later append: the latest one wins, the
+    // other fields of the record are untouched, and a `synced` change moves
+    // the record to `provider-synced`.
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_725_782_401);
+    store
+        .record_provider_state(
+            publication,
+            ProviderStateChange {
+                state: ProviderState::Unavailable,
+                reason: Some("provider-unavailable".to_string()),
+                confirmation_kind: None,
+                at,
+            },
+        )
+        .expect("a provider-state change");
+    let listed = store.list().expect("list");
+    assert_eq!(listed[0].provider.state, ProviderState::Unavailable);
+    assert_eq!(
+        listed[0].provider.reason.as_deref(),
+        Some("provider-unavailable")
+    );
+    assert_eq!(listed[0].state, ArtifactState::Registered);
+    assert_eq!(listed[0].names.len(), 2, "the aliases stand");
+    store
+        .record_provider_state(
+            publication,
+            ProviderStateChange {
+                state: ProviderState::Synced,
+                reason: None,
+                confirmation_kind: Some("listing-size".to_string()),
+                at,
+            },
+        )
+        .expect("a later change");
+    let found = store.find(publication).expect("find").expect("the record");
+    assert_eq!(found.provider.state, ProviderState::Synced);
+    assert_eq!(found.provider.reason, None);
+    assert_eq!(
+        found.provider.confirmation_kind.as_deref(),
+        Some("listing-size")
+    );
+    assert_eq!(found.state, ArtifactState::ProviderSynced);
+    assert_eq!(found.provenance.transitions.last().map(|t| t.at), Some(at));
+    assert_eq!(
+        store.list().expect("list").len(),
+        1,
+        "a change never creates a record"
+    );
+
+    // An unknown identity, and a change no record could carry, are refused.
+    assert_eq!(
+        store.record_provider_state(
+            &PublicationIdentity(Sha256Digest([0x22; 32])),
+            ProviderStateChange {
+                state: ProviderState::Failed,
+                reason: Some("provider-failed".to_string()),
+                confirmation_kind: None,
+                at,
+            },
+        ),
+        Err(CatalogStoreError::Unknown)
+    );
+    assert_eq!(
+        store.record_provider_state(
+            publication,
+            ProviderStateChange {
+                state: ProviderState::Synced,
+                reason: None,
+                confirmation_kind: None,
+                at,
+            },
+        ),
+        Err(CatalogStoreError::WriteFailed),
+        "a synced change names its confirmation kind"
     );
 }
 

@@ -586,6 +586,44 @@ pub struct ProviderRecord {
     pub reason: Option<String>,
 }
 
+/// A change of a registered record's provider state after registration
+/// (HAP-001-R25, R30, R37): what the Catalog's append-only
+/// `provider-state` line carries. Path-free and secret-free; `unprovisioned`
+/// is a `pending` state whose `reason` says so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderStateChange {
+    /// The new provider state.
+    pub state: ProviderState,
+    /// The adapter's reason token for a non-`synced` state.
+    pub reason: Option<String>,
+    /// The confirmation kind observed; present exactly when `synced`.
+    pub confirmation_kind: Option<String>,
+    /// When the state was observed.
+    pub at: SystemTime,
+}
+
+impl ProviderStateChange {
+    /// Whether the change has a shape a record can carry: `synced` names
+    /// its confirmation kind and has no reason, and every other state has
+    /// no confirmation kind.
+    #[must_use]
+    pub const fn is_coherent(&self) -> bool {
+        match self.state {
+            ProviderState::Synced => self.confirmation_kind.is_some() && self.reason.is_none(),
+            _ => self.confirmation_kind.is_none(),
+        }
+    }
+
+    /// Whether `provider` already says what this change says (the time
+    /// is not part of the comparison).
+    #[must_use]
+    pub fn matches(&self, provider: &ProviderRecord) -> bool {
+        provider.state == self.state
+            && provider.reason == self.reason
+            && provider.confirmation_kind == self.confirmation_kind
+    }
+}
+
 /// The Context Catalog's entry for one published artifact
 /// (HAP-001 § Catalog record): small portable state, secret-free and
 /// path-free.
@@ -634,6 +672,22 @@ impl CatalogRecord {
             ArtifactState::Registered | ArtifactState::ProviderSynced
         )
         .then(|| PortableReference::new(self.catalog_id.clone()))
+    }
+
+    /// Apply a later provider-state change: the provider fields are
+    /// replaced, and a `synced` change also moves the record to
+    /// `provider-synced` with a transition at the change's time. Any
+    /// other state leaves the artifact state alone (publication states
+    /// never regress).
+    pub fn apply_provider_state(&mut self, change: &ProviderStateChange) {
+        self.provider.state = change.state;
+        self.provider.reason.clone_from(&change.reason);
+        self.provider
+            .confirmation_kind
+            .clone_from(&change.confirmation_kind);
+        if change.state == ProviderState::Synced && self.state != ArtifactState::ProviderSynced {
+            self.transition(ArtifactState::ProviderSynced, change.at);
+        }
     }
 
     /// Record `state` as the latest transition at `at`.
@@ -844,11 +898,15 @@ pub enum JournalStep {
     IntegrityMismatch,
     /// The request repeated an existing publication identity.
     DuplicatePublication,
+    /// Step 9: the explicit provider upload and its confirmation, after
+    /// registration. The outcome and reason say how it ended; the state it
+    /// reached is the Catalog's `provider-state` line.
+    ProviderUpload,
 }
 
 impl JournalStep {
     /// Every step, for exhaustive iteration and parsing.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::PublishedLocal,
         Self::Registered,
         Self::RegistrationPending,
@@ -858,6 +916,7 @@ impl JournalStep {
         Self::OutboxLinked,
         Self::IntegrityMismatch,
         Self::DuplicatePublication,
+        Self::ProviderUpload,
     ];
 
     /// This step's stable token.
@@ -873,6 +932,7 @@ impl JournalStep {
             Self::OutboxLinked => "outbox-linked",
             Self::IntegrityMismatch => "integrity-mismatch",
             Self::DuplicatePublication => "duplicate-publication",
+            Self::ProviderUpload => "provider-upload",
         }
     }
 
