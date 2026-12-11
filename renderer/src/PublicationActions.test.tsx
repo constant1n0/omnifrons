@@ -124,7 +124,7 @@ describe('PublicationActions', () => {
     ['provider-unavailable', 'Proton Drive could not be reached. Try again later.'],
     ['provider-refused', 'Proton Drive refused this file. Trying again will not help until that changes.'],
     ['provider-object-missing', 'Proton Drive no longer holds this file.'],
-    ['integrity-mismatch', 'The downloaded bytes did not match the recorded digest, so nothing was kept.'],
+    ['integrity-mismatch', 'The bytes did not match the recorded digest, so nothing was uploaded or kept.'],
     ['observation-unavailable', 'This device could not record the download. Try again.'],
     ['transfer-in-flight', 'This file is already being transferred. Wait for that to finish.'],
     ['provider-approval-stale', 'The approved proton-drive program changed or its approval was revoked. Choose and approve it again.'],

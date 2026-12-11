@@ -1281,7 +1281,13 @@ impl PublicationDto {
         availability: AvailabilityTag,
     ) -> Self {
         use omnifrons_domain::publication::ArtifactState;
-        let registered = published.state == ArtifactState::Registered;
+        // A registered publication whose confirmation was recorded is
+        // `provider-synced`: it keeps its reference and Catalog facts, as
+        // the listing reports the same record.
+        let registered = matches!(
+            published.state,
+            ArtifactState::Registered | ArtifactState::ProviderSynced
+        );
         let dto = Self {
             publication_id: published.record.publication_id.to_hex(),
             state: published.state.into(),

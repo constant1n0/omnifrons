@@ -197,7 +197,7 @@ export const PROVIDER_FAILURE_SENTENCES: Record<ProviderShellCode | 'integrity-m
   'over-limit': 'This file is larger than Proton Drive accepts, so nothing was copied.',
   'observation-unavailable': 'This device could not record the download. Try again.',
   'transfer-in-flight': 'This file is already being transferred. Wait for that to finish.',
-  'integrity-mismatch': 'The downloaded bytes did not match the recorded digest, so nothing was kept.',
+  'integrity-mismatch': 'The bytes did not match the recorded digest, so nothing was uploaded or kept.',
 }
 
 /** The sentences the picker and the approval add (`no-candidate` is a quiet cancel). */

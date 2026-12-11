@@ -39,8 +39,9 @@ use omnifrons_app::content_hasher::{
 };
 use omnifrons_app::outbox_policy::{ArtifactClassifier as _, OutboxPolicyStore as _};
 use omnifrons_app::publication::{
-    CandidateSource, PublishError, PublishPorts, Published, StateEvent, acknowledge_registered,
-    journal_failure, publish, recover,
+    CandidateSource, ProviderOutcome, PublishError, PublishPorts, Published, StateEvent,
+    acknowledge_registered, journal_failure, publish_registered, recover, settle_provider_step,
+    transfer_retained_copy,
 };
 use omnifrons_app::publication_journal::{
     JournalError, PublicationJournal as _, find_approval, pending_registrations,
@@ -68,7 +69,7 @@ use crate::ipc::dto::{
 };
 use crate::outbox_state::{OutboxState, RunTable};
 use crate::provider_state::{PROTON_CACHE_DIR, ProviderChoice};
-use crate::publication_state::PublicationState;
+use crate::publication_state::{PublicationState, TransferGuard};
 
 impl From<WorkAreaError> for ShellError {
     /// HAP-001-R7: a work area that resolves inside a registered workspace
@@ -996,10 +997,123 @@ pub fn publish_approved_with(
     approval_id: &str,
     on_state: &mut dyn FnMut(ArtifactStateFrame),
 ) -> Result<PublicationDto, ShellError> {
-    // R1-001: the publication surface lock is held for the whole
-    // transaction, so two publications of one identity can never both pass
-    // the Catalog's duplicate check (HAP-001-R23 under concurrency).
+    // Phase 1, under the publication surface lock (R1-001): everything up
+    // to the registration, so two publications of one identity can never
+    // both pass the Catalog's duplicate check (HAP-001-R23 under
+    // concurrency). The step-9 transfer is not part of it.
+    let hasher = Sha2Hasher::new();
+    let registered = {
+        let _surface = publication.lock_surface();
+        publish_until_registered(
+            outbox,
+            workspace,
+            publication,
+            run_activity,
+            choice,
+            approval_id,
+            on_state,
+        )?
+    };
+    let Registered {
+        approval,
+        mut published,
+        provider,
+        transfer,
+    } = registered;
+    let Some(_transfer) = transfer else {
+        // Not registered (`registration-pending`): there is nothing to
+        // upload, and the restart replay resumes it.
+        return Ok(PublicationDto::from_published(
+            &published,
+            AvailabilityTag::Local,
+        ));
+    };
+
+    // Phase 2, without the lock: the retained copy is reverified, then
+    // uploaded and confirmed. The publication's transfer slot is held, so
+    // a retry or hydrate of it is refused while this runs.
+    let outcome = match transfer_retained_copy(provider.port(), &hasher, &published.record) {
+        Ok(outcome) => outcome,
+        Err(refusal) => {
+            // The copy no longer matches the bytes it was registered
+            // with: it is never uploaded, and the record says so.
+            tracing::warn!(
+                ?refusal,
+                "the retained copy did not verify before its upload; the upload was not run"
+            );
+            ProviderOutcome::Failed
+        }
+    };
+
+    // Phase 3, under the lock again: the outcome is journaled, appended to
+    // the Catalog and emitted. The registration stands whatever happens
+    // here: a setup failure leaves the Catalog on its registered state and
+    // reports the outcome unrecorded, for the explicit retry.
     let _surface = publication.lock_surface();
+    let mut sink = |event: StateEvent| on_state(ArtifactStateFrame::from_event(&event));
+    let settled = (|| -> Result<(), ShellError> {
+        let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
+        let mut journal = JsonlPublicationJournal::open(&work_area)?;
+        let mut catalog = JsonlCatalogStore::open(workspace)?;
+        let entry_ops = FsOutboxEntryOps::new();
+        let clock = SystemClock;
+        settle_provider_step(
+            PublishPorts {
+                hasher: &hasher,
+                provider: provider.port(),
+                catalog: &mut catalog,
+                journal: &mut journal,
+                entry_ops: &entry_ops,
+                clock: &clock,
+                work_area: &work_area,
+                workspaces: &[workspace],
+            },
+            &approval,
+            &mut published,
+            outcome.clone(),
+            &mut sink,
+        );
+        Ok(())
+    })();
+    if let Err(error) = settled {
+        tracing::warn!(
+            code = ?error.code,
+            "the upload outcome could not be settled; the registration stands"
+        );
+        published.provider = Some(outcome);
+        published.provider_recorded = false;
+    }
+    // The bytes were verified at this device's asset path just now.
+    Ok(PublicationDto::from_published(
+        &published,
+        AvailabilityTag::Local,
+    ))
+}
+
+/// What phase 1 of a publication hands to the transfer: the approval, the
+/// result as registered (step 9 not run), the opened provider, and the
+/// publication's transfer slot (`None` when nothing was registered).
+struct Registered<'a> {
+    approval: ArtifactApproval,
+    published: Published,
+    provider: OpenedProvider,
+    transfer: Option<TransferGuard<'a>>,
+}
+
+/// Phase 1 of [`publish_approved_with`], run under the surface lock:
+/// validation, the duplicate acknowledgement, the copy, its verification,
+/// the registration and the journal, up to but excluding the provider
+/// transfer, and the claim of the publication's transfer slot.
+fn publish_until_registered<'a>(
+    outbox: &OutboxState,
+    workspace: &omnifrons_app::WorkspaceRoot,
+    publication: &'a PublicationState,
+    run_activity: &dyn RunActivity,
+    choice: &ProviderChoice,
+    approval_id: &str,
+    on_state: &mut dyn FnMut(ArtifactStateFrame),
+) -> Result<Registered<'a>, ShellError> {
+    let hasher = &Sha2Hasher::new();
     // The surface is frozen while a run is live (spike default; see
     // `RunActivity`).
     if run_activity.any_running() {
@@ -1013,8 +1127,7 @@ pub fn publish_approved_with(
     let approval = find_approval(&entries, approval_id)
         .cloned()
         .ok_or_else(|| invalid("no approval with that id is recorded"))?;
-    let hasher = Sha2Hasher::new();
-    if approval.project != derive_project_identity(&hasher, workspace) {
+    if approval.project != derive_project_identity(hasher, workspace) {
         return Err(invalid("the approval belongs to another project"));
     }
     let clock = SystemClock;
@@ -1068,9 +1181,9 @@ pub fn publish_approved_with(
     );
     let entry_ops = FsOutboxEntryOps::new();
     let mut sink = |event: StateEvent| on_state(ArtifactStateFrame::from_event(&event));
-    let published: Published = publish(
+    let published: Published = publish_registered(
         PublishPorts {
-            hasher: &hasher,
+            hasher,
             provider: provider.port(),
             catalog: &mut catalog,
             journal: &mut journal,
@@ -1083,11 +1196,15 @@ pub fn publish_approved_with(
         source,
         &mut sink,
     )?;
-    // The bytes were verified at this device's asset path just now.
-    Ok(PublicationDto::from_published(
-        &published,
-        AvailabilityTag::Local,
-    ))
+    let transfer = (published.state == ArtifactState::Registered)
+        .then(|| publication.begin_transfer(&published.record.publication_id))
+        .flatten();
+    Ok(Registered {
+        approval,
+        published,
+        provider,
+        transfer,
+    })
 }
 
 /// [`publish_approved_with`] over the local-directory provider: the shell's
@@ -3306,6 +3423,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].provider_state, Some(ProviderStateTag::Synced));
         assert_eq!(listed[0].availability, AvailabilityTag::Local);
+        assert_eq!(listed[0], dto, "publish and list report the same state");
     }
 
     /// A stale approval refuses the provider before anything is copied: no
@@ -3781,6 +3899,97 @@ mod tests {
         );
         let again = fixture.retry(&proton(), &id).expect_err("synced");
         assert_eq!(again.code, ShellErrorCode::Refused, "the slot is free");
+    }
+
+    /// While the initial upload runs, the surface answers (review of #273):
+    /// the registration is already listed, a retry of the same publication
+    /// is refused with `transfer-in-flight`, and when the transfer ends the
+    /// outcome is recorded once, emitted, and the publish answers with the
+    /// state the list then reports.
+    #[cfg(unix)]
+    #[test]
+    fn an_initial_upload_in_flight_does_not_block_the_surface() {
+        let fixture = Fixture::new("publish-in-flight");
+        let approval = fixture.approve("report.pdf", PDF).expect("approved");
+        let held = HeldCli::install(fixture.device.path());
+        let choice = held.choice();
+        let id = approval.publication_id.clone();
+
+        let (result, frames) = std::thread::scope(|scope| {
+            let release = held.release_on_drop();
+            let first = scope.spawn(|| fixture.publish_with(&choice, &approval.approval_id));
+            held.wait_until_held();
+
+            let listed = fixture.list_with(&choice);
+            assert_eq!(listed.len(), 1, "the list answered mid-transfer");
+            assert_eq!(listed[0].publication_id, id);
+            assert_eq!(listed[0].state, ArtifactStateTag::Registered);
+            assert_eq!(listed[0].provider_state, Some(ProviderStateTag::Pending));
+            assert_eq!(provider_state_lines(&fixture), 0, "nothing recorded yet");
+
+            let retry = fixture.retry(&choice, &id).expect_err("retry mid-upload");
+            assert_eq!(retry.code, ShellErrorCode::TransferInFlight);
+
+            drop(release);
+            first.join().expect("joined")
+        });
+
+        let dto = result.expect("the publish completed");
+        assert_eq!(dto.state, ArtifactStateTag::ProviderSynced);
+        assert_eq!(dto.provider_state, Some(ProviderStateTag::Synced));
+        assert_eq!(
+            states(&frames),
+            vec![
+                ArtifactStateTag::PublishedLocal,
+                ArtifactStateTag::Registered,
+                ArtifactStateTag::ProviderSynced
+            ]
+        );
+        assert_eq!(provider_state_lines(&fixture), 1, "recorded exactly once");
+        assert_eq!(
+            std::fs::read(fixture.remote_copy(&id)).expect("remote copy"),
+            PDF
+        );
+        let listed = fixture.list_with(&choice);
+        assert_eq!(listed[0], dto, "publish and list report the same state");
+        let again = fixture.retry(&choice, &id).expect_err("synced");
+        assert_eq!(again.code, ShellErrorCode::Refused, "the slot is free");
+    }
+
+    /// A retained copy that changed after registration is refused by the
+    /// retry with `integrity-mismatch`: nothing is uploaded, nothing is
+    /// recorded, and the record keeps its state.
+    #[test]
+    fn a_retry_refuses_a_tampered_retained_copy() {
+        let fixture = Fixture::new("retry-tampered");
+        set_fake_mode(fixture.device.path(), &["logged-out"]);
+        let (dto, id) = fixture.published_through(&proton());
+        assert_eq!(dto.provider_state, Some(ProviderStateTag::Pending));
+        set_fake_mode(fixture.device.path(), &[]);
+        let copy = fixture.device.path().join("asset-roots/main").join(&id);
+        let mut bytes = std::fs::read(&copy).expect("retained copy");
+        bytes[0] ^= 0xff;
+        std::fs::write(&copy, &bytes).expect("tampered");
+        let lines = fixture.catalog_text().lines().count();
+
+        let error = fixture
+            .retry(&proton(), &id)
+            .expect_err("a tampered copy is refused");
+
+        assert_eq!(error.code, ShellErrorCode::IntegrityMismatch);
+        assert!(!error.message.contains('/'));
+        assert!(
+            !fixture.remote_copy(&id).exists(),
+            "nothing reached the remote"
+        );
+        assert_eq!(fixture.catalog_text().lines().count(), lines, "no append");
+        let listed = fixture.list_with(&proton());
+        assert_eq!(listed[0].provider_state, Some(ProviderStateTag::Pending));
+        // Put the bytes back: the same retry now syncs.
+        bytes[0] ^= 0xff;
+        std::fs::write(&copy, &bytes).expect("restored");
+        let synced = fixture.retry(&proton(), &id).expect("verified retry");
+        assert_eq!(synced.provider_state, Some(ProviderStateTag::Synced));
     }
 
     /// The same for a hydrate: the list answers mid-download, a second

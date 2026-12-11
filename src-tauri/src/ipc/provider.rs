@@ -242,6 +242,11 @@ fn retry_failure(error: &RetryError) -> ShellError {
             refused("the provider upload is retried only while it is pending or unavailable")
         }
         RetryError::NoLocator => refused("the record has no provider locator to upload from"),
+        RetryError::IntegrityMismatch => ShellError::new(
+            ShellErrorCode::IntegrityMismatch,
+            "the retained copy no longer matches its recorded digest and size; nothing was \
+             uploaded",
+        ),
         RetryError::Catalog(error) => ShellError::from(*error),
         RetryError::NotRecorded(_) => outcome_not_recorded(),
     }
@@ -384,6 +389,7 @@ pub fn retry_upload(
     // Phase 2: transfer, without the surface lock.
     let outcome = retry_provider_upload(
         &RetryPorts {
+            hasher: &Sha2Hasher::new(),
             provider: provider.port(),
             catalog: &deferred,
         },
@@ -437,6 +443,20 @@ impl BlobStorePort for Recording<'_> {
         self.inner.open_published(locator).inspect_err(|error| {
             self.last_open_error.set(Some(*error));
         })
+    }
+
+    /// Forwarded, so the size bound reaches the inner store: the default
+    /// would call this wrapper's own `open_published` and drop the bound.
+    fn open_published_within(
+        &self,
+        locator: &ProviderLocator,
+        max_size: u64,
+    ) -> Result<Box<dyn std::io::Read + '_>, BlobStoreError> {
+        self.inner
+            .open_published_within(locator, max_size)
+            .inspect_err(|error| {
+                self.last_open_error.set(Some(*error));
+            })
     }
 
     fn discard(&self, locator: &ProviderLocator) -> Result<(), BlobStoreError> {
@@ -1114,5 +1134,79 @@ mod tests {
         let open = pending_record(ProviderState::Unavailable);
         let answered = recorded_record(&Unreadable, &id, open.clone(), None);
         assert_eq!(answered, open);
+    }
+
+    /// A store that only records the bound it was opened with.
+    struct BoundProbe {
+        bound: std::cell::Cell<Option<u64>>,
+    }
+
+    impl omnifrons_app::blob_store::BlobStorePort for BoundProbe {
+        fn capabilities(&self) -> omnifrons_app::blob_store::ProviderCapabilities {
+            unreachable!("not used")
+        }
+
+        fn stage(
+            &self,
+            _: &PublicationIdentity,
+        ) -> Result<Box<dyn omnifrons_app::blob_store::StagedObject + '_>, BlobStoreError> {
+            unreachable!("not used")
+        }
+
+        fn open_published(
+            &self,
+            _: &ProviderLocator,
+        ) -> Result<Box<dyn std::io::Read + '_>, BlobStoreError> {
+            Err(BlobStoreError::Unavailable)
+        }
+
+        fn open_published_within(
+            &self,
+            _: &ProviderLocator,
+            max_size: u64,
+        ) -> Result<Box<dyn std::io::Read + '_>, BlobStoreError> {
+            self.bound.set(Some(max_size));
+            Err(BlobStoreError::Refused)
+        }
+
+        fn discard(&self, _: &ProviderLocator) -> Result<(), BlobStoreError> {
+            unreachable!("not used")
+        }
+
+        fn upload(&self, _: &ProviderLocator) -> Result<(), BlobStoreError> {
+            unreachable!("not used")
+        }
+
+        fn confirm(
+            &self,
+            _: &ProviderLocator,
+        ) -> Result<Option<omnifrons_app::blob_store::ProviderConfirmation>, BlobStoreError>
+        {
+            unreachable!("not used")
+        }
+    }
+
+    /// The size bound a hydration passes reaches the inner store through
+    /// the recording wrapper, and its refusal is remembered for the wire
+    /// mapping.
+    #[test]
+    fn the_recording_wrapper_forwards_the_size_bound() {
+        use omnifrons_app::blob_store::BlobStorePort as _;
+        let probe = BoundProbe {
+            bound: std::cell::Cell::new(None),
+        };
+        let recording = super::Recording {
+            inner: &probe,
+            last_open_error: std::cell::Cell::new(None),
+        };
+
+        let result = recording.open_published_within(&ProviderLocator::new("l".to_string()), 42);
+
+        assert!(matches!(result, Err(BlobStoreError::Refused)));
+        assert_eq!(probe.bound.get(), Some(42), "the bound reached the store");
+        assert_eq!(
+            recording.last_open_error.get(),
+            Some(BlobStoreError::Refused)
+        );
     }
 }

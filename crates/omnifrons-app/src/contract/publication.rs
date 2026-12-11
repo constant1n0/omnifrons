@@ -233,6 +233,24 @@ impl InMemoryBlobStore {
             .clone()
     }
 
+    /// Replace the bytes of every object held with `bytes`: a retained
+    /// copy that changed after it was registered.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store's mutex was poisoned by a prior panic.
+    pub fn replace_objects(&self, bytes: &[u8]) {
+        for object in self
+            .inner
+            .objects
+            .lock()
+            .expect("objects mutex poisoned")
+            .values_mut()
+        {
+            *object = bytes.to_vec();
+        }
+    }
+
     fn locator_for(&self, identity: &PublicationIdentity) -> String {
         format!("{}:{}", self.inner.adapter_id, identity.to_hex())
     }
