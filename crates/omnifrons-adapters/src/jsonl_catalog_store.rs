@@ -4,11 +4,26 @@
 //! reserved namespace, so a receiving device sees the record before it
 //! holds the bytes). One line per event -- a `record` when an artifact is
 //! registered, an `alias` when a later identical publication adds a
-//! display name (HAP-001-R23) -- each carrying `schema`. A line that does
+//! display name (HAP-001-R23), a `provider-state` when a registered
+//! record's provider state changes after registration (the upload and its
+//! confirmation, HAP-001-R25, R30, R37) -- each carrying `schema`. A line that does
 //! not parse exactly, another schema, an alias naming no record, or a
 //! record whose ids disagree fails the whole read as `Corrupt`, never a
 //! partial result (the approval store's discipline). An absent file is an
 //! empty catalog, and a read creates nothing.
+//!
+//! **The `provider-state` line** (spike slice 6a) is append-only: it
+//! carries the publication identity, the state, its reason and
+//! confirmation kind, and the time, and no path or secret. The reader folds
+//! the lines in file order, so the **latest** line of a record wins over
+//! the state it was registered with; a line naming no earlier record, one
+//! with an unknown state token, or one no change could have written is
+//! `Corrupt`. It uses `schema` 1 like the other kinds: `schema` versions
+//! the layout of a line, which is unchanged, and the kind is the `event`
+//! tag, which an older reader already rejects strictly -- so it refuses the
+//! whole file as corrupt and loses nothing (a pre-alpha format extension
+//! with no migration; docs/versioning-and-compatibility.md). Old `record`
+//! and `alias` lines are never rewritten.
 //!
 //! Writes are replay-then-append with no lock of their own: the caller
 //! serializes them -- the shell holds its publication surface lock across
@@ -62,10 +77,12 @@ use omnifrons_app::catalog_store::{CatalogStore, CatalogStoreError};
 use omnifrons_app::content_hasher::ContentHasher as _;
 use omnifrons_app::work_area::WorkAreaRoot;
 use omnifrons_domain::outbox::ContentDigest;
-use omnifrons_domain::publication::{CatalogId, CatalogRecord, DisplayName, PublicationIdentity};
+use omnifrons_domain::publication::{
+    CatalogId, CatalogRecord, DisplayName, ProviderStateChange, PublicationIdentity,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::catalog_record_dto::{RecordDto, TimestampDto};
+use crate::catalog_record_dto::{RecordDto, TimestampDto, decode_provider_state};
 use crate::fs_project_text_file::{Opened, open_no_follow};
 use crate::sha2_hasher::Sha2Hasher;
 
@@ -95,12 +112,22 @@ enum LogEntry {
         name: String,
         at: TimestampDto,
     },
+    ProviderState {
+        schema: u32,
+        publication_id: String,
+        state: String,
+        reason: Option<String>,
+        confirmation_kind: Option<String>,
+        at: TimestampDto,
+    },
 }
 
 impl LogEntry {
     const fn schema(&self) -> u32 {
         match self {
-            Self::Record { schema, .. } | Self::Alias { schema, .. } => *schema,
+            Self::Record { schema, .. }
+            | Self::Alias { schema, .. }
+            | Self::ProviderState { schema, .. } => *schema,
         }
     }
 }
@@ -153,7 +180,8 @@ impl JsonlCatalogStore {
         Self::replay_str(&content)
     }
 
-    /// The records `content` carries, with its aliases applied. The one
+    /// The records `content` carries, with its aliases and its latest
+    /// provider states applied. The one
     /// reader: `replay` calls it over the file, and the repair calls it
     /// over the lines it is about to keep, so what the repair checks and
     /// what the store accepts can never drift apart (spike slice 5e).
@@ -195,6 +223,24 @@ impl JsonlCatalogStore {
                     if !record.names.contains(&name) {
                         record.names.push(name);
                     }
+                }
+                LogEntry::ProviderState {
+                    publication_id,
+                    state,
+                    reason,
+                    confirmation_kind,
+                    at,
+                    ..
+                } => {
+                    let id = PublicationIdentity::from_hex(&publication_id)
+                        .ok_or(CatalogStoreError::Corrupt)?;
+                    let change = decode_provider_state(&state, reason, confirmation_kind, at)
+                        .map_err(|_| CatalogStoreError::Corrupt)?;
+                    records
+                        .iter_mut()
+                        .find(|record| record.publication_id == id)
+                        .ok_or(CatalogStoreError::Corrupt)?
+                        .apply_provider_state(&change);
                 }
             }
         }
@@ -295,6 +341,27 @@ fn decide(raw: &[u8], seen: &mut Vec<CatalogId>) -> LineDecision {
                     LineDecision::Refuse(RepairRefusal::CatalogIdMismatch)
                 }
                 Err(_) => LineDecision::Refuse(RepairRefusal::Unparsable),
+            }
+        }
+        // A provider-state line is kept only when the reader would accept
+        // it right here: a state no change could have written, or an
+        // identity no earlier `record` carries, is refused and never
+        // dropped -- unlike an alias, it is the only line recording that
+        // state, and the repair does not decide what a provider did.
+        LogEntry::ProviderState {
+            publication_id,
+            state,
+            reason,
+            confirmation_kind,
+            at,
+            ..
+        } => {
+            let known = PublicationIdentity::from_hex(&publication_id)
+                .is_some_and(|id| seen.iter().any(|existing| existing.publication_id == id));
+            if known && decode_provider_state(&state, reason, confirmation_kind, at).is_ok() {
+                LineDecision::Keep
+            } else {
+                LineDecision::Refuse(RepairRefusal::Unparsable)
             }
         }
         LogEntry::Alias { publication_id, .. } => {
@@ -604,6 +671,33 @@ impl CatalogStore for JsonlCatalogStore {
             publication_id: id.to_hex(),
             name: name.as_str().to_string(),
             at: SystemTime::now().into(),
+        })
+    }
+
+    fn record_provider_state(
+        &self,
+        id: &PublicationIdentity,
+        change: ProviderStateChange,
+    ) -> Result<(), CatalogStoreError> {
+        // A line the reader would refuse must never be written: it would
+        // turn the whole catalog `Corrupt`.
+        if !change.is_coherent() {
+            return Err(CatalogStoreError::WriteFailed);
+        }
+        if !self
+            .replay()?
+            .iter()
+            .any(|record| &record.publication_id == id)
+        {
+            return Err(CatalogStoreError::Unknown);
+        }
+        self.append_line(&LogEntry::ProviderState {
+            schema: SCHEMA_VERSION,
+            publication_id: id.to_hex(),
+            state: change.state.as_str().to_string(),
+            reason: change.reason,
+            confirmation_kind: change.confirmation_kind,
+            at: change.at.into(),
         })
     }
 }

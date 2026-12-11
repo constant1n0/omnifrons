@@ -19,8 +19,8 @@ use omnifrons_domain::outbox::{ArtifactClass, Attribution, DetectedType, RunId};
 use omnifrons_domain::publication::{
     ApprovalSource, ArtifactApproval, ArtifactApprovalId, ArtifactState, AssetRootId, CatalogId,
     CatalogRecord, DisplayName, JournalEntry, JournalStep, Producer, ProjectIdentity, Provenance,
-    ProviderLocator, ProviderRecord, ProviderState, PublicationIdentity, RECORD_VERSION, StepEntry,
-    StepOutcome,
+    ProviderLocator, ProviderRecord, ProviderState, ProviderStateChange, PublicationIdentity,
+    RECORD_VERSION, StepEntry, StepOutcome,
 };
 
 use crate::blob_store::{
@@ -107,6 +107,11 @@ struct BlobStoreState {
     aborted: AtomicUsize,
     discarded: Mutex<Vec<String>>,
     corrupt_next: AtomicBool,
+    object_limit: Mutex<Option<u64>>,
+    upload_script: Mutex<VecDeque<Result<(), BlobStoreError>>>,
+    confirm_script: Mutex<VecDeque<Result<Option<ProviderConfirmation>, BlobStoreError>>>,
+    uploads: AtomicUsize,
+    confirms: AtomicUsize,
 }
 
 impl InMemoryBlobStore {
@@ -121,8 +126,66 @@ impl InMemoryBlobStore {
                 aborted: AtomicUsize::new(0),
                 discarded: Mutex::new(Vec::new()),
                 corrupt_next: AtomicBool::new(false),
+                object_limit: Mutex::new(None),
+                upload_script: Mutex::new(VecDeque::new()),
+                confirm_script: Mutex::new(VecDeque::new()),
+                uploads: AtomicUsize::new(0),
+                confirms: AtomicUsize::new(0),
             }),
         }
+    }
+
+    /// Declare `limit` as the adapter's object limit (HAP-001-R31).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store's mutex was poisoned by a prior panic.
+    pub fn set_object_limit(&self, limit: u64) {
+        *self
+            .inner
+            .object_limit
+            .lock()
+            .expect("limit mutex poisoned") = Some(limit);
+    }
+
+    /// Script the next `upload` call's result; with nothing scripted an
+    /// upload succeeds as a no-op (no remote).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store's mutex was poisoned by a prior panic.
+    pub fn script_upload(&self, result: Result<(), BlobStoreError>) {
+        self.inner
+            .upload_script
+            .lock()
+            .expect("upload script mutex poisoned")
+            .push_back(result);
+    }
+
+    /// Script the next `confirm` call's result; with nothing scripted a
+    /// confirmation is never observed (`Ok(None)`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store's mutex was poisoned by a prior panic.
+    pub fn script_confirm(&self, result: Result<Option<ProviderConfirmation>, BlobStoreError>) {
+        self.inner
+            .confirm_script
+            .lock()
+            .expect("confirm script mutex poisoned")
+            .push_back(result);
+    }
+
+    /// How many `upload` calls were made.
+    #[must_use]
+    pub fn upload_count(&self) -> usize {
+        self.inner.uploads.load(Ordering::Acquire)
+    }
+
+    /// How many `confirm` calls were made.
+    #[must_use]
+    pub fn confirm_count(&self) -> usize {
+        self.inner.confirms.load(Ordering::Acquire)
     }
 
     /// Flip one byte of the next committed copy.
@@ -218,7 +281,11 @@ impl BlobStorePort for InMemoryBlobStore {
             adapter_id: self.inner.adapter_id.clone(),
             publish_mode: PublishMode::Copy,
             confirmation_kind: "in-memory".to_string(),
-            object_limit: None,
+            object_limit: *self
+                .inner
+                .object_limit
+                .lock()
+                .expect("limit mutex poisoned"),
             quota_visibility: QuotaVisibility::Unknown,
             native_placeholder: false,
         }
@@ -263,11 +330,29 @@ impl BlobStorePort for InMemoryBlobStore {
         removed.map(|_| ()).ok_or(BlobStoreError::NotFound)
     }
 
+    fn upload(&self, _locator: &ProviderLocator) -> Result<(), BlobStoreError> {
+        self.inner.uploads.fetch_add(1, Ordering::AcqRel);
+        // Nothing scripted: no remote, a successful no-op; the record stays
+        // pending.
+        self.inner
+            .upload_script
+            .lock()
+            .expect("upload script mutex poisoned")
+            .pop_front()
+            .unwrap_or(Ok(()))
+    }
+
     fn confirm(
         &self,
         _locator: &ProviderLocator,
     ) -> Result<Option<ProviderConfirmation>, BlobStoreError> {
-        Ok(None)
+        self.inner.confirms.fetch_add(1, Ordering::AcqRel);
+        self.inner
+            .confirm_script
+            .lock()
+            .expect("confirm script mutex poisoned")
+            .pop_front()
+            .unwrap_or(Ok(None))
     }
 }
 
@@ -275,8 +360,9 @@ impl BlobStorePort for InMemoryBlobStore {
 /// next `register` (the HAP-001-R29 interruption fixture).
 #[derive(Debug, Default)]
 pub struct InMemoryCatalogStore {
-    records: Vec<CatalogRecord>,
+    records: Mutex<Vec<CatalogRecord>>,
     fail_next: bool,
+    fail_next_provider_state: AtomicBool,
 }
 
 impl InMemoryCatalogStore {
@@ -290,11 +376,16 @@ impl InMemoryCatalogStore {
     pub const fn fail_next_register(&mut self) {
         self.fail_next = true;
     }
+
+    /// Fail the next `record_provider_state` with `WriteFailed`.
+    pub fn fail_next_record_provider_state(&self) {
+        self.fail_next_provider_state.store(true, Ordering::Release);
+    }
 }
 
 impl CatalogStore for InMemoryCatalogStore {
     fn list(&self) -> Result<Vec<CatalogRecord>, CatalogStoreError> {
-        Ok(self.records.clone())
+        Ok(self.records.lock().expect("catalog mutex poisoned").clone())
     }
 
     fn register(&mut self, record: CatalogRecord) -> Result<(), CatalogStoreError> {
@@ -302,14 +393,14 @@ impl CatalogStore for InMemoryCatalogStore {
             self.fail_next = false;
             return Err(CatalogStoreError::WriteFailed);
         }
-        if self
-            .records
+        let records = self.records.get_mut().expect("catalog mutex poisoned");
+        if records
             .iter()
             .any(|existing| existing.publication_id == record.publication_id)
         {
             return Err(CatalogStoreError::Duplicate);
         }
-        self.records.push(record);
+        records.push(record);
         Ok(())
     }
 
@@ -320,12 +411,32 @@ impl CatalogStore for InMemoryCatalogStore {
     ) -> Result<(), CatalogStoreError> {
         let record = self
             .records
+            .get_mut()
+            .expect("catalog mutex poisoned")
             .iter_mut()
             .find(|record| &record.publication_id == id)
             .ok_or(CatalogStoreError::Unknown)?;
         if !record.names.contains(&name) {
             record.names.push(name);
         }
+        Ok(())
+    }
+
+    fn record_provider_state(
+        &self,
+        id: &PublicationIdentity,
+        change: ProviderStateChange,
+    ) -> Result<(), CatalogStoreError> {
+        if self.fail_next_provider_state.swap(false, Ordering::AcqRel) || !change.is_coherent() {
+            return Err(CatalogStoreError::WriteFailed);
+        }
+        self.records
+            .lock()
+            .expect("catalog mutex poisoned")
+            .iter_mut()
+            .find(|record| &record.publication_id == id)
+            .ok_or(CatalogStoreError::Unknown)?
+            .apply_provider_state(&change);
         Ok(())
     }
 }
@@ -605,6 +716,88 @@ pub fn catalog_store_contract<S: CatalogStore>(make: impl Fn() -> S) {
         ),
         Err(CatalogStoreError::Unknown)
     );
+
+    provider_state_contract(&store, &publication);
+}
+
+/// The provider-state half of [`catalog_store_contract`], over a store that
+/// already holds the record `publication` with two names.
+fn provider_state_contract<S: CatalogStore>(store: &S, publication: &PublicationIdentity) {
+    // A provider-state change is a later append: the latest one wins, the
+    // other fields of the record are untouched, and a `synced` change moves
+    // the record to `provider-synced`.
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_725_782_401);
+    store
+        .record_provider_state(
+            publication,
+            ProviderStateChange {
+                state: ProviderState::Unavailable,
+                reason: Some("provider-unavailable".to_string()),
+                confirmation_kind: None,
+                at,
+            },
+        )
+        .expect("a provider-state change");
+    let listed = store.list().expect("list");
+    assert_eq!(listed[0].provider.state, ProviderState::Unavailable);
+    assert_eq!(
+        listed[0].provider.reason.as_deref(),
+        Some("provider-unavailable")
+    );
+    assert_eq!(listed[0].state, ArtifactState::Registered);
+    assert_eq!(listed[0].names.len(), 2, "the aliases stand");
+    store
+        .record_provider_state(
+            publication,
+            ProviderStateChange {
+                state: ProviderState::Synced,
+                reason: None,
+                confirmation_kind: Some("listing-size".to_string()),
+                at,
+            },
+        )
+        .expect("a later change");
+    let found = store.find(publication).expect("find").expect("the record");
+    assert_eq!(found.provider.state, ProviderState::Synced);
+    assert_eq!(found.provider.reason, None);
+    assert_eq!(
+        found.provider.confirmation_kind.as_deref(),
+        Some("listing-size")
+    );
+    assert_eq!(found.state, ArtifactState::ProviderSynced);
+    assert_eq!(found.provenance.transitions.last().map(|t| t.at), Some(at));
+    assert_eq!(
+        store.list().expect("list").len(),
+        1,
+        "a change never creates a record"
+    );
+
+    // An unknown identity, and a change no record could carry, are refused.
+    assert_eq!(
+        store.record_provider_state(
+            &PublicationIdentity(Sha256Digest([0x22; 32])),
+            ProviderStateChange {
+                state: ProviderState::Failed,
+                reason: Some("provider-failed".to_string()),
+                confirmation_kind: None,
+                at,
+            },
+        ),
+        Err(CatalogStoreError::Unknown)
+    );
+    assert_eq!(
+        store.record_provider_state(
+            publication,
+            ProviderStateChange {
+                state: ProviderState::Synced,
+                reason: None,
+                confirmation_kind: None,
+                at,
+            },
+        ),
+        Err(CatalogStoreError::WriteFailed),
+        "a synced change names its confirmation kind"
+    );
 }
 
 /// The [`PublicationJournal`] contract: an empty journal replays empty;
@@ -732,4 +925,40 @@ pub fn blob_store_contract<B: BlobStorePort>(make: impl Fn() -> B) {
         store.open_published(&locator).map(|_| ()),
         Err(BlobStoreError::NotFound)
     ));
+}
+
+/// The contract of a [`BlobStorePort`] with no remote (HAP-001 § Provider
+/// states): `upload` after a commit is a successful no-op, safe to repeat,
+/// that changes nothing at the locator, and `confirm` still observes
+/// nothing, so a record built on it stays `pending`.
+///
+/// # Panics
+///
+/// Panics on any contract violation.
+pub fn no_remote_blob_store_contract<B: BlobStorePort>(make: impl Fn() -> B) {
+    let store = make();
+    let identity = PublicationIdentity(Sha256Digest([0x33; 32]));
+    let mut staged = store.stage(&identity).expect("stage");
+    staged.write_all(b"%PDF-1.7\nlocal\n").expect("write");
+    let locator = staged.commit().expect("commit");
+
+    store.upload(&locator).expect("upload is a no-op success");
+    store
+        .upload(&locator)
+        .expect("a repeated upload is a no-op success");
+    assert_eq!(
+        store.confirm(&locator).expect("confirm runs"),
+        None,
+        "an upload is never a confirmation"
+    );
+    let mut read_back = Vec::new();
+    store
+        .open_published(&locator)
+        .expect("open")
+        .read_to_end(&mut read_back)
+        .expect("read");
+    assert_eq!(
+        read_back, b"%PDF-1.7\nlocal\n",
+        "upload left the copy as it was"
+    );
 }

@@ -79,6 +79,14 @@ fn alias_line(publication_id: &str, name: &str) -> String {
     )
 }
 
+/// One `provider-state` line for `publication_id`.
+fn provider_state_line(publication_id: &str, state: &str, reason: Option<&str>) -> String {
+    let reason = reason.map_or("null".to_string(), |token| format!("\"{token}\""));
+    format!(
+        r#"{{"event":"provider-state","schema":1,"publicationId":"{publication_id}","state":"{state}","reason":{reason},"confirmationKind":null,"at":{{"secs":2,"nanos":0}}}}"#
+    )
+}
+
 /// Write `lines` as the project's catalog and return the workspace root.
 fn project_with_catalog(dir: &Path, lines: &[String]) -> WorkspaceRoot {
     let root = dir.join("project");
@@ -933,4 +941,99 @@ fn a_copy_that_cannot_be_written_leaves_the_catalog_untouched() {
         original,
         "and the catalog was not rewritten",
     );
+}
+
+/// A provider-state line a record carries is kept byte for byte by a
+/// repair that drops something else, and is neither dropped nor reported;
+/// the repaired catalog still folds it.
+#[test]
+fn a_repair_keeps_provider_state_lines_and_the_state_they_carry() {
+    let dir = temp_dir("provider-state-kept");
+    let a = id(ID_A);
+    let lines = [
+        record_line(&a, "root", &format!("root/{a}"), "first.pdf"),
+        provider_state_line(&a, "unavailable", Some("provider-unavailable")),
+        record_line(&a, "root", &format!("root/{a}"), "second.pdf"),
+        provider_state_line(&a, "failed", Some("provider-failed")),
+    ];
+    let workspace = project_with_catalog(&dir, &lines);
+    let work_area = work_area_in(&dir, &workspace);
+    let mut store = JsonlCatalogStore::open(&workspace).expect("store");
+
+    let plan = store.preview().expect("preview");
+    assert_eq!(plan.drops.len(), 1, "only the duplicate record: {plan:?}");
+    assert_eq!(plan.drops[0].line, 3);
+    assert_eq!(plan.drops[0].rule, RepairRule::DuplicateRecord);
+    assert!(plan.refusals.is_empty(), "{plan:?}");
+    assert_eq!(plan.kept_records, 1);
+
+    store
+        .repair(&work_area, &plan.sha256, at())
+        .expect("the repair applies");
+
+    let text = std::fs::read_to_string(dir.join("project").join(JsonlCatalogStore::FILE_PATH))
+        .expect("catalog");
+    assert_eq!(
+        text,
+        format!("{}\n{}\n{}\n", lines[0], lines[1], lines[3]),
+        "kept lines are verbatim, the duplicate record is gone"
+    );
+    let records = store.list().expect("the repaired catalog reads");
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].provider.state,
+        omnifrons_domain::publication::ProviderState::Failed,
+        "the latest provider-state line still wins"
+    );
+}
+
+/// A catalog whose only fault is none -- records, an alias, and
+/// provider-state lines -- has nothing to repair.
+#[test]
+fn a_catalog_with_provider_state_lines_and_no_fault_has_nothing_to_drop() {
+    let dir = temp_dir("provider-state-clean");
+    let a = id(ID_A);
+    let workspace = project_with_catalog(
+        &dir,
+        &[
+            record_line(&a, "root", &format!("root/{a}"), "first.pdf"),
+            alias_line(&a, "copy.pdf"),
+            provider_state_line(&a, "pending", Some("unprovisioned-secret")),
+        ],
+    );
+    let store = JsonlCatalogStore::open(&workspace).expect("store");
+
+    let plan = store.preview().expect("preview");
+
+    assert!(
+        plan.drops.is_empty() && plan.refusals.is_empty(),
+        "{plan:?}"
+    );
+    assert_eq!(plan.kept_records, 1);
+}
+
+/// A provider-state line naming no earlier record is never dropped (it
+/// would be a content-driven deletion of a line this repair cannot prove
+/// is only a display fact): the repair is refused, like any line it
+/// cannot decode against the records before it.
+#[test]
+fn a_provider_state_line_naming_no_earlier_record_refuses_the_repair() {
+    let dir = temp_dir("provider-state-orphan");
+    let a = id(ID_A);
+    let b = id(ID_B);
+    let workspace = project_with_catalog(
+        &dir,
+        &[
+            record_line(&a, "root", &format!("root/{a}"), "first.pdf"),
+            provider_state_line(&b, "failed", Some("provider-failed")),
+        ],
+    );
+    let store = JsonlCatalogStore::open(&workspace).expect("store");
+
+    let plan = store.preview().expect("preview");
+
+    assert!(plan.drops.is_empty(), "{plan:?}");
+    assert_eq!(plan.refusals.len(), 1, "{plan:?}");
+    assert_eq!(plan.refusals[0].line, 2);
+    assert_eq!(plan.refusals[0].refusal, RepairRefusal::Unparsable);
 }

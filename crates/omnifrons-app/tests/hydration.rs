@@ -100,6 +100,11 @@ impl BlobStorePort for FakeSource {
         panic!("hydration never discards at the source provider");
     }
 
+    fn upload(&self, _locator: &ProviderLocator) -> Result<(), BlobStoreError> {
+        // No remote: there is nothing to send, and the record stays pending.
+        Ok(())
+    }
+
     fn confirm(
         &self,
         _locator: &ProviderLocator,
@@ -419,6 +424,11 @@ impl BlobStorePort for ScriptedDestination {
 
     fn discard(&self, _locator: &ProviderLocator) -> Result<(), BlobStoreError> {
         Err(BlobStoreError::NotFound)
+    }
+
+    fn upload(&self, _locator: &ProviderLocator) -> Result<(), BlobStoreError> {
+        // No remote: there is nothing to send, and the record stays pending.
+        Ok(())
     }
 
     fn confirm(

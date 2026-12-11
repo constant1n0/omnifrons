@@ -125,6 +125,8 @@ pub mod local_dir_blob_store;
 /// let _: fn(&std::path::Path) -> CleanupReport = cleanup_staging;
 /// ```
 pub mod local_staging_cleanup;
+mod proton_drive_cli;
+pub mod proton_drive_cli_blob_store;
 pub mod pty_cli;
 pub mod sha2_hasher;
 
@@ -154,6 +156,7 @@ pub use jsonl_publication_journal::JsonlPublicationJournal;
 pub use line_agent::LineAgent;
 pub use local_dir_blob_store::LocalDirBlobStore;
 pub use omnifrons_app::harness_adapter::HarnessAdapter;
+pub use proton_drive_cli_blob_store::ProtonDriveCliBlobStore;
 pub use pty_cli::PtyCli;
 pub use sha2_hasher::Sha2Hasher;
 
