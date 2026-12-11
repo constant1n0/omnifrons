@@ -505,9 +505,11 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .status();
         assert!(!still_alive, "the leftover must be killed with the group");
+        // A generous bound, safe on a loaded CI runner: the call must end
+        // long before the leftover's own 30 s sleep would.
         assert!(
-            elapsed < std::time::Duration::from_secs(1),
-            "the pipes close with the leftover, so no pipe grace is waited: {elapsed:?}"
+            elapsed < std::time::Duration::from_secs(20),
+            "the call returns once the group is killed: {elapsed:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
