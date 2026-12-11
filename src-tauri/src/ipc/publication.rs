@@ -1169,13 +1169,13 @@ pub(crate) fn remembered_copies(
 /// `resolve` names the provider the restart replay resumes through; it is
 /// asked only when a registration is waiting, since resolving it re-probes
 /// the approved binary. A stale approval skips the replay (the waiting
-/// registrations stay listed as `registration-pending`) and fails nothing.
+/// registrations stay listed as `registration-pending`) and fails nothing;
+/// neither does a configuration that cannot be read.
 ///
 /// # Errors
 ///
 /// `work-area-invalid`, `destination-invalid`, `outbox-invalid` (the
-/// policy could not be loaded), `provider-config-unavailable` as `resolve`
-/// reports it, or `catalog-unavailable`.
+/// policy could not be loaded), or `catalog-unavailable`.
 pub fn publications_for_with(
     outbox: &OutboxState,
     workspace: &omnifrons_app::WorkspaceRoot,
@@ -1196,8 +1196,20 @@ pub fn publications_for_with(
     let policy = outbox.policy_store.load(workspace)?;
     if let Some(asset_root_id) = policy.asset_root_id() {
         let waiting = !pending_registrations(&journal.replay()?).is_empty();
+        // The read-only list answers when the provider cannot be resolved:
+        // an unreadable or corrupt `provider.json` skips the replay exactly
+        // as a stale approval does (the waiting registrations stay listed as
+        // `registration-pending`). Publishing is the opposite on purpose: a
+        // configured provider never falls back to the local directory
+        // silently, so `artifact_publish` still refuses on the same fault.
         let choice = if waiting {
-            resolve()?
+            resolve().unwrap_or_else(|error| {
+                tracing::warn!(
+                    code = ?error.code,
+                    "the provider configuration could not be read; the restart replay is skipped"
+                );
+                ProviderChoice::Stale
+            })
         } else {
             ProviderChoice::Local
         };
@@ -3249,6 +3261,13 @@ mod tests {
         let error = ShellError::from(PublishError::OverLimit { limit: 5, size: 9 });
         assert_eq!(error.code, ShellErrorCode::OverLimit);
         assert!(!error.message.contains('/'));
+        // The wire message names the size and the limit, and that nothing
+        // was copied.
+        assert!(error.message.contains("9 bytes"), "{}", error.message);
+        assert!(error.message.contains("5 bytes"), "{}", error.message);
+        assert!(error.message.contains("nothing was copied"));
+        let wire = serde_json::to_value(&error).expect("json");
+        assert_eq!(wire["code"], "over-limit");
     }
 
     // -- publishing through the Proton Drive CLI --
@@ -3641,5 +3660,409 @@ mod tests {
         assert_eq!(listed[0].state, ArtifactStateTag::RegistrationPending);
         assert_eq!(listed[0].availability, AvailabilityTag::Local);
         assert!(fixture.catalog_text().is_empty(), "nothing was registered");
+    }
+
+    // -- transfers outside the surface lock (issue #269, review s4a R4-002) --
+
+    /// A `proton-drive` stand-in that holds every call until released and
+    /// then runs the real fake, so a transfer can be kept in flight while
+    /// the test drives the other commands. It lives beside the device's
+    /// work area; the marker files are in the CLI's cache directory.
+    #[cfg(unix)]
+    struct HeldCli {
+        binary: PathBuf,
+        started: PathBuf,
+        release: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl HeldCli {
+        fn install(device: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            let cache = device.join("work-area/proton-drive-cache");
+            std::fs::create_dir_all(&cache).expect("cache dir");
+            let binary = device.join("held-proton-drive");
+            let script = format!(
+                "#!/bin/sh\n: > \"$PROTON_DRIVE_CACHE_DIR/started\"\n\
+                 while [ ! -e \"$PROTON_DRIVE_CACHE_DIR/release\" ]; do /bin/sleep 0.01; done\n\
+                 exec '{}' \"$@\"\n",
+                fake_proton_drive().display()
+            );
+            std::fs::write(&binary, script).expect("script");
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+                .expect("mode");
+            Self {
+                binary,
+                started: cache.join("started"),
+                release: cache.join("release"),
+            }
+        }
+
+        fn choice(&self) -> ProviderChoice {
+            ProviderChoice::Proton {
+                binary: self.binary.clone(),
+            }
+        }
+
+        /// Wait until a held call is running (bounded).
+        fn wait_until_held(&self) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !self.started.exists() {
+                assert!(std::time::Instant::now() < deadline, "no call was held");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// Releases the held calls when dropped, so a failing assertion
+        /// never leaves a transfer thread waiting.
+        fn release_on_drop(&self) -> ReleaseGuard {
+            ReleaseGuard(self.release.clone())
+        }
+    }
+
+    #[cfg(unix)]
+    struct ReleaseGuard(PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, b"");
+        }
+    }
+
+    /// How many provider-state lines the Catalog holds.
+    #[cfg(unix)]
+    fn provider_state_lines(fixture: &Fixture) -> usize {
+        fixture
+            .catalog_text()
+            .matches("\"event\":\"provider-state\"")
+            .count()
+    }
+
+    /// While a retry's upload is running, the surface answers: the list
+    /// reads the record as it stands, a second retry of the same
+    /// publication is refused with `transfer-in-flight` before it touches
+    /// the provider, and when the transfer ends it is recorded once and the
+    /// slot is free again.
+    #[cfg(unix)]
+    #[test]
+    fn a_retry_in_flight_does_not_block_the_list_and_refuses_a_second_retry() {
+        let fixture = Fixture::new("retry-in-flight");
+        set_fake_mode(fixture.device.path(), &["logged-out"]);
+        let (_, id) = fixture.published_through(&proton());
+        set_fake_mode(fixture.device.path(), &[]);
+        let held = HeldCli::install(fixture.device.path());
+        let choice = held.choice();
+        let lines_before = provider_state_lines(&fixture);
+
+        let first = std::thread::scope(|scope| {
+            let release = held.release_on_drop();
+            let first = scope.spawn(|| fixture.retry(&choice, &id));
+            held.wait_until_held();
+
+            let listed = fixture.list_with(&choice);
+            assert_eq!(listed.len(), 1, "the list answered mid-transfer");
+            assert_eq!(listed[0].provider_state, Some(ProviderStateTag::Pending));
+
+            let second = fixture.retry(&choice, &id).expect_err("second retry");
+            assert_eq!(second.code, ShellErrorCode::TransferInFlight);
+            assert!(!second.message.contains('/'));
+
+            drop(release);
+            first.join().expect("joined")
+        });
+
+        let synced = first.expect("the first retry completed");
+        assert_eq!(synced.provider_state, Some(ProviderStateTag::Synced));
+        assert_eq!(
+            provider_state_lines(&fixture),
+            lines_before + 1,
+            "the retry recorded `synced` exactly once"
+        );
+        let again = fixture.retry(&proton(), &id).expect_err("synced");
+        assert_eq!(again.code, ShellErrorCode::Refused, "the slot is free");
+    }
+
+    /// The same for a hydrate: the list answers mid-download, a second
+    /// hydrate of the same publication is refused, and the verified copy
+    /// is remembered once when the download ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_hydrate_in_flight_does_not_block_the_list_and_refuses_a_second_hydrate() {
+        let fixture = Fixture::new("hydrate-in-flight");
+        let (_, id) = fixture.published_through(&proton());
+        let second = TempDir::new("hydrate-in-flight-second");
+        let other = PublicationState::under(second.path());
+        copy_dir(&fake_dir(fixture.device.path()), &fake_dir(second.path()));
+        let held = HeldCli::install(second.path());
+        let choice = held.choice();
+
+        let first = std::thread::scope(|scope| {
+            let release = held.release_on_drop();
+            let first =
+                scope.spawn(|| hydrate_publication(&fixture.workspace(), &other, &choice, &id));
+            held.wait_until_held();
+
+            let listed =
+                publications_for_with(&fixture.outbox, &fixture.workspace(), &other, &mut || {
+                    Ok(choice.clone())
+                })
+                .expect("the list answered mid-download");
+            assert_eq!(listed[0].availability, AvailabilityTag::RemoteOnly);
+
+            let again = hydrate_publication(&fixture.workspace(), &other, &choice, &id)
+                .expect_err("second hydrate");
+            assert_eq!(again.code, ShellErrorCode::TransferInFlight);
+
+            drop(release);
+            first.join().expect("joined")
+        });
+
+        assert_eq!(
+            first.expect("the first hydrate completed").availability,
+            AvailabilityTag::Local
+        );
+        assert_eq!(
+            other
+                .verified_copies
+                .load()
+                .expect("loads")
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![id.clone()],
+            "remembered once"
+        );
+        assert_eq!(
+            hydrate_publication(&fixture.workspace(), &other, &proton(), &id)
+                .expect("the slot is free; a repeat verifies again")
+                .availability,
+            AvailabilityTag::Local
+        );
+    }
+
+    /// Settling a retry tolerates a record that moved while the transfer
+    /// ran: an open record takes the change once, a record that already
+    /// says it is not appended to again, and a concluded record is never
+    /// overwritten by the older answer.
+    #[test]
+    fn settling_a_retry_tolerates_a_record_that_changed_meanwhile() {
+        use omnifrons_adapters::JsonlCatalogStore;
+        use omnifrons_app::catalog_store::CatalogStore as _;
+        use omnifrons_domain::publication::ProviderStateChange;
+
+        let fixture = Fixture::new("settle");
+        let (_, id_hex) = fixture.published_through(&ProviderChoice::Local);
+        let id = PublicationIdentity::from_hex(&id_hex).expect("id");
+        let catalog = JsonlCatalogStore::open(&fixture.workspace()).expect("catalog");
+        let lines = || {
+            fixture
+                .catalog_text()
+                .matches("\"event\":\"provider-state\"")
+                .count()
+        };
+        let synced = || ProviderStateChange {
+            state: ProviderState::Synced,
+            reason: None,
+            confirmation_kind: Some("listed-size".to_string()),
+            at: SystemTime::UNIX_EPOCH,
+        };
+
+        // No change to apply: nothing is written, the record is returned.
+        let before = crate::ipc::provider::settle_retry(&catalog, &id, None).expect("settled");
+        assert_eq!(before.provider.state, ProviderState::Pending);
+        assert_eq!(lines(), 0);
+
+        // An open record that already says what the change says is not
+        // appended to; one that differs takes the change once, and a second
+        // settle of the same change finds it already said.
+        let says_so = ProviderStateChange {
+            state: ProviderState::Pending,
+            reason: before.provider.reason.clone(),
+            confirmation_kind: None,
+            at: SystemTime::UNIX_EPOCH,
+        };
+        crate::ipc::provider::settle_retry(&catalog, &id, Some(says_so)).expect("settled");
+        assert_eq!(
+            lines(),
+            0,
+            "a change the record already says writes nothing"
+        );
+        let unavailable = || ProviderStateChange {
+            state: ProviderState::Unavailable,
+            reason: Some("provider-unavailable".to_string()),
+            confirmation_kind: None,
+            at: SystemTime::UNIX_EPOCH,
+        };
+        crate::ipc::provider::settle_retry(&catalog, &id, Some(unavailable())).expect("settled");
+        assert_eq!(lines(), 1);
+        crate::ipc::provider::settle_retry(&catalog, &id, Some(unavailable())).expect("settled");
+        assert_eq!(lines(), 1, "not recorded twice");
+        crate::ipc::provider::settle_retry(&catalog, &id, Some(synced())).expect("settled");
+        assert_eq!(
+            lines(),
+            2,
+            "an unavailable record is still open to the answer"
+        );
+
+        // A record concluded as failed meanwhile is not overwritten by an
+        // older answer.
+        let failed_fixture = Fixture::new("settle-failed");
+        let (_, id_hex) = failed_fixture.published_through(&ProviderChoice::Local);
+        let id = PublicationIdentity::from_hex(&id_hex).expect("id");
+        let catalog = JsonlCatalogStore::open(&failed_fixture.workspace()).expect("catalog");
+        catalog
+            .record_provider_state(
+                &id,
+                ProviderStateChange {
+                    state: ProviderState::Failed,
+                    reason: Some("provider-failed".to_string()),
+                    confirmation_kind: None,
+                    at: SystemTime::UNIX_EPOCH,
+                },
+            )
+            .expect("failed meanwhile");
+        let seen =
+            crate::ipc::provider::settle_retry(&catalog, &id, Some(synced())).expect("settled");
+        assert_eq!(seen.provider.state, ProviderState::Failed);
+        assert_eq!(
+            catalog
+                .find(&id)
+                .expect("find")
+                .expect("record")
+                .provider
+                .state,
+            ProviderState::Failed,
+            "the older answer did not overwrite the conclusion"
+        );
+    }
+
+    /// A failure after the outcome was recorded does not turn a completed
+    /// upload into an error: with the journal unreadable, the answer is
+    /// the recorded outcome and the availability is `unknown`.
+    #[cfg(unix)]
+    #[test]
+    fn a_follow_up_failure_after_a_recorded_upload_keeps_the_success() {
+        let fixture = Fixture::new("retry-follow-up");
+        set_fake_mode(fixture.device.path(), &["logged-out"]);
+        let (_, id) = fixture.published_through(&proton());
+        set_fake_mode(fixture.device.path(), &[]);
+        let held = HeldCli::install(fixture.device.path());
+        let choice = held.choice();
+        let lines_before = provider_state_lines(&fixture);
+        let journal = fixture
+            .publication
+            .work_area
+            .join("journal/publications.jsonl");
+
+        let answer = std::thread::scope(|scope| {
+            let release = held.release_on_drop();
+            let retry = scope.spawn(|| fixture.retry(&choice, &id));
+            held.wait_until_held();
+            // The journal the availability reads goes bad while the upload
+            // runs; the retry's own steps never read it.
+            std::fs::write(&journal, "not a journal line\n").expect("journal spoiled");
+            drop(release);
+            retry.join().expect("joined")
+        });
+
+        let dto = answer.expect("the recorded outcome is the answer");
+        assert_eq!(dto.provider_state, Some(ProviderStateTag::Synced));
+        assert_eq!(dto.state, ArtifactStateTag::ProviderSynced);
+        assert_eq!(dto.availability, AvailabilityTag::Unknown);
+        assert_eq!(
+            provider_state_lines(&fixture),
+            lines_before + 1,
+            "the outcome was recorded"
+        );
+    }
+
+    /// An unreadable provider configuration skips the restart replay like
+    /// a stale approval: the list still answers, with the waiting
+    /// registration listed as pending.
+    #[test]
+    fn a_provider_configuration_fault_does_not_fail_the_list() {
+        let fixture = Fixture::new("list-config-fault");
+        let approval = fixture.approve("report.pdf", PDF).expect("approved");
+        fixture
+            .publish(&approval.approval_id)
+            .0
+            .expect("registered");
+        let journal_path = fixture
+            .publication
+            .work_area
+            .join("journal/publications.jsonl");
+        let journal = std::fs::read_to_string(&journal_path).expect("journal");
+        let kept: Vec<&str> = journal
+            .lines()
+            .filter(|line| {
+                !line.contains("\"step\":\"registered\"") && !line.contains("\"step\":\"cleanup\"")
+            })
+            .collect();
+        std::fs::write(&journal_path, format!("{}\n", kept.join("\n"))).expect("truncate");
+        std::fs::remove_file(fixture.project.path().join(".omnifrons/catalog.jsonl"))
+            .expect("erase the record");
+
+        let listed = publications_for_with(
+            &fixture.outbox,
+            &fixture.workspace(),
+            &fixture.publication,
+            &mut || {
+                Err(ShellError::new(
+                    ShellErrorCode::ProviderConfigUnavailable,
+                    "the provider configuration could not be read or written",
+                ))
+            },
+        )
+        .expect("a configuration fault does not fail the list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].state, ArtifactStateTag::RegistrationPending);
+        assert!(fixture.catalog_text().is_empty(), "the replay was skipped");
+    }
+
+    /// A hydrate checks that the observation can be remembered before it
+    /// moves a byte: a corrupt verified-copies file and a full one each
+    /// refuse with `observation-unavailable`, and the CLI is never called.
+    #[test]
+    fn a_hydrate_refuses_before_any_download_when_the_observation_cannot_be_recorded() {
+        let fixture = Fixture::new("hydrate-observation");
+        let (_, id) = fixture.published_through(&proton());
+        let second = TempDir::new("hydrate-observation-second");
+        let other = PublicationState::under(second.path());
+        copy_dir(&fake_dir(fixture.device.path()), &fake_dir(second.path()));
+        let calls = || {
+            std::fs::read_to_string(fake_dir(second.path()).join("calls.jsonl"))
+                .expect("calls")
+                .lines()
+                .count()
+        };
+        let before = calls();
+        let file = second
+            .path()
+            .join(crate::provider_state::VERIFIED_COPIES_FILE);
+
+        std::fs::write(&file, "garbage").expect("corrupt");
+        let error = hydrate_publication(&fixture.workspace(), &other, &proton(), &id)
+            .expect_err("corrupt observation");
+        assert_eq!(error.code, ShellErrorCode::ObservationUnavailable);
+
+        let ids: Vec<String> = (0..10_000_u64).map(|n| format!("{n:064x}")).collect();
+        std::fs::write(
+            &file,
+            serde_json::json!({
+                "schema": crate::provider_state::VERIFIED_COPIES_SCHEMA,
+                "publicationIds": ids,
+            })
+            .to_string(),
+        )
+        .expect("full");
+        let error = hydrate_publication(&fixture.workspace(), &other, &proton(), &id)
+            .expect_err("full observation");
+        assert_eq!(error.code, ShellErrorCode::ObservationUnavailable);
+
+        assert_eq!(calls(), before, "no CLI call before the refusal");
+        assert!(
+            !second.path().join("asset-roots/main").join(&id).exists(),
+            "nothing became visible"
+        );
     }
 }

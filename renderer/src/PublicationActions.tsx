@@ -19,7 +19,8 @@ interface PublicationActionsProps {
  * {@link PlainTextLine}; every sentence is the app's own.
  */
 export function PublicationActions({ publications, onUpdated }: PublicationActionsProps) {
-  const [busy, setBusy] = useState<string | null>(null)
+  /** Whether an action is running: every button waits for it (one action at a time). */
+  const [busy, setBusy] = useState(false)
   const [failures, setFailures] = useState<Readonly<Record<string, string>>>({})
 
   const entries = publications
@@ -28,15 +29,15 @@ export function PublicationActions({ publications, onUpdated }: PublicationActio
   if (entries.length === 0) return null
 
   const run = (id: string, action: (id: string) => Promise<Publication>) => {
-    setBusy(id)
+    setBusy(true)
     setFailures((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== id)))
     action(id).then(
       (updated) => {
-        setBusy(null)
+        setBusy(false)
         onUpdated(updated)
       },
       (error: unknown) => {
-        setBusy(null)
+        setBusy(false)
         setFailures((current) => ({ ...current, [id]: providerFailureSentence(error) }))
       },
     )
@@ -52,12 +53,12 @@ export function PublicationActions({ publications, onUpdated }: PublicationActio
               <PlainTextLine text={publication.names.join(', ')} />
               {advice.sentence !== null && <p>{advice.sentence}</p>}
               {advice.retry && (
-                <button type="button" disabled={busy !== null} onClick={() => run(id, artifactRetryUpload)}>
+                <button type="button" disabled={busy} onClick={() => run(id, artifactRetryUpload)}>
                   Retry upload
                 </button>
               )}
               {advice.download && (
-                <button type="button" disabled={busy !== null} onClick={() => run(id, artifactHydrate)}>
+                <button type="button" disabled={busy} onClick={() => run(id, artifactHydrate)}>
                   Download
                 </button>
               )}

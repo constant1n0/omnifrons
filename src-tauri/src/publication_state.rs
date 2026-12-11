@@ -21,8 +21,11 @@
 //! HAP-001 needs; a second shell process against the same journal is not
 //! serialized by it (no single-instance guard exists, as slice 2 records).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+
+use omnifrons_domain::publication::PublicationIdentity;
 
 use crate::provider_state::VerifiedCopiesStore;
 
@@ -61,6 +64,26 @@ pub struct PublicationState {
     /// The publication surface lock: held across a whole approve, publish,
     /// or list, so the Catalog's replay-then-append is never interleaved.
     surface: Mutex<()>,
+    /// The publications whose provider transfer (an upload retry or a
+    /// hydrate) is running, as lowercase hex. A transfer holds no surface
+    /// lock while the CLI moves bytes, so this set is what keeps a second
+    /// transfer of the same publication out.
+    transfers: Mutex<BTreeSet<String>>,
+}
+
+/// The right to run one publication's provider transfer, released on drop
+/// (also when the transfer panics).
+#[derive(Debug)]
+pub struct TransferGuard<'a> {
+    transfers: &'a Mutex<BTreeSet<String>>,
+    publication: String,
+}
+
+impl Drop for TransferGuard<'_> {
+    fn drop(&mut self) {
+        crate::lock_recovery::lock(self.transfers, "publication_transfers")
+            .remove(&self.publication);
+    }
 }
 
 impl PublicationState {
@@ -75,7 +98,25 @@ impl PublicationState {
             quarantine: app_local_data_dir.join(QUARANTINE_DIR),
             verified_copies: VerifiedCopiesStore::under(app_local_data_dir),
             surface: Mutex::new(()),
+            transfers: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    /// Claim `publication`'s provider transfer: `None` when one is already
+    /// running for it. Taken under the surface lock, together with the
+    /// validation that justifies the transfer, and held across the
+    /// transfer, which runs without the surface lock.
+    #[must_use]
+    pub fn begin_transfer(&self, publication: &PublicationIdentity) -> Option<TransferGuard<'_>> {
+        let hex = publication.to_hex();
+        // Lazily: a guard built for a refused claim would release the
+        // running transfer's entry when it dropped.
+        let claimed = crate::lock_recovery::lock(&self.transfers, "publication_transfers")
+            .insert(hex.clone());
+        claimed.then(|| TransferGuard {
+            transfers: &self.transfers,
+            publication: hex,
+        })
     }
 
     /// Take the publication surface lock for the duration of one command
@@ -95,6 +136,7 @@ mod tests {
     use omnifrons_app::{WorkspaceRoot, blob_store::DeviceAssetPath};
     #[cfg(unix)]
     use omnifrons_domain::publication::AssetRootId;
+    use omnifrons_domain::publication::PublicationIdentity;
 
     #[test]
     fn the_default_paths_sit_under_the_application_data_directory() {
@@ -123,6 +165,26 @@ mod tests {
         assert!(state.surface.try_lock().is_err(), "held");
         drop(guard);
         assert!(state.surface.try_lock().is_ok(), "released");
+    }
+
+    /// One transfer per publication: a second claim of the same one is
+    /// refused while the first guard lives, another publication's is not,
+    /// and dropping the guard (also by a panic) frees it.
+    #[test]
+    fn a_publication_has_one_transfer_at_a_time() {
+        let state = PublicationState::under(std::path::Path::new("/tmp/app-data"));
+        let one = PublicationIdentity(omnifrons_domain::executable::Sha256Digest([1; 32]));
+        let two = PublicationIdentity(omnifrons_domain::executable::Sha256Digest([2; 32]));
+        let guard = state.begin_transfer(&one).expect("claimed");
+        assert!(state.begin_transfer(&one).is_none(), "already running");
+        assert!(state.begin_transfer(&two).is_some(), "another publication");
+        drop(guard);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.begin_transfer(&one).expect("claimed again");
+            panic!("the transfer panicked");
+        }));
+        assert!(panicked.is_err());
+        assert!(state.begin_transfer(&one).is_some(), "freed by the unwind");
     }
 
     /// S5: a panic while the surface is held poisons its lock; the surface

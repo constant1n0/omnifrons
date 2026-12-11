@@ -546,8 +546,11 @@ export type ShellErrorCode =
   | VaultShellCode
   /**
    * The heavy-asset provider's own codes (issue #269: the Proton Drive
-   * provider's setup, upload retry and hydration, and `over-limit`):
-   * declared once in `./provider.ts`, whose wrappers answer them.
+   * provider's setup, upload retry and hydration, and `over-limit`),
+   * including the two not provider-prefixed, `observation-unavailable`
+   * (a hydrate that could not remember its verified copy) and
+   * `transfer-in-flight` (a second transfer of one publication): declared
+   * once in `./provider.ts`, whose wrappers answer them.
    */
   | ProviderShellCode
 

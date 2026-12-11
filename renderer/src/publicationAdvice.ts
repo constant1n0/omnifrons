@@ -39,12 +39,12 @@ export function publicationAdvice(publication: Publication): PublicationAdvice {
               ? SENTENCES.noRemote
               : SENTENCES.pending,
         retry: true,
-        download,
+        download: false,
       }
     case 'unavailable':
-      return { sentence: SENTENCES.unavailable, retry: true, download }
+      return { sentence: SENTENCES.unavailable, retry: true, download: false }
     case 'failed':
-      return { sentence: SENTENCES.failed, retry: false, download }
+      return { sentence: SENTENCES.failed, retry: false, download: false }
     case 'synced':
       return { sentence: download ? SENTENCES.remoteOnly : null, retry: false, download }
     default:

@@ -105,6 +105,9 @@ fn read_bounded(file: &Path, max: u64) -> Result<Option<Vec<u8>>, DeviceFileErro
     Ok(Some(bytes))
 }
 
+/// Distinguishes the scratch files of one process's concurrent writes.
+static SCRATCH_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Replace `file` with `bytes` atomically and owner-only: the content is
 /// written and synced to a temporary file beside it, then renamed over it,
 /// so a crash leaves the old file or the new one, never a partial one.
@@ -115,7 +118,14 @@ fn write_atomic(file: &Path, bytes: &[u8]) -> Result<(), DeviceFileError> {
         .and_then(|name| name.to_str())
         .ok_or(DeviceFileError::WriteFailed)?;
     create_owner_only_dir(dir).map_err(|_| DeviceFileError::WriteFailed)?;
-    let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    // Unique per call, not per process: two saves in one process (a double
+    // click on Approve) must never share a scratch file, or one's cleanup
+    // would remove the other's content before its rename.
+    let temp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        SCRATCH_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let written = write_owner_only(&temp, bytes)
         .and_then(|()| std::fs::rename(&temp, file))
         .map_err(|_| DeviceFileError::WriteFailed);
@@ -438,6 +448,29 @@ impl VerifiedCopiesStore {
         Ok(stored.publication_ids.into_iter().collect())
     }
 
+    /// Whether [`Self::record`] could remember `publication` now: the file
+    /// is readable and valid, and has room unless the publication is
+    /// already remembered (which writes nothing). Checked before a
+    /// download, so a transfer that could not be remembered never starts.
+    /// Writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`DeviceFileError::Unreadable`] or [`DeviceFileError::Corrupt`] as
+    /// [`Self::load`]; [`DeviceFileError::WriteFailed`] when the file is at
+    /// its bound and `publication` is not in it.
+    pub fn ensure_recordable(
+        &self,
+        publication: &PublicationIdentity,
+    ) -> Result<(), DeviceFileError> {
+        let ids = self.load()?;
+        if ids.contains(&publication.to_hex()) || ids.len() < MAX_COPIES {
+            Ok(())
+        } else {
+            Err(DeviceFileError::WriteFailed)
+        }
+    }
+
     /// Remember that this device verified `publication`'s bytes. The whole
     /// file is replaced atomically; a publication already remembered
     /// writes nothing. The caller holds the publication surface lock, so
@@ -470,7 +503,7 @@ mod tests {
     use super::{
         ConfiguredProvider, DeviceFileError, PROVIDER_CONFIG_FILE, ProviderChoice,
         ProviderConfigStore, ProviderSetup, ProviderStatus, VERIFIED_COPIES_FILE,
-        VerifiedCopiesStore,
+        VERIFIED_COPIES_SCHEMA, VerifiedCopiesStore,
     };
     #[cfg(unix)]
     use crate::executable_state::CandidateId;
@@ -478,7 +511,6 @@ mod tests {
     use omnifrons_domain::executable::ApprovalId;
     #[cfg(unix)]
     use omnifrons_domain::executable::ExecutableIdentity;
-    #[cfg(unix)]
     use omnifrons_domain::publication::PublicationIdentity;
     use std::path::{Path, PathBuf};
 
@@ -713,6 +745,19 @@ mod tests {
         assert_eq!(setup.resolve(&state2), Ok(ProviderChoice::Stale));
     }
 
+    /// A configuration that cannot be read is an error, never the local
+    /// directory: publishing, which resolves the provider first, refuses
+    /// rather than silently falling back (the read-only list degrades on
+    /// the same fault; see `publications_for_with`).
+    #[test]
+    fn an_unreadable_configuration_never_resolves_to_the_local_directory() {
+        let dir = TempDir::new("resolve-corrupt");
+        let state = ExecutableState::open(dir.path().join("approvals")).expect("store");
+        let setup = ProviderSetup::under(dir.path());
+        std::fs::write(dir.path().join(PROVIDER_CONFIG_FILE), "not json").expect("file");
+        assert_eq!(setup.resolve(&state), Err(DeviceFileError::Corrupt));
+    }
+
     /// A choice never prints the binary's path.
     #[test]
     fn a_choice_and_a_configured_provider_never_debug_print_the_path() {
@@ -792,6 +837,86 @@ mod tests {
             std::fs::write(dir.path().join(VERIFIED_COPIES_FILE), text).expect("file");
             assert_eq!(store.load(), Err(DeviceFileError::Corrupt), "{text}");
         }
+    }
+
+    /// Concurrent saves (a double click on Approve) never share a scratch
+    /// file: every save succeeds and the file left is one whole
+    /// configuration, whichever save won. (Unix only: replacing one file
+    /// from several threads at once is not promised by Windows' rename.)
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_saves_leave_one_valid_configuration() {
+        let dir = TempDir::new("concurrent-save");
+        let store = ProviderConfigStore::under(dir.path());
+        let barrier = std::sync::Barrier::new(8);
+        for round in 0..25_u64 {
+            let results: Vec<Result<(), DeviceFileError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..8_u64)
+                    .map(|n| {
+                        let (store, barrier) = (&store, &barrier);
+                        scope.spawn(move || {
+                            barrier.wait();
+                            store.save(&ConfiguredProvider {
+                                approval_id: ApprovalId(round * 8 + n),
+                                path: PathBuf::from(format!("/opt/p{n}/proton-drive")),
+                            })
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("joined"))
+                    .collect()
+            });
+            assert!(
+                results.iter().all(Result::is_ok),
+                "round {round}: {results:?}"
+            );
+            let loaded = store.load().expect("one whole file").expect("configured");
+            assert!(loaded.path.starts_with("/opt/"));
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .filter(|name| name != PROVIDER_CONFIG_FILE)
+            .collect();
+        assert!(leftovers.is_empty(), "scratch left: {leftovers:?}");
+    }
+
+    /// Before a download, the observation must be recordable: a missing
+    /// file, a readable one with room, and a publication already remembered
+    /// pass; a corrupt file, and one at its cap for a new publication, do
+    /// not. Nothing is written by the check.
+    #[test]
+    fn the_observation_is_checked_before_a_download() {
+        let dir = TempDir::new("copies-recordable");
+        let store = VerifiedCopiesStore::under(dir.path());
+        let file = dir.path().join(VERIFIED_COPIES_FILE);
+        let known = PublicationIdentity::from_hex(&format!("{:064x}", 7)).expect("id");
+        let fresh = PublicationIdentity::from_hex(&format!("{:064x}", 70_000)).expect("id");
+        assert_eq!(store.ensure_recordable(&fresh), Ok(()), "no file yet");
+        assert!(!file.exists(), "the check writes nothing");
+
+        std::fs::write(&file, "garbage").expect("file");
+        assert_eq!(
+            store.ensure_recordable(&fresh),
+            Err(DeviceFileError::Corrupt)
+        );
+
+        let ids: Vec<String> = (0..10_000_u64).map(|n| format!("{n:064x}")).collect();
+        let full = serde_json::json!({"schema": VERIFIED_COPIES_SCHEMA, "publicationIds": ids});
+        std::fs::write(&file, full.to_string()).expect("file");
+        assert_eq!(
+            store.ensure_recordable(&fresh),
+            Err(DeviceFileError::WriteFailed),
+            "at the cap, a new publication cannot be recorded"
+        );
+        assert_eq!(
+            store.ensure_recordable(&known),
+            Ok(()),
+            "a publication already remembered writes nothing"
+        );
     }
 
     /// A record that cannot be written keeps the earlier observations.

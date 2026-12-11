@@ -1871,6 +1871,7 @@ describe('slice 5b closed sets', () => {
         case 'provider-object-missing':
         case 'over-limit':
         case 'observation-unavailable':
+        case 'transfer-in-flight':
           return code
         default: {
           const unreachable: never = code
@@ -2002,8 +2003,9 @@ describe('slice 5b closed sets', () => {
       'provider-object-missing',
       'over-limit',
       'observation-unavailable',
+      'transfer-in-flight',
     ]
-    expect(new Set(codes).size).toBe(122)
+    expect(new Set(codes).size).toBe(123)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -4087,6 +4089,7 @@ const SHELL_ERROR_CODES = [
   'provider-object-missing',
   'over-limit',
   'observation-unavailable',
+  'transfer-in-flight',
 ] as const
 /** Every token {@link ApprovalStatus} declares. */
 const APPROVAL_STATUSES = ['active', 'revoked'] as const

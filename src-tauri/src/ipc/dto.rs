@@ -2472,6 +2472,10 @@ pub enum ShellErrorCode {
     /// A hydrated copy verified, but this device could not remember it
     /// (the per-device observation file): availability stays as it was.
     ObservationUnavailable,
+    /// `artifact_retry_upload` or `artifact_hydrate` for a publication
+    /// whose transfer is already running (issue #269): the second call is
+    /// refused before it touches the provider. Other commands proceed.
+    TransferInFlight,
 }
 
 /// Structured detail for a [`ShellError`], carrying values a fixed
@@ -8741,6 +8745,7 @@ mod tests {
                 ShellErrorCode::ObservationUnavailable,
                 "observation-unavailable",
             ),
+            (ShellErrorCode::TransferInFlight, "transfer-in-flight"),
         ] {
             assert_eq!(
                 json(&ShellError::new(code, "m")),

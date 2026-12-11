@@ -50,9 +50,9 @@ function answering(answer: unknown): { cmd: string; args: unknown }[] {
 
 /** The kebab-case tokens of the variants `enumName` closes in `dto.rs`. */
 function rustVariants(enumName: string): string[] {
-  const start = DTO_SOURCE.replace(/\r\n/g, '\n').indexOf(`pub enum ${enumName} {`)
-  if (start === -1) throw new Error(`${enumName} was not found in dto.rs`)
   const source = DTO_SOURCE.replace(/\r\n/g, '\n')
+  const start = source.indexOf(`pub enum ${enumName} {`)
+  if (start === -1) throw new Error(`${enumName} was not found in dto.rs`)
   const body = source.slice(start, source.indexOf('\n}', start))
   return [...body.matchAll(/^\s{4}([A-Z]\w*),$/gm)].map((match) =>
     (match[1] ?? '').replace(/(?<!^)([A-Z])/g, '-$1').toLowerCase(),
@@ -122,10 +122,10 @@ describe('the explicit upload retry and hydration', () => {
 })
 
 describe('the provider codes and states, read against the shell', () => {
-  it('lists every code dto.rs declares from ProviderNotConfigured to ObservationUnavailable, and no other', () => {
+  it('lists every code dto.rs declares from ProviderNotConfigured to TransferInFlight, and no other', () => {
     const codes = rustVariants('ShellErrorCode')
     const from = codes.indexOf('provider-not-configured')
-    const to = codes.indexOf('observation-unavailable')
+    const to = codes.indexOf('transfer-in-flight')
     expect(from).toBeGreaterThan(-1)
     expect(codes.slice(from, to + 1).sort()).toEqual([...PROVIDER_SHELL_CODES].sort())
   })

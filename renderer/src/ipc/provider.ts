@@ -22,7 +22,11 @@ import { isShellError, type CandidateId, type Publication } from './harness'
 /**
  * The provider's own error codes: the setup's, `artifact_retry_upload` and
  * `artifact_hydrate`'s, and `over-limit` (a publish refused before any byte
- * was copied). Declared once here; `./harness.ts` folds them into its
+ * was copied). Two are not provider-prefixed: `observation-unavailable`
+ * (a hydrate that could not remember the verified copy on this device,
+ * checked before the download and again after it) and `transfer-in-flight`
+ * (a second retry or hydrate of a publication whose transfer is already
+ * running). Declared once here; `./harness.ts` folds them into its
  * `ShellErrorCode`.
  */
 export const PROVIDER_SHELL_CODES = [
@@ -35,6 +39,7 @@ export const PROVIDER_SHELL_CODES = [
   'provider-object-missing',
   'over-limit',
   'observation-unavailable',
+  'transfer-in-flight',
 ] as const
 export type ProviderShellCode = (typeof PROVIDER_SHELL_CODES)[number]
 
@@ -153,8 +158,8 @@ export async function providerApprove(candidateId: CandidateId): Promise<Provide
  * # Errors
  * Rejects with `provider-not-configured`, `provider-approval-stale`,
  * `refused` (the record is `synced` or `failed`), `invalid-request`,
- * `run-active`, `work-area-invalid`, `destination-invalid` or
- * `catalog-unavailable`.
+ * `run-active`, `transfer-in-flight`, `work-area-invalid`,
+ * `destination-invalid` or `catalog-unavailable`.
  */
 export async function artifactRetryUpload(publicationId: string): Promise<Publication> {
   return invoke('artifact_retry_upload', { publicationId })
@@ -171,8 +176,8 @@ export async function artifactRetryUpload(publicationId: string): Promise<Public
  * `refused` (the record is not `synced`), `provider-unprovisioned`,
  * `provider-unavailable`, `provider-refused`, `provider-object-missing`,
  * `integrity-mismatch` (nothing kept), `destination-invalid`,
- * `observation-unavailable`, `invalid-request`, `work-area-invalid` or
- * `catalog-unavailable`.
+ * `observation-unavailable`, `transfer-in-flight`, `invalid-request`,
+ * `work-area-invalid` or `catalog-unavailable`.
  */
 export async function artifactHydrate(publicationId: string): Promise<Publication> {
   return invoke('artifact_hydrate', { publicationId })
@@ -190,7 +195,8 @@ export const PROVIDER_FAILURE_SENTENCES: Record<ProviderShellCode | 'integrity-m
   'provider-refused': 'Proton Drive refused this file. Trying again will not help until that changes.',
   'provider-object-missing': 'Proton Drive no longer holds this file.',
   'over-limit': 'This file is larger than Proton Drive accepts, so nothing was copied.',
-  'observation-unavailable': 'The download was checked, but this device could not remember it. Try again.',
+  'observation-unavailable': 'This device could not record the download. Try again.',
+  'transfer-in-flight': 'This file is already being transferred. Wait for that to finish.',
   'integrity-mismatch': 'The downloaded bytes did not match the recorded digest, so nothing was kept.',
 }
 

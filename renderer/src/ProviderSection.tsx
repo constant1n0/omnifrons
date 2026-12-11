@@ -23,9 +23,21 @@ const STATE_SENTENCES: Record<ProviderSetupState, string> = {
 /** What the last pick or approval left to say. */
 type Note = { kind: 'refused'; text: string } | { kind: 'closed' } | null
 
-function noteFor(error: unknown): Note {
+/** A closed picker is a quiet note; any other failure of the pick is its own sentence. */
+function pickNote(error: unknown): Note {
   if (isShellError(error) && error.code === 'no-candidate') return { kind: 'closed' }
   return { kind: 'refused', text: providerFailureSentence(error) }
+}
+
+/**
+ * The approval's `no-candidate` is not a closed picker: the shell no longer
+ * knows the file that was chosen (for example after a restart), so it says
+ * so, and the user chooses it again.
+ */
+const UNKNOWN_CANDIDATE_SENTENCE = 'The chosen file is no longer known; choose it again.'
+
+function isUnknownCandidate(error: unknown): boolean {
+  return isShellError(error) && error.code === 'no-candidate'
 }
 
 /**
@@ -74,7 +86,11 @@ export function ProviderSection() {
       (error: unknown) => {
         if (!mounted.current) return
         setBusy(false)
-        setNote(noteFor(error))
+        // A failed (or closed) re-pick leaves no earlier pick behind: the
+        // Approve button must never approve a file the user is no longer
+        // looking at.
+        setProbe(null)
+        setNote(pickNote(error))
       },
     )
   }
@@ -94,7 +110,13 @@ export function ProviderSection() {
       (error: unknown) => {
         if (!mounted.current) return
         setBusy(false)
-        setNote(noteFor(error))
+        if (isUnknownCandidate(error)) {
+          // The dead candidate and its Approve button go; the user chooses again.
+          setProbe(null)
+          setNote({ kind: 'refused', text: UNKNOWN_CANDIDATE_SENTENCE })
+          return
+        }
+        setNote({ kind: 'refused', text: providerFailureSentence(error) })
       },
     )
   }

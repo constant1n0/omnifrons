@@ -14,7 +14,7 @@
 //! a `PATH` lookup -- and a changed, moved or revoked binary refuses the
 //! provider (`provider-approval-stale`) instead of falling back to another.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 
 use omnifrons_adapters::{
@@ -23,13 +23,14 @@ use omnifrons_adapters::{
 use omnifrons_app::blob_store::{
     BlobStoreError, BlobStorePort, DeviceAssetPath, ProviderCapabilities, StagedObject,
 };
-use omnifrons_app::catalog_store::CatalogStore as _;
+use omnifrons_app::catalog_store::{CatalogStore, CatalogStoreError};
 use omnifrons_app::hydration::{HydrationError, HydrationPorts, hydrate};
 use omnifrons_app::publication::{RetryError, RetryPorts, retry_provider_upload};
 use omnifrons_app::work_area::WorkAreaRoot;
 use omnifrons_app::{ExecutableProber as _, WorkspaceRoot};
 use omnifrons_domain::publication::{
-    Availability, ProviderLocator, ProviderState, PublicationIdentity,
+    Availability, CatalogRecord, DisplayName, ProviderLocator, ProviderState, ProviderStateChange,
+    PublicationIdentity,
 };
 use omnifrons_supervisor::TokioProcessSupervisor;
 use tauri::{AppHandle, Manager as _};
@@ -175,9 +176,133 @@ fn availability_for(
     ))
 }
 
+/// The refusal for a second transfer of a publication that is already
+/// transferring. Nothing ran.
+fn transfer_in_flight() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::TransferInFlight,
+        "a transfer of this publication is already running",
+    )
+}
+
+/// The refusal for a retry whose provider outcome the Catalog could not
+/// record.
+fn outcome_not_recorded() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::CatalogUnavailable,
+        "the upload ended, but the catalog could not record its outcome",
+    )
+}
+
+/// A Catalog view of one record that defers the retry's write. The retry
+/// runs without the publication surface lock, so it must not touch the
+/// Catalog file: it reads the record the preparing phase validated and
+/// hands back the one change it would append, for [`settle_retry`] to
+/// apply under the lock.
+struct DeferredCatalog {
+    record: CatalogRecord,
+    change: RefCell<Option<ProviderStateChange>>,
+}
+
+impl CatalogStore for DeferredCatalog {
+    fn list(&self) -> Result<Vec<CatalogRecord>, CatalogStoreError> {
+        Ok(vec![self.record.clone()])
+    }
+
+    fn register(&mut self, _: CatalogRecord) -> Result<(), CatalogStoreError> {
+        Err(CatalogStoreError::WriteFailed)
+    }
+
+    fn add_alias(
+        &mut self,
+        _: &PublicationIdentity,
+        _: DisplayName,
+    ) -> Result<(), CatalogStoreError> {
+        Err(CatalogStoreError::WriteFailed)
+    }
+
+    fn record_provider_state(
+        &self,
+        id: &PublicationIdentity,
+        change: ProviderStateChange,
+    ) -> Result<(), CatalogStoreError> {
+        if id != &self.record.publication_id {
+            return Err(CatalogStoreError::Unknown);
+        }
+        *self.change.borrow_mut() = Some(change);
+        Ok(())
+    }
+}
+
+/// The wire error for a failed [`retry_provider_upload`].
+fn retry_failure(error: &RetryError) -> ShellError {
+    match error {
+        RetryError::Unknown => invalid("no registered publication has that id"),
+        RetryError::NotRetryable(_) => {
+            refused("the provider upload is retried only while it is pending or unavailable")
+        }
+        RetryError::NoLocator => refused("the record has no provider locator to upload from"),
+        RetryError::Catalog(error) => ShellError::from(*error),
+        RetryError::NotRecorded(_) => outcome_not_recorded(),
+    }
+}
+
+/// Record a finished retry's `change` in the Catalog, under the surface
+/// lock, and return the record as it stands before the append.
+///
+/// The record may have moved while the transfer ran without the lock, so
+/// the change is applied only to a record that is still open (`pending` or
+/// `unavailable`) and does not already say what the change says: a record
+/// that already matches is not appended to a second time, and one that was
+/// concluded meanwhile (`synced` or `failed`) is never overwritten by an
+/// older answer.
+///
+/// # Errors
+///
+/// `catalog-unavailable` when the record cannot be read or the append
+/// fails; `invalid-request` when the record is gone.
+pub(crate) fn settle_retry(
+    catalog: &dyn CatalogStore,
+    id: &PublicationIdentity,
+    change: Option<ProviderStateChange>,
+) -> Result<CatalogRecord, ShellError> {
+    let current = catalog
+        .find(id)
+        .map_err(|_| outcome_not_recorded())?
+        .ok_or_else(|| invalid("no registered publication has that id"))?;
+    if let Some(change) = change {
+        let open = matches!(
+            current.provider.state,
+            ProviderState::Pending | ProviderState::Unavailable
+        );
+        if open && !change.matches(&current.provider) {
+            catalog
+                .record_provider_state(id, change)
+                .map_err(|_| outcome_not_recorded())?;
+        } else if !open {
+            tracing::info!(
+                "the record concluded while its retry ran; the older outcome was not recorded"
+            );
+        }
+    }
+    Ok(current)
+}
+
 /// Re-run the provider upload for one registered publication (HAP-001-R30),
-/// an explicit user action. The publication surface lock is held for the
-/// whole upload, like a publish.
+/// an explicit user action, in three phases so a slow transfer never blocks
+/// the other commands:
+///
+/// 1. **Prepare**, under the publication surface lock: refuse while a run is
+///    active, validate the id, the provider and the record, open the
+///    provider, and claim the publication's transfer (a second retry or
+///    hydrate of the same publication is refused with `transfer-in-flight`).
+/// 2. **Transfer**, without the lock: the upload and its confirmation over
+///    a [`DeferredCatalog`], which reads the validated record and only
+///    remembers the change it would append.
+/// 3. **Settle**, under the lock again: [`settle_retry`] appends the change
+///    to a record that is still open. A failure in the answer's follow-up
+///    (the re-read, the availability) never turns the recorded outcome into
+///    an error.
 ///
 /// # Errors
 ///
@@ -185,8 +310,9 @@ fn availability_for(
 /// registered publication; `provider-not-configured` and
 /// `provider-approval-stale` when no approved provider can run; `refused`
 /// for a record whose provider state is `synced` or `failed` (or that has
-/// no locator): nothing ran; `work-area-invalid`, `destination-invalid` and
-/// `catalog-unavailable` as the other publication commands answer them.
+/// no locator): nothing ran; `transfer-in-flight`; `work-area-invalid`,
+/// `destination-invalid` and `catalog-unavailable` as the other publication
+/// commands answer them.
 pub fn retry_upload(
     workspace: &WorkspaceRoot,
     publication: &PublicationState,
@@ -194,47 +320,68 @@ pub fn retry_upload(
     choice: &ProviderChoice,
     publication_id: &str,
 ) -> Result<PublicationDto, ShellError> {
-    let _surface = publication.lock_surface();
-    if run_activity.any_running() {
-        return Err(run_active());
-    }
-    let id = PublicationIdentity::from_hex(publication_id)
-        .ok_or_else(|| invalid("the publication id is not 64 hex characters"))?;
-    require_proton(choice)?;
-    let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
-    let catalog = JsonlCatalogStore::open(workspace)?;
-    let record = catalog
-        .find(&id)?
-        .ok_or_else(|| invalid("no registered publication has that id"))?;
-    let provider = open_provider(
-        publication,
-        workspace,
-        &work_area,
-        record.asset_root_id(),
-        choice,
-    )?;
+    // Phase 1: prepare.
+    let (id, deferred, provider, _transfer) = {
+        let _surface = publication.lock_surface();
+        if run_activity.any_running() {
+            return Err(run_active());
+        }
+        let id = PublicationIdentity::from_hex(publication_id)
+            .ok_or_else(|| invalid("the publication id is not 64 hex characters"))?;
+        require_proton(choice)?;
+        let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
+        let record = JsonlCatalogStore::open(workspace)?
+            .find(&id)?
+            .ok_or_else(|| invalid("no registered publication has that id"))?;
+        let provider = open_provider(
+            publication,
+            workspace,
+            &work_area,
+            record.asset_root_id(),
+            choice,
+        )?;
+        let transfer = publication
+            .begin_transfer(&id)
+            .ok_or_else(transfer_in_flight)?;
+        let deferred = DeferredCatalog {
+            record,
+            change: RefCell::new(None),
+        };
+        (id, deferred, provider, transfer)
+    };
+
+    // Phase 2: transfer, without the surface lock.
     let outcome = retry_provider_upload(
         &RetryPorts {
             provider: provider.port(),
-            catalog: &catalog,
+            catalog: &deferred,
         },
         &id,
         &mut |_| {},
     )
-    .map_err(|error| match error {
-        RetryError::Unknown => invalid("no registered publication has that id"),
-        RetryError::NotRetryable(_) => {
-            refused("the provider upload is retried only while it is pending or unavailable")
-        }
-        RetryError::NoLocator => refused("the record has no provider locator to upload from"),
-        RetryError::Catalog(error) => ShellError::from(error),
-        RetryError::NotRecorded(_) => ShellError::new(
-            ShellErrorCode::CatalogUnavailable,
-            "the upload ended, but the catalog could not record its outcome",
-        ),
-    })?;
-    let current = catalog.find(&id)?.unwrap_or(record);
-    let availability = availability_for(publication, workspace, &id, current.provider.state)?;
+    .map_err(|error| retry_failure(&error))?;
+
+    // Phase 3: settle, under the lock.
+    let _surface = publication.lock_surface();
+    let catalog = JsonlCatalogStore::open(workspace).map_err(|_| outcome_not_recorded())?;
+    let before = settle_retry(&catalog, &id, deferred.change.take())?;
+    // The outcome is recorded; nothing below may fail the answer.
+    let current = if let Ok(Some(record)) = catalog.find(&id) {
+        record
+    } else {
+        tracing::warn!(
+            "the record could not be re-read after its retry; answering with the outcome"
+        );
+        before
+    };
+    let availability = availability_for(publication, workspace, &id, current.provider.state)
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                code = ?error.code,
+                "the availability could not be read after the retry; reported as unknown"
+            );
+            AvailabilityTag::Unknown
+        });
     Ok(PublicationDto::from_record(&current, availability).with_provider_outcome(&outcome))
 }
 
@@ -318,21 +465,46 @@ fn hydration_failure(error: HydrationError, provider: Option<BlobStoreError>) ->
     }
 }
 
+/// The refusal for an observation this device could not (or could not have)
+/// remembered.
+fn observation_unavailable() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::ObservationUnavailable,
+        "this device could not remember the verified copy",
+    )
+}
+
 /// Bring one synced publication's bytes to this device (HAP-001-R27): an
 /// explicit user action. The provider streams the object into a staged copy
 /// that becomes visible only after its digest and size verify; this device
 /// then remembers the verified copy, so the publication is `local` from
-/// then on. The publication surface lock is held for the whole download.
+/// then on. Three phases, so a slow download never blocks the other
+/// commands:
+///
+/// 1. **Prepare**, under the publication surface lock: validate the id, the
+///    provider and the record (it must be `synced`), check that the
+///    observation can be recorded before any byte moves, build the source
+///    and destination, and claim the publication's transfer (a second
+///    retry or hydrate of the same publication is refused with
+///    `transfer-in-flight`).
+/// 2. **Transfer**, without the lock: the download, its verification and
+///    the staged copy becoming visible. It reads and writes only the
+///    device asset path and the CLI's cache.
+/// 3. **Record**, under the lock again: the verified copy is remembered.
+///    The observation is idempotent per publication and rewritten whole
+///    from what the file holds then, so a change meanwhile is tolerated and
+///    a copy is never recorded twice.
 ///
 /// # Errors
 ///
 /// `invalid-request` for an id that is malformed or names no registered
 /// publication; `provider-not-configured` and `provider-approval-stale`
 /// when no approved provider can run; `refused` unless the record is
-/// `synced` (R27); `provider-unprovisioned`, `provider-unavailable`,
-/// `provider-refused`, `provider-object-missing`, `integrity-mismatch`
-/// (nothing kept), `destination-invalid`; `observation-unavailable` when
-/// the copy verified but this device could not remember it; and the
+/// `synced` (R27); `observation-unavailable` when the verified-copies file
+/// cannot take the observation (checked before the download) or could not
+/// record it after; `transfer-in-flight`; `provider-unprovisioned`,
+/// `provider-unavailable`, `provider-refused`, `provider-object-missing`,
+/// `integrity-mismatch` (nothing kept), `destination-invalid`; and the
 /// work-area and catalog codes of the other publication commands.
 pub fn hydrate_publication(
     workspace: &WorkspaceRoot,
@@ -340,35 +512,49 @@ pub fn hydrate_publication(
     choice: &ProviderChoice,
     publication_id: &str,
 ) -> Result<PublicationDto, ShellError> {
-    let _surface = publication.lock_surface();
-    let id = PublicationIdentity::from_hex(publication_id)
-        .ok_or_else(|| invalid("the publication id is not 64 hex characters"))?;
-    let ProviderChoice::Proton { binary } = choice else {
-        return Err(require_proton(choice).expect_err("only a Proton choice passes"));
+    // Phase 1: prepare.
+    let (id, record, source, destination, _transfer) = {
+        let _surface = publication.lock_surface();
+        let id = PublicationIdentity::from_hex(publication_id)
+            .ok_or_else(|| invalid("the publication id is not 64 hex characters"))?;
+        let ProviderChoice::Proton { binary } = choice else {
+            return Err(require_proton(choice).expect_err("only a Proton choice passes"));
+        };
+        let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
+        let record = JsonlCatalogStore::open(workspace)?
+            .find(&id)?
+            .ok_or_else(|| invalid("no registered publication has that id"))?;
+        if record.provider.state != ProviderState::Synced {
+            return Err(hydration_failure(HydrationError::NotSynced, None));
+        }
+        // Before any byte moves: a download that could not be remembered
+        // would repeat in full every time.
+        publication
+            .verified_copies
+            .ensure_recordable(&id)
+            .map_err(|_| observation_unavailable())?;
+        let asset_root = record.asset_root_id().clone();
+        let device_path = DeviceAssetPath::open(
+            &publication.asset_roots.join(asset_root.as_str()),
+            &[workspace],
+        )?;
+        let source = ProtonDriveCliBlobStore::new(
+            binary.clone(),
+            LocalDirBlobStore::open(&device_path, asset_root.clone()),
+            &device_path,
+            asset_root.clone(),
+            work_area
+                .path()
+                .join(crate::provider_state::PROTON_CACHE_DIR),
+        );
+        let destination = LocalDirBlobStore::open(&device_path, asset_root);
+        let transfer = publication
+            .begin_transfer(&id)
+            .ok_or_else(transfer_in_flight)?;
+        (id, record, source, destination, transfer)
     };
-    let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
-    let catalog = JsonlCatalogStore::open(workspace)?;
-    let record = catalog
-        .find(&id)?
-        .ok_or_else(|| invalid("no registered publication has that id"))?;
-    if record.provider.state != ProviderState::Synced {
-        return Err(hydration_failure(HydrationError::NotSynced, None));
-    }
-    let asset_root = record.asset_root_id().clone();
-    let device_path = DeviceAssetPath::open(
-        &publication.asset_roots.join(asset_root.as_str()),
-        &[workspace],
-    )?;
-    let source = ProtonDriveCliBlobStore::new(
-        binary.clone(),
-        LocalDirBlobStore::open(&device_path, asset_root.clone()),
-        &device_path,
-        asset_root.clone(),
-        work_area
-            .path()
-            .join(crate::provider_state::PROTON_CACHE_DIR),
-    );
-    let destination = LocalDirBlobStore::open(&device_path, asset_root);
+
+    // Phase 2: transfer, without the surface lock.
     let recording = Recording {
         inner: &source,
         last_open_error: Cell::new(None),
@@ -384,13 +570,21 @@ pub fn hydrate_publication(
     )
     .map_err(|error| hydration_failure(error, recording.last_open_error.get()))?;
     debug_assert_eq!(verified, Availability::Local);
-    publication.verified_copies.record(&id).map_err(|_| {
-        ShellError::new(
-            ShellErrorCode::ObservationUnavailable,
-            "the copy verified, but this device could not remember it",
-        )
-    })?;
-    Ok(PublicationDto::from_record(&record, AvailabilityTag::Local))
+
+    // Phase 3: record, under the lock.
+    let _surface = publication.lock_surface();
+    publication
+        .verified_copies
+        .record(&id)
+        .map_err(|_| observation_unavailable())?;
+    let current = JsonlCatalogStore::open(workspace)
+        .ok()
+        .and_then(|catalog| catalog.find(&id).ok().flatten())
+        .unwrap_or(record);
+    Ok(PublicationDto::from_record(
+        &current,
+        AvailabilityTag::Local,
+    ))
 }
 
 /// Where this device's provider stands.

@@ -103,4 +103,62 @@ describe('ProviderSection', () => {
     expect((await screen.findByRole('alert')).textContent).toBe('That file is not a program this device can run.')
     expect(screen.queryByLabelText('Chosen program')).toBeNull()
   })
+
+  it('clears an earlier pick, and its Approve button, when a later pick is refused or closed', async () => {
+    let answer: () => unknown = () => PROBE
+    mockIPC((cmd) => {
+      if (cmd === 'provider_status') return status('not-configured')
+      return answer()
+    })
+    render(<ProviderSection />)
+    await waitFor(() => expect(stateLine()).toContain('Not set up'))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Choose proton-drive program' }))
+    await screen.findByRole('button', { name: 'Approve this program' })
+
+    answer = () => Promise.reject({ code: 'not-executable', message: 'M' })
+    fireEvent.click(screen.getByRole('button', { name: 'Choose proton-drive program' }))
+    expect((await screen.findByRole('alert')).textContent).toBe('That file is not a program this device can run.')
+    expect(screen.queryByLabelText('Chosen program')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Approve this program' })).toBeNull()
+
+    answer = () => PROBE
+    fireEvent.click(screen.getByRole('button', { name: 'Choose proton-drive program' }))
+    await screen.findByRole('button', { name: 'Approve this program' })
+    answer = () => Promise.reject({ code: 'no-candidate', message: 'M' })
+    fireEvent.click(screen.getByRole('button', { name: 'Choose proton-drive program' }))
+    expect((await screen.findByRole('status')).textContent).toBe('No file was chosen.')
+    expect(screen.queryByRole('button', { name: 'Approve this program' })).toBeNull()
+  })
+
+  it('says an approval of an unknown file in its own sentence, as an alert, and drops the dead pick', async () => {
+    mockIPC((cmd) => {
+      if (cmd === 'provider_status') return status('not-configured')
+      if (cmd === 'provider_pick_and_probe') return PROBE
+      return Promise.reject({ code: 'no-candidate', message: 'M' })
+    })
+    render(<ProviderSection />)
+    await waitFor(() => expect(stateLine()).toContain('Not set up'))
+    fireEvent.click(screen.getByRole('button', { name: 'Choose proton-drive program' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve this program' }))
+
+    expect((await screen.findByRole('alert')).textContent).toBe('The chosen file is no longer known; choose it again.')
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Approve this program' })).toBeNull()
+  })
+
+  it('keeps the pick when an approval fails for another reason, so it can be tried again', async () => {
+    mockIPC((cmd) => {
+      if (cmd === 'provider_status') return status('not-configured')
+      if (cmd === 'provider_pick_and_probe') return PROBE
+      return Promise.reject({ code: 'approval-store-unavailable', message: 'M' })
+    })
+    render(<ProviderSection />)
+    await waitFor(() => expect(stateLine()).toContain('Not set up'))
+    fireEvent.click(screen.getByRole('button', { name: 'Choose proton-drive program' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve this program' }))
+
+    expect((await screen.findByRole('alert')).textContent).toBe('The approval could not be recorded.')
+    expect(screen.getByRole('button', { name: 'Approve this program' })).toBeTruthy()
+  })
 })
