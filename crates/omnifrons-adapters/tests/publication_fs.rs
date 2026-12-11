@@ -1098,7 +1098,8 @@ fn synced_change() -> omnifrons_domain::publication::ProviderStateChange {
         state: omnifrons_domain::publication::ProviderState::Synced,
         reason: None,
         confirmation_kind: Some("listing-size".to_string()),
-        at: SystemTime::UNIX_EPOCH + Duration::new(1_725_782_500, 7),
+        // A multiple of 100 ns: Windows keeps `SystemTime` in 100 ns ticks.
+        at: SystemTime::UNIX_EPOCH + Duration::new(1_725_782_500, 700),
     }
 }
 
@@ -1125,7 +1126,7 @@ fn a_provider_state_change_appends_one_line_and_leaves_the_earlier_lines_alone()
     assert_eq!(
         added,
         format!(
-            "{{\"event\":\"provider-state\",\"schema\":1,\"publicationId\":\"{}\",\"state\":\"synced\",\"reason\":null,\"confirmationKind\":\"listing-size\",\"at\":{{\"secs\":1725782500,\"nanos\":7}}}}\n",
+            "{{\"event\":\"provider-state\",\"schema\":1,\"publicationId\":\"{}\",\"state\":\"synced\",\"reason\":null,\"confirmationKind\":\"listing-size\",\"at\":{{\"secs\":1725782500,\"nanos\":700}}}}\n",
             "11".repeat(32)
         )
     );
