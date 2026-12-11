@@ -271,10 +271,7 @@ pub(crate) fn settle_retry(
         .map_err(|_| outcome_not_recorded())?
         .ok_or_else(|| invalid("no registered publication has that id"))?;
     if let Some(change) = change {
-        let open = matches!(
-            current.provider.state,
-            ProviderState::Pending | ProviderState::Unavailable
-        );
+        let open = is_open(&current);
         if open && !change.matches(&current.provider) {
             catalog
                 .record_provider_state(id, change)
@@ -286,6 +283,40 @@ pub(crate) fn settle_retry(
         }
     }
     Ok(current)
+}
+
+/// The record the retry answers with: the record re-read after the append
+/// or, when that read fails, the record as it stood before the append with
+/// the recorded `change` applied to it (state, reason, confirmation kind).
+/// Never the stale pre-append state: the change is applied under the same
+/// condition [`settle_retry`] appended it under, so a record that was
+/// concluded meanwhile, or already said it, keeps what it had.
+fn recorded_record(
+    catalog: &dyn CatalogStore,
+    id: &PublicationIdentity,
+    before: CatalogRecord,
+    change: Option<&ProviderStateChange>,
+) -> CatalogRecord {
+    if let Ok(Some(record)) = catalog.find(id) {
+        return record;
+    }
+    tracing::warn!("the record could not be re-read after its retry; answering with the outcome");
+    let mut record = before;
+    if let Some(change) = change
+        && is_open(&record)
+        && !change.matches(&record.provider)
+    {
+        record.apply_provider_state(change);
+    }
+    record
+}
+
+/// Whether a record's provider state still accepts a retry's answer.
+const fn is_open(record: &CatalogRecord) -> bool {
+    matches!(
+        record.provider.state,
+        ProviderState::Pending | ProviderState::Unavailable
+    )
 }
 
 /// Re-run the provider upload for one registered publication (HAP-001-R30),
@@ -364,16 +395,10 @@ pub fn retry_upload(
     // Phase 3: settle, under the lock.
     let _surface = publication.lock_surface();
     let catalog = JsonlCatalogStore::open(workspace).map_err(|_| outcome_not_recorded())?;
-    let before = settle_retry(&catalog, &id, deferred.change.take())?;
+    let change = deferred.change.take();
+    let before = settle_retry(&catalog, &id, change.clone())?;
     // The outcome is recorded; nothing below may fail the answer.
-    let current = if let Ok(Some(record)) = catalog.find(&id) {
-        record
-    } else {
-        tracing::warn!(
-            "the record could not be re-read after its retry; answering with the outcome"
-        );
-        before
-    };
+    let current = recorded_record(&catalog, &id, before, change.as_ref());
     let availability = availability_for(publication, workspace, &id, current.provider.state)
         .unwrap_or_else(|error| {
             tracing::warn!(
@@ -794,12 +819,23 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::test_support::fake_proton_drive;
-    use super::{approve_provider, hydration_failure, probe_candidate, provider_status_of};
+    use super::{
+        approve_provider, hydration_failure, probe_candidate, provider_status_of, recorded_record,
+    };
     use crate::executable_state::{CandidateId, ExecutableState};
     use crate::ipc::dto::{ProviderStatusTag, ShellErrorCode};
     use crate::provider_state::{ProviderChoice, ProviderSetup};
     use omnifrons_app::blob_store::BlobStoreError;
+    use omnifrons_app::catalog_store::{CatalogStore, CatalogStoreError};
     use omnifrons_app::hydration::HydrationError;
+    use omnifrons_domain::executable::Sha256Digest;
+    use omnifrons_domain::outbox::{ArtifactClass, DetectedType, RunId};
+    use omnifrons_domain::publication::{
+        ArtifactState, AssetRootId, CatalogId, CatalogRecord, DisplayName, Producer,
+        ProjectIdentity, Provenance, ProviderLocator, ProviderRecord, ProviderState,
+        ProviderStateChange, PublicationIdentity, RECORD_VERSION,
+    };
+    use std::time::{Duration, SystemTime};
 
     struct TempDir(PathBuf);
 
@@ -965,5 +1001,118 @@ mod tests {
             assert_eq!(mapped.code, code, "{error:?} / {provider:?}");
             assert!(!mapped.message.contains('/'), "{}", mapped.message);
         }
+    }
+
+    /// A catalog whose every read fails, as when the file goes away between
+    /// the append and the re-read.
+    struct Unreadable;
+
+    impl CatalogStore for Unreadable {
+        fn list(&self) -> Result<Vec<CatalogRecord>, CatalogStoreError> {
+            Err(CatalogStoreError::Unreadable)
+        }
+
+        fn register(&mut self, _: CatalogRecord) -> Result<(), CatalogStoreError> {
+            Err(CatalogStoreError::WriteFailed)
+        }
+
+        fn add_alias(
+            &mut self,
+            _: &PublicationIdentity,
+            _: DisplayName,
+        ) -> Result<(), CatalogStoreError> {
+            Err(CatalogStoreError::WriteFailed)
+        }
+
+        fn record_provider_state(
+            &self,
+            _: &PublicationIdentity,
+            _: ProviderStateChange,
+        ) -> Result<(), CatalogStoreError> {
+            Err(CatalogStoreError::WriteFailed)
+        }
+    }
+
+    fn pending_record(state: ProviderState) -> CatalogRecord {
+        let id = PublicationIdentity(Sha256Digest([3; 32]));
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_725_782_401);
+        let mut record = CatalogRecord {
+            publication_id: id,
+            catalog_id: CatalogId {
+                asset_root_id: AssetRootId::new("root-1").expect("root"),
+                publication_id: id,
+            },
+            class: ArtifactClass::GeneratedHeavy,
+            detected_type: DetectedType::Pdf,
+            size: 33,
+            digest: Sha256Digest([0xab; 32]),
+            names: vec![DisplayName::sanitize("report.pdf")],
+            relationships: Vec::new(),
+            provenance: Provenance {
+                scope_id: ProjectIdentity(Sha256Digest([7; 32])),
+                producer: Producer::Run {
+                    run_id: RunId::new("run-1").expect("run"),
+                    adapter_id: None,
+                    executable_approval: None,
+                },
+                transitions: Vec::new(),
+            },
+            provider: ProviderRecord {
+                adapter_id: "proton-drive-cli".to_string(),
+                locator: Some(ProviderLocator::new("proton:x")),
+                confirmation_kind: None,
+                state,
+                reason: Some("unavailable".to_string()),
+            },
+            state: ArtifactState::Candidate,
+            record_version: RECORD_VERSION,
+        };
+        record.transition(ArtifactState::PublishedLocal, at);
+        record.transition(ArtifactState::Registered, at);
+        record
+    }
+
+    fn synced() -> ProviderStateChange {
+        ProviderStateChange {
+            state: ProviderState::Synced,
+            reason: None,
+            confirmation_kind: Some("list-with-size".to_string()),
+            at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_725_782_500),
+        }
+    }
+
+    /// When the post-settle re-read fails, the retry answers with the
+    /// pre-append record with the recorded outcome applied: the provider
+    /// state, reason and confirmation kind of the change, and the artifact
+    /// moved to `provider-synced`, never the stale `unavailable`.
+    #[test]
+    fn a_failed_re_read_answers_with_the_recorded_outcome() {
+        let before = pending_record(ProviderState::Unavailable);
+        let id = before.publication_id;
+
+        let answered = recorded_record(&Unreadable, &id, before, Some(&synced()));
+
+        assert_eq!(answered.provider.state, ProviderState::Synced);
+        assert_eq!(answered.provider.reason, None);
+        assert_eq!(
+            answered.provider.confirmation_kind.as_deref(),
+            Some("list-with-size")
+        );
+        assert_eq!(answered.state, ArtifactState::ProviderSynced);
+    }
+
+    /// The same answer rule as the append: a record concluded meanwhile
+    /// keeps what it has, and no change leaves the record as it was.
+    #[test]
+    fn a_failed_re_read_never_overwrites_a_concluded_record() {
+        let concluded = pending_record(ProviderState::Failed);
+        let id = concluded.publication_id;
+
+        let answered = recorded_record(&Unreadable, &id, concluded.clone(), Some(&synced()));
+        assert_eq!(answered, concluded);
+
+        let open = pending_record(ProviderState::Unavailable);
+        let answered = recorded_record(&Unreadable, &id, open.clone(), None);
+        assert_eq!(answered, open);
     }
 }

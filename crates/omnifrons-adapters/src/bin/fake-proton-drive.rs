@@ -28,7 +28,7 @@
 //! `remote/` is `/my-files`, `trash/` receives trashed nodes, `mode` lists
 //! failure modes (one per line: `logged-out`, `network-error`, `hang`,
 //! `flood`, `partial-upload-failure`, `upload-login-failure`, `size-mismatch`,
-//! `noisy-list`, `trash-fails`), `calls.jsonl` records every call's argv and
+//! `noisy-list`, `trash-fails`; read once, when the call starts), `calls.jsonl` records every call's argv and
 //! the environment the process saw, and a call that finds another one running
 //! writes `overlap` (the serialization check).
 
@@ -79,6 +79,10 @@ fn main() -> ExitCode {
 
 struct Fake {
     dir: PathBuf,
+    /// The failure modes as they stood when the call started, before it
+    /// recorded itself: a test that reacts to the record and then changes the
+    /// mode file cannot change what this call does.
+    modes: Vec<String>,
 }
 
 /// Parsed arguments after `filesystem <command>`.
@@ -98,16 +102,17 @@ impl Fake {
     fn new(cache: &Path) -> Self {
         let dir = cache.join("fake");
         let _ = fs::create_dir_all(dir.join("remote"));
-        Self { dir }
-    }
-
-    fn modes(&self) -> Vec<String> {
-        fs::read_to_string(self.dir.join("mode"))
+        let modes = fs::read_to_string(dir.join("mode"))
             .unwrap_or_default()
             .lines()
             .map(|line| line.trim().to_owned())
             .filter(|line| !line.is_empty())
-            .collect()
+            .collect();
+        Self { dir, modes }
+    }
+
+    fn modes(&self) -> Vec<String> {
+        self.modes.clone()
     }
 
     fn has(&self, mode: &str) -> bool {

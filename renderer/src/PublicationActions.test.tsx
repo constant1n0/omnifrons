@@ -125,6 +125,7 @@ describe('PublicationActions', () => {
     ['provider-refused', 'Proton Drive refused this file. Trying again will not help until that changes.'],
     ['provider-object-missing', 'Proton Drive no longer holds this file.'],
     ['integrity-mismatch', 'The downloaded bytes did not match the recorded digest, so nothing was kept.'],
+    ['observation-unavailable', 'This device could not record the download. Try again.'],
     ['transfer-in-flight', 'This file is already being transferred. Wait for that to finish.'],
     ['provider-approval-stale', 'The approved proton-drive program changed or its approval was revoked. Choose and approve it again.'],
     ['provider-not-configured', 'No Proton Drive program is set up on this device. Choose the proton-drive program first.'],
@@ -140,6 +141,17 @@ describe('PublicationActions', () => {
     expect(onUpdated).not.toHaveBeenCalled()
     expect((screen.getByRole('button', { name: 'Download' }) as HTMLButtonElement).disabled).toBe(false)
   })
+
+  it.each(['pending', 'unavailable', 'failed'] as const)(
+    'never offers Download for a remote-only record whose provider state is %s',
+    (providerState) => {
+      const remoteOnly = publication({ providerState, providerReason: 'provider-unavailable', availability: 'remote-only' })
+      render(<PublicationActions publications={[remoteOnly]} onUpdated={vi.fn()} />)
+
+      expect(screen.queryByRole('button', { name: 'Download' })).toBeNull()
+      expect(publicationAdvice(remoteOnly).download).toBe(false)
+    },
+  )
 
   it('names the publication as plain text, never as markup', () => {
     const hostile = publication({ names: ['<b>report</b>.pdf', 'x\u001b[31m.pdf'] })

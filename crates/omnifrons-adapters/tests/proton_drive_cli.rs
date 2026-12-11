@@ -706,9 +706,9 @@ fn time_queued_behind_another_call_does_not_count_against_the_deadline() {
 
     std::thread::scope(|scope| {
         let first = scope.spawn(|| harness.store.confirm(&locator));
-        // The first call is running (it has been recorded) and hangs; the
-        // mode is cleared so the queued call, which starts after the first
-        // has used its whole deadline, does not hang.
+        // The first call is running (it has been recorded) and hangs: the
+        // fake read its mode before recording itself, so clearing the mode
+        // now cannot un-hang it, and the queued call does not hang.
         let waited = Instant::now();
         while harness.count("list") == 0 {
             assert!(waited.elapsed() < Duration::from_secs(10), "no first call");

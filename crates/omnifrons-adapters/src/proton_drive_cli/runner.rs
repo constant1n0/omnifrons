@@ -16,16 +16,19 @@
 //! lock for hours) is not the call's own time, and a quick call must not be
 //! killed the moment it finally starts.
 //!
-//! Signals to the call's process group: only while the child is still
-//! unreaped (the deadline, an over-cap output, a wait error). Once
-//! `try_wait` has reaped the child its pid is free, and the group id equal
-//! to it may be reused by an unrelated group if the old one emptied, so a
-//! reaped call's group is never signalled. A process that outlives the
-//! child holding its pipes is therefore not killed: the call waits
-//! [`PIPE_GRACE`] for the pipes, returns what it read, and leaves that
-//! process alone. (Signalling safely after the exit needs `waitid` with
-//! `WNOWAIT`, which is `nix`'s `process` feature; this crate does not enable
-//! it.)
+//! Signals to the call's process group, and the pid-reuse rule. The exit of
+//! the child is detected with `waitid(P_PID, WEXITED | WNOHANG | WNOWAIT)`,
+//! which reports the exit without reaping: the child stays a zombie, so its
+//! pid, and therefore the process-group id equal to it, cannot be reused by
+//! an unrelated process. While it is unreaped the whole group gets SIGKILL
+//! (the deadline, an over-cap output, a wait error, and a clean exit alike),
+//! which ends any descendant still holding the pipes or the session; only
+//! then is the child reaped with `try_wait`. A group is never signalled after
+//! the reap. Where `nix` has no `waitid` (macOS) the exit is seen with
+//! `try_wait` alone, which reaps, so a descendant that outlives the child is
+//! not killed there: the call waits [`PIPE_GRACE`] for the pipes, returns what
+//! it read, and leaves that process alone. Windows has no process group here
+//! and keeps that path.
 //!
 //! The wait for the child does not spin: it blocks on the stdout channel for
 //! a step that starts at [`MIN_POLL`] (2 ms), doubles while the call is
@@ -51,7 +54,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -232,7 +235,7 @@ impl Runner {
             if stdout.drain().and_then(|()| stderr.drain()).is_err() {
                 return Err(stop(&mut child));
             }
-            match child.try_wait() {
+            match exit_status(&mut child) {
                 Ok(Some(status)) => break status.code(),
                 Ok(None) => {}
                 Err(_) => return Err(stop(&mut child)),
@@ -252,7 +255,8 @@ impl Runner {
                 return Err(stop(&mut child));
             }
         };
-        // The child is reaped: its group is never signalled from here on.
+        // The child is reaped: its group is never signalled from here on
+        // (on Unix with `waitid`, the group was killed before the reap).
         let grace = Instant::now() + PIPE_GRACE;
         if stdout
             .finish(grace)
@@ -277,6 +281,27 @@ fn stop(child: &mut Child) -> BlobStoreError {
     let _ = child.kill();
     let _ = child.wait();
     BlobStoreError::Unavailable
+}
+
+/// Whether the child has exited, reaping it only when its group is safe to
+/// leave. With `waitid` the exit is seen first without reaping, the group is
+/// killed while the child is a zombie (its pid cannot be reused), and then the
+/// child is reaped.
+fn exit_status(child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+    #[cfg(any(target_os = "android", target_os = "freebsd", target_os = "linux",))]
+    {
+        use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+        let pid = nix::unistd::Pid::from_raw(
+            i32::try_from(child.id()).map_err(|_| std::io::ErrorKind::InvalidInput)?,
+        );
+        let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+        match waitid(Id::Pid(pid), flags) {
+            Ok(WaitStatus::StillAlive) | Err(nix::errno::Errno::EINTR) => return Ok(None),
+            Ok(_) => kill_group(child),
+            Err(errno) => return Err(std::io::Error::from(errno)),
+        }
+    }
+    child.try_wait()
 }
 
 #[cfg(unix)]
@@ -431,13 +456,13 @@ mod tests {
         assert_eq!(environment, expected);
     }
 
-    /// A process that outlives the child and holds its pipes is not
-    /// signalled once the child is reaped (its group id may be reused): the
-    /// call returns after the pipe grace, the leftover still runs, and the
-    /// test ends it.
+    /// A process that outlives the child and holds its pipes is killed with
+    /// the child's group while the child is still unreaped (its pid, and the
+    /// group id, cannot be reused), so the call returns at once and the
+    /// leftover is gone.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_process_left_holding_the_pipes_is_not_signalled_after_the_reap() {
+    fn a_process_left_holding_the_pipes_is_killed_with_the_group() {
         let dir = std::env::temp_dir().join(format!("omnifrons-runner-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("scratch");
         let pid_file = dir.join("leftover.pid");
@@ -464,17 +489,25 @@ mod tests {
             .trim()
             .parse()
             .expect("pid");
-        let proc_stat = format!("/proc/{pid}/stat");
-        let state = std::fs::read_to_string(&proc_stat).unwrap_or_default();
-        let alive = state.contains(") S ") || state.contains(") R ");
+        let alive = || {
+            let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            state.contains(") S ") || state.contains(") R ")
+        };
+        // The kill is synchronous; allow the kernel a moment to update /proc.
+        let settle = std::time::Instant::now();
+        while alive() && settle.elapsed() < std::time::Duration::from_secs(2) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let still_alive = alive();
         // Clean up first, whatever the assertions say.
         let _ = std::process::Command::new("/bin/kill")
             .arg(pid.to_string())
+            .stderr(std::process::Stdio::null())
             .status();
-        assert!(alive, "the leftover must be left alone, saw {state:?}");
+        assert!(!still_alive, "the leftover must be killed with the group");
         assert!(
-            elapsed < std::time::Duration::from_secs(20),
-            "the call waits the pipe grace, not the leftover"
+            elapsed < std::time::Duration::from_secs(1),
+            "the pipes close with the leftover, so no pipe grace is waited: {elapsed:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

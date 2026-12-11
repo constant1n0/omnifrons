@@ -36,7 +36,7 @@ sha2 = { workspace = true }
 # existing `fs` feature for its directory-relative calls (`openat`,
 # `fstatat`, `linkat`, `renameat`, `unlinkat`, `readlinkat`, `fsync`): no
 # further feature is needed.
-nix = { version = "0.31.3", default-features = false, features = ["dir", "fs", "signal", "user"] }
+nix = { version = "0.31.3", default-features = false, features = ["dir", "fs", "process", "signal", "user"] }
 
 [dev-dependencies]
 omnifrons-app = { path = "../omnifrons-app", features = ["contract-tests"] }
