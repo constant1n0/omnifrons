@@ -11,8 +11,9 @@
 //! a handle: the copy and its digest are then one pass in the application
 //! layer (`crate::publication`), the bytes leave the outbox exactly once,
 //! from the held handle, and the adapter never sees a path (design rule 5).
-//! Provider upload (step 9) is outside this slice; the port has no
-//! `upload` yet.
+//! Provider upload (step 9) is the explicit `upload` step: it sends the
+//! committed device copy to the provider's remote, never a confirmation
+//! (only `confirm` observes `provider-synced`, HAP-001-R25).
 //!
 //! The device asset path (HAP-001 § Destination mapping, per device) is
 //! validated here too: canonicalized and re-checked against every
@@ -97,6 +98,17 @@ pub enum BlobStoreError {
     /// The locator is not one this adapter issued.
     #[error("the locator is not one this adapter issued")]
     ForeignLocator,
+    /// A retryable provider or network failure (`provider-unavailable`).
+    #[error("the provider is unavailable; try again later")]
+    Unavailable,
+    /// No provider session or credential exists (`unprovisioned-secret`);
+    /// it blocks the upload only, never the device copy.
+    #[error("no provider session or credential is available")]
+    Unprovisioned,
+    /// A non-retryable refusal by the provider (`provider-failed`,
+    /// HAP-001-R30).
+    #[error("the provider refused the object")]
+    Refused,
 }
 
 /// A staged object the transaction writes into, then commits or aborts.
@@ -146,6 +158,23 @@ pub trait BlobStorePort {
     ///
     /// Returns [`BlobStoreError`] if the copy could not be removed.
     fn discard(&self, locator: &ProviderLocator) -> Result<(), BlobStoreError>;
+
+    /// Send the committed device copy at `locator` to the provider's remote.
+    ///
+    /// Runs after the copy is committed and registered in the Catalog. A
+    /// success is never a confirmation: only [`Self::confirm`] yields
+    /// `provider-synced` (HAP-001-R25). Calling it again for the same
+    /// locator must be safe (an idempotent retry). An adapter with no remote
+    /// treats it as a successful no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlobStoreError::Unavailable`] for a retryable provider
+    /// failure, [`BlobStoreError::Unprovisioned`] when no session exists,
+    /// [`BlobStoreError::Refused`] for a non-retryable refusal, and
+    /// [`BlobStoreError::ForeignLocator`] / [`BlobStoreError::NotFound`] for
+    /// a locator this adapter did not issue or whose copy is gone.
+    fn upload(&self, locator: &ProviderLocator) -> Result<(), BlobStoreError>;
 
     /// The adapter's declared confirmation for `locator`, if observed; an
     /// adapter with no remote never observes one.
@@ -230,4 +259,30 @@ fn nearest_existing_ancestor(path: &Path) -> Result<PathBuf, DestinationError> {
         }
     }
     Ok(candidate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BlobStoreError;
+
+    /// Every closed variant keeps a fixed, path-free message (the error
+    /// never carries a provider path or a raw OS error).
+    #[test]
+    fn the_provider_failure_variants_have_fixed_path_free_messages() {
+        let cases = [
+            (
+                BlobStoreError::Unavailable,
+                "the provider is unavailable; try again later",
+            ),
+            (
+                BlobStoreError::Unprovisioned,
+                "no provider session or credential is available",
+            ),
+            (BlobStoreError::Refused, "the provider refused the object"),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert!(!message.contains('/') && !message.contains('\\'));
+        }
+    }
 }

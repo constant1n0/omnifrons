@@ -34,7 +34,8 @@ use omnifrons_app::content_hasher::{
 };
 use omnifrons_app::contract::approval_store::FixedClock;
 use omnifrons_app::contract::publication::{
-    blob_store_contract, catalog_store_contract, publication_journal_contract, sample_record,
+    blob_store_contract, catalog_store_contract, no_remote_blob_store_contract,
+    publication_journal_contract, sample_record,
 };
 use omnifrons_app::outbox_entry_ops::{EntryIdentity, OutboxEntryOps};
 #[cfg(unix)] // only the unix swap test matches on the error
@@ -116,6 +117,13 @@ fn local_dir_blob_store_satisfies_the_blob_store_contract() {
     let base = TempDir::new("blob-contract");
     let project = TempDir::new("blob-contract-project");
     blob_store_contract(|| open_provider(&base, &project));
+}
+
+#[test]
+fn local_dir_upload_is_a_no_op_with_no_confirmation() {
+    let base = TempDir::new("upload-noop");
+    let project = TempDir::new("upload-noop-project");
+    no_remote_blob_store_contract(|| open_provider(&base, &project));
 }
 
 #[test]
