@@ -337,6 +337,10 @@ pub enum TransferRefusal {
     /// The retained device copy no longer hashes to the record's digest or
     /// has another size than the record's.
     IntegrityMismatch,
+    /// This device holds no copy to upload from (another device registered
+    /// the record and has not uploaded it yet). Device-local: nothing is
+    /// uploaded or recorded, so the device that holds the copy can retry.
+    NoLocalCopy,
 }
 
 /// Step 9 over the copy this device retains, reverified first: the bytes at
@@ -372,6 +376,7 @@ pub fn transfer_retained_copy(
     let mut copy = match provider.open_published_within(locator, record.size) {
         Ok(copy) => copy,
         Err(BlobStoreError::Refused) => return Err(TransferRefusal::IntegrityMismatch),
+        Err(BlobStoreError::NotFound) => return Err(TransferRefusal::NoLocalCopy),
         Err(error) => return Ok(outcome_of_error(error)),
     };
     match hasher.digest_reader(&mut *copy) {
@@ -1322,6 +1327,10 @@ pub enum RetryError {
     /// The retained device copy no longer matches the record's digest or
     /// size. Nothing was uploaded and nothing was recorded.
     IntegrityMismatch,
+    /// This device holds no copy of the publication to upload. Nothing was
+    /// uploaded and nothing was recorded, so the shared Catalog keeps the
+    /// record retryable for the device that holds the copy.
+    NoLocalCopy,
     /// The Catalog could not be read.
     Catalog(CatalogStoreError),
     /// The upload ran and ended as the carried outcome, but the Catalog
@@ -1379,6 +1388,7 @@ pub fn retry_provider_upload(
             match refusal {
                 TransferRefusal::NoLocator => RetryError::NoLocator,
                 TransferRefusal::IntegrityMismatch => RetryError::IntegrityMismatch,
+                TransferRefusal::NoLocalCopy => RetryError::NoLocalCopy,
             }
         })?;
     // `RetryPorts` carries no clock and its shape is fixed for the shell, so

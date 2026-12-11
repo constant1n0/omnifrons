@@ -40,8 +40,8 @@ use omnifrons_app::content_hasher::{
 use omnifrons_app::outbox_policy::{ArtifactClassifier as _, OutboxPolicyStore as _};
 use omnifrons_app::publication::{
     CandidateSource, ProviderOutcome, PublishError, PublishPorts, Published, StateEvent,
-    acknowledge_registered, journal_failure, publish_registered, recover, settle_provider_step,
-    transfer_retained_copy,
+    TransferRefusal, acknowledge_registered, journal_failure, publish_registered, recover,
+    settle_provider_step, transfer_retained_copy,
 };
 use omnifrons_app::publication_journal::{
     JournalError, PublicationJournal as _, find_approval, pending_registrations,
@@ -1034,6 +1034,13 @@ pub fn publish_approved_with(
     // a retry or hydrate of it is refused while this runs.
     let outcome = match transfer_retained_copy(provider.port(), &hasher, &published.record) {
         Ok(outcome) => outcome,
+        Err(TransferRefusal::NoLocalCopy) => {
+            // The copy committed a moment ago is gone: the upload is not
+            // run, and the record is left retryable (never failed), so a
+            // later explicit retry can still upload it.
+            tracing::warn!("the retained copy vanished before its upload; the upload was not run");
+            ProviderOutcome::Unavailable
+        }
         Err(refusal) => {
             // The copy no longer matches the bytes it was registered
             // with: it is never uploaded, and the record says so.
@@ -3512,24 +3519,52 @@ mod tests {
                 .count();
         assert_eq!(calls_before, calls_after, "no CLI call for a synced record");
 
-        let failed_fixture = Fixture::new("retry-failed");
-        set_fake_mode(failed_fixture.device.path(), &["logged-out"]);
-        let (_, id) = failed_fixture.published_through(&proton());
+        // A copy gone from this device is refused here only (Codex
+        // 4888204332): nothing is recorded, so the record stays retryable.
+        let gone_fixture = Fixture::new("retry-gone");
+        set_fake_mode(gone_fixture.device.path(), &["logged-out"]);
+        let (_, id) = gone_fixture.published_through(&proton());
         std::fs::remove_file(
-            failed_fixture
+            gone_fixture
                 .device
                 .path()
                 .join("asset-roots/main")
                 .join(&id),
         )
         .expect("the local copy goes");
-        set_fake_mode(failed_fixture.device.path(), &[]);
-        let failed = failed_fixture.retry(&proton(), &id).expect("ran");
-        assert_eq!(failed.provider_state, Some(ProviderStateTag::Failed));
-        assert_eq!(
-            failed.provider_reason,
-            Some(ProviderReasonTag::ProviderFailed)
+        set_fake_mode(gone_fixture.device.path(), &[]);
+        let error = gone_fixture.retry(&proton(), &id).expect_err("refused");
+        assert_eq!(error.code, ShellErrorCode::ProviderObjectMissing);
+        let catalog = omnifrons_adapters::JsonlCatalogStore::open(&gone_fixture.workspace())
+            .expect("catalog");
+        let kept = omnifrons_app::catalog_store::CatalogStore::find(
+            &catalog,
+            &omnifrons_domain::publication::PublicationIdentity::from_hex(&id).expect("id"),
+        )
+        .expect("reads")
+        .expect("stands");
+        assert_ne!(
+            kept.provider.state,
+            omnifrons_domain::publication::ProviderState::Failed,
+            "never failed"
         );
+
+        // A failed record is refused.
+        let failed_fixture = Fixture::new("retry-failed");
+        let (_, id) = failed_fixture.published_through(&proton());
+        let catalog = omnifrons_adapters::JsonlCatalogStore::open(&failed_fixture.workspace())
+            .expect("catalog");
+        omnifrons_app::catalog_store::CatalogStore::record_provider_state(
+            &catalog,
+            &omnifrons_domain::publication::PublicationIdentity::from_hex(&id).expect("id"),
+            omnifrons_domain::publication::ProviderStateChange {
+                state: omnifrons_domain::publication::ProviderState::Failed,
+                reason: Some("provider-failed".to_string()),
+                confirmation_kind: None,
+                at: std::time::SystemTime::UNIX_EPOCH,
+            },
+        )
+        .expect("failed");
         let error = failed_fixture.retry(&proton(), &id).expect_err("refused");
         assert_eq!(error.code, ShellErrorCode::Refused);
     }

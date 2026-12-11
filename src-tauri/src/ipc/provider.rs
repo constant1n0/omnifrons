@@ -247,6 +247,11 @@ fn retry_failure(error: &RetryError) -> ShellError {
             "the retained copy no longer matches its recorded digest and size; nothing was \
              uploaded",
         ),
+        RetryError::NoLocalCopy => ShellError::new(
+            ShellErrorCode::ProviderObjectMissing,
+            "this device holds no copy of the publication to upload; retry on the device that \
+             published it",
+        ),
         RetryError::Catalog(error) => ShellError::from(*error),
         RetryError::NotRecorded(_) => outcome_not_recorded(),
     }

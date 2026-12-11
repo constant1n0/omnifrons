@@ -2042,10 +2042,11 @@ fn a_retry_refuses_a_retained_copy_of_another_size() {
     assert_eq!(result, Err(RetryError::IntegrityMismatch));
 }
 
-/// A copy that cannot be opened ends as a provider outcome, as an upload
-/// failure does: the retry never uploads what it could not verify.
+/// A copy that is gone from this device is refused on this device only:
+/// the retry never uploads what it could not verify, and it records
+/// nothing, so the record stays retryable where the copy still exists.
 #[test]
-fn a_retry_whose_copy_cannot_be_opened_ends_as_a_failed_outcome() {
+fn a_retry_whose_copy_is_gone_is_refused_on_this_device() {
     let mut fixture = Fixture::new("retry-gone");
     let (published, _) = publish_report(&mut fixture);
     let uploads = fixture.provider.upload_count();
@@ -2061,10 +2062,9 @@ fn a_retry_whose_copy_cannot_be_opened_ends_as_a_failed_outcome() {
         },
         &published.record.publication_id,
         &mut |_| {},
-    )
-    .expect("the retry runs");
+    );
 
-    assert_eq!(outcome, ProviderOutcome::Failed);
+    assert_eq!(outcome, Err(RetryError::NoLocalCopy));
     assert_eq!(fixture.provider.upload_count(), uploads);
 }
 
@@ -2155,6 +2155,7 @@ fn a_deferred_transfer_refuses_a_tampered_copy() {
 struct RefusesBoundedOpen<'a> {
     inner: &'a dyn omnifrons_app::blob_store::BlobStorePort,
     bound: std::cell::Cell<Option<u64>>,
+    error: omnifrons_app::blob_store::BlobStoreError,
 }
 
 impl omnifrons_app::blob_store::BlobStorePort for RefusesBoundedOpen<'_> {
@@ -2185,7 +2186,7 @@ impl omnifrons_app::blob_store::BlobStorePort for RefusesBoundedOpen<'_> {
         max_size: u64,
     ) -> Result<Box<dyn std::io::Read + '_>, omnifrons_app::blob_store::BlobStoreError> {
         self.bound.set(Some(max_size));
-        Err(omnifrons_app::blob_store::BlobStoreError::Refused)
+        Err(self.error)
     }
 
     fn discard(
@@ -2224,6 +2225,7 @@ fn a_transfer_opens_the_retained_copy_within_the_records_size() {
     let provider = RefusesBoundedOpen {
         inner: &fixture.provider,
         bound: std::cell::Cell::new(None),
+        error: BlobStoreError::Refused,
     };
 
     let result = transfer_retained_copy(&provider, &fixture.hasher, &published.record);
@@ -2231,6 +2233,52 @@ fn a_transfer_opens_the_retained_copy_within_the_records_size() {
     assert_eq!(result, Err(TransferRefusal::IntegrityMismatch));
     assert_eq!(provider.bound.get(), Some(published.record.size));
     assert_eq!(fixture.provider.upload_count(), uploads);
+}
+
+/// A device that holds no copy (another device registered the record and
+/// has not uploaded it) refuses the transfer on this device only: nothing
+/// is uploaded, and a retry records nothing, so the shared Catalog keeps
+/// the record retryable for the device that holds the copy.
+#[test]
+fn a_device_without_the_copy_refuses_without_failing_the_record() {
+    let mut fixture = Fixture::new("deferred-no-copy");
+    let (published, _) = publish_report(&mut fixture);
+    let uploads = fixture.provider.upload_count();
+    let provider = RefusesBoundedOpen {
+        inner: &fixture.provider,
+        bound: std::cell::Cell::new(None),
+        error: BlobStoreError::NotFound,
+    };
+
+    let transfer = transfer_retained_copy(&provider, &fixture.hasher, &published.record);
+    assert_eq!(transfer, Err(TransferRefusal::NoLocalCopy));
+
+    let catalog = catalog_with(&published, ProviderState::Pending, Some("no remote"));
+    let mut events = Vec::new();
+    let retry = retry_provider_upload(
+        &RetryPorts {
+            hasher: &fixture.hasher,
+            provider: &provider,
+            catalog: &catalog,
+        },
+        &published.record.publication_id,
+        &mut |event| events.push(event),
+    );
+
+    assert_eq!(retry, Err(RetryError::NoLocalCopy));
+    assert!(events.is_empty(), "nothing is emitted");
+    assert_eq!(
+        fixture.provider.upload_count(),
+        uploads,
+        "nothing is uploaded"
+    );
+    let kept = omnifrons_app::catalog_store::CatalogStore::find(
+        &catalog,
+        &published.record.publication_id,
+    )
+    .expect("the catalog reads")
+    .expect("the record stands");
+    assert_eq!(kept.provider.state, ProviderState::Pending, "never failed");
 }
 
 /// Settling a result that never registered does nothing.
