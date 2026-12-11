@@ -366,8 +366,12 @@ pub fn transfer_retained_copy(
         .locator
         .as_ref()
         .ok_or(TransferRefusal::NoLocator)?;
-    let mut copy = match provider.open_published(locator) {
+    // Bounded by the record's size: a missing device copy makes a remote
+    // adapter download the object to verify it, and an object larger than
+    // the record is refused while it downloads, never held whole.
+    let mut copy = match provider.open_published_within(locator, record.size) {
         Ok(copy) => copy,
+        Err(BlobStoreError::Refused) => return Err(TransferRefusal::IntegrityMismatch),
         Err(error) => return Ok(outcome_of_error(error)),
     };
     match hasher.digest_reader(&mut *copy) {

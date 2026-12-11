@@ -2150,6 +2150,89 @@ fn a_deferred_transfer_refuses_a_tampered_copy() {
     assert_eq!(fixture.provider.upload_count(), uploads);
 }
 
+/// A provider that refuses every bounded open as too large and records the
+/// bound it was given; everything else goes to the wrapped store.
+struct RefusesBoundedOpen<'a> {
+    inner: &'a dyn omnifrons_app::blob_store::BlobStorePort,
+    bound: std::cell::Cell<Option<u64>>,
+}
+
+impl omnifrons_app::blob_store::BlobStorePort for RefusesBoundedOpen<'_> {
+    fn capabilities(&self) -> omnifrons_app::blob_store::ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn stage(
+        &self,
+        identity: &omnifrons_domain::publication::PublicationIdentity,
+    ) -> Result<
+        Box<dyn omnifrons_app::blob_store::StagedObject + '_>,
+        omnifrons_app::blob_store::BlobStoreError,
+    > {
+        self.inner.stage(identity)
+    }
+
+    fn open_published(
+        &self,
+        _locator: &omnifrons_domain::publication::ProviderLocator,
+    ) -> Result<Box<dyn std::io::Read + '_>, omnifrons_app::blob_store::BlobStoreError> {
+        panic!("the retained copy must be opened within the record's size");
+    }
+
+    fn open_published_within(
+        &self,
+        _locator: &omnifrons_domain::publication::ProviderLocator,
+        max_size: u64,
+    ) -> Result<Box<dyn std::io::Read + '_>, omnifrons_app::blob_store::BlobStoreError> {
+        self.bound.set(Some(max_size));
+        Err(omnifrons_app::blob_store::BlobStoreError::Refused)
+    }
+
+    fn discard(
+        &self,
+        locator: &omnifrons_domain::publication::ProviderLocator,
+    ) -> Result<(), omnifrons_app::blob_store::BlobStoreError> {
+        self.inner.discard(locator)
+    }
+
+    fn upload(
+        &self,
+        locator: &omnifrons_domain::publication::ProviderLocator,
+    ) -> Result<(), omnifrons_app::blob_store::BlobStoreError> {
+        self.inner.upload(locator)
+    }
+
+    fn confirm(
+        &self,
+        locator: &omnifrons_domain::publication::ProviderLocator,
+    ) -> Result<
+        Option<omnifrons_app::blob_store::ProviderConfirmation>,
+        omnifrons_app::blob_store::BlobStoreError,
+    > {
+        self.inner.confirm(locator)
+    }
+}
+
+/// The reverification opens the retained copy within the record's size, so
+/// a remote adapter never downloads an oversized object whole, and an
+/// object refused as too large is an integrity mismatch, never uploaded.
+#[test]
+fn a_transfer_opens_the_retained_copy_within_the_records_size() {
+    let mut fixture = Fixture::new("deferred-bounded");
+    let (published, _) = publish_report(&mut fixture);
+    let uploads = fixture.provider.upload_count();
+    let provider = RefusesBoundedOpen {
+        inner: &fixture.provider,
+        bound: std::cell::Cell::new(None),
+    };
+
+    let result = transfer_retained_copy(&provider, &fixture.hasher, &published.record);
+
+    assert_eq!(result, Err(TransferRefusal::IntegrityMismatch));
+    assert_eq!(provider.bound.get(), Some(published.record.size));
+    assert_eq!(fixture.provider.upload_count(), uploads);
+}
+
 /// Settling a result that never registered does nothing.
 #[test]
 fn settling_an_unregistered_result_does_nothing() {

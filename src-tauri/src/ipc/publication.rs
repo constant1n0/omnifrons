@@ -1196,9 +1196,18 @@ fn publish_until_registered<'a>(
         source,
         &mut sink,
     )?;
-    let transfer = (published.state == ArtifactState::Registered)
-        .then(|| publication.begin_transfer(&published.record.publication_id))
-        .flatten();
+    let transfer = if published.state == ArtifactState::Registered {
+        let claimed = publication.begin_transfer(&published.record.publication_id);
+        if claimed.is_none() {
+            // A retry or a hydrate of this publication holds its transfer
+            // slot: that transfer runs step 9 and records the outcome, so
+            // this publish leaves it alone rather than racing it.
+            tracing::info!("step 9 left to the transfer already in flight for this publication");
+        }
+        claimed
+    } else {
+        None
+    };
     Ok(Registered {
         approval,
         published,
