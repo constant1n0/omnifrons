@@ -166,7 +166,13 @@ impl Watch {
                     continue;
                 };
                 if metadata.is_file() {
-                    total = total.saturating_add(metadata.len());
+                    // The size through an open handle: Windows keeps a stale
+                    // directory-entry size for a file another process is
+                    // still writing, so the listing alone would miss growth.
+                    let current = std::fs::File::open(entry.path())
+                        .and_then(|file| file.metadata())
+                        .map_or(0, |live| live.len());
+                    total = total.saturating_add(current.max(metadata.len()));
                     if total > self.max_bytes {
                         return true;
                     }
