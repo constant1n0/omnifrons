@@ -7,6 +7,7 @@ pub mod definition;
 pub mod dto;
 pub mod guidance;
 pub mod handoff;
+pub mod provider;
 pub mod publication;
 pub mod recovery;
 pub mod switch;

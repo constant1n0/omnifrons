@@ -218,6 +218,23 @@ impl BlobStorePort for LocalDirBlobStore {
         }
     }
 
+    fn upload(&self, locator: &ProviderLocator) -> Result<(), BlobStoreError> {
+        // No remote: there is nothing to send, and the record stays pending.
+        // The locator is still checked as the port documents: one this
+        // adapter did not issue is foreign, and a copy that is gone is
+        // missing.
+        let identity = self
+            .parse_locator(locator)
+            .ok_or(BlobStoreError::ForeignLocator)?;
+        match std::fs::metadata(self.final_path(&identity)) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(BlobStoreError::NotFound)
+            }
+            Err(_) => Err(BlobStoreError::ReadFailed),
+        }
+    }
+
     fn confirm(
         &self,
         _locator: &ProviderLocator,

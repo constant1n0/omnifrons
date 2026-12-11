@@ -101,6 +101,12 @@ pub fn resume_point(entries: &[JournalEntry], publication: &PublicationIdentity)
                     point = ResumePoint::PublishedLocal(Box::new(record.clone()));
                 }
             }
+            // Every other step, `provider-upload` (step 9) included, runs
+            // after registration or ends a transaction without one: none
+            // changes the resume point, so a restart has nothing to resume
+            // from it, and a journal without the line (a crash before it)
+            // is offered the retry by the record's `pending` provider
+            // state.
             _ => {}
         }
     }

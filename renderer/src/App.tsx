@@ -5,6 +5,7 @@ import { ApprovalSurface } from './ApprovalSurface'
 import { HarnessPanel } from './HarnessPanel'
 import { onVaultRefresh, vaultCheck, vaultStatus, type Vault } from './ipc/vault'
 import { PanelErrorBoundary } from './PanelErrorBoundary'
+import { ProviderSection } from './ProviderSection'
 import { UntrustedText } from './UntrustedText'
 import { VaultBanner } from './VaultBanner'
 import { VaultSection } from './VaultSection'
@@ -159,6 +160,11 @@ export function App({ untrustedContent = DEFAULT_UNTRUSTED_CONTENT }: AppProps) 
       <UntrustedText content={untrustedContent} />
       <PanelErrorBoundary name="Vault">
         <VaultSection vault={vault} readFailed={readFailed} onPicked={adopt} />
+      </PanelErrorBoundary>
+      {/* The heavy-asset provider's setup (issue #269): device-level, like
+          the vault, and independent of any workspace. */}
+      <PanelErrorBoundary name="Proton Drive provider">
+        <ProviderSection />
       </PanelErrorBoundary>
       {/* Each panel gets its own boundary, so a render-time throw in one
           costs that one panel and not the page. These three are siblings

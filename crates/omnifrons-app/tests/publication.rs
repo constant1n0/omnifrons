@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use omnifrons_app::WorkspaceRoot;
-use omnifrons_app::blob_store::BlobStorePort;
-use omnifrons_app::catalog_store::CatalogStore;
+use omnifrons_app::blob_store::{BlobStoreError, BlobStorePort, ProviderConfirmation};
+use omnifrons_app::catalog_store::{CatalogStore, CatalogStoreError};
 use omnifrons_app::content_hasher::{
     ContentHasher, derive_artifact_approval_id, derive_publication_identity,
 };
@@ -30,7 +30,9 @@ use omnifrons_app::contract::publication::{
 };
 use omnifrons_app::outbox_entry_ops::EntryIdentity;
 use omnifrons_app::publication::{
-    CandidateSource, CleanupOutcome, PublishError, PublishPorts, StateEvent, publish, recover,
+    CandidateSource, CleanupOutcome, ProviderOutcome, PublishError, PublishPorts, Published,
+    RetryError, RetryPorts, StateEvent, TransferRefusal, publish, publish_registered, recover,
+    retry_provider_upload, settle_provider_step, transfer_retained_copy,
 };
 use omnifrons_app::publication_journal::{JournalError, PublicationJournal};
 use omnifrons_app::run_outbox::DirectoryHandle;
@@ -38,9 +40,9 @@ use omnifrons_app::work_area::WorkAreaRoot;
 use omnifrons_domain::executable::{DeviceLocalUser, Sha256Digest};
 use omnifrons_domain::outbox::{ArtifactClass, Attribution, DetectedType, RunId};
 use omnifrons_domain::publication::{
-    ApprovalSource, ArtifactApproval, ArtifactState, AssetRootId, DisplayName, JournalEntry,
-    JournalStep, PortableReference, Producer, ProjectIdentity, ProviderState, RECORD_VERSION,
-    StepOutcome,
+    ApprovalSource, ArtifactApproval, ArtifactState, AssetRootId, CatalogRecord, DisplayName,
+    JournalEntry, JournalStep, PortableReference, Producer, ProjectIdentity, ProviderState,
+    ProviderStateChange, PublicationIdentity, RECORD_VERSION, StepOutcome,
 };
 
 /// Open a directory handle for a fixture. Windows refuses a plain
@@ -297,6 +299,7 @@ fn a_publication_copies_verifies_registers_and_removes_the_entry_in_order() {
         vec![
             (JournalStep::PublishedLocal, StepOutcome::Ok),
             (JournalStep::Registered, StepOutcome::Ok),
+            (JournalStep::ProviderUpload, StepOutcome::Deferred),
             (JournalStep::Cleanup, StepOutcome::Ok),
         ]
     );
@@ -1027,4 +1030,1284 @@ fn an_approval_sourced_from_recovery_is_published_without_removing_its_entry() {
         Some((JournalStep::Cleanup, StepOutcome::Deferred)),
         "and the deferral is journaled, never silent",
     );
+}
+
+// ---------------------------------------------------------------------
+// Step 9 (HAP-001-R25, R30, R31, R37): the explicit provider upload and
+// its confirmation, the over-limit refusal, and the explicit retry.
+// ---------------------------------------------------------------------
+
+/// Publish `report.pdf` through the fixture and return what the
+/// transaction returned and the events it emitted.
+fn publish_report(fixture: &mut Fixture) -> (Published, Vec<StateEvent>) {
+    let approval = fixture.approval("report.pdf", PDF);
+    let source = fixture.source("report.pdf");
+    let entry_ops = ScriptedEntryOps::always(EntryIdentity::SameFile);
+    let workspace = fixture.workspace();
+    let mut events = Vec::new();
+    let published = publish(
+        fixture.ports(&entry_ops, &[&workspace]),
+        &approval,
+        source,
+        &mut |event| events.push(event),
+    )
+    .expect("the publication succeeds");
+    (published, events)
+}
+
+/// The steps a registered publication journals: step 9 adds
+/// `provider-upload` between registration and cleanup, with `upload` as
+/// its outcome.
+fn registered_steps(upload: StepOutcome) -> Vec<(JournalStep, StepOutcome)> {
+    vec![
+        (JournalStep::PublishedLocal, StepOutcome::Ok),
+        (JournalStep::Registered, StepOutcome::Ok),
+        (JournalStep::ProviderUpload, upload),
+        (JournalStep::Cleanup, StepOutcome::Ok),
+    ]
+}
+
+/// HAP-001-R25: the declared confirmation, and only it, gives
+/// `provider-synced`; upload ran first, then confirm, once each.
+#[test]
+fn a_declared_confirmation_gives_provider_synced() {
+    let mut fixture = Fixture::new("step9-synced");
+    fixture
+        .provider
+        .script_confirm(Ok(Some(ProviderConfirmation {
+            kind: "listing-size".to_string(),
+        })));
+
+    let (published, events) = publish_report(&mut fixture);
+
+    assert_eq!(
+        published.provider,
+        Some(ProviderOutcome::Synced {
+            kind: "listing-size".to_string()
+        })
+    );
+    assert_eq!(published.state, ArtifactState::ProviderSynced);
+    assert_eq!(published.cleanup, CleanupOutcome::Removed);
+    assert_eq!(fixture.provider.upload_count(), 1);
+    assert_eq!(fixture.provider.confirm_count(), 1);
+    assert_eq!(
+        states(&events),
+        vec![
+            ArtifactState::PublishedLocal,
+            ArtifactState::Registered,
+            ArtifactState::ProviderSynced
+        ]
+    );
+    assert_eq!(events[2].provider_state, Some(ProviderState::Synced));
+    assert_eq!(fixture.steps(), registered_steps(StepOutcome::Ok));
+}
+
+/// An upload that succeeded is never a confirmation: no observation means
+/// `pending` with the declared reason, and nothing new is emitted. This is
+/// also the local-directory path, unchanged.
+#[test]
+fn no_confirmation_leaves_the_record_pending_with_the_declared_reason() {
+    let mut fixture = Fixture::new("step9-pending");
+
+    let (published, events) = publish_report(&mut fixture);
+
+    assert_eq!(
+        published.provider,
+        Some(ProviderOutcome::Pending {
+            reason: "no remote".to_string()
+        })
+    );
+    assert_eq!(published.record.provider.state, ProviderState::Pending);
+    assert_eq!(
+        published.record.provider.reason.as_deref(),
+        Some("no remote")
+    );
+    assert_eq!(fixture.provider.upload_count(), 1);
+    assert_eq!(fixture.provider.confirm_count(), 1);
+    assert_eq!(
+        states(&events),
+        vec![ArtifactState::PublishedLocal, ArtifactState::Registered]
+    );
+    assert_eq!(events[1].provider_state, Some(ProviderState::Pending));
+    assert_eq!(fixture.steps(), registered_steps(StepOutcome::Deferred));
+}
+
+/// HAP-001-R30: an unreachable provider never blocks the local copy or the
+/// record; the outcome is `unavailable`, with no automatic retry.
+#[test]
+fn an_unavailable_provider_renders_unavailable_and_is_not_retried() {
+    let mut fixture = Fixture::new("step9-unavailable");
+    fixture
+        .provider
+        .script_upload(Err(BlobStoreError::Unavailable));
+
+    let (published, events) = publish_report(&mut fixture);
+
+    assert_eq!(published.provider, Some(ProviderOutcome::Unavailable));
+    assert_eq!(
+        published
+            .provider
+            .as_ref()
+            .and_then(ProviderOutcome::reason),
+        Some("provider-unavailable")
+    );
+    assert_eq!(published.state, ArtifactState::Registered);
+    assert!(published.reference.is_some());
+    assert_eq!(published.cleanup, CleanupOutcome::Removed);
+    assert_eq!(fixture.provider.upload_count(), 1, "no automatic retry");
+    assert_eq!(fixture.provider.confirm_count(), 0);
+    assert_eq!(fixture.catalog.list().expect("list").len(), 1);
+    assert_eq!(
+        states(&events),
+        vec![
+            ArtifactState::PublishedLocal,
+            ArtifactState::Registered,
+            ArtifactState::Registered
+        ]
+    );
+    assert_eq!(events[2].provider_state, Some(ProviderState::Unavailable));
+    assert_eq!(fixture.steps(), registered_steps(StepOutcome::Failed));
+}
+
+/// A failed confirmation observation is the same retryable condition.
+#[test]
+fn an_unavailable_confirmation_renders_unavailable() {
+    let mut fixture = Fixture::new("step9-confirm-unavailable");
+    fixture
+        .provider
+        .script_confirm(Err(BlobStoreError::Unavailable));
+
+    let (published, _) = publish_report(&mut fixture);
+
+    assert_eq!(published.provider, Some(ProviderOutcome::Unavailable));
+    assert_eq!(fixture.provider.upload_count(), 1);
+    assert_eq!(fixture.provider.confirm_count(), 1);
+}
+
+/// HAP-001-R37: an absent session renders `unprovisioned-secret` and
+/// blocks the upload only; the local copy and the record stand.
+#[test]
+fn an_absent_session_renders_unprovisioned_and_blocks_only_the_upload() {
+    let mut fixture = Fixture::new("step9-unprovisioned");
+    fixture
+        .provider
+        .script_upload(Err(BlobStoreError::Unprovisioned));
+
+    let (published, events) = publish_report(&mut fixture);
+
+    assert_eq!(published.provider, Some(ProviderOutcome::Unprovisioned));
+    assert_eq!(
+        published
+            .provider
+            .as_ref()
+            .and_then(ProviderOutcome::reason),
+        Some("unprovisioned-secret")
+    );
+    assert_eq!(
+        published
+            .provider
+            .as_ref()
+            .map(ProviderOutcome::provider_state),
+        Some(ProviderState::Pending)
+    );
+    assert_eq!(published.state, ArtifactState::Registered);
+    assert!(published.reference.is_some());
+    assert_eq!(published.cleanup, CleanupOutcome::Removed);
+    assert_eq!(fixture.catalog.list().expect("list").len(), 1);
+    assert_eq!(fixture.provider.confirm_count(), 0);
+    assert_eq!(states(&events).last(), Some(&ArtifactState::Registered));
+    assert_eq!(fixture.steps(), registered_steps(StepOutcome::Deferred));
+}
+
+/// HAP-001-R30: `failed` only for a non-retryable refusal.
+#[test]
+fn a_refusal_renders_provider_failed() {
+    let mut fixture = Fixture::new("step9-refused");
+    fixture.provider.script_upload(Err(BlobStoreError::Refused));
+
+    let (published, events) = publish_report(&mut fixture);
+
+    assert_eq!(published.provider, Some(ProviderOutcome::Failed));
+    assert_eq!(published.state, ArtifactState::Registered);
+    assert_eq!(published.cleanup, CleanupOutcome::Removed);
+    assert_eq!(fixture.provider.confirm_count(), 0);
+    assert_eq!(
+        events.last().and_then(|event| event.provider_state),
+        Some(ProviderState::Failed)
+    );
+    assert_eq!(fixture.steps(), registered_steps(StepOutcome::Failed));
+}
+
+/// HAP-001-R31: over the adapter's declared object limit is refused before
+/// any byte is copied: nothing staged, nothing registered, the entry kept,
+/// the refusal journaled with its reason.
+#[test]
+fn an_entry_over_the_object_limit_is_refused_before_any_byte_is_copied() {
+    let mut fixture = Fixture::new("over-limit");
+    let limit = PDF.len() as u64 - 1;
+    fixture.provider.set_object_limit(limit);
+    let approval = fixture.approval("report.pdf", PDF);
+    let source = fixture.source("report.pdf");
+    let entry_ops = ScriptedEntryOps::always(EntryIdentity::SameFile);
+    let workspace = fixture.workspace();
+    let mut events = Vec::new();
+
+    let error = publish(
+        fixture.ports(&entry_ops, &[&workspace]),
+        &approval,
+        source,
+        &mut |event| events.push(event),
+    )
+    .expect_err("over the limit");
+
+    assert_eq!(
+        error,
+        PublishError::OverLimit {
+            limit,
+            size: PDF.len() as u64
+        }
+    );
+    assert_eq!(fixture.provider.stage_count(), 0);
+    assert!(fixture.provider.objects().is_empty());
+    assert_eq!(fixture.provider.upload_count(), 0);
+    assert!(fixture.catalog.list().expect("list").is_empty());
+    assert!(entry_ops.unlinked().is_empty());
+    assert_eq!(
+        fixture.steps(),
+        vec![(JournalStep::Refused, StepOutcome::Failed)]
+    );
+    let journaled = fixture.journal.replay().expect("replay");
+    let JournalEntry::Step(step) = &journaled[0] else {
+        panic!("a step entry");
+    };
+    assert_eq!(step.reason.as_deref(), Some("over-limit"));
+    assert_eq!(states(&events), vec![ArtifactState::Refused]);
+}
+
+/// The limit is inclusive: an entry exactly at it publishes.
+#[test]
+fn an_entry_exactly_at_the_object_limit_publishes() {
+    let mut fixture = Fixture::new("at-limit");
+    fixture.provider.set_object_limit(PDF.len() as u64);
+
+    let (published, _) = publish_report(&mut fixture);
+
+    assert_eq!(published.state, ArtifactState::Registered);
+}
+
+/// A registered record whose persisted provider state is `state` (with
+/// `reason`), in a fresh Catalog: what an explicit retry reads.
+fn catalog_with(
+    published: &Published,
+    state: ProviderState,
+    reason: Option<&str>,
+) -> InMemoryCatalogStore {
+    let mut record = published.record.clone();
+    record.provider.state = state;
+    record.provider.reason = reason.map(str::to_string);
+    let mut catalog = InMemoryCatalogStore::new();
+    catalog.register(record).expect("register");
+    catalog
+}
+
+/// HAP-001-R30: an explicit retry re-runs upload and confirm for a record
+/// that is `pending`, `unavailable`, or the `unprovisioned-secret` pending,
+/// and a confirmation then gives `provider-synced`; nothing runs it
+/// automatically (the publish made one upload call, the retry one more).
+#[test]
+fn an_explicit_retry_confirms_a_record_from_each_retryable_state() {
+    let cases = [
+        (ProviderState::Pending, Some("no remote")),
+        (ProviderState::Unavailable, Some("provider-unavailable")),
+        (ProviderState::Pending, Some("unprovisioned-secret")),
+    ];
+    for (state, reason) in cases {
+        let mut fixture = Fixture::new("retry");
+        let (published, _) = publish_report(&mut fixture);
+        assert_eq!(fixture.provider.upload_count(), 1);
+        let catalog = catalog_with(&published, state, reason);
+        fixture
+            .provider
+            .script_confirm(Ok(Some(ProviderConfirmation {
+                kind: "listing-size".to_string(),
+            })));
+        let mut events = Vec::new();
+
+        let outcome = retry_provider_upload(
+            &RetryPorts {
+                hasher: &fixture.hasher,
+                provider: &fixture.provider,
+                catalog: &catalog,
+            },
+            &published.record.publication_id,
+            &mut |event| events.push(event),
+        )
+        .expect("the retry runs");
+
+        assert_eq!(
+            outcome,
+            ProviderOutcome::Synced {
+                kind: "listing-size".to_string()
+            },
+            "{state:?} {reason:?}"
+        );
+        assert_eq!(fixture.provider.upload_count(), 2);
+        assert_eq!(fixture.provider.confirm_count(), 2);
+        assert_eq!(states(&events), vec![ArtifactState::ProviderSynced]);
+        assert_eq!(events[0].provider_state, Some(ProviderState::Synced));
+    }
+}
+
+/// A retry that fails again reports the new outcome and emits it.
+#[test]
+fn an_explicit_retry_that_fails_again_reports_the_new_outcome() {
+    let mut fixture = Fixture::new("retry-again");
+    let (published, _) = publish_report(&mut fixture);
+    let catalog = catalog_with(
+        &published,
+        ProviderState::Unavailable,
+        Some("provider-unavailable"),
+    );
+    fixture
+        .provider
+        .script_upload(Err(BlobStoreError::Unprovisioned));
+    let mut events = Vec::new();
+
+    let outcome = retry_provider_upload(
+        &RetryPorts {
+            hasher: &fixture.hasher,
+            provider: &fixture.provider,
+            catalog: &catalog,
+        },
+        &published.record.publication_id,
+        &mut |event| events.push(event),
+    )
+    .expect("the retry runs");
+
+    assert_eq!(outcome, ProviderOutcome::Unprovisioned);
+    assert_eq!(events.len(), 1);
+}
+
+/// A `synced` or `failed` record is not retried, an unknown id is
+/// reported, and nothing reaches the provider.
+#[test]
+fn a_retry_refuses_synced_failed_and_unknown_records() {
+    let mut fixture = Fixture::new("retry-refused");
+    let (published, _) = publish_report(&mut fixture);
+    let uploads = fixture.provider.upload_count();
+    let id = published.record.publication_id;
+    for state in [ProviderState::Synced, ProviderState::Failed] {
+        let catalog = catalog_with(&published, state, None);
+        let result = retry_provider_upload(
+            &RetryPorts {
+                hasher: &fixture.hasher,
+                provider: &fixture.provider,
+                catalog: &catalog,
+            },
+            &id,
+            &mut |_| {},
+        );
+        assert_eq!(result, Err(RetryError::NotRetryable(state)));
+    }
+    let empty = InMemoryCatalogStore::new();
+    let result = retry_provider_upload(
+        &RetryPorts {
+            hasher: &fixture.hasher,
+            provider: &fixture.provider,
+            catalog: &empty,
+        },
+        &id,
+        &mut |_| {},
+    );
+    assert_eq!(result, Err(RetryError::Unknown));
+    assert_eq!(fixture.provider.upload_count(), uploads);
+}
+
+// -- step 9 persistence (L8): the provider state after registration --
+
+/// The one record the Catalog holds, as a reader sees it.
+fn only_record(fixture: &Fixture) -> omnifrons_domain::publication::CatalogRecord {
+    let mut records = fixture.catalog.list().expect("list");
+    assert_eq!(records.len(), 1);
+    records.remove(0)
+}
+
+/// The journaled `provider-upload` entry: its outcome and reason.
+fn upload_entry(fixture: &Fixture) -> (StepOutcome, Option<String>) {
+    fixture
+        .journal
+        .replay()
+        .expect("replay")
+        .into_iter()
+        .find_map(|entry| match entry {
+            JournalEntry::Step(step) if step.step == JournalStep::ProviderUpload => {
+                Some((step.outcome, step.reason.clone()))
+            }
+            _ => None,
+        })
+        .expect("a provider-upload step was journaled")
+}
+
+/// A confirmation is persisted: the Catalog then reads `synced` with its
+/// confirmation kind, the record is `provider-synced`, and the returned
+/// record says the same.
+#[test]
+fn step_9_persists_a_synced_state() {
+    let mut fixture = Fixture::new("persist-synced");
+    fixture
+        .provider
+        .script_confirm(Ok(Some(ProviderConfirmation {
+            kind: "listing-size".to_string(),
+        })));
+
+    let (published, _) = publish_report(&mut fixture);
+
+    let stored = only_record(&fixture);
+    assert_eq!(stored.provider.state, ProviderState::Synced);
+    assert_eq!(stored.provider.reason, None);
+    assert_eq!(
+        stored.provider.confirmation_kind.as_deref(),
+        Some("listing-size")
+    );
+    assert_eq!(stored.state, ArtifactState::ProviderSynced);
+    assert_eq!(published.record, stored);
+    assert!(published.provider_recorded);
+    assert_eq!(upload_entry(&fixture), (StepOutcome::Ok, None));
+}
+
+/// `unavailable` is persisted with its reason.
+#[test]
+fn step_9_persists_an_unavailable_state() {
+    let mut fixture = Fixture::new("persist-unavailable");
+    fixture
+        .provider
+        .script_upload(Err(BlobStoreError::Unavailable));
+
+    let (published, _) = publish_report(&mut fixture);
+
+    let stored = only_record(&fixture);
+    assert_eq!(stored.provider.state, ProviderState::Unavailable);
+    assert_eq!(
+        stored.provider.reason.as_deref(),
+        Some("provider-unavailable")
+    );
+    assert_eq!(stored.state, ArtifactState::Registered);
+    assert_eq!(published.record, stored);
+    assert_eq!(
+        upload_entry(&fixture),
+        (
+            StepOutcome::Failed,
+            Some("provider-unavailable".to_string())
+        )
+    );
+}
+
+/// An absent session is persisted as `pending` with the
+/// `unprovisioned-secret` reason: the closed state set does not change.
+#[test]
+fn step_9_persists_unprovisioned_as_pending_with_its_reason() {
+    let mut fixture = Fixture::new("persist-unprovisioned");
+    fixture
+        .provider
+        .script_upload(Err(BlobStoreError::Unprovisioned));
+
+    let _ = publish_report(&mut fixture);
+
+    let stored = only_record(&fixture);
+    assert_eq!(stored.provider.state, ProviderState::Pending);
+    assert_eq!(
+        stored.provider.reason.as_deref(),
+        Some("unprovisioned-secret")
+    );
+    assert_eq!(
+        upload_entry(&fixture),
+        (
+            StepOutcome::Deferred,
+            Some("unprovisioned-secret".to_string())
+        )
+    );
+}
+
+/// A refusal is persisted as `failed`.
+#[test]
+fn step_9_persists_a_failed_state() {
+    let mut fixture = Fixture::new("persist-failed");
+    fixture.provider.script_upload(Err(BlobStoreError::Refused));
+
+    let _ = publish_report(&mut fixture);
+
+    let stored = only_record(&fixture);
+    assert_eq!(stored.provider.state, ProviderState::Failed);
+    assert_eq!(stored.provider.reason.as_deref(), Some("provider-failed"));
+}
+
+/// An outcome the record already says is not appended: the default
+/// local-directory `pending` writes nothing (the append knob proves it).
+#[test]
+fn step_9_appends_nothing_when_the_state_is_unchanged() {
+    let mut fixture = Fixture::new("persist-unchanged");
+    fixture.catalog.fail_next_record_provider_state();
+
+    let (published, _) = publish_report(&mut fixture);
+
+    assert!(published.provider_recorded, "nothing needed writing");
+    assert_eq!(only_record(&fixture).provider.state, ProviderState::Pending);
+    assert_eq!(
+        upload_entry(&fixture),
+        (StepOutcome::Deferred, Some("no remote".to_string()))
+    );
+}
+
+/// A failed append is reported, never an undo: the copy, the record, the
+/// reference, and the cleanup stand, and the Catalog still reads the
+/// state the record was registered with.
+#[test]
+fn a_failed_provider_state_append_is_reported_without_undoing_the_publication() {
+    let mut fixture = Fixture::new("persist-append-fails");
+    fixture
+        .provider
+        .script_confirm(Ok(Some(ProviderConfirmation {
+            kind: "listing-size".to_string(),
+        })));
+    fixture.catalog.fail_next_record_provider_state();
+
+    let (published, _) = publish_report(&mut fixture);
+
+    assert!(!published.provider_recorded);
+    assert_eq!(
+        published.provider,
+        Some(ProviderOutcome::Synced {
+            kind: "listing-size".to_string()
+        })
+    );
+    assert_eq!(published.state, ArtifactState::Registered);
+    assert!(published.reference.is_some());
+    assert_eq!(published.cleanup, CleanupOutcome::Removed);
+    assert_eq!(only_record(&fixture).provider.state, ProviderState::Pending);
+    assert!(fixture.provider.objects().len() == 1, "the copy stands");
+}
+
+/// An explicit retry persists its outcome through the Catalog it holds.
+#[test]
+fn a_retry_persists_its_outcome() {
+    let mut fixture = Fixture::new("retry-persists");
+    let (published, _) = publish_report(&mut fixture);
+    let catalog = catalog_with(
+        &published,
+        ProviderState::Unavailable,
+        Some("provider-unavailable"),
+    );
+    fixture
+        .provider
+        .script_confirm(Ok(Some(ProviderConfirmation {
+            kind: "listing-size".to_string(),
+        })));
+
+    retry_provider_upload(
+        &RetryPorts {
+            hasher: &fixture.hasher,
+            provider: &fixture.provider,
+            catalog: &catalog,
+        },
+        &published.record.publication_id,
+        &mut |_| {},
+    )
+    .expect("the retry runs");
+
+    let stored = catalog
+        .find(&published.record.publication_id)
+        .expect("find")
+        .expect("record");
+    assert_eq!(stored.provider.state, ProviderState::Synced);
+    assert_eq!(stored.state, ArtifactState::ProviderSynced);
+}
+
+/// A retry whose append fails still reports the outcome it observed, and
+/// emits it, inside the error: the upload ran, the Catalog was not
+/// updated.
+#[test]
+fn a_retry_whose_append_fails_reports_the_observed_outcome() {
+    let mut fixture = Fixture::new("retry-append-fails");
+    let (published, _) = publish_report(&mut fixture);
+    let catalog = catalog_with(
+        &published,
+        ProviderState::Unavailable,
+        Some("provider-unavailable"),
+    );
+    catalog.fail_next_record_provider_state();
+    fixture
+        .provider
+        .script_confirm(Ok(Some(ProviderConfirmation {
+            kind: "listing-size".to_string(),
+        })));
+    let mut events = Vec::new();
+
+    let result = retry_provider_upload(
+        &RetryPorts {
+            hasher: &fixture.hasher,
+            provider: &fixture.provider,
+            catalog: &catalog,
+        },
+        &published.record.publication_id,
+        &mut |event| events.push(event),
+    );
+
+    assert_eq!(
+        result,
+        Err(RetryError::NotRecorded(ProviderOutcome::Synced {
+            kind: "listing-size".to_string()
+        }))
+    );
+    assert_eq!(states(&events), vec![ArtifactState::ProviderSynced]);
+    let stored = catalog
+        .find(&published.record.publication_id)
+        .expect("find")
+        .expect("record");
+    assert_eq!(stored.provider.state, ProviderState::Unavailable);
+}
+
+/// Recovery resumes a registration and runs step 9 for it: the journal
+/// carries `provider-upload` and the Catalog the state.
+#[test]
+fn recovery_runs_step_9_and_journals_it() {
+    let mut fixture = Fixture::new("recover-step-9");
+    let approval = fixture.approval("report.pdf", PDF);
+    let source = fixture.source("report.pdf");
+    let entry_ops = ScriptedEntryOps::always(EntryIdentity::SameFile);
+    let workspace = fixture.workspace();
+    // The registration write is lost once: the publication stops at
+    // `registration-pending`, then the restart resumes it.
+    fixture.catalog.fail_next_register();
+    let pending = publish(
+        fixture.ports(&entry_ops, &[&workspace]),
+        &approval,
+        source,
+        &mut |_| {},
+    )
+    .expect("registration-pending is not an error");
+    assert_eq!(pending.state, ArtifactState::RegistrationPending);
+    fixture
+        .provider
+        .script_confirm(Ok(Some(ProviderConfirmation {
+            kind: "listing-size".to_string(),
+        })));
+
+    let resumed = recover(
+        fixture.ports(&entry_ops, &[&workspace]),
+        &approval.project,
+        &mut |_| {},
+    )
+    .expect("recover");
+
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(only_record(&fixture).provider.state, ProviderState::Synced);
+    assert_eq!(upload_entry(&fixture), (StepOutcome::Ok, None));
+}
+
+/// Recovery runs step 9 for each provider outcome, with its events, its
+/// Catalog state and its journal: a resumed registration is treated as a
+/// fresh one. The unprovisioned outcome emits a second `registered` event
+/// carrying `pending`, which cannot be told from an ordinary pending (a
+/// known gap, to be filed as an issue; this pins today's behavior).
+#[test]
+fn recovery_step_9_covers_synced_unavailable_and_unprovisioned() {
+    struct Case {
+        label: &'static str,
+        upload: Result<(), BlobStoreError>,
+        confirms: bool,
+        journaled: StepOutcome,
+        state: ProviderState,
+        reason: Option<&'static str>,
+    }
+    let cases = [
+        Case {
+            label: "synced",
+            upload: Ok(()),
+            confirms: true,
+            journaled: StepOutcome::Ok,
+            state: ProviderState::Synced,
+            reason: None,
+        },
+        Case {
+            label: "unavailable",
+            upload: Err(BlobStoreError::Unavailable),
+            confirms: false,
+            journaled: StepOutcome::Failed,
+            state: ProviderState::Unavailable,
+            reason: Some("provider-unavailable"),
+        },
+        Case {
+            label: "unprovisioned",
+            upload: Err(BlobStoreError::Unprovisioned),
+            confirms: false,
+            journaled: StepOutcome::Deferred,
+            state: ProviderState::Pending,
+            reason: Some("unprovisioned-secret"),
+        },
+    ];
+    for Case {
+        label,
+        upload,
+        confirms,
+        journaled,
+        state,
+        reason,
+    } in cases
+    {
+        let mut fixture = Fixture::new(&format!("recover-9-{label}"));
+        let approval = fixture.approval("report.pdf", PDF);
+        let source = fixture.source("report.pdf");
+        let entry_ops = ScriptedEntryOps::always(EntryIdentity::SameFile);
+        let workspace = fixture.workspace();
+        fixture.catalog.fail_next_register();
+        publish(
+            fixture.ports(&entry_ops, &[&workspace]),
+            &approval,
+            source,
+            &mut |_| {},
+        )
+        .expect("registration-pending is not an error");
+        fixture.provider.script_upload(upload);
+        if confirms {
+            fixture
+                .provider
+                .script_confirm(Ok(Some(ProviderConfirmation {
+                    kind: "listing-size".to_string(),
+                })));
+        }
+        let mut events = Vec::new();
+
+        let resumed = recover(
+            fixture.ports(&entry_ops, &[&workspace]),
+            &approval.project,
+            &mut |event| events.push(event),
+        )
+        .expect("recover");
+
+        assert_eq!(resumed.len(), 1, "{label}");
+        assert_eq!(events.len(), 2, "{label}: {events:?}");
+        assert_eq!(events[0].state, ArtifactState::Registered, "{label}");
+        if let Some(last) = events.get(1) {
+            assert_eq!(last.provider_state, Some(state), "{label}");
+        }
+        let stored = only_record(&fixture);
+        assert_eq!(stored.provider.state, state, "{label}");
+        assert_eq!(stored.provider.reason.as_deref(), reason, "{label}");
+        assert_eq!(resumed[0].record, stored, "{label}");
+        assert!(resumed[0].provider_recorded, "{label}");
+        assert_eq!(
+            fixture.steps(),
+            vec![
+                (JournalStep::PublishedLocal, StepOutcome::Ok),
+                (JournalStep::RegistrationPending, StepOutcome::Failed),
+                (JournalStep::Registered, StepOutcome::Ok),
+                (JournalStep::ProviderUpload, journaled),
+                (JournalStep::Cleanup, StepOutcome::Deferred),
+            ],
+            "{label}"
+        );
+        assert_eq!(fixture.provider.upload_count(), 1, "{label}");
+    }
+}
+
+/// A Catalog that cannot be read: every read fails.
+struct UnreadableCatalog;
+
+impl CatalogStore for UnreadableCatalog {
+    fn list(&self) -> Result<Vec<CatalogRecord>, CatalogStoreError> {
+        Err(CatalogStoreError::Unreadable)
+    }
+
+    fn register(&mut self, _record: CatalogRecord) -> Result<(), CatalogStoreError> {
+        Err(CatalogStoreError::WriteFailed)
+    }
+
+    fn add_alias(
+        &mut self,
+        _id: &PublicationIdentity,
+        _name: DisplayName,
+    ) -> Result<(), CatalogStoreError> {
+        Err(CatalogStoreError::WriteFailed)
+    }
+
+    fn record_provider_state(
+        &self,
+        _id: &PublicationIdentity,
+        _change: ProviderStateChange,
+    ) -> Result<(), CatalogStoreError> {
+        Err(CatalogStoreError::WriteFailed)
+    }
+}
+
+/// A retry for a record with no provider locator is `NoLocator` and calls
+/// nothing; a Catalog that cannot be read is `Catalog`, also before any
+/// provider call.
+#[test]
+fn a_retry_without_a_locator_or_with_an_unreadable_catalog_calls_nothing() {
+    let mut fixture = Fixture::new("retry-no-locator");
+    let (published, _) = publish_report(&mut fixture);
+    let uploads = fixture.provider.upload_count();
+    let id = published.record.publication_id;
+
+    let mut record = published.record.clone();
+    record.provider.locator = None;
+    let mut catalog = InMemoryCatalogStore::new();
+    catalog.register(record).expect("register");
+    let result = retry_provider_upload(
+        &RetryPorts {
+            hasher: &fixture.hasher,
+            provider: &fixture.provider,
+            catalog: &catalog,
+        },
+        &id,
+        &mut |_| {},
+    );
+    assert_eq!(result, Err(RetryError::NoLocator));
+
+    let result = retry_provider_upload(
+        &RetryPorts {
+            hasher: &fixture.hasher,
+            provider: &fixture.provider,
+            catalog: &UnreadableCatalog,
+        },
+        &id,
+        &mut |_| {},
+    );
+    assert_eq!(
+        result,
+        Err(RetryError::Catalog(CatalogStoreError::Unreadable))
+    );
+    assert_eq!(fixture.provider.upload_count(), uploads, "nothing ran");
+}
+
+/// A lost `provider-upload` journal line is dropped on purpose (the
+/// Catalog is the truth and the retry is the recovery): the publication
+/// still persists the provider state, emits its event, and runs the
+/// cleanup, which is journaled right after.
+#[test]
+fn a_failed_provider_upload_journal_append_still_persists_and_cleans_up() {
+    let mut fixture = Fixture::new("persist-journal-fails");
+    fixture
+        .provider
+        .script_upload(Err(BlobStoreError::Unavailable));
+    fixture
+        .journal
+        .fail_next_append_of(JournalStep::ProviderUpload);
+
+    let (published, events) = publish_report(&mut fixture);
+
+    assert_eq!(published.provider, Some(ProviderOutcome::Unavailable));
+    assert!(published.provider_recorded);
+    assert_eq!(published.cleanup, CleanupOutcome::Removed);
+    assert_eq!(
+        only_record(&fixture).provider.state,
+        ProviderState::Unavailable,
+        "the Catalog still holds the state"
+    );
+    assert_eq!(
+        events.last().and_then(|e| e.provider_state),
+        Some(ProviderState::Unavailable)
+    );
+    assert_eq!(
+        fixture.steps(),
+        vec![
+            (JournalStep::PublishedLocal, StepOutcome::Ok),
+            (JournalStep::Registered, StepOutcome::Ok),
+            (JournalStep::Cleanup, StepOutcome::Ok),
+        ],
+        "no provider-upload line, and the cleanup line follows"
+    );
+}
+
+// -- review fixes (Codex P2s on PRs #270, #272, #273) --
+
+fn synced_confirmation() -> ProviderConfirmation {
+    ProviderConfirmation {
+        kind: "listing-size".to_string(),
+    }
+}
+
+/// A retry that ends `pending` for a record that was `unavailable` is a
+/// transition the surface has not seen: it is emitted, with the provider
+/// state it entered. A `pending` record that stays `pending` emits nothing
+/// (the registered event already carried it).
+#[test]
+fn a_retry_from_unavailable_to_pending_emits_the_transition() {
+    let mut fixture = Fixture::new("retry-unavailable-pending");
+    let (published, _) = publish_report(&mut fixture);
+    let id = published.record.publication_id;
+    let cases = [
+        (ProviderState::Unavailable, Some("provider-unavailable"), 1),
+        (ProviderState::Pending, Some("no remote"), 0),
+    ];
+    for (state, reason, expected) in cases {
+        let catalog = catalog_with(&published, state, reason);
+        let mut events = Vec::new();
+
+        let outcome = retry_provider_upload(
+            &RetryPorts {
+                hasher: &fixture.hasher,
+                provider: &fixture.provider,
+                catalog: &catalog,
+            },
+            &id,
+            &mut |event| events.push(event),
+        )
+        .expect("the retry runs");
+
+        assert!(matches!(outcome, ProviderOutcome::Pending { .. }));
+        assert_eq!(events.len(), expected, "{state:?}");
+        if expected == 1 {
+            assert_eq!(events[0].state, ArtifactState::Registered);
+            assert_eq!(events[0].provider_state, Some(ProviderState::Pending));
+        }
+    }
+}
+
+/// After a confirmation is recorded, the returned result says what its own
+/// record says: `provider-synced`.
+#[test]
+fn a_confirmed_publish_returns_the_state_its_record_holds() {
+    let mut fixture = Fixture::new("state-agrees");
+    fixture
+        .provider
+        .script_confirm(Ok(Some(synced_confirmation())));
+
+    let (published, events) = publish_report(&mut fixture);
+
+    assert_eq!(published.record.state, ArtifactState::ProviderSynced);
+    assert_eq!(published.state, published.record.state);
+    assert!(published.reference.is_some());
+    assert_eq!(states(&events).last(), Some(&ArtifactState::ProviderSynced));
+}
+
+/// The retained copy is reverified before the retry uploads it: a copy
+/// that changed after registration (same length, other bytes) is refused,
+/// nothing is uploaded and nothing is recorded.
+#[test]
+fn a_retry_refuses_a_retained_copy_that_no_longer_matches_the_record() {
+    let mut fixture = Fixture::new("retry-tampered");
+    let (published, _) = publish_report(&mut fixture);
+    let uploads = fixture.provider.upload_count();
+    let catalog = catalog_with(
+        &published,
+        ProviderState::Unavailable,
+        Some("provider-unavailable"),
+    );
+    fixture
+        .provider
+        .script_confirm(Ok(Some(synced_confirmation())));
+    fixture.provider.replace_objects(&vec![b'x'; PDF.len()]);
+    let mut events = Vec::new();
+
+    let result = retry_provider_upload(
+        &RetryPorts {
+            hasher: &fixture.hasher,
+            provider: &fixture.provider,
+            catalog: &catalog,
+        },
+        &published.record.publication_id,
+        &mut |event| events.push(event),
+    );
+
+    assert_eq!(result, Err(RetryError::IntegrityMismatch));
+    assert_eq!(fixture.provider.upload_count(), uploads, "nothing uploaded");
+    assert!(events.is_empty(), "nothing emitted");
+    let stored = catalog
+        .find(&published.record.publication_id)
+        .expect("find")
+        .expect("record");
+    assert_eq!(stored.provider.state, ProviderState::Unavailable);
+}
+
+/// A copy of another size is refused too, even when it is a prefix of
+/// the registered bytes.
+#[test]
+fn a_retry_refuses_a_retained_copy_of_another_size() {
+    let mut fixture = Fixture::new("retry-truncated");
+    let (published, _) = publish_report(&mut fixture);
+    let catalog = catalog_with(&published, ProviderState::Pending, Some("no remote"));
+    fixture.provider.replace_objects(&PDF[..PDF.len() - 1]);
+
+    let result = retry_provider_upload(
+        &RetryPorts {
+            hasher: &fixture.hasher,
+            provider: &fixture.provider,
+            catalog: &catalog,
+        },
+        &published.record.publication_id,
+        &mut |_| {},
+    );
+
+    assert_eq!(result, Err(RetryError::IntegrityMismatch));
+}
+
+/// A copy that is gone from this device is refused on this device only:
+/// the retry never uploads what it could not verify, and it records
+/// nothing, so the record stays retryable where the copy still exists.
+#[test]
+fn a_retry_whose_copy_is_gone_is_refused_on_this_device() {
+    let mut fixture = Fixture::new("retry-gone");
+    let (published, _) = publish_report(&mut fixture);
+    let uploads = fixture.provider.upload_count();
+    let catalog = catalog_with(&published, ProviderState::Pending, Some("no remote"));
+    let locator = published.record.provider.locator.clone().expect("locator");
+    fixture.provider.discard(&locator).expect("discard");
+
+    let outcome = retry_provider_upload(
+        &RetryPorts {
+            hasher: &fixture.hasher,
+            provider: &fixture.provider,
+            catalog: &catalog,
+        },
+        &published.record.publication_id,
+        &mut |_| {},
+    );
+
+    assert_eq!(outcome, Err(RetryError::NoLocalCopy));
+    assert_eq!(fixture.provider.upload_count(), uploads);
+}
+
+/// `publish_registered` stops after registration: nothing is uploaded, the
+/// record still reads its registered provider state, and the outbox entry
+/// is cleaned up. The caller's transfer and `settle_provider_step` then do
+/// what the inline step 9 does: the same journal lines, the same Catalog
+/// state and the same events, with the result agreeing with its record.
+#[test]
+fn a_deferred_step_9_records_what_the_inline_one_does() {
+    let mut inline = Fixture::new("deferred-inline");
+    inline
+        .provider
+        .script_confirm(Ok(Some(synced_confirmation())));
+    let (inline_published, inline_events) = publish_report(&mut inline);
+
+    let mut deferred = Fixture::new("deferred-split");
+    deferred
+        .provider
+        .script_confirm(Ok(Some(synced_confirmation())));
+    let approval = deferred.approval("report.pdf", PDF);
+    let source = deferred.source("report.pdf");
+    let entry_ops = ScriptedEntryOps::always(EntryIdentity::SameFile);
+    let workspace = deferred.workspace();
+    let mut events = Vec::new();
+    let mut published = publish_registered(
+        deferred.ports(&entry_ops, &[&workspace]),
+        &approval,
+        source,
+        &mut |event| events.push(event),
+    )
+    .expect("registered");
+
+    assert_eq!(deferred.provider.upload_count(), 0, "no transfer yet");
+    assert_eq!(published.state, ArtifactState::Registered);
+    assert!(published.provider.is_none());
+    assert_eq!(published.cleanup, CleanupOutcome::Removed);
+    assert_eq!(
+        only_record(&deferred).provider.state,
+        ProviderState::Pending
+    );
+    assert_eq!(
+        states(&events),
+        vec![ArtifactState::PublishedLocal, ArtifactState::Registered]
+    );
+
+    let outcome = transfer_retained_copy(&deferred.provider, &deferred.hasher, &published.record)
+        .expect("the copy verifies");
+    settle_provider_step(
+        deferred.ports(&entry_ops, &[&workspace]),
+        &approval,
+        &mut published,
+        outcome,
+        &mut |event| events.push(event),
+    );
+
+    assert_eq!(deferred.provider.upload_count(), 1);
+    assert_eq!(published.state, ArtifactState::ProviderSynced);
+    assert_eq!(published.state, published.record.state);
+    assert!(published.provider_recorded);
+    assert_eq!(only_record(&deferred).state, ArtifactState::ProviderSynced);
+    assert_eq!(states(&events), states(&inline_events));
+    assert_eq!(
+        upload_entry(&deferred),
+        upload_entry(&inline),
+        "the same provider-upload line"
+    );
+    assert_eq!(inline_published.state, published.state);
+}
+
+/// A deferred transfer reverifies the copy too: a tampered one is refused
+/// before any upload.
+#[test]
+fn a_deferred_transfer_refuses_a_tampered_copy() {
+    let mut fixture = Fixture::new("deferred-tampered");
+    let (published, _) = publish_report(&mut fixture);
+    let uploads = fixture.provider.upload_count();
+    fixture.provider.replace_objects(&vec![b'x'; PDF.len()]);
+
+    let result = transfer_retained_copy(&fixture.provider, &fixture.hasher, &published.record);
+
+    assert_eq!(result, Err(TransferRefusal::IntegrityMismatch));
+    assert_eq!(fixture.provider.upload_count(), uploads);
+}
+
+/// A provider that refuses every bounded open as too large and records the
+/// bound it was given; everything else goes to the wrapped store.
+struct RefusesBoundedOpen<'a> {
+    inner: &'a dyn omnifrons_app::blob_store::BlobStorePort,
+    bound: std::cell::Cell<Option<u64>>,
+    error: omnifrons_app::blob_store::BlobStoreError,
+}
+
+impl omnifrons_app::blob_store::BlobStorePort for RefusesBoundedOpen<'_> {
+    fn capabilities(&self) -> omnifrons_app::blob_store::ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn stage(
+        &self,
+        identity: &omnifrons_domain::publication::PublicationIdentity,
+    ) -> Result<
+        Box<dyn omnifrons_app::blob_store::StagedObject + '_>,
+        omnifrons_app::blob_store::BlobStoreError,
+    > {
+        self.inner.stage(identity)
+    }
+
+    fn open_published(
+        &self,
+        _locator: &omnifrons_domain::publication::ProviderLocator,
+    ) -> Result<Box<dyn std::io::Read + '_>, omnifrons_app::blob_store::BlobStoreError> {
+        panic!("the retained copy must be opened within the record's size");
+    }
+
+    fn open_published_within(
+        &self,
+        _locator: &omnifrons_domain::publication::ProviderLocator,
+        max_size: u64,
+    ) -> Result<Box<dyn std::io::Read + '_>, omnifrons_app::blob_store::BlobStoreError> {
+        self.bound.set(Some(max_size));
+        Err(self.error)
+    }
+
+    fn discard(
+        &self,
+        locator: &omnifrons_domain::publication::ProviderLocator,
+    ) -> Result<(), omnifrons_app::blob_store::BlobStoreError> {
+        self.inner.discard(locator)
+    }
+
+    fn upload(
+        &self,
+        locator: &omnifrons_domain::publication::ProviderLocator,
+    ) -> Result<(), omnifrons_app::blob_store::BlobStoreError> {
+        self.inner.upload(locator)
+    }
+
+    fn confirm(
+        &self,
+        locator: &omnifrons_domain::publication::ProviderLocator,
+    ) -> Result<
+        Option<omnifrons_app::blob_store::ProviderConfirmation>,
+        omnifrons_app::blob_store::BlobStoreError,
+    > {
+        self.inner.confirm(locator)
+    }
+}
+
+/// The reverification opens the retained copy within the record's size, so
+/// a remote adapter never downloads an oversized object whole, and an
+/// object refused as too large is an integrity mismatch, never uploaded.
+#[test]
+fn a_transfer_opens_the_retained_copy_within_the_records_size() {
+    let mut fixture = Fixture::new("deferred-bounded");
+    let (published, _) = publish_report(&mut fixture);
+    let uploads = fixture.provider.upload_count();
+    let provider = RefusesBoundedOpen {
+        inner: &fixture.provider,
+        bound: std::cell::Cell::new(None),
+        error: BlobStoreError::Refused,
+    };
+
+    let result = transfer_retained_copy(&provider, &fixture.hasher, &published.record);
+
+    assert_eq!(result, Err(TransferRefusal::IntegrityMismatch));
+    assert_eq!(provider.bound.get(), Some(published.record.size));
+    assert_eq!(fixture.provider.upload_count(), uploads);
+}
+
+/// A device that holds no copy (another device registered the record and
+/// has not uploaded it) refuses the transfer on this device only: nothing
+/// is uploaded, and a retry records nothing, so the shared Catalog keeps
+/// the record retryable for the device that holds the copy.
+#[test]
+fn a_device_without_the_copy_refuses_without_failing_the_record() {
+    let mut fixture = Fixture::new("deferred-no-copy");
+    let (published, _) = publish_report(&mut fixture);
+    let uploads = fixture.provider.upload_count();
+    let provider = RefusesBoundedOpen {
+        inner: &fixture.provider,
+        bound: std::cell::Cell::new(None),
+        error: BlobStoreError::NotFound,
+    };
+
+    let transfer = transfer_retained_copy(&provider, &fixture.hasher, &published.record);
+    assert_eq!(transfer, Err(TransferRefusal::NoLocalCopy));
+
+    let catalog = catalog_with(&published, ProviderState::Pending, Some("no remote"));
+    let mut events = Vec::new();
+    let retry = retry_provider_upload(
+        &RetryPorts {
+            hasher: &fixture.hasher,
+            provider: &provider,
+            catalog: &catalog,
+        },
+        &published.record.publication_id,
+        &mut |event| events.push(event),
+    );
+
+    assert_eq!(retry, Err(RetryError::NoLocalCopy));
+    assert!(events.is_empty(), "nothing is emitted");
+    assert_eq!(
+        fixture.provider.upload_count(),
+        uploads,
+        "nothing is uploaded"
+    );
+    let kept = omnifrons_app::catalog_store::CatalogStore::find(
+        &catalog,
+        &published.record.publication_id,
+    )
+    .expect("the catalog reads")
+    .expect("the record stands");
+    assert_eq!(kept.provider.state, ProviderState::Pending, "never failed");
+}
+
+/// Settling a result that never registered does nothing.
+#[test]
+fn settling_an_unregistered_result_does_nothing() {
+    let mut fixture = Fixture::new("settle-unregistered");
+    fixture.catalog.fail_next_register();
+    let approval = fixture.approval("report.pdf", PDF);
+    let source = fixture.source("report.pdf");
+    let entry_ops = ScriptedEntryOps::always(EntryIdentity::SameFile);
+    let workspace = fixture.workspace();
+    let mut published = publish_registered(
+        fixture.ports(&entry_ops, &[&workspace]),
+        &approval,
+        source,
+        &mut |_| {},
+    )
+    .expect("registration-pending");
+    assert_eq!(published.state, ArtifactState::RegistrationPending);
+    let mut events = Vec::new();
+
+    settle_provider_step(
+        fixture.ports(&entry_ops, &[&workspace]),
+        &approval,
+        &mut published,
+        ProviderOutcome::Failed,
+        &mut |event| events.push(event),
+    );
+
+    assert!(events.is_empty());
+    assert!(published.provider.is_none());
 }

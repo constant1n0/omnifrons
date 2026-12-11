@@ -27,8 +27,9 @@ use std::time::SystemTime;
 use omnifrons_domain::outbox::{Attribution, ContentDigest};
 use omnifrons_domain::publication::{
     ApprovalSource, ArtifactApproval, ArtifactState, CatalogId, CatalogRecord, JournalEntry,
-    JournalStep, PortableReference, Producer, ProjectIdentity, Provenance, ProviderRecord,
-    ProviderState, PublicationIdentity, RECORD_VERSION, StepEntry, StepOutcome,
+    JournalStep, PortableReference, Producer, ProjectIdentity, Provenance, ProviderLocator,
+    ProviderRecord, ProviderState, ProviderStateChange, PublicationIdentity, RECORD_VERSION,
+    StepEntry, StepOutcome,
 };
 
 use crate::blob_store::{BlobStoreError, BlobStorePort};
@@ -158,6 +159,14 @@ pub enum PublishError {
     Catalog(CatalogStoreError),
     /// The provider could not stage or commit.
     Provider(BlobStoreError),
+    /// The entry's size exceeds the provider adapter's declared object
+    /// limit (HAP-001-R31): refused before any byte was copied.
+    OverLimit {
+        /// The adapter's declared object limit, in bytes.
+        limit: u64,
+        /// The measured size, in bytes.
+        size: u64,
+    },
 }
 
 impl From<WorkAreaError> for PublishError {
@@ -182,6 +191,203 @@ pub enum CleanupOutcome {
     Deferred(String),
 }
 
+/// The journal reason an over-limit refusal carries (HAP-001-R31).
+pub const OVER_LIMIT_REASON: &str = "over-limit";
+
+/// The reason token `unprovisioned-secret` carries (HAP-001-R37).
+pub const UNPROVISIONED_REASON: &str = "unprovisioned-secret";
+
+/// The reason token a retryable provider failure carries (HAP-001-R30).
+pub const PROVIDER_UNAVAILABLE_REASON: &str = "provider-unavailable";
+
+/// The reason token a non-retryable refusal carries (HAP-001-R30).
+pub const PROVIDER_FAILED_REASON: &str = "provider-failed";
+
+/// What step 9 (the explicit provider upload and its confirmation) ended
+/// as (HAP-001-R25, R30, R37). Persisted as a `provider-state` line the
+/// Catalog appends when the outcome differs from what the record already
+/// says (spike slice 6a), journaled as `provider-upload`, and emitted as a
+/// state event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderOutcome {
+    /// The adapter observed its declared confirmation: `provider-synced`.
+    Synced {
+        /// The confirmation kind observed.
+        kind: String,
+    },
+    /// The upload completed with no confirmation yet; the adapter's own
+    /// reason token says why (`no remote` for the local-directory adapter).
+    Pending {
+        /// The adapter's reason token.
+        reason: String,
+    },
+    /// A retryable provider failure: `provider-unavailable`.
+    Unavailable,
+    /// No provider session or credential: `unprovisioned-secret`. Blocks
+    /// the upload only; the local copy and the record stand.
+    Unprovisioned,
+    /// A non-retryable refusal: `provider-failed` (HAP-001-R30).
+    Failed,
+}
+
+impl ProviderOutcome {
+    /// The record-level provider state this outcome corresponds to.
+    /// `Unprovisioned` has no state of its own in the persisted set: it is
+    /// `pending` with the `unprovisioned-secret` reason.
+    #[must_use]
+    pub const fn provider_state(&self) -> ProviderState {
+        match self {
+            Self::Synced { .. } => ProviderState::Synced,
+            Self::Pending { .. } | Self::Unprovisioned => ProviderState::Pending,
+            Self::Unavailable => ProviderState::Unavailable,
+            Self::Failed => ProviderState::Failed,
+        }
+    }
+
+    /// The reason token for a non-`synced` outcome.
+    #[must_use]
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Synced { .. } => None,
+            Self::Pending { reason } => Some(reason),
+            Self::Unavailable => Some(PROVIDER_UNAVAILABLE_REASON),
+            Self::Unprovisioned => Some(UNPROVISIONED_REASON),
+            Self::Failed => Some(PROVIDER_FAILED_REASON),
+        }
+    }
+
+    /// The Catalog change this outcome persists, observed at `at`.
+    #[must_use]
+    pub fn state_change(&self, at: SystemTime) -> ProviderStateChange {
+        ProviderStateChange {
+            state: self.provider_state(),
+            reason: self.reason().map(str::to_string),
+            confirmation_kind: match self {
+                Self::Synced { kind } => Some(kind.clone()),
+                _ => None,
+            },
+            at,
+        }
+    }
+
+    /// The journal outcome of the `provider-upload` step: `ok` for a
+    /// confirmation, `failed` for a refusal or an unreachable provider, and
+    /// `deferred` for the two states that leave the upload for later
+    /// (no confirmation yet, no session).
+    #[must_use]
+    pub const fn step_outcome(&self) -> StepOutcome {
+        match self {
+            Self::Synced { .. } => StepOutcome::Ok,
+            Self::Pending { .. } | Self::Unprovisioned => StepOutcome::Deferred,
+            Self::Unavailable | Self::Failed => StepOutcome::Failed,
+        }
+    }
+
+    /// The artifact state an event for this outcome names:
+    /// `provider-synced` for a confirmation, `registered` otherwise (the
+    /// publication states never regress).
+    #[must_use]
+    pub const fn artifact_state(&self) -> ArtifactState {
+        match self {
+            Self::Synced { .. } => ArtifactState::ProviderSynced,
+            _ => ArtifactState::Registered,
+        }
+    }
+}
+
+/// The outcome a provider failure ends step 9 as. A locator problem is not
+/// retryable (`NotFound`, `ForeignLocator`); a failed write or read of the
+/// remote is.
+const fn outcome_of_error(error: BlobStoreError) -> ProviderOutcome {
+    match error {
+        BlobStoreError::Unprovisioned => ProviderOutcome::Unprovisioned,
+        BlobStoreError::Refused | BlobStoreError::NotFound | BlobStoreError::ForeignLocator => {
+            ProviderOutcome::Failed
+        }
+        BlobStoreError::Unavailable | BlobStoreError::WriteFailed | BlobStoreError::ReadFailed => {
+            ProviderOutcome::Unavailable
+        }
+    }
+}
+
+/// Step 9 against one provider: the explicit `upload`, then `confirm`. A
+/// confirmation is the only way to `Synced` (HAP-001-R25); an upload that
+/// succeeded is never one.
+fn run_provider_step(provider: &dyn BlobStorePort, locator: &ProviderLocator) -> ProviderOutcome {
+    let result = provider
+        .upload(locator)
+        .and_then(|()| provider.confirm(locator));
+    match result {
+        Ok(Some(confirmation)) => ProviderOutcome::Synced {
+            kind: confirmation.kind,
+        },
+        Ok(None) => ProviderOutcome::Pending {
+            reason: NO_CONFIRMATION_REASON.to_string(),
+        },
+        Err(error) => outcome_of_error(error),
+    }
+}
+
+/// Why [`transfer_retained_copy`] did not start the transfer. Nothing was
+/// uploaded and nothing is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferRefusal {
+    /// The record has no provider locator to upload from.
+    NoLocator,
+    /// The retained device copy no longer hashes to the record's digest or
+    /// has another size than the record's.
+    IntegrityMismatch,
+    /// This device holds no copy to upload from (another device registered
+    /// the record and has not uploaded it yet). Device-local: nothing is
+    /// uploaded or recorded, so the device that holds the copy can retry.
+    NoLocalCopy,
+}
+
+/// Step 9 over the copy this device retains, reverified first: the bytes at
+/// the record's locator are read back through the provider's own local copy
+/// and compared with `record.digest` and `record.size`; only then the
+/// `upload` and `confirm` run (HAP-001-R30, review of the explicit retry).
+/// A copy that changed or became corrupt after it was registered is
+/// refused, so it is never uploaded and never recorded `synced`.
+///
+/// The port's `confirm` takes no size, so the size is compared before the
+/// upload rather than at the confirmation: the adapter's confirmation
+/// compares the remote size with the device copy it just uploaded, and that
+/// copy is the one verified here. A reader that cannot be opened or read
+/// ends as the provider outcome its error maps to, as an upload failure
+/// does.
+///
+/// # Errors
+///
+/// [`TransferRefusal::NoLocator`] and [`TransferRefusal::IntegrityMismatch`].
+pub fn transfer_retained_copy(
+    provider: &dyn BlobStorePort,
+    hasher: &dyn ContentHasher,
+    record: &CatalogRecord,
+) -> Result<ProviderOutcome, TransferRefusal> {
+    let locator = record
+        .provider
+        .locator
+        .as_ref()
+        .ok_or(TransferRefusal::NoLocator)?;
+    // Bounded by the record's size: a missing device copy makes a remote
+    // adapter download the object to verify it, and an object larger than
+    // the record is refused while it downloads, never held whole.
+    let mut copy = match provider.open_published_within(locator, record.size) {
+        Ok(copy) => copy,
+        Err(BlobStoreError::Refused) => return Err(TransferRefusal::IntegrityMismatch),
+        Err(BlobStoreError::NotFound) => return Err(TransferRefusal::NoLocalCopy),
+        Err(error) => return Ok(outcome_of_error(error)),
+    };
+    match hasher.digest_reader(&mut *copy) {
+        Ok((digest, size)) if digest == record.digest && size == record.size => {}
+        Ok(_) => return Err(TransferRefusal::IntegrityMismatch),
+        Err(_) => return Ok(ProviderOutcome::Unavailable),
+    }
+    drop(copy);
+    Ok(run_provider_step(provider, locator))
+}
+
 /// A publication that reached `registered` or `registration-pending`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Published {
@@ -194,6 +400,14 @@ pub struct Published {
     pub reference: Option<PortableReference>,
     /// What became of the outbox entry.
     pub cleanup: CleanupOutcome,
+    /// Step 9's outcome; `None` while the record is not registered.
+    pub provider: Option<ProviderOutcome>,
+    /// Whether step 9's outcome is in the Catalog: `true` when it was
+    /// appended or the record already said so, `false` when the append
+    /// failed. The copy and the record stand either way, and the Catalog
+    /// still reads the state the record was registered with; the
+    /// explicit retry records it later.
+    pub provider_recorded: bool,
 }
 
 /// A `Read` that copies everything it yields into `sink`, so one pass over
@@ -581,6 +795,28 @@ impl Transaction<'_, '_> {
         Ok(locator)
     }
 
+    /// HAP-001-R31: an entry over the provider adapter's declared object
+    /// limit is refused before any byte is copied, journaled as a refusal
+    /// with the `over-limit` reason; nothing is truncated or split.
+    fn refuse_over_limit(&mut self, approval: &ArtifactApproval) -> Result<(), PublishError> {
+        let Some(limit) = self.ports.provider.capabilities().object_limit else {
+            return Ok(());
+        };
+        if approval.size <= limit {
+            return Ok(());
+        }
+        Err(self.fail(
+            JournalStep::Refused,
+            ArtifactState::Refused,
+            OVER_LIMIT_REASON,
+            None,
+            PublishError::OverLimit {
+                limit,
+                size: approval.size,
+            },
+        ))
+    }
+
     /// Steps 4 through 7 on the held handle: identity facts, the
     /// path-still-names-the-handle check, the copy with its digest, and
     /// the read-back. Ends with the `published-local` record journaled.
@@ -589,6 +825,7 @@ impl Transaction<'_, '_> {
         approval: &ArtifactApproval,
         source: &mut CandidateSource,
     ) -> Result<CatalogRecord, PublishError> {
+        self.refuse_over_limit(approval)?;
         self.verify_handle_facts(source)?;
         self.verify_path_identity(source)?;
         let locator = self.copy_from_handle(approval, source)?;
@@ -638,6 +875,8 @@ impl Transaction<'_, '_> {
                 state: ArtifactState::RegistrationPending,
                 reference: None,
                 cleanup: CleanupOutcome::Deferred("registration-pending".to_string()),
+                provider: None,
+                provider_recorded: true,
             });
         }
         self.journal(JournalStep::Registered, StepOutcome::Ok, reason, None, None)?;
@@ -651,7 +890,61 @@ impl Transaction<'_, '_> {
             state: ArtifactState::Registered,
             reference,
             cleanup: CleanupOutcome::Deferred("not-attempted".to_string()),
+            provider: None,
+            provider_recorded: true,
         })
+    }
+
+    /// Step 9 for a registered `published`: the explicit upload, then the
+    /// confirmation (HAP-001-R25), recorded on `published.provider`,
+    /// journaled as `provider-upload`, and appended to the Catalog when it
+    /// differs from what the record says. A failed append is reported on
+    /// `published.provider_recorded` and never undoes the copy or the
+    /// record (the same tolerance as `registration-pending`, HAP-001-R29);
+    /// a failed journal line is dropped for the same reason: the Catalog
+    /// is the truth and the retry is the recovery. A `pending` outcome is
+    /// what the `registered` event already carried, so it emits nothing
+    /// new; every other outcome is emitted as its own state event
+    /// (HAP-001-R35).
+    fn provider_step(&mut self, published: &mut Published) {
+        let Some(locator) = published.record.provider.locator.clone() else {
+            return;
+        };
+        let outcome = run_provider_step(self.ports.provider, &locator);
+        self.finish_provider_step(published, outcome);
+    }
+
+    /// The journal, Catalog and event half of step 9, for an `outcome` the
+    /// transfer already produced (inline by [`Self::provider_step`], or off
+    /// the caller's lock by [`transfer_retained_copy`]). A recorded
+    /// confirmation moves `published.state` with the record, so the
+    /// returned result and the record agree.
+    fn finish_provider_step(&mut self, published: &mut Published, outcome: ProviderOutcome) {
+        let change = outcome.state_change(self.now());
+        let _ = self.journal(
+            JournalStep::ProviderUpload,
+            outcome.step_outcome(),
+            outcome.reason(),
+            None,
+            None,
+        );
+        if !change.matches(&published.record.provider) {
+            match self
+                .ports
+                .catalog
+                .record_provider_state(&published.record.publication_id, change.clone())
+            {
+                Ok(()) => {
+                    published.record.apply_provider_state(&change);
+                    published.state = published.record.state;
+                }
+                Err(_) => published.provider_recorded = false,
+            }
+        }
+        if !matches!(outcome, ProviderOutcome::Pending { .. }) {
+            self.emit(outcome.artifact_state(), Some(outcome.provider_state()));
+        }
+        published.provider = Some(outcome);
     }
 
     /// Step 10 for a source this transaction must not remove: the
@@ -809,8 +1102,61 @@ pub fn acknowledge_registered(
 pub fn publish(
     ports: PublishPorts<'_>,
     approval: &ArtifactApproval,
+    source: CandidateSource,
+    on_state: &mut dyn FnMut(StateEvent),
+) -> Result<Published, PublishError> {
+    publish_with(ports, approval, source, on_state, true)
+}
+
+/// [`publish`] stopped after registration: steps 1 to 8 and the outbox
+/// cleanup run, step 9 does not. `published.provider` is `None` and the
+/// record still reads the state it was registered with. The caller runs
+/// the transfer when it chooses (off its own locks, through
+/// [`transfer_retained_copy`]) and records its outcome with
+/// [`settle_provider_step`].
+///
+/// # Errors
+///
+/// As [`publish`].
+pub fn publish_registered(
+    ports: PublishPorts<'_>,
+    approval: &ArtifactApproval,
+    source: CandidateSource,
+    on_state: &mut dyn FnMut(StateEvent),
+) -> Result<Published, PublishError> {
+    publish_with(ports, approval, source, on_state, false)
+}
+
+/// Record step 9's `outcome` for the `published` result of
+/// [`publish_registered`]: journaled as `provider-upload`, appended to the
+/// Catalog when it differs from the record, emitted as a state event, and
+/// applied to `published` (its record, `state` and `provider`). The same
+/// bookkeeping the inline step does; nothing here touches the provider.
+/// Does nothing for a result that is not `registered`.
+pub fn settle_provider_step(
+    ports: PublishPorts<'_>,
+    approval: &ArtifactApproval,
+    published: &mut Published,
+    outcome: ProviderOutcome,
+    on_state: &mut dyn FnMut(StateEvent),
+) {
+    if published.state != ArtifactState::Registered {
+        return;
+    }
+    let mut transaction = Transaction {
+        ports,
+        subject: Subject::of(approval),
+        on_state,
+    };
+    transaction.finish_provider_step(published, outcome);
+}
+
+fn publish_with(
+    ports: PublishPorts<'_>,
+    approval: &ArtifactApproval,
     mut source: CandidateSource,
     on_state: &mut dyn FnMut(StateEvent),
+    run_provider: bool,
 ) -> Result<Published, PublishError> {
     // HAP-001-R7: the work area is re-checked before it is used for
     // anything -- before the journal is even read.
@@ -843,6 +1189,9 @@ pub fn publish(
 
     let mut published = transaction.register(record, None)?;
     if published.state == ArtifactState::Registered {
+        if run_provider {
+            transaction.provider_step(&mut published);
+        }
         published.cleanup = if approval.source == ApprovalSource::Outbox {
             transaction.cleanup(&source)?
         } else {
@@ -908,6 +1257,7 @@ pub fn recover(
         }
         let mut published = transaction.register(record, Some("resumed-after-restart"))?;
         if published.state == ArtifactState::Registered {
+            transaction.provider_step(&mut published);
             transaction.journal(
                 JournalStep::Cleanup,
                 StepOutcome::Deferred,
@@ -960,4 +1310,107 @@ pub fn recovery_entry_path(work_area: &WorkAreaRoot, digest: &ContentDigest) -> 
 #[must_use]
 pub fn recovery_entry_exists(path: &Path) -> bool {
     path.is_file()
+}
+
+/// Why an explicit provider retry did not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetryError {
+    /// No record has this publication identity.
+    Unknown,
+    /// The record's provider state is not one a retry applies to
+    /// (`pending`, `unavailable`, or the `unprovisioned-secret` pending);
+    /// a `synced` record needs none and a `failed` one needs its cause
+    /// changed first (HAP-001-R30).
+    NotRetryable(ProviderState),
+    /// The record has no provider locator to upload from.
+    NoLocator,
+    /// The retained device copy no longer matches the record's digest or
+    /// size. Nothing was uploaded and nothing was recorded.
+    IntegrityMismatch,
+    /// This device holds no copy of the publication to upload. Nothing was
+    /// uploaded and nothing was recorded, so the shared Catalog keeps the
+    /// record retryable for the device that holds the copy.
+    NoLocalCopy,
+    /// The Catalog could not be read.
+    Catalog(CatalogStoreError),
+    /// The upload ran and ended as the carried outcome, but the Catalog
+    /// could not record it: it still reads the earlier state. The outcome
+    /// was emitted as a state event.
+    NotRecorded(ProviderOutcome),
+}
+
+/// The ports an explicit provider retry runs over.
+pub struct RetryPorts<'a> {
+    /// SHA-256 over the retained copy, read back before the upload.
+    pub hasher: &'a dyn ContentHasher,
+    /// The provider adapter for the record's asset root.
+    pub provider: &'a dyn BlobStorePort,
+    /// The project's Catalog: read for the record, and appended to with the
+    /// retry's outcome (`CatalogStore::record_provider_state` takes `&self`).
+    pub catalog: &'a dyn CatalogStore,
+}
+
+/// HAP-001-R30: re-run step 9 (`upload`, then `confirm`) for an already
+/// registered record whose provider state is `pending` or `unavailable`
+/// (`unprovisioned-secret` is a `pending` with its own reason). Only an
+/// explicit user action calls this; nothing in this crate does. The
+/// outcome is emitted as a state event when it is not `pending` or when
+/// it changes the record's provider state (an `unavailable` record that
+/// ends `pending` is a transition the surface has not seen), appended to
+/// the Catalog when it differs from the record's state, and returned.
+/// The retained device copy is reverified against the record's digest and
+/// size before anything is uploaded ([`transfer_retained_copy`]).
+///
+/// # Errors
+///
+/// Returns [`RetryError`] when the record is unknown, in a state no retry
+/// applies to, without a locator, or the Catalog cannot be read; and
+/// [`RetryError::NotRecorded`] with the observed outcome when the append
+/// failed.
+pub fn retry_provider_upload(
+    ports: &RetryPorts<'_>,
+    id: &PublicationIdentity,
+    on_state: &mut dyn FnMut(StateEvent),
+) -> Result<ProviderOutcome, RetryError> {
+    let record = ports
+        .catalog
+        .find(id)
+        .map_err(RetryError::Catalog)?
+        .ok_or(RetryError::Unknown)?;
+    if !matches!(
+        record.provider.state,
+        ProviderState::Pending | ProviderState::Unavailable
+    ) {
+        return Err(RetryError::NotRetryable(record.provider.state));
+    }
+    let outcome =
+        transfer_retained_copy(ports.provider, ports.hasher, &record).map_err(|refusal| {
+            match refusal {
+                TransferRefusal::NoLocator => RetryError::NoLocator,
+                TransferRefusal::IntegrityMismatch => RetryError::IntegrityMismatch,
+                TransferRefusal::NoLocalCopy => RetryError::NoLocalCopy,
+            }
+        })?;
+    // `RetryPorts` carries no clock and its shape is fixed for the shell, so
+    // the retry stamps its own observation, as the store stamps an alias.
+    let change = outcome.state_change(SystemTime::now());
+    let recorded = change.matches(&record.provider)
+        || ports
+            .catalog
+            .record_provider_state(&record.publication_id, change)
+            .is_ok();
+    if !matches!(outcome, ProviderOutcome::Pending { .. })
+        || outcome.provider_state() != record.provider.state
+    {
+        on_state(StateEvent {
+            publication_id: record.publication_id,
+            state: outcome.artifact_state(),
+            provider_state: Some(outcome.provider_state()),
+        });
+    }
+    if recorded {
+        Ok(outcome)
+    } else {
+        Err(RetryError::NotRecorded(outcome))
+    }
 }

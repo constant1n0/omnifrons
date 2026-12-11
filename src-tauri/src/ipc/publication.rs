@@ -29,9 +29,9 @@ use std::time::SystemTime;
 
 use omnifrons_adapters::{
     FsCandidateProber, FsOutboxEntryOps, JsonlCatalogStore, JsonlPublicationJournal,
-    LocalDirBlobStore, Sha2Hasher,
+    LocalDirBlobStore, ProtonDriveCliBlobStore, Sha2Hasher,
 };
-use omnifrons_app::blob_store::{BlobStoreError, DestinationError, DeviceAssetPath};
+use omnifrons_app::blob_store::{BlobStoreError, BlobStorePort, DestinationError, DeviceAssetPath};
 use omnifrons_app::catalog_store::{CatalogStore as _, CatalogStoreError};
 use omnifrons_app::content_hasher::{
     ContentHasher, derive_artifact_approval_id, derive_project_identity,
@@ -39,8 +39,9 @@ use omnifrons_app::content_hasher::{
 };
 use omnifrons_app::outbox_policy::{ArtifactClassifier as _, OutboxPolicyStore as _};
 use omnifrons_app::publication::{
-    CandidateSource, PublishError, PublishPorts, Published, StateEvent, acknowledge_registered,
-    journal_failure, publish, recover,
+    CandidateSource, ProviderOutcome, PublishError, PublishPorts, Published, StateEvent,
+    TransferRefusal, acknowledge_registered, journal_failure, publish_registered, recover,
+    settle_provider_step, transfer_retained_copy,
 };
 use omnifrons_app::publication_journal::{
     JournalError, PublicationJournal as _, find_approval, pending_registrations,
@@ -54,7 +55,7 @@ use omnifrons_domain::executable::{DeviceLocalUser, Sha256Digest};
 use omnifrons_domain::outbox::{ArtifactClass, Attribution, CandidateState, OutboxPath, RunId};
 use omnifrons_domain::publication::{
     ApprovalSource, ArtifactApproval, ArtifactApprovalId, ArtifactState, DisplayName, JournalEntry,
-    JournalStep, ProjectIdentity, StepOutcome,
+    JournalStep, ProjectIdentity, ProviderState, StepOutcome, derive_availability,
 };
 use omnifrons_supervisor::TokioProcessSupervisor;
 use tauri::ipc::Channel;
@@ -67,7 +68,8 @@ use crate::ipc::dto::{
     ShellErrorCode, ShellErrorDetail,
 };
 use crate::outbox_state::{OutboxState, RunTable};
-use crate::publication_state::PublicationState;
+use crate::provider_state::{PROTON_CACHE_DIR, ProviderChoice};
+use crate::publication_state::{PublicationState, TransferGuard};
 
 impl From<WorkAreaError> for ShellError {
     /// HAP-001-R7: a work area that resolves inside a registered workspace
@@ -175,6 +177,13 @@ impl From<PublishError> for ShellError {
                     catalog_id: existing.catalog_id.to_string(),
                 },
             ),
+            PublishError::OverLimit { limit, size } => Self::new(
+                ShellErrorCode::OverLimit,
+                &format!(
+                    "over-limit: the entry is {size} bytes and the provider accepts at most \
+                     {limit} bytes; nothing was copied"
+                ),
+            ),
             PublishError::Journal(error) => Self::from(error),
             PublishError::Catalog(error) => Self::from(error),
             PublishError::Provider(error) => Self::new(
@@ -189,6 +198,11 @@ impl From<PublishError> for ShellError {
                     BlobStoreError::ForeignLocator => {
                         "the record's locator was not issued by this device's provider"
                     }
+                    BlobStoreError::Unavailable => "the provider is unavailable; try again later",
+                    BlobStoreError::Unprovisioned => {
+                        "no provider session or credential is available"
+                    }
+                    BlobStoreError::Refused => "the provider refused the object",
                 },
             ),
         }
@@ -236,11 +250,11 @@ pub struct ApproveRequest {
     pub sha256: String,
 }
 
-fn invalid(message: &str) -> ShellError {
+pub(crate) fn invalid(message: &str) -> ShellError {
     ShellError::new(ShellErrorCode::InvalidRequest, message)
 }
 
-fn refused(message: &str) -> ShellError {
+pub(crate) fn refused(message: &str) -> ShellError {
     ShellError::new(ShellErrorCode::Refused, message)
 }
 
@@ -878,19 +892,86 @@ fn fail_before_publish(
     error
 }
 
-/// The dev-mode provider for `asset_root_id`: its device asset path under
-/// the configured asset roots, re-canonicalized and re-checked against the
-/// active workspace at this publication (HAP-001-R14).
-fn open_provider(
+/// The refusal while the configured provider's approval is stale: the
+/// approved binary changed, moved or was revoked. Nothing uploads, and
+/// nothing is silently published to the local directory instead.
+pub(crate) fn provider_stale() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::ProviderApprovalStale,
+        "the approved proton-drive binary no longer matches its approval; approve it again",
+    )
+}
+
+/// The provider a publication command runs over: the dev-mode local
+/// directory, or the Proton Drive CLI wrapped around the same device copy.
+pub(crate) struct OpenedProvider {
+    kind: OpenedKind,
+    /// A local-directory view of the same device asset path, for the
+    /// staging cleanup (the CLI provider has none of its own).
+    cleaner: LocalDirBlobStore,
+}
+
+enum OpenedKind {
+    Local(LocalDirBlobStore),
+    Proton(Box<ProtonDriveCliBlobStore>),
+}
+
+impl OpenedProvider {
+    /// The provider as the port the application layer drives.
+    pub(crate) fn port(&self) -> &dyn BlobStorePort {
+        match &self.kind {
+            OpenedKind::Local(store) => store,
+            OpenedKind::Proton(store) => store.as_ref(),
+        }
+    }
+
+    /// Remove only provably abandoned local staging entries.
+    pub(crate) fn cleanup_abandoned_staging(
+        &self,
+    ) -> omnifrons_adapters::local_staging_cleanup::CleanupReport {
+        self.cleaner.cleanup_abandoned_staging()
+    }
+}
+
+/// The provider for `asset_root_id` under `choice`: its device asset path
+/// under the configured asset roots, re-canonicalized and re-checked against
+/// the active workspace at this use (HAP-001-R14); for the Proton Drive CLI,
+/// the approved binary and the CLI's cache directory under the product work
+/// area.
+///
+/// # Errors
+///
+/// `provider-approval-stale` for [`ProviderChoice::Stale`];
+/// `destination-invalid` as [`DeviceAssetPath::open`] refuses.
+pub(crate) fn open_provider(
     publication: &PublicationState,
     workspace: &omnifrons_app::WorkspaceRoot,
+    work_area: &WorkAreaRoot,
     asset_root_id: &omnifrons_domain::publication::AssetRootId,
-) -> Result<LocalDirBlobStore, ShellError> {
+    choice: &ProviderChoice,
+) -> Result<OpenedProvider, ShellError> {
+    if matches!(choice, ProviderChoice::Stale) {
+        return Err(provider_stale());
+    }
     let device_path = DeviceAssetPath::open(
         &publication.asset_roots.join(asset_root_id.as_str()),
         &[workspace],
     )?;
-    Ok(LocalDirBlobStore::open(&device_path, asset_root_id.clone()))
+    let local = LocalDirBlobStore::open(&device_path, asset_root_id.clone());
+    let cleaner = LocalDirBlobStore::open(&device_path, asset_root_id.clone());
+    let kind = match choice {
+        ProviderChoice::Proton { binary } => {
+            OpenedKind::Proton(Box::new(ProtonDriveCliBlobStore::new(
+                binary.clone(),
+                local,
+                &device_path,
+                asset_root_id.clone(),
+                work_area.path().join(PROTON_CACHE_DIR),
+            )))
+        }
+        ProviderChoice::Local | ProviderChoice::Stale => OpenedKind::Local(local),
+    };
+    Ok(OpenedProvider { kind, cleaner })
 }
 
 /// Publish the approval `approval_id` names (HAP-001 § Publication
@@ -901,21 +982,145 @@ fn open_provider(
 ///
 /// `invalid-request` for an approval id that is malformed, unrecorded, or
 /// another project's; `work-area-invalid`, `destination-invalid`,
-/// `refused`, `outbox-escape`, `outbox-linked`, `integrity-mismatch`,
-/// `duplicate-publication`, and `catalog-unavailable` as
-/// [`From<PublishError>`] and the re-open path map them.
-pub fn publish_approved(
+/// `refused`, `over-limit`, `outbox-escape`, `outbox-linked`,
+/// `integrity-mismatch`, `duplicate-publication`, and `catalog-unavailable`
+/// as [`From<PublishError>`] and the re-open path map them; and
+/// `provider-approval-stale` when `choice` says the configured provider's
+/// approval no longer covers its binary -- before the entry is touched, so
+/// nothing is copied and nothing falls back to the local directory.
+pub fn publish_approved_with(
     outbox: &OutboxState,
     workspace: &omnifrons_app::WorkspaceRoot,
     publication: &PublicationState,
     run_activity: &dyn RunActivity,
+    choice: &ProviderChoice,
     approval_id: &str,
     on_state: &mut dyn FnMut(ArtifactStateFrame),
 ) -> Result<PublicationDto, ShellError> {
-    // R1-001: the publication surface lock is held for the whole
-    // transaction, so two publications of one identity can never both pass
-    // the Catalog's duplicate check (HAP-001-R23 under concurrency).
+    // Phase 1, under the publication surface lock (R1-001): everything up
+    // to the registration, so two publications of one identity can never
+    // both pass the Catalog's duplicate check (HAP-001-R23 under
+    // concurrency). The step-9 transfer is not part of it.
+    let hasher = Sha2Hasher::new();
+    let registered = {
+        let _surface = publication.lock_surface();
+        publish_until_registered(
+            outbox,
+            workspace,
+            publication,
+            run_activity,
+            choice,
+            approval_id,
+            on_state,
+        )?
+    };
+    let Registered {
+        approval,
+        mut published,
+        provider,
+        transfer,
+    } = registered;
+    let Some(_transfer) = transfer else {
+        // Not registered (`registration-pending`): there is nothing to
+        // upload, and the restart replay resumes it.
+        return Ok(PublicationDto::from_published(
+            &published,
+            AvailabilityTag::Local,
+        ));
+    };
+
+    // Phase 2, without the lock: the retained copy is reverified, then
+    // uploaded and confirmed. The publication's transfer slot is held, so
+    // a retry or hydrate of it is refused while this runs.
+    let outcome = match transfer_retained_copy(provider.port(), &hasher, &published.record) {
+        Ok(outcome) => outcome,
+        Err(TransferRefusal::NoLocalCopy) => {
+            // The copy committed a moment ago is gone: the upload is not
+            // run, and the record is left retryable (never failed), so a
+            // later explicit retry can still upload it.
+            tracing::warn!("the retained copy vanished before its upload; the upload was not run");
+            ProviderOutcome::Unavailable
+        }
+        Err(refusal) => {
+            // The copy no longer matches the bytes it was registered
+            // with: it is never uploaded, and the record says so.
+            tracing::warn!(
+                ?refusal,
+                "the retained copy did not verify before its upload; the upload was not run"
+            );
+            ProviderOutcome::Failed
+        }
+    };
+
+    // Phase 3, under the lock again: the outcome is journaled, appended to
+    // the Catalog and emitted. The registration stands whatever happens
+    // here: a setup failure leaves the Catalog on its registered state and
+    // reports the outcome unrecorded, for the explicit retry.
     let _surface = publication.lock_surface();
+    let mut sink = |event: StateEvent| on_state(ArtifactStateFrame::from_event(&event));
+    let settled = (|| -> Result<(), ShellError> {
+        let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
+        let mut journal = JsonlPublicationJournal::open(&work_area)?;
+        let mut catalog = JsonlCatalogStore::open(workspace)?;
+        let entry_ops = FsOutboxEntryOps::new();
+        let clock = SystemClock;
+        settle_provider_step(
+            PublishPorts {
+                hasher: &hasher,
+                provider: provider.port(),
+                catalog: &mut catalog,
+                journal: &mut journal,
+                entry_ops: &entry_ops,
+                clock: &clock,
+                work_area: &work_area,
+                workspaces: &[workspace],
+            },
+            &approval,
+            &mut published,
+            outcome.clone(),
+            &mut sink,
+        );
+        Ok(())
+    })();
+    if let Err(error) = settled {
+        tracing::warn!(
+            code = ?error.code,
+            "the upload outcome could not be settled; the registration stands"
+        );
+        published.provider = Some(outcome);
+        published.provider_recorded = false;
+    }
+    // The bytes were verified at this device's asset path just now.
+    Ok(PublicationDto::from_published(
+        &published,
+        AvailabilityTag::Local,
+    ))
+}
+
+/// What phase 1 of a publication hands to the transfer: the approval, the
+/// result as registered (step 9 not run), the opened provider, and the
+/// publication's transfer slot (`None` when nothing was registered).
+struct Registered<'a> {
+    approval: ArtifactApproval,
+    published: Published,
+    provider: OpenedProvider,
+    transfer: Option<TransferGuard<'a>>,
+}
+
+/// Phase 1 of [`publish_approved_with`], run under the surface lock:
+/// validation, the duplicate acknowledgement, the copy, its verification,
+/// the registration and the journal, up to but excluding the provider
+/// transfer, and the claim of the publication's transfer slot.
+fn publish_until_registered<'a>(
+    outbox: &OutboxState,
+    workspace: &omnifrons_app::WorkspaceRoot,
+    publication: &'a PublicationState,
+    run_activity: &dyn RunActivity,
+    choice: &ProviderChoice,
+    approval_id: &str,
+    on_state: &mut dyn FnMut(ArtifactStateFrame),
+) -> Result<Registered<'a>, ShellError> {
+    let hasher = &Sha2Hasher::new();
     // The surface is frozen while a run is live (spike default; see
     // `RunActivity`).
     if run_activity.any_running() {
@@ -929,8 +1134,7 @@ pub fn publish_approved(
     let approval = find_approval(&entries, approval_id)
         .cloned()
         .ok_or_else(|| invalid("no approval with that id is recorded"))?;
-    let hasher = Sha2Hasher::new();
-    if approval.project != derive_project_identity(&hasher, workspace) {
+    if approval.project != derive_project_identity(hasher, workspace) {
         return Err(invalid("the approval belongs to another project"));
     }
     let clock = SystemClock;
@@ -953,6 +1157,9 @@ pub fn publish_approved(
         }
     }
 
+    if matches!(choice, ProviderChoice::Stale) {
+        return Err(provider_stale());
+    }
     let source = acquire_source(
         outbox,
         workspace,
@@ -962,7 +1169,13 @@ pub fn publish_approved(
         now,
         on_state,
     )?;
-    let provider = open_provider(publication, workspace, &approval.asset_root_id)?;
+    let provider = open_provider(
+        publication,
+        workspace,
+        &work_area,
+        &approval.asset_root_id,
+        choice,
+    )?;
     let cleanup = provider.cleanup_abandoned_staging();
     tracing::info!(
         supported = cleanup.supported,
@@ -975,10 +1188,10 @@ pub fn publish_approved(
     );
     let entry_ops = FsOutboxEntryOps::new();
     let mut sink = |event: StateEvent| on_state(ArtifactStateFrame::from_event(&event));
-    let published: Published = publish(
+    let published: Published = publish_registered(
         PublishPorts {
-            hasher: &hasher,
-            provider: &provider,
+            hasher,
+            provider: provider.port(),
             catalog: &mut catalog,
             journal: &mut journal,
             entry_ops: &entry_ops,
@@ -990,20 +1203,67 @@ pub fn publish_approved(
         source,
         &mut sink,
     )?;
-    // The bytes were verified at this device's asset path just now.
-    Ok(PublicationDto::from_published(
-        &published,
-        AvailabilityTag::Local,
-    ))
+    let transfer = if published.state == ArtifactState::Registered {
+        let claimed = publication.begin_transfer(&published.record.publication_id);
+        if claimed.is_none() {
+            // A retry or a hydrate of this publication holds its transfer
+            // slot: that transfer runs step 9 and records the outcome, so
+            // this publish leaves it alone rather than racing it.
+            tracing::info!("step 9 left to the transfer already in flight for this publication");
+        }
+        claimed
+    } else {
+        None
+    };
+    Ok(Registered {
+        approval,
+        published,
+        provider,
+        transfer,
+    })
 }
 
-/// This device's availability observation for `publication` (HAP-001-R27):
-/// `local` when this device's own journal verified the bytes here.
-fn availability_of(
+/// [`publish_approved_with`] over the local-directory provider: the shell's
+/// behavior with no provider configured, which the pure-body tests (and
+/// `ipc::recovery`'s) exercise.
+///
+/// # Errors
+///
+/// As [`publish_approved_with`].
+#[cfg(test)]
+pub fn publish_approved(
+    outbox: &OutboxState,
+    workspace: &omnifrons_app::WorkspaceRoot,
+    publication: &PublicationState,
+    run_activity: &dyn RunActivity,
+    approval_id: &str,
+    on_state: &mut dyn FnMut(ArtifactStateFrame),
+) -> Result<PublicationDto, ShellError> {
+    publish_approved_with(
+        outbox,
+        workspace,
+        publication,
+        run_activity,
+        &ProviderChoice::Local,
+        approval_id,
+        on_state,
+    )
+}
+
+/// This device's availability observation for `publication` (HAP-001-R27,
+/// issue #269): `local` only when this device verified the bytes -- its own
+/// journal says `published-local`, or a hydrate here recorded the
+/// publication in `verified` -- then `remote-only` when the provider state
+/// is `synced`, and `unknown` otherwise (`provider_state` is `None` before a
+/// record exists, which is not `synced`). Never inferred from a file's
+/// existence or from the record alone.
+pub(crate) fn availability_of(
     entries: &[JournalEntry],
     publication: &omnifrons_domain::publication::PublicationIdentity,
+    provider_state: Option<ProviderState>,
+    verified: &std::collections::BTreeSet<String>,
 ) -> AvailabilityTag {
-    let verified_here = entries.iter().any(|entry| match entry {
+    let journaled_here = entries.iter().any(|entry| match entry {
         JournalEntry::Step(step) => {
             &step.publication_id == publication
                 && step.step == JournalStep::PublishedLocal
@@ -1011,11 +1271,25 @@ fn availability_of(
         }
         JournalEntry::Approved(_) => false,
     });
-    if verified_here {
-        AvailabilityTag::Local
-    } else {
-        AvailabilityTag::Unknown
-    }
+    let verified_here = journaled_here || verified.contains(&publication.to_hex());
+    derive_availability(
+        provider_state.unwrap_or(ProviderState::Pending),
+        verified_here,
+    )
+    .into()
+}
+
+/// The publications this device remembers verifying after a hydrate. A file
+/// that cannot be read is no observation (the list still answers, with
+/// what the journal and the records say), and the failure is logged without
+/// a path.
+pub(crate) fn remembered_copies(
+    publication: &PublicationState,
+) -> std::collections::BTreeSet<String> {
+    publication.verified_copies.load().unwrap_or_else(|error| {
+        tracing::warn!(%error, "the verified-copies observation could not be read");
+        std::collections::BTreeSet::new()
+    })
 }
 
 /// Every publication of the active project: the Catalog's records, after
@@ -1025,14 +1299,21 @@ fn availability_of(
 /// publications), plus any registration recovery could not complete,
 /// listed as `registration-pending`.
 ///
+/// `resolve` names the provider the restart replay resumes through; it is
+/// asked only when a registration is waiting, since resolving it re-probes
+/// the approved binary. A stale approval skips the replay (the waiting
+/// registrations stay listed as `registration-pending`) and fails nothing;
+/// neither does a configuration that cannot be read.
+///
 /// # Errors
 ///
 /// `work-area-invalid`, `destination-invalid`, `outbox-invalid` (the
 /// policy could not be loaded), or `catalog-unavailable`.
-pub fn publications_for(
+pub fn publications_for_with(
     outbox: &OutboxState,
     workspace: &omnifrons_app::WorkspaceRoot,
     publication: &PublicationState,
+    resolve: &mut dyn FnMut() -> Result<ProviderChoice, ShellError>,
 ) -> Result<Vec<PublicationDto>, ShellError> {
     // R1-001: the restart replay registers records; it must not interleave
     // with a publication.
@@ -1047,31 +1328,61 @@ pub fn publications_for(
     // one has nothing to resume through.
     let policy = outbox.policy_store.load(workspace)?;
     if let Some(asset_root_id) = policy.asset_root_id() {
-        let provider = open_provider(publication, workspace, asset_root_id)?;
-        let entry_ops = FsOutboxEntryOps::new();
-        let clock = SystemClock;
-        recover(
-            PublishPorts {
-                hasher: &hasher,
-                provider: &provider,
-                catalog: &mut catalog,
-                journal: &mut journal,
-                entry_ops: &entry_ops,
-                clock: &clock,
-                work_area: &work_area,
-                workspaces: &[workspace],
-            },
-            &project,
-            &mut |_| {},
-        )?;
+        let waiting = !pending_registrations(&journal.replay()?).is_empty();
+        // The read-only list answers when the provider cannot be resolved:
+        // an unreadable or corrupt `provider.json` skips the replay exactly
+        // as a stale approval does (the waiting registrations stay listed as
+        // `registration-pending`). Publishing is the opposite on purpose: a
+        // configured provider never falls back to the local directory
+        // silently, so `artifact_publish` still refuses on the same fault.
+        let choice = if waiting {
+            resolve().unwrap_or_else(|error| {
+                tracing::warn!(
+                    code = ?error.code,
+                    "the provider configuration could not be read; the restart replay is skipped"
+                );
+                ProviderChoice::Stale
+            })
+        } else {
+            ProviderChoice::Local
+        };
+        if !matches!(choice, ProviderChoice::Stale) {
+            let provider =
+                open_provider(publication, workspace, &work_area, asset_root_id, &choice)?;
+            let entry_ops = FsOutboxEntryOps::new();
+            let clock = SystemClock;
+            recover(
+                PublishPorts {
+                    hasher: &hasher,
+                    provider: provider.port(),
+                    catalog: &mut catalog,
+                    journal: &mut journal,
+                    entry_ops: &entry_ops,
+                    clock: &clock,
+                    work_area: &work_area,
+                    workspaces: &[workspace],
+                },
+                &project,
+                &mut |_| {},
+            )?;
+        }
     }
 
     let entries = journal.replay()?;
+    let verified = remembered_copies(publication);
     let records = catalog.list()?;
     let mut listed: Vec<PublicationDto> = records
         .iter()
         .map(|record| {
-            PublicationDto::from_record(record, availability_of(&entries, &record.publication_id))
+            PublicationDto::from_record(
+                record,
+                availability_of(
+                    &entries,
+                    &record.publication_id,
+                    Some(record.provider.state),
+                    &verified,
+                ),
+            )
         })
         .collect();
     for (record, _) in pending_registrations(&entries) {
@@ -1085,17 +1396,35 @@ pub fn publications_for(
                 state: ArtifactState::RegistrationPending.into(),
                 reference: None,
                 provider_state: None,
+                provider_reason: None,
                 catalog_id: None,
                 names: record
                     .names
                     .iter()
                     .map(|name| name.as_str().to_string())
                     .collect(),
-                availability: availability_of(&entries, &record.publication_id),
+                availability: availability_of(&entries, &record.publication_id, None, &verified),
             });
         }
     }
     Ok(listed)
+}
+
+/// [`publications_for_with`] over the local-directory provider: the shell's
+/// behavior with no provider configured, which the pure-body tests exercise.
+///
+/// # Errors
+///
+/// As [`publications_for_with`].
+#[cfg(test)]
+pub fn publications_for(
+    outbox: &OutboxState,
+    workspace: &omnifrons_app::WorkspaceRoot,
+    publication: &PublicationState,
+) -> Result<Vec<PublicationDto>, ShellError> {
+    publications_for_with(outbox, workspace, publication, &mut || {
+        Ok(ProviderChoice::Local)
+    })
 }
 
 /// Approve a candidate entry for publication (HAP-001-R22, D3): one a
@@ -1166,11 +1495,13 @@ pub async fn artifact_publish(
             let outbox = app.state::<OutboxState>();
             let publication = app.state::<PublicationState>();
             let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
-            publish_approved(
+            let choice = crate::ipc::provider::resolve_choice(&app)?;
+            publish_approved_with(
                 &outbox,
                 &workspace,
                 &publication,
                 &supervisor,
+                &choice,
                 &approval_id,
                 &mut |frame| {
                     // A renderer that went away is not a publication failure:
@@ -1202,7 +1533,9 @@ pub async fn publications_list(app: AppHandle) -> Result<Vec<PublicationDto>, Sh
         move || {
             let outbox = app.state::<OutboxState>();
             let publication = app.state::<PublicationState>();
-            publications_for(&outbox, &workspace, &publication)
+            publications_for_with(&outbox, &workspace, &publication, &mut || {
+                crate::ipc::provider::resolve_choice(&app)
+            })
         },
     )
     .await?
@@ -1742,8 +2075,8 @@ mod tests {
         let journal = fixture.journal_text();
         assert_eq!(
             journal.lines().count(),
-            4,
-            "approved, published-local, registered, cleanup"
+            5,
+            "approved, published-local, registered, provider-upload, cleanup"
         );
         assert!(!journal.contains(&fixture.device.path().to_string_lossy().to_string()));
     }
@@ -2089,12 +2422,49 @@ mod tests {
                 PublishError::Provider(omnifrons_app::blob_store::BlobStoreError::WriteFailed),
                 ShellErrorCode::DestinationInvalid,
             ),
+            (
+                PublishError::Provider(omnifrons_app::blob_store::BlobStoreError::Unavailable),
+                ShellErrorCode::DestinationInvalid,
+            ),
+            (
+                PublishError::Provider(omnifrons_app::blob_store::BlobStoreError::Unprovisioned),
+                ShellErrorCode::DestinationInvalid,
+            ),
+            (
+                PublishError::Provider(omnifrons_app::blob_store::BlobStoreError::Refused),
+                ShellErrorCode::DestinationInvalid,
+            ),
         ];
         for (error, code) in cases {
             let mapped = ShellError::from(error);
             assert_eq!(mapped.code, code);
             assert!(!mapped.message.contains('/'), "{}", mapped.message);
         }
+    }
+
+    /// The three provider failure variants keep their own fixed, path-free
+    /// message on the wire, so a later renderer slice can tell them apart.
+    #[test]
+    fn provider_failure_variants_map_to_distinct_fixed_messages() {
+        use omnifrons_app::blob_store::BlobStoreError;
+        let messages: Vec<String> = [
+            BlobStoreError::Unavailable,
+            BlobStoreError::Unprovisioned,
+            BlobStoreError::Refused,
+        ]
+        .into_iter()
+        .map(|error| {
+            ShellError::from(omnifrons_app::publication::PublishError::Provider(error)).message
+        })
+        .collect();
+        assert_eq!(
+            messages,
+            [
+                "the provider is unavailable; try again later",
+                "no provider session or credential is available",
+                "the provider refused the object",
+            ]
+        );
     }
 
     // -- concurrency (R1-001) and the other project's approval (R3-006) --
@@ -2841,6 +3211,1111 @@ mod tests {
         assert!(
             listed.is_empty(),
             "and nothing was recovered, because nothing was detected: {listed:?}",
+        );
+    }
+
+    // -- the Proton Drive provider (issue #269) --
+
+    use std::collections::BTreeSet;
+
+    use crate::ipc::dto::ProviderReasonTag;
+
+    use omnifrons_domain::publication::{
+        JournalEntry, JournalStep, ProviderState, PublicationIdentity, StepEntry, StepOutcome,
+    };
+
+    use crate::ipc::provider::test_support::fake_proton_drive;
+    use crate::ipc::provider::{hydrate_publication, retry_upload};
+    use crate::provider_state::ProviderChoice;
+
+    use super::{availability_of, publications_for_with, publish_approved_with};
+
+    fn proton() -> ProviderChoice {
+        ProviderChoice::Proton {
+            binary: fake_proton_drive(),
+        }
+    }
+
+    /// The fake's state directory under a device's work area.
+    fn fake_dir(device: &Path) -> PathBuf {
+        device.join("work-area/proton-drive-cache/fake")
+    }
+
+    fn set_fake_mode(device: &Path, modes: &[&str]) {
+        let dir = fake_dir(device);
+        std::fs::create_dir_all(&dir).expect("fake dir");
+        if modes.is_empty() {
+            let _ = std::fs::remove_file(dir.join("mode"));
+        } else {
+            std::fs::write(dir.join("mode"), modes.join("\n")).expect("mode");
+        }
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).expect("dir");
+        for entry in std::fs::read_dir(from).expect("read").flatten() {
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).expect("copy");
+            }
+        }
+    }
+
+    impl Fixture {
+        fn publish_with(
+            &self,
+            choice: &ProviderChoice,
+            approval_id: &str,
+        ) -> (Result<PublicationDto, ShellError>, Vec<ArtifactStateFrame>) {
+            let mut frames = Vec::new();
+            let result = publish_approved_with(
+                &self.outbox,
+                &self.workspace(),
+                &self.publication,
+                &Idle,
+                choice,
+                approval_id,
+                &mut |frame| frames.push(frame),
+            );
+            (result, frames)
+        }
+
+        fn list_with(&self, choice: &ProviderChoice) -> Vec<PublicationDto> {
+            publications_for_with(
+                &self.outbox,
+                &self.workspace(),
+                &self.publication,
+                &mut || Ok(choice.clone()),
+            )
+            .expect("list")
+        }
+
+        /// Publish `report.pdf` through `choice` and return its id.
+        fn published_through(&self, choice: &ProviderChoice) -> (PublicationDto, String) {
+            let approval = self.approve("report.pdf", PDF).expect("approved");
+            let dto = self
+                .publish_with(choice, &approval.approval_id)
+                .0
+                .expect("published");
+            (dto, approval.publication_id)
+        }
+
+        fn retry(&self, choice: &ProviderChoice, id: &str) -> Result<PublicationDto, ShellError> {
+            retry_upload(&self.workspace(), &self.publication, &Idle, choice, id)
+        }
+
+        fn remote_copy(&self, id: &str) -> PathBuf {
+            fake_dir(self.device.path())
+                .join("remote/Omnifrons/main")
+                .join(id)
+        }
+    }
+
+    // -- the availability derivation (HAP-001-R27) --
+
+    fn step(id: &PublicationIdentity, step: JournalStep, outcome: StepOutcome) -> JournalEntry {
+        JournalEntry::Step(Box::new(StepEntry {
+            publication_id: *id,
+            approval_id: omnifrons_domain::publication::ArtifactApprovalId(1),
+            step,
+            outcome,
+            digest: omnifrons_domain::executable::Sha256Digest([1; 32]),
+            reason: None,
+            at: SystemTime::UNIX_EPOCH,
+            record: None,
+            recovery: None,
+        }))
+    }
+
+    /// `local` only when this device verified the bytes: its journal, or a
+    /// remembered hydrate. `remote-only` when the record is synced and no
+    /// observation exists; `unknown` otherwise. A record alone never says
+    /// `local`.
+    #[test]
+    fn availability_is_local_only_when_this_device_verified_the_bytes() {
+        let id = PublicationIdentity(omnifrons_domain::executable::Sha256Digest([9; 32]));
+        let other = PublicationIdentity(omnifrons_domain::executable::Sha256Digest([8; 32]));
+        let journal = vec![step(&id, JournalStep::PublishedLocal, StepOutcome::Ok)];
+        let failed_journal = vec![step(&id, JournalStep::PublishedLocal, StepOutcome::Failed)];
+        let remembered: BTreeSet<String> = [id.to_hex()].into();
+        let nothing = BTreeSet::new();
+        let synced = Some(ProviderState::Synced);
+        let pending = Some(ProviderState::Pending);
+
+        // Journal: local whatever the provider says.
+        assert_eq!(
+            availability_of(&journal, &id, pending, &nothing),
+            AvailabilityTag::Local
+        );
+        assert_eq!(
+            availability_of(&journal, &id, synced, &nothing),
+            AvailabilityTag::Local
+        );
+        // A remembered hydrate: local without any journal.
+        assert_eq!(
+            availability_of(&[], &id, synced, &remembered),
+            AvailabilityTag::Local
+        );
+        // Synced, nothing verified here: remote-only.
+        assert_eq!(
+            availability_of(&[], &id, synced, &nothing),
+            AvailabilityTag::RemoteOnly
+        );
+        assert_eq!(
+            availability_of(&failed_journal, &id, synced, &nothing),
+            AvailabilityTag::RemoteOnly,
+            "a failed local step verified nothing"
+        );
+        // Not synced, nothing verified here: unknown.
+        for state in [
+            Some(ProviderState::Pending),
+            Some(ProviderState::Failed),
+            Some(ProviderState::Unavailable),
+            None,
+        ] {
+            assert_eq!(
+                availability_of(&[], &id, state, &nothing),
+                AvailabilityTag::Unknown
+            );
+        }
+        // Another publication's journal line or observation is not this one's.
+        assert_eq!(
+            availability_of(&journal, &other, synced, &remembered),
+            AvailabilityTag::RemoteOnly
+        );
+    }
+
+    /// An over-limit refusal has its own code and a path-free message.
+    #[test]
+    fn over_limit_is_its_own_code() {
+        use omnifrons_app::publication::PublishError;
+        let error = ShellError::from(PublishError::OverLimit { limit: 5, size: 9 });
+        assert_eq!(error.code, ShellErrorCode::OverLimit);
+        assert!(!error.message.contains('/'));
+        // The wire message names the size and the limit, and that nothing
+        // was copied.
+        assert!(error.message.contains("9 bytes"), "{}", error.message);
+        assert!(error.message.contains("5 bytes"), "{}", error.message);
+        assert!(error.message.contains("nothing was copied"));
+        let wire = serde_json::to_value(&error).expect("json");
+        assert_eq!(wire["code"], "over-limit");
+    }
+
+    // -- publishing through the Proton Drive CLI --
+
+    /// With the provider approved and signed in, a publish uploads and
+    /// confirms: `provider-synced`, the provider state `synced` with no
+    /// reason, availability `local` (this device verified the bytes), the
+    /// CLI's cache owner-only under the work area -- and the list agrees.
+    #[test]
+    fn a_publish_through_proton_ends_synced_and_local() {
+        let fixture = Fixture::new("proton-synced");
+        let approval = fixture.approve("report.pdf", PDF).expect("approved");
+        let (result, frames) = fixture.publish_with(&proton(), &approval.approval_id);
+        let dto = result.expect("published");
+        assert_eq!(dto.state, ArtifactStateTag::ProviderSynced);
+        assert_eq!(dto.provider_state, Some(ProviderStateTag::Synced));
+        assert_eq!(dto.provider_reason, None);
+        assert_eq!(dto.availability, AvailabilityTag::Local);
+        assert!(states(&frames).contains(&ArtifactStateTag::ProviderSynced));
+        assert_eq!(
+            std::fs::read(fixture.remote_copy(&approval.publication_id)).expect("remote copy"),
+            PDF,
+            "the object reached the (fake) remote"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode =
+                std::fs::metadata(fixture.device.path().join("work-area/proton-drive-cache"))
+                    .expect("cache dir")
+                    .permissions()
+                    .mode();
+            assert_eq!(mode & 0o077, 0, "the CLI's cache is owner-only");
+        }
+        let listed = fixture.list_with(&proton());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].provider_state, Some(ProviderStateTag::Synced));
+        assert_eq!(listed[0].availability, AvailabilityTag::Local);
+        assert_eq!(listed[0], dto, "publish and list report the same state");
+    }
+
+    /// A stale approval refuses the provider before anything is copied: no
+    /// upload, no copy, no frame, the entry kept -- never a silent fall
+    /// back to the local directory.
+    #[test]
+    fn a_stale_provider_refuses_the_publish_and_copies_nothing() {
+        let fixture = Fixture::new("proton-stale");
+        let approval = fixture.approve("report.pdf", PDF).expect("approved");
+        let (result, frames) = fixture.publish_with(&ProviderChoice::Stale, &approval.approval_id);
+        let error = result.expect_err("refused");
+        assert_eq!(error.code, ShellErrorCode::ProviderApprovalStale);
+        assert!(!error.message.contains('/'));
+        assert!(frames.is_empty());
+        assert_eq!(fixture.copies(), 0, "nothing copied");
+        assert!(fixture.run_dir.join("report.pdf").exists(), "entry kept");
+        assert!(
+            !fixture.catalog_text().contains("publicationId"),
+            "no record"
+        );
+        assert!(!fake_dir(fixture.device.path()).exists(), "no CLI call");
+    }
+
+    /// An absent session blocks the upload only: the publication
+    /// registers, its provider state is `pending` with reason
+    /// `unprovisioned-secret`, the local copy stands. Signing in and
+    /// retrying then syncs it, and the list reads the same.
+    #[test]
+    fn an_absent_session_blocks_the_upload_only_and_a_retry_syncs_it() {
+        let fixture = Fixture::new("proton-unprovisioned");
+        set_fake_mode(fixture.device.path(), &["logged-out"]);
+        let (published, id) = fixture.published_through(&proton());
+        assert_eq!(published.state, ArtifactStateTag::Registered);
+        assert_eq!(published.provider_state, Some(ProviderStateTag::Pending));
+        assert_eq!(
+            published.provider_reason,
+            Some(ProviderReasonTag::UnprovisionedSecret)
+        );
+        assert_eq!(published.availability, AvailabilityTag::Local);
+        assert_eq!(fixture.copies(), 1, "the local copy stands");
+
+        let still = fixture.retry(&proton(), &id).expect("retried");
+        assert_eq!(still.provider_state, Some(ProviderStateTag::Pending));
+        assert_eq!(
+            still.provider_reason,
+            Some(ProviderReasonTag::UnprovisionedSecret)
+        );
+
+        set_fake_mode(fixture.device.path(), &[]);
+        let synced = fixture
+            .retry(&proton(), &id)
+            .expect("retried after sign-in");
+        assert_eq!(synced.state, ArtifactStateTag::ProviderSynced);
+        assert_eq!(synced.provider_state, Some(ProviderStateTag::Synced));
+        assert_eq!(synced.provider_reason, None);
+        let listed = fixture.list_with(&proton());
+        assert_eq!(listed[0].provider_state, Some(ProviderStateTag::Synced));
+    }
+
+    /// A retry runs only for pending or unavailable records: a synced one
+    /// is refused, a failed one is refused, and nothing runs.
+    #[test]
+    fn a_retry_is_refused_for_synced_and_failed_records() {
+        let synced_fixture = Fixture::new("retry-synced");
+        let (_, id) = synced_fixture.published_through(&proton());
+        let calls_before =
+            std::fs::read_to_string(fake_dir(synced_fixture.device.path()).join("calls.jsonl"))
+                .expect("calls")
+                .lines()
+                .count();
+        let error = synced_fixture.retry(&proton(), &id).expect_err("refused");
+        assert_eq!(error.code, ShellErrorCode::Refused);
+        let calls_after =
+            std::fs::read_to_string(fake_dir(synced_fixture.device.path()).join("calls.jsonl"))
+                .expect("calls")
+                .lines()
+                .count();
+        assert_eq!(calls_before, calls_after, "no CLI call for a synced record");
+
+        // A copy gone from this device is refused here only (Codex
+        // 4888204332): nothing is recorded, so the record stays retryable.
+        let gone_fixture = Fixture::new("retry-gone");
+        set_fake_mode(gone_fixture.device.path(), &["logged-out"]);
+        let (_, id) = gone_fixture.published_through(&proton());
+        std::fs::remove_file(
+            gone_fixture
+                .device
+                .path()
+                .join("asset-roots/main")
+                .join(&id),
+        )
+        .expect("the local copy goes");
+        set_fake_mode(gone_fixture.device.path(), &[]);
+        let error = gone_fixture.retry(&proton(), &id).expect_err("refused");
+        assert_eq!(error.code, ShellErrorCode::ProviderObjectMissing);
+        let catalog = omnifrons_adapters::JsonlCatalogStore::open(&gone_fixture.workspace())
+            .expect("catalog");
+        let kept = omnifrons_app::catalog_store::CatalogStore::find(
+            &catalog,
+            &omnifrons_domain::publication::PublicationIdentity::from_hex(&id).expect("id"),
+        )
+        .expect("reads")
+        .expect("stands");
+        assert_ne!(
+            kept.provider.state,
+            omnifrons_domain::publication::ProviderState::Failed,
+            "never failed"
+        );
+
+        // A failed record is refused.
+        let failed_fixture = Fixture::new("retry-failed");
+        let (_, id) = failed_fixture.published_through(&proton());
+        let catalog = omnifrons_adapters::JsonlCatalogStore::open(&failed_fixture.workspace())
+            .expect("catalog");
+        omnifrons_app::catalog_store::CatalogStore::record_provider_state(
+            &catalog,
+            &omnifrons_domain::publication::PublicationIdentity::from_hex(&id).expect("id"),
+            omnifrons_domain::publication::ProviderStateChange {
+                state: omnifrons_domain::publication::ProviderState::Failed,
+                reason: Some("provider-failed".to_string()),
+                confirmation_kind: None,
+                at: std::time::SystemTime::UNIX_EPOCH,
+            },
+        )
+        .expect("failed");
+        let error = failed_fixture.retry(&proton(), &id).expect_err("refused");
+        assert_eq!(error.code, ShellErrorCode::Refused);
+    }
+
+    /// A retry needs an approved provider, a well-formed id of a registered
+    /// publication, and no active run: each refusal has its own code and
+    /// nothing runs.
+    #[test]
+    fn a_retry_with_no_provider_a_bad_id_or_an_active_run_is_refused() {
+        let fixture = Fixture::new("retry-refusals");
+        let (_, id) = fixture.published_through(&ProviderChoice::Local);
+        let code = |result: Result<PublicationDto, ShellError>| result.expect_err("refused").code;
+        assert_eq!(
+            code(fixture.retry(&ProviderChoice::Local, &id)),
+            ShellErrorCode::ProviderNotConfigured
+        );
+        assert_eq!(
+            code(fixture.retry(&ProviderChoice::Stale, &id)),
+            ShellErrorCode::ProviderApprovalStale
+        );
+        assert_eq!(
+            code(fixture.retry(&proton(), "not-hex")),
+            ShellErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            code(fixture.retry(&proton(), &"ab".repeat(32))),
+            ShellErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            code(retry_upload(
+                &fixture.workspace(),
+                &fixture.publication,
+                &Busy,
+                &proton(),
+                &id
+            )),
+            ShellErrorCode::RunActive
+        );
+        assert!(!fake_dir(fixture.device.path()).exists(), "no CLI call");
+    }
+
+    /// A second device that never published lists a synced record as
+    /// `remote-only`; hydrating it makes the bytes visible only once
+    /// verified, remembers the verified copy on that device alone, and the
+    /// list then says `local`. The first device is untouched.
+    #[test]
+    fn a_hydrate_makes_a_remote_only_asset_local_and_remembers_it() {
+        let fixture = Fixture::new("hydrate");
+        let (_, id) = fixture.published_through(&proton());
+        let second = TempDir::new("hydrate-second-device");
+        let other = PublicationState::under(second.path());
+        copy_dir(&fake_dir(fixture.device.path()), &fake_dir(second.path()));
+        let list = |state: &PublicationState| {
+            publications_for_with(&fixture.outbox, &fixture.workspace(), state, &mut || {
+                Ok(proton())
+            })
+            .expect("list")
+        };
+
+        assert_eq!(list(&other)[0].availability, AvailabilityTag::RemoteOnly);
+        assert_eq!(
+            list(&fixture.publication)[0].availability,
+            AvailabilityTag::Local
+        );
+
+        let dto =
+            hydrate_publication(&fixture.workspace(), &other, &proton(), &id).expect("hydrated");
+        assert_eq!(dto.availability, AvailabilityTag::Local);
+        assert_eq!(dto.provider_state, Some(ProviderStateTag::Synced));
+        assert_eq!(
+            std::fs::read(second.path().join("asset-roots/main").join(&id)).expect("copy"),
+            PDF,
+            "the verified bytes are visible"
+        );
+        assert_eq!(
+            other
+                .verified_copies
+                .load()
+                .expect("loads")
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![id.clone()]
+        );
+        assert_eq!(list(&other)[0].availability, AvailabilityTag::Local);
+        assert!(
+            fixture
+                .publication
+                .verified_copies
+                .load()
+                .expect("loads")
+                .is_empty(),
+            "the first device remembered nothing"
+        );
+    }
+
+    /// A hydrate is refused unless the record is synced, with no provider,
+    /// a stale one, or an id that names nothing; nothing is written.
+    #[test]
+    fn a_hydrate_is_refused_unless_the_record_is_synced() {
+        let fixture = Fixture::new("hydrate-refused");
+        let (_, id) = fixture.published_through(&ProviderChoice::Local);
+        let hydrate = |choice: &ProviderChoice, id: &str| {
+            hydrate_publication(&fixture.workspace(), &fixture.publication, choice, id)
+                .expect_err("refused")
+                .code
+        };
+        assert_eq!(hydrate(&proton(), &id), ShellErrorCode::Refused);
+        assert_eq!(
+            hydrate(&ProviderChoice::Local, &id),
+            ShellErrorCode::ProviderNotConfigured
+        );
+        assert_eq!(
+            hydrate(&ProviderChoice::Stale, &id),
+            ShellErrorCode::ProviderApprovalStale
+        );
+        assert_eq!(hydrate(&proton(), "xyz"), ShellErrorCode::InvalidRequest);
+        assert_eq!(
+            hydrate(&proton(), &"cd".repeat(32)),
+            ShellErrorCode::InvalidRequest
+        );
+        assert!(
+            fixture
+                .publication
+                .verified_copies
+                .load()
+                .expect("loads")
+                .is_empty()
+        );
+        assert!(!fake_dir(fixture.device.path()).exists(), "no CLI call");
+    }
+
+    /// Each way a hydrate can fail has its own code, and none of them makes
+    /// anything visible or remembers a copy: signed out, the provider
+    /// failing, the object gone, and bytes that do not match the digest.
+    #[test]
+    fn each_hydrate_failure_has_its_own_code_and_keeps_nothing() {
+        let fixture = Fixture::new("hydrate-failures");
+        let (_, id) = fixture.published_through(&proton());
+        let second = TempDir::new("hydrate-failures-second");
+        let other = PublicationState::under(second.path());
+        let remote = |root: &Path| fake_dir(root).join("remote/Omnifrons/main").join(&id);
+        copy_dir(&fake_dir(fixture.device.path()), &fake_dir(second.path()));
+        let hydrate = || hydrate_publication(&fixture.workspace(), &other, &proton(), &id);
+        let visible = || second.path().join("asset-roots/main").join(&id).exists();
+
+        set_fake_mode(second.path(), &["logged-out"]);
+        let error = hydrate().expect_err("signed out");
+        assert_eq!(error.code, ShellErrorCode::ProviderUnprovisioned);
+        assert!(error.message.contains("proton-drive auth login"));
+        assert!(!error.message.contains('/'));
+
+        set_fake_mode(second.path(), &["network-error"]);
+        assert_eq!(
+            hydrate().expect_err("network").code,
+            ShellErrorCode::ProviderUnavailable
+        );
+
+        set_fake_mode(second.path(), &[]);
+        let object = std::fs::read(remote(second.path())).expect("remote object");
+        let mut tampered = object.clone();
+        tampered[0] ^= 0xff;
+        std::fs::write(remote(second.path()), &tampered).expect("tampered");
+        assert_eq!(
+            hydrate().expect_err("mismatch").code,
+            ShellErrorCode::IntegrityMismatch
+        );
+
+        std::fs::remove_file(remote(second.path())).expect("object gone");
+        assert_eq!(
+            hydrate().expect_err("missing").code,
+            ShellErrorCode::ProviderObjectMissing
+        );
+
+        assert!(!visible(), "nothing became visible");
+        assert!(other.verified_copies.load().expect("loads").is_empty());
+        let hex_parts: Vec<_> = std::fs::read_dir(second.path().join("asset-roots/main"))
+            .expect("asset root")
+            .flatten()
+            .collect();
+        assert!(hex_parts.is_empty(), "no staged leftovers: {hex_parts:?}");
+    }
+
+    /// With no provider configured the local-directory publish is what it
+    /// was: registered, `pending` for `no remote`, availability `local`,
+    /// and no CLI is ever called.
+    #[test]
+    fn the_local_directory_publish_is_unchanged_with_no_provider() {
+        let fixture = Fixture::new("local-unchanged");
+        let (dto, id) = fixture.published_through(&ProviderChoice::Local);
+        assert_eq!(dto.state, ArtifactStateTag::Registered);
+        assert_eq!(dto.provider_state, Some(ProviderStateTag::Pending));
+        assert_eq!(dto.provider_reason, Some(ProviderReasonTag::NoRemote));
+        assert_eq!(dto.availability, AvailabilityTag::Local);
+        assert_eq!(fixture.copies(), 1);
+        assert!(!fake_dir(fixture.device.path()).exists());
+        let listed = fixture.list_with(&ProviderChoice::Local);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].publication_id, id);
+        assert_eq!(listed[0].provider_reason, Some(ProviderReasonTag::NoRemote));
+        assert_eq!(listed[0].availability, AvailabilityTag::Local);
+    }
+
+    /// The list asks for the provider only when a registration is waiting
+    /// (resolving it re-hashes the approved binary), and a stale approval
+    /// skips the replay without failing the list.
+    #[test]
+    fn the_list_resolves_the_provider_only_for_a_waiting_registration() {
+        let fixture = Fixture::new("list-lazy");
+        let approval = fixture.approve("report.pdf", PDF).expect("approved");
+        fixture
+            .publish(&approval.approval_id)
+            .0
+            .expect("registered");
+        let mut asked = 0;
+        let listed = publications_for_with(
+            &fixture.outbox,
+            &fixture.workspace(),
+            &fixture.publication,
+            &mut || {
+                asked += 1;
+                Ok(ProviderChoice::Stale)
+            },
+        )
+        .expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(asked, 0, "nothing was waiting");
+
+        // The crash between publish and register: a waiting registration.
+        let journal_path = fixture
+            .publication
+            .work_area
+            .join("journal/publications.jsonl");
+        let journal = std::fs::read_to_string(&journal_path).expect("journal");
+        let kept: Vec<&str> = journal
+            .lines()
+            .filter(|line| {
+                !line.contains("\"step\":\"registered\"") && !line.contains("\"step\":\"cleanup\"")
+            })
+            .collect();
+        std::fs::write(&journal_path, format!("{}\n", kept.join("\n"))).expect("truncate");
+        std::fs::remove_file(fixture.project.path().join(".omnifrons/catalog.jsonl"))
+            .expect("erase the record");
+        let listed = publications_for_with(
+            &fixture.outbox,
+            &fixture.workspace(),
+            &fixture.publication,
+            &mut || {
+                asked += 1;
+                Ok(ProviderChoice::Stale)
+            },
+        )
+        .expect("a stale provider does not fail the list");
+        assert_eq!(asked, 1);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].state, ArtifactStateTag::RegistrationPending);
+        assert_eq!(listed[0].availability, AvailabilityTag::Local);
+        assert!(fixture.catalog_text().is_empty(), "nothing was registered");
+    }
+
+    // -- transfers outside the surface lock (issue #269, review s4a R4-002) --
+
+    /// A `proton-drive` stand-in that holds every call until released and
+    /// then runs the real fake, so a transfer can be kept in flight while
+    /// the test drives the other commands. It lives beside the device's
+    /// work area; the marker files are in the CLI's cache directory.
+    #[cfg(unix)]
+    struct HeldCli {
+        binary: PathBuf,
+        started: PathBuf,
+        release: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl HeldCli {
+        fn install(device: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
+            let cache = device.join("work-area/proton-drive-cache");
+            std::fs::create_dir_all(&cache).expect("cache dir");
+            let binary = device.join("held-proton-drive");
+            let script = format!(
+                "#!/bin/sh\n: > \"$PROTON_DRIVE_CACHE_DIR/started\"\n\
+                 while [ ! -e \"$PROTON_DRIVE_CACHE_DIR/release\" ]; do /bin/sleep 0.01; done\n\
+                 exec '{}' \"$@\"\n",
+                fake_proton_drive().display()
+            );
+            std::fs::write(&binary, script).expect("script");
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+                .expect("mode");
+            Self {
+                binary,
+                started: cache.join("started"),
+                release: cache.join("release"),
+            }
+        }
+
+        fn choice(&self) -> ProviderChoice {
+            ProviderChoice::Proton {
+                binary: self.binary.clone(),
+            }
+        }
+
+        /// Wait until a held call is running (bounded).
+        fn wait_until_held(&self) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !self.started.exists() {
+                assert!(std::time::Instant::now() < deadline, "no call was held");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// Releases the held calls when dropped, so a failing assertion
+        /// never leaves a transfer thread waiting.
+        fn release_on_drop(&self) -> ReleaseGuard {
+            ReleaseGuard(self.release.clone())
+        }
+    }
+
+    #[cfg(unix)]
+    struct ReleaseGuard(PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, b"");
+        }
+    }
+
+    /// How many provider-state lines the Catalog holds.
+    #[cfg(unix)]
+    fn provider_state_lines(fixture: &Fixture) -> usize {
+        fixture
+            .catalog_text()
+            .matches("\"event\":\"provider-state\"")
+            .count()
+    }
+
+    /// While a retry's upload is running, the surface answers: the list
+    /// reads the record as it stands, a second retry of the same
+    /// publication is refused with `transfer-in-flight` before it touches
+    /// the provider, and when the transfer ends it is recorded once and the
+    /// slot is free again.
+    #[cfg(unix)]
+    #[test]
+    fn a_retry_in_flight_does_not_block_the_list_and_refuses_a_second_retry() {
+        let fixture = Fixture::new("retry-in-flight");
+        set_fake_mode(fixture.device.path(), &["logged-out"]);
+        let (_, id) = fixture.published_through(&proton());
+        set_fake_mode(fixture.device.path(), &[]);
+        let held = HeldCli::install(fixture.device.path());
+        let choice = held.choice();
+        let lines_before = provider_state_lines(&fixture);
+
+        let first = std::thread::scope(|scope| {
+            let release = held.release_on_drop();
+            let first = scope.spawn(|| fixture.retry(&choice, &id));
+            held.wait_until_held();
+
+            let listed = fixture.list_with(&choice);
+            assert_eq!(listed.len(), 1, "the list answered mid-transfer");
+            assert_eq!(listed[0].provider_state, Some(ProviderStateTag::Pending));
+
+            let second = fixture.retry(&choice, &id).expect_err("second retry");
+            assert_eq!(second.code, ShellErrorCode::TransferInFlight);
+            assert!(!second.message.contains('/'));
+
+            drop(release);
+            first.join().expect("joined")
+        });
+
+        let synced = first.expect("the first retry completed");
+        assert_eq!(synced.provider_state, Some(ProviderStateTag::Synced));
+        assert_eq!(
+            provider_state_lines(&fixture),
+            lines_before + 1,
+            "the retry recorded `synced` exactly once"
+        );
+        let again = fixture.retry(&proton(), &id).expect_err("synced");
+        assert_eq!(again.code, ShellErrorCode::Refused, "the slot is free");
+    }
+
+    /// While the initial upload runs, the surface answers (review of #273):
+    /// the registration is already listed, a retry of the same publication
+    /// is refused with `transfer-in-flight`, and when the transfer ends the
+    /// outcome is recorded once, emitted, and the publish answers with the
+    /// state the list then reports.
+    #[cfg(unix)]
+    #[test]
+    fn an_initial_upload_in_flight_does_not_block_the_surface() {
+        let fixture = Fixture::new("publish-in-flight");
+        let approval = fixture.approve("report.pdf", PDF).expect("approved");
+        let held = HeldCli::install(fixture.device.path());
+        let choice = held.choice();
+        let id = approval.publication_id.clone();
+
+        let (result, frames) = std::thread::scope(|scope| {
+            let release = held.release_on_drop();
+            let first = scope.spawn(|| fixture.publish_with(&choice, &approval.approval_id));
+            held.wait_until_held();
+
+            let listed = fixture.list_with(&choice);
+            assert_eq!(listed.len(), 1, "the list answered mid-transfer");
+            assert_eq!(listed[0].publication_id, id);
+            assert_eq!(listed[0].state, ArtifactStateTag::Registered);
+            assert_eq!(listed[0].provider_state, Some(ProviderStateTag::Pending));
+            assert_eq!(provider_state_lines(&fixture), 0, "nothing recorded yet");
+
+            let retry = fixture.retry(&choice, &id).expect_err("retry mid-upload");
+            assert_eq!(retry.code, ShellErrorCode::TransferInFlight);
+
+            drop(release);
+            first.join().expect("joined")
+        });
+
+        let dto = result.expect("the publish completed");
+        assert_eq!(dto.state, ArtifactStateTag::ProviderSynced);
+        assert_eq!(dto.provider_state, Some(ProviderStateTag::Synced));
+        assert_eq!(
+            states(&frames),
+            vec![
+                ArtifactStateTag::PublishedLocal,
+                ArtifactStateTag::Registered,
+                ArtifactStateTag::ProviderSynced
+            ]
+        );
+        assert_eq!(provider_state_lines(&fixture), 1, "recorded exactly once");
+        assert_eq!(
+            std::fs::read(fixture.remote_copy(&id)).expect("remote copy"),
+            PDF
+        );
+        let listed = fixture.list_with(&choice);
+        assert_eq!(listed[0], dto, "publish and list report the same state");
+        let again = fixture.retry(&choice, &id).expect_err("synced");
+        assert_eq!(again.code, ShellErrorCode::Refused, "the slot is free");
+    }
+
+    /// A retained copy that changed after registration is refused by the
+    /// retry with `integrity-mismatch`: nothing is uploaded, nothing is
+    /// recorded, and the record keeps its state.
+    #[test]
+    fn a_retry_refuses_a_tampered_retained_copy() {
+        let fixture = Fixture::new("retry-tampered");
+        set_fake_mode(fixture.device.path(), &["logged-out"]);
+        let (dto, id) = fixture.published_through(&proton());
+        assert_eq!(dto.provider_state, Some(ProviderStateTag::Pending));
+        set_fake_mode(fixture.device.path(), &[]);
+        let copy = fixture.device.path().join("asset-roots/main").join(&id);
+        let mut bytes = std::fs::read(&copy).expect("retained copy");
+        bytes[0] ^= 0xff;
+        std::fs::write(&copy, &bytes).expect("tampered");
+        let lines = fixture.catalog_text().lines().count();
+
+        let error = fixture
+            .retry(&proton(), &id)
+            .expect_err("a tampered copy is refused");
+
+        assert_eq!(error.code, ShellErrorCode::IntegrityMismatch);
+        assert!(!error.message.contains('/'));
+        assert!(
+            !fixture.remote_copy(&id).exists(),
+            "nothing reached the remote"
+        );
+        assert_eq!(fixture.catalog_text().lines().count(), lines, "no append");
+        let listed = fixture.list_with(&proton());
+        assert_eq!(listed[0].provider_state, Some(ProviderStateTag::Pending));
+        // Put the bytes back: the same retry now syncs.
+        bytes[0] ^= 0xff;
+        std::fs::write(&copy, &bytes).expect("restored");
+        let synced = fixture.retry(&proton(), &id).expect("verified retry");
+        assert_eq!(synced.provider_state, Some(ProviderStateTag::Synced));
+    }
+
+    /// The same for a hydrate: the list answers mid-download, a second
+    /// hydrate of the same publication is refused, and the verified copy
+    /// is remembered once when the download ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_hydrate_in_flight_does_not_block_the_list_and_refuses_a_second_hydrate() {
+        let fixture = Fixture::new("hydrate-in-flight");
+        let (_, id) = fixture.published_through(&proton());
+        let second = TempDir::new("hydrate-in-flight-second");
+        let other = PublicationState::under(second.path());
+        copy_dir(&fake_dir(fixture.device.path()), &fake_dir(second.path()));
+        let held = HeldCli::install(second.path());
+        let choice = held.choice();
+
+        let first = std::thread::scope(|scope| {
+            let release = held.release_on_drop();
+            let first =
+                scope.spawn(|| hydrate_publication(&fixture.workspace(), &other, &choice, &id));
+            held.wait_until_held();
+
+            let listed =
+                publications_for_with(&fixture.outbox, &fixture.workspace(), &other, &mut || {
+                    Ok(choice.clone())
+                })
+                .expect("the list answered mid-download");
+            assert_eq!(listed[0].availability, AvailabilityTag::RemoteOnly);
+
+            let again = hydrate_publication(&fixture.workspace(), &other, &choice, &id)
+                .expect_err("second hydrate");
+            assert_eq!(again.code, ShellErrorCode::TransferInFlight);
+
+            drop(release);
+            first.join().expect("joined")
+        });
+
+        assert_eq!(
+            first.expect("the first hydrate completed").availability,
+            AvailabilityTag::Local
+        );
+        assert_eq!(
+            other
+                .verified_copies
+                .load()
+                .expect("loads")
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![id.clone()],
+            "remembered once"
+        );
+        assert_eq!(
+            hydrate_publication(&fixture.workspace(), &other, &proton(), &id)
+                .expect("the slot is free; a repeat verifies again")
+                .availability,
+            AvailabilityTag::Local
+        );
+    }
+
+    /// Settling a retry tolerates a record that moved while the transfer
+    /// ran: an open record takes the change once, a record that already
+    /// says it is not appended to again, and a concluded record is never
+    /// overwritten by the older answer.
+    #[test]
+    fn settling_a_retry_tolerates_a_record_that_changed_meanwhile() {
+        use omnifrons_adapters::JsonlCatalogStore;
+        use omnifrons_app::catalog_store::CatalogStore as _;
+        use omnifrons_domain::publication::ProviderStateChange;
+
+        let fixture = Fixture::new("settle");
+        let (_, id_hex) = fixture.published_through(&ProviderChoice::Local);
+        let id = PublicationIdentity::from_hex(&id_hex).expect("id");
+        let catalog = JsonlCatalogStore::open(&fixture.workspace()).expect("catalog");
+        let lines = || {
+            fixture
+                .catalog_text()
+                .matches("\"event\":\"provider-state\"")
+                .count()
+        };
+        let synced = || ProviderStateChange {
+            state: ProviderState::Synced,
+            reason: None,
+            confirmation_kind: Some("listed-size".to_string()),
+            at: SystemTime::UNIX_EPOCH,
+        };
+
+        // No change to apply: nothing is written, the record is returned.
+        let before = crate::ipc::provider::settle_retry(&catalog, &id, None).expect("settled");
+        assert_eq!(before.provider.state, ProviderState::Pending);
+        assert_eq!(lines(), 0);
+
+        // An open record that already says what the change says is not
+        // appended to; one that differs takes the change once, and a second
+        // settle of the same change finds it already said.
+        let says_so = ProviderStateChange {
+            state: ProviderState::Pending,
+            reason: before.provider.reason.clone(),
+            confirmation_kind: None,
+            at: SystemTime::UNIX_EPOCH,
+        };
+        crate::ipc::provider::settle_retry(&catalog, &id, Some(says_so)).expect("settled");
+        assert_eq!(
+            lines(),
+            0,
+            "a change the record already says writes nothing"
+        );
+        let unavailable = || ProviderStateChange {
+            state: ProviderState::Unavailable,
+            reason: Some("provider-unavailable".to_string()),
+            confirmation_kind: None,
+            at: SystemTime::UNIX_EPOCH,
+        };
+        crate::ipc::provider::settle_retry(&catalog, &id, Some(unavailable())).expect("settled");
+        assert_eq!(lines(), 1);
+        crate::ipc::provider::settle_retry(&catalog, &id, Some(unavailable())).expect("settled");
+        assert_eq!(lines(), 1, "not recorded twice");
+        crate::ipc::provider::settle_retry(&catalog, &id, Some(synced())).expect("settled");
+        assert_eq!(
+            lines(),
+            2,
+            "an unavailable record is still open to the answer"
+        );
+
+        // A record concluded as failed meanwhile is not overwritten by an
+        // older answer.
+        let failed_fixture = Fixture::new("settle-failed");
+        let (_, id_hex) = failed_fixture.published_through(&ProviderChoice::Local);
+        let id = PublicationIdentity::from_hex(&id_hex).expect("id");
+        let catalog = JsonlCatalogStore::open(&failed_fixture.workspace()).expect("catalog");
+        catalog
+            .record_provider_state(
+                &id,
+                ProviderStateChange {
+                    state: ProviderState::Failed,
+                    reason: Some("provider-failed".to_string()),
+                    confirmation_kind: None,
+                    at: SystemTime::UNIX_EPOCH,
+                },
+            )
+            .expect("failed meanwhile");
+        let seen =
+            crate::ipc::provider::settle_retry(&catalog, &id, Some(synced())).expect("settled");
+        assert_eq!(seen.provider.state, ProviderState::Failed);
+        assert_eq!(
+            catalog
+                .find(&id)
+                .expect("find")
+                .expect("record")
+                .provider
+                .state,
+            ProviderState::Failed,
+            "the older answer did not overwrite the conclusion"
+        );
+    }
+
+    /// A failure after the outcome was recorded does not turn a completed
+    /// upload into an error: with the journal unreadable, the answer is
+    /// the recorded outcome and the availability is `unknown`.
+    #[cfg(unix)]
+    #[test]
+    fn a_follow_up_failure_after_a_recorded_upload_keeps_the_success() {
+        let fixture = Fixture::new("retry-follow-up");
+        set_fake_mode(fixture.device.path(), &["logged-out"]);
+        let (_, id) = fixture.published_through(&proton());
+        set_fake_mode(fixture.device.path(), &[]);
+        let held = HeldCli::install(fixture.device.path());
+        let choice = held.choice();
+        let lines_before = provider_state_lines(&fixture);
+        let journal = fixture
+            .publication
+            .work_area
+            .join("journal/publications.jsonl");
+
+        let answer = std::thread::scope(|scope| {
+            let release = held.release_on_drop();
+            let retry = scope.spawn(|| fixture.retry(&choice, &id));
+            held.wait_until_held();
+            // The journal the availability reads goes bad while the upload
+            // runs; the retry's own steps never read it.
+            std::fs::write(&journal, "not a journal line\n").expect("journal spoiled");
+            drop(release);
+            retry.join().expect("joined")
+        });
+
+        let dto = answer.expect("the recorded outcome is the answer");
+        assert_eq!(dto.provider_state, Some(ProviderStateTag::Synced));
+        assert_eq!(dto.state, ArtifactStateTag::ProviderSynced);
+        assert_eq!(dto.availability, AvailabilityTag::Unknown);
+        assert_eq!(
+            provider_state_lines(&fixture),
+            lines_before + 1,
+            "the outcome was recorded"
+        );
+    }
+
+    /// An unreadable provider configuration skips the restart replay like
+    /// a stale approval: the list still answers, with the waiting
+    /// registration listed as pending.
+    #[test]
+    fn a_provider_configuration_fault_does_not_fail_the_list() {
+        let fixture = Fixture::new("list-config-fault");
+        let approval = fixture.approve("report.pdf", PDF).expect("approved");
+        fixture
+            .publish(&approval.approval_id)
+            .0
+            .expect("registered");
+        let journal_path = fixture
+            .publication
+            .work_area
+            .join("journal/publications.jsonl");
+        let journal = std::fs::read_to_string(&journal_path).expect("journal");
+        let kept: Vec<&str> = journal
+            .lines()
+            .filter(|line| {
+                !line.contains("\"step\":\"registered\"") && !line.contains("\"step\":\"cleanup\"")
+            })
+            .collect();
+        std::fs::write(&journal_path, format!("{}\n", kept.join("\n"))).expect("truncate");
+        std::fs::remove_file(fixture.project.path().join(".omnifrons/catalog.jsonl"))
+            .expect("erase the record");
+
+        let listed = publications_for_with(
+            &fixture.outbox,
+            &fixture.workspace(),
+            &fixture.publication,
+            &mut || {
+                Err(ShellError::new(
+                    ShellErrorCode::ProviderConfigUnavailable,
+                    "the provider configuration could not be read or written",
+                ))
+            },
+        )
+        .expect("a configuration fault does not fail the list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].state, ArtifactStateTag::RegistrationPending);
+        assert!(fixture.catalog_text().is_empty(), "the replay was skipped");
+    }
+
+    /// A hydrate checks that the observation can be remembered before it
+    /// moves a byte: a corrupt verified-copies file and a full one each
+    /// refuse with `observation-unavailable`, and the CLI is never called.
+    #[test]
+    fn a_hydrate_refuses_before_any_download_when_the_observation_cannot_be_recorded() {
+        let fixture = Fixture::new("hydrate-observation");
+        let (_, id) = fixture.published_through(&proton());
+        let second = TempDir::new("hydrate-observation-second");
+        let other = PublicationState::under(second.path());
+        copy_dir(&fake_dir(fixture.device.path()), &fake_dir(second.path()));
+        let calls = || {
+            std::fs::read_to_string(fake_dir(second.path()).join("calls.jsonl"))
+                .expect("calls")
+                .lines()
+                .count()
+        };
+        let before = calls();
+        let file = second
+            .path()
+            .join(crate::provider_state::VERIFIED_COPIES_FILE);
+
+        std::fs::write(&file, "garbage").expect("corrupt");
+        let error = hydrate_publication(&fixture.workspace(), &other, &proton(), &id)
+            .expect_err("corrupt observation");
+        assert_eq!(error.code, ShellErrorCode::ObservationUnavailable);
+
+        let ids: Vec<String> = (0..10_000_u64).map(|n| format!("{n:064x}")).collect();
+        std::fs::write(
+            &file,
+            serde_json::json!({
+                "schema": crate::provider_state::VERIFIED_COPIES_SCHEMA,
+                "publicationIds": ids,
+            })
+            .to_string(),
+        )
+        .expect("full");
+        let error = hydrate_publication(&fixture.workspace(), &other, &proton(), &id)
+            .expect_err("full observation");
+        assert_eq!(error.code, ShellErrorCode::ObservationUnavailable);
+
+        assert_eq!(calls(), before, "no CLI call before the refusal");
+        assert!(
+            !second.path().join("asset-roots/main").join(&id).exists(),
+            "nothing became visible"
         );
     }
 }

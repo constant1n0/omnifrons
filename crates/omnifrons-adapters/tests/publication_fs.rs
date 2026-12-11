@@ -34,7 +34,8 @@ use omnifrons_app::content_hasher::{
 };
 use omnifrons_app::contract::approval_store::FixedClock;
 use omnifrons_app::contract::publication::{
-    blob_store_contract, catalog_store_contract, publication_journal_contract, sample_record,
+    blob_store_contract, catalog_store_contract, no_remote_blob_store_contract,
+    publication_journal_contract, sample_record,
 };
 use omnifrons_app::outbox_entry_ops::{EntryIdentity, OutboxEntryOps};
 #[cfg(unix)] // only the unix swap test matches on the error
@@ -47,7 +48,7 @@ use omnifrons_domain::executable::{DeviceLocalUser, Sha256Digest};
 use omnifrons_domain::outbox::{ArtifactClass, Attribution, DetectedType, RunId};
 use omnifrons_domain::publication::{
     ApprovalSource, ArtifactApproval, ArtifactState, AssetRootId, DisplayName, JournalEntry,
-    Producer, PublicationIdentity,
+    Producer, ProviderLocator, PublicationIdentity,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -116,6 +117,36 @@ fn local_dir_blob_store_satisfies_the_blob_store_contract() {
     let base = TempDir::new("blob-contract");
     let project = TempDir::new("blob-contract-project");
     blob_store_contract(|| open_provider(&base, &project));
+}
+
+#[test]
+fn local_dir_upload_is_a_no_op_with_no_confirmation() {
+    let base = TempDir::new("upload-noop");
+    let project = TempDir::new("upload-noop-project");
+    no_remote_blob_store_contract(|| open_provider(&base, &project));
+}
+
+/// The port's documented errors: a locator the adapter did not issue is
+/// foreign, and a committed copy that is gone is not found; a present copy
+/// stays a no-op success.
+#[test]
+fn local_dir_upload_reports_a_foreign_locator_and_a_missing_copy() {
+    let base = TempDir::new("upload-errors");
+    let project = TempDir::new("upload-errors-project");
+    let provider = open_provider(&base, &project);
+    let mut staged = provider
+        .stage(&PublicationIdentity(Sha256Digest([0x44; 32])))
+        .expect("stage");
+    staged.write_all(b"%PDF-1.7\nlocal\n").expect("write");
+    let locator = staged.commit().expect("commit");
+
+    assert_eq!(provider.upload(&locator), Ok(()));
+    assert_eq!(
+        provider.upload(&ProviderLocator::new("elsewhere:not-ours".to_string())),
+        Err(BlobStoreError::ForeignLocator)
+    );
+    provider.discard(&locator).expect("discard");
+    assert_eq!(provider.upload(&locator), Err(BlobStoreError::NotFound));
 }
 
 #[test]
@@ -756,8 +787,8 @@ fn a_publication_over_the_real_adapters_registers_and_removes_the_entry() {
     .expect("journal");
     assert_eq!(
         journal_text.lines().count(),
-        3,
-        "published-local, registered, cleanup"
+        4,
+        "published-local, registered, provider-upload, cleanup"
     );
 }
 
@@ -1057,6 +1088,188 @@ fn a_record_whose_catalog_id_disagrees_with_its_identity_is_corrupt() {
     assert_ne!(edited, good, "the fixture line carries the catalogId");
     std::fs::write(project.path().join(".omnifrons/catalog.jsonl"), edited).expect("write");
     assert_eq!(store.list(), Err(CatalogStoreError::Corrupt));
+}
+
+// -- the provider-state line (L8) --
+
+/// A `synced` change for the provider-state tests.
+fn synced_change() -> omnifrons_domain::publication::ProviderStateChange {
+    omnifrons_domain::publication::ProviderStateChange {
+        state: omnifrons_domain::publication::ProviderState::Synced,
+        reason: None,
+        confirmation_kind: Some("listing-size".to_string()),
+        // A multiple of 100 ns: Windows keeps `SystemTime` in 100 ns ticks.
+        at: SystemTime::UNIX_EPOCH + Duration::new(1_725_782_500, 700),
+    }
+}
+
+/// The new line kind is an append-only `provider-state` event: schema 1,
+/// the publication id, the state, its reason and confirmation kind, and
+/// the time in the alias line's own shape. No path, and the earlier lines
+/// are byte-identical afterwards.
+#[test]
+fn a_provider_state_change_appends_one_line_and_leaves_the_earlier_lines_alone() {
+    let (project, store, before) = registered_catalog("catalog-provider-state-line");
+    store
+        .record_provider_state(
+            &PublicationIdentity(Sha256Digest([0x11; 32])),
+            synced_change(),
+        )
+        .expect("append");
+    let after = std::fs::read_to_string(project.path().join(".omnifrons/catalog.jsonl"))
+        .expect("the catalog file");
+    assert!(
+        after.starts_with(&before),
+        "the earlier lines are byte-identical"
+    );
+    let added = &after[before.len()..];
+    assert_eq!(
+        added,
+        format!(
+            "{{\"event\":\"provider-state\",\"schema\":1,\"publicationId\":\"{}\",\"state\":\"synced\",\"reason\":null,\"confirmationKind\":\"listing-size\",\"at\":{{\"secs\":1725782500,\"nanos\":700}}}}\n",
+            "11".repeat(32)
+        )
+    );
+    assert!(
+        !after
+            .to_lowercase()
+            .contains(&project.path().to_string_lossy().to_lowercase()),
+        "a provider-state line carries no device path"
+    );
+}
+
+/// A catalog that holds only `record` and `alias` lines reads exactly as
+/// it did before the new line kind existed.
+#[test]
+fn a_catalog_of_record_and_alias_lines_alone_reads_as_before() {
+    let (project, store, good) = registered_catalog("catalog-old-lines");
+    let alias = format!(
+        "{{\"event\":\"alias\",\"schema\":1,\"publicationId\":\"{}\",\"name\":\"copy.pdf\",\"at\":{{\"secs\":1,\"nanos\":0}}}}\n",
+        "11".repeat(32)
+    );
+    std::fs::write(
+        project.path().join(".omnifrons/catalog.jsonl"),
+        format!("{good}{alias}"),
+    )
+    .expect("write");
+    let records = store.list().expect("an old-format catalog reads");
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].names,
+        vec![
+            DisplayName::sanitize("report.pdf"),
+            DisplayName::sanitize("copy.pdf")
+        ]
+    );
+    assert_eq!(
+        records[0].provider.state,
+        omnifrons_domain::publication::ProviderState::Pending
+    );
+    assert_eq!(records[0].state, ArtifactState::Registered);
+}
+
+/// A provider-state line naming no record is corrupt: it never creates
+/// one.
+#[test]
+fn a_provider_state_line_naming_no_record_is_corrupt() {
+    let (project, store, good) = registered_catalog("catalog-orphan-provider-state");
+    let orphan = format!(
+        "{{\"event\":\"provider-state\",\"schema\":1,\"publicationId\":\"{}\",\"state\":\"failed\",\"reason\":\"provider-failed\",\"confirmationKind\":null,\"at\":{{\"secs\":1,\"nanos\":0}}}}\n",
+        "22".repeat(32)
+    );
+    std::fs::write(
+        project.path().join(".omnifrons/catalog.jsonl"),
+        format!("{good}{orphan}"),
+    )
+    .expect("write");
+    assert_eq!(store.list(), Err(CatalogStoreError::Corrupt));
+}
+
+/// A provider-state line that no change could have written (a `synced`
+/// state without its confirmation kind, an unknown state token, an extra
+/// field) is corrupt.
+#[test]
+fn a_provider_state_line_that_cannot_be_decoded_exactly_is_corrupt() {
+    let (project, store, good) = registered_catalog("catalog-bad-provider-state");
+    let id = "11".repeat(32);
+    let at = "\"at\":{\"secs\":1,\"nanos\":0}";
+    for body in [
+        format!("\"state\":\"synced\",\"reason\":null,\"confirmationKind\":null,{at}"),
+        format!("\"state\":\"synced\",\"reason\":\"x\",\"confirmationKind\":\"k\",{at}"),
+        format!("\"state\":\"pending\",\"reason\":null,\"confirmationKind\":\"k\",{at}"),
+        format!(
+            "\"state\":\"unprovisioned-secret\",\"reason\":null,\"confirmationKind\":null,{at}"
+        ),
+        format!("\"state\":\"pending\",\"reason\":null,\"confirmationKind\":null,\"extra\":1,{at}"),
+    ] {
+        let line = format!(
+            "{{\"event\":\"provider-state\",\"schema\":1,\"publicationId\":\"{id}\",{body}}}\n"
+        );
+        std::fs::write(
+            project.path().join(".omnifrons/catalog.jsonl"),
+            format!("{good}{line}"),
+        )
+        .expect("write");
+        assert_eq!(store.list(), Err(CatalogStoreError::Corrupt), "{line}");
+    }
+}
+
+/// Fail-closed by design: a reader meeting a line kind it does not know
+/// refuses the whole file. This is what an older build does with a
+/// `provider-state` line, pinned here with a kind this build does not know.
+#[test]
+fn a_line_kind_the_reader_does_not_know_fails_the_whole_read() {
+    let (project, store, good) = registered_catalog("catalog-unknown-kind");
+    let unknown = format!(
+        "{{\"event\":\"tombstone\",\"schema\":1,\"publicationId\":\"{}\"}}\n",
+        "11".repeat(32)
+    );
+    std::fs::write(
+        project.path().join(".omnifrons/catalog.jsonl"),
+        format!("{good}{unknown}"),
+    )
+    .expect("write");
+    assert_eq!(store.list(), Err(CatalogStoreError::Corrupt));
+    assert_eq!(
+        std::fs::read_to_string(project.path().join(".omnifrons/catalog.jsonl")).expect("read"),
+        format!("{good}{unknown}"),
+        "a refused read changes nothing"
+    );
+}
+
+/// The `provider-upload` step round-trips through the journal file and an
+/// unknown step token still fails the replay.
+#[test]
+fn the_provider_upload_step_round_trips_through_the_journal() {
+    let project = TempDir::new("journal-provider-upload");
+    let base = TempDir::new("journal-provider-upload-base");
+    let work_area =
+        WorkAreaRoot::open(&base.path().join("wa"), &[&project.workspace()]).expect("opens");
+    let mut journal = JsonlPublicationJournal::open(&work_area).expect("journal");
+    let journal_file = work_area
+        .journal_dir()
+        .join(JsonlPublicationJournal::FILE_NAME);
+    let entry = JournalEntry::Step(Box::new(omnifrons_domain::publication::StepEntry {
+        publication_id: PublicationIdentity(Sha256Digest([0x11; 32])),
+        approval_id: omnifrons_domain::publication::ArtifactApprovalId(7),
+        step: omnifrons_domain::publication::JournalStep::ProviderUpload,
+        outcome: omnifrons_domain::publication::StepOutcome::Deferred,
+        digest: Sha256Digest([0xab; 32]),
+        reason: Some("unprovisioned-secret".to_string()),
+        at: SystemTime::UNIX_EPOCH + Duration::new(5, 0),
+        record: None,
+        recovery: None,
+    }));
+    journal.append(&entry).expect("append");
+    assert_eq!(journal.replay().expect("replay"), vec![entry]);
+    let text = std::fs::read_to_string(&journal_file).expect("journal file");
+    assert!(text.contains("\"step\":\"provider-upload\""), "{text}");
+    std::fs::write(
+        &journal_file,
+        text.replace("provider-upload", "provider-teleport"),
+    )
+    .expect("rewrite");
+    assert_eq!(journal.replay(), Err(JournalError::Corrupt));
 }
 
 // -- staging names (R1-003) --

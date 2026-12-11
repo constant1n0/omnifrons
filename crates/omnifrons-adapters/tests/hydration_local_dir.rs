@@ -203,6 +203,11 @@ impl BlobStorePort for DropsMidStream {
         panic!("never discarded");
     }
 
+    fn upload(&self, _locator: &ProviderLocator) -> Result<(), BlobStoreError> {
+        // No remote: there is nothing to send, and the record stays pending.
+        Ok(())
+    }
+
     fn confirm(
         &self,
         _locator: &ProviderLocator,
@@ -322,4 +327,71 @@ fn a_failed_commit_leaves_no_staged_file_and_no_visible_copy() {
         squatter.join("keep").exists(),
         "the destination's own content is untouched"
     );
+}
+
+/// A Proton Drive source (the fake CLI) whose device copy is gone, so every
+/// read downloads: the remote holds `BODY`, and `record` describes it.
+fn remote_only_proton(
+    dir: &TempDir,
+) -> (
+    omnifrons_adapters::ProtonDriveCliBlobStore,
+    CatalogRecord,
+    PathBuf,
+) {
+    let local = store(dir, "src");
+    let record = seed(&local, BODY);
+    let device_path = DeviceAssetPath::open(&dir.path().join("src"), &[]).expect("device path");
+    let proton = omnifrons_adapters::ProtonDriveCliBlobStore::new(
+        PathBuf::from(env!("CARGO_BIN_EXE_fake-proton-drive")),
+        local,
+        &device_path,
+        AssetRootId::new("src").expect("valid"),
+        dir.path().join("cache"),
+    );
+    let locator = record.provider.locator.clone().expect("a locator");
+    proton.upload(&locator).expect("upload to the fake remote");
+    std::fs::remove_file(dir.path().join("src").join(identity().to_hex()))
+        .expect("remove the device copy");
+    (proton, record, dir.path().join("cache"))
+}
+
+fn scratch_left(cache: &Path) -> Vec<String> {
+    std::fs::read_dir(cache)
+        .expect("the cache directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("omnifrons-proton-scratch-"))
+        .collect()
+}
+
+#[test]
+fn a_remote_object_hydrates_through_the_bounded_open() {
+    let dir = TempDir::new("proton-intact");
+    let destination = store(&dir, "dst");
+    let (proton, record, cache) = remote_only_proton(&dir);
+
+    assert_eq!(run(&record, &proton, &destination), Ok(Availability::Local));
+
+    let copy = std::fs::read(dir.path().join("dst").join(identity().to_hex())).expect("copy");
+    assert_eq!(copy, BODY);
+    assert!(scratch_left(&cache).is_empty(), "the scratch went with it");
+}
+
+#[test]
+fn a_remote_object_larger_than_the_record_is_refused_with_nothing_left_behind() {
+    let dir = TempDir::new("proton-bigger");
+    let destination = store(&dir, "dst");
+    let (proton, mut record, cache) = remote_only_proton(&dir);
+    // The record says the asset is smaller than what the remote holds.
+    record.size = BODY.len() as u64 - 1;
+
+    let error = run(&record, &proton, &destination).expect_err("refused");
+
+    assert_eq!(error, HydrationError::IntegrityMismatch);
+    assert_eq!(
+        error.availability(record.provider.state),
+        Availability::RemoteOnly
+    );
+    assert_eq!(entries(&dir, "dst"), Vec::<String>::new());
+    assert!(scratch_left(&cache).is_empty());
 }

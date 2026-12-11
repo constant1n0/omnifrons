@@ -26,6 +26,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 
 import type { HandoffDetailCode, HandoffDetailShellError, HandoffShellCode } from './handoff'
+import type { ProviderShellCode } from './provider'
 import type { VaultShellCode } from './vault'
 
 /**
@@ -543,6 +544,15 @@ export type ShellErrorCode =
    * `vault-blocked`): declared once in `./vault.ts`.
    */
   | VaultShellCode
+  /**
+   * The heavy-asset provider's own codes (issue #269: the Proton Drive
+   * provider's setup, upload retry and hydration, and `over-limit`),
+   * including the two not provider-prefixed, `observation-unavailable`
+   * (a hydrate that could not remember its verified copy) and
+   * `transfer-in-flight` (a second transfer of one publication): declared
+   * once in `./provider.ts`, whose wrappers answer them.
+   */
+  | ProviderShellCode
 
 /** `changed-since-approval`'s detail: both digests as short hex prefixes. */
 export interface ChangedSinceApprovalDetail {
@@ -1061,10 +1071,28 @@ export type ProviderState = 'pending' | 'synced' | 'failed' | 'unavailable'
 
 /**
  * This device's own availability observation for a publication
- * (HAP-001-R27): `local` when this device's journal shows the bytes
- * verified here, `unknown` otherwise -- never inferred from the record.
+ * (HAP-001-R27, issue #269): `local` when this device verified the bytes
+ * (its journal's `published-local`, or a hydrate it remembers),
+ * `remote-only` when the provider holds them (`synced`) and this device
+ * has not verified a copy, `unknown` otherwise -- never inferred from a
+ * file's existence or from the record alone.
  */
-export type Availability = 'local' | 'unknown'
+export type Availability = 'local' | 'remote-only' | 'unknown'
+
+/**
+ * Why a record's provider state is not `synced`, as a closed set
+ * (`dto.rs`'s `ProviderReasonTag`): `no-remote` (the local-directory
+ * provider never confirms), `unprovisioned-secret` (no provider session:
+ * the user signs in with `proton-drive auth login`), `provider-unavailable`
+ * (retry later), `provider-failed` (a refusal), `other` (a token this
+ * version does not know).
+ */
+export type ProviderReason =
+  | 'no-remote'
+  | 'unprovisioned-secret'
+  | 'provider-unavailable'
+  | 'provider-failed'
+  | 'other'
 
 /**
  * The act-as identity an artifact approval binds (HAP-001-R22, TM-001-R7):
@@ -1168,6 +1196,8 @@ export interface Publication {
   state: ArtifactState
   reference: PortableReference | null
   providerState: ProviderState | null
+  /** Why the provider state is not `synced`; `null` when it is, and before a record exists. */
+  providerReason: ProviderReason | null
   catalogId: string | null
   names: string[]
   availability: Availability

@@ -4,8 +4,14 @@
 //! it, never a second record (HAP-001-R23). Persisted by
 //! `omnifrons-adapters`' `JsonlCatalogStore` under the project's
 //! `.omnifrons/` namespace (D9).
+//!
+//! A registered record's provider state may change afterwards (the upload
+//! and its confirmation, HAP-001-R25, R30): that is a later append, never
+//! a rewrite, and `list` and `find` return the latest state of each record.
 
-use omnifrons_domain::publication::{CatalogRecord, DisplayName, PublicationIdentity};
+use omnifrons_domain::publication::{
+    CatalogRecord, DisplayName, ProviderStateChange, PublicationIdentity,
+};
 
 /// Why a [`CatalogStore`] operation failed. Closed and exhaustive, never a
 /// raw `io::Error` whose text can carry a path.
@@ -30,7 +36,8 @@ pub enum CatalogStoreError {
 
 /// A port over one project's Catalog records.
 pub trait CatalogStore {
-    /// Every record, in registration order, with its aliases applied.
+    /// Every record, in registration order, with its aliases and its
+    /// latest provider state applied.
     ///
     /// # Errors
     ///
@@ -71,5 +78,21 @@ pub trait CatalogStore {
         &mut self,
         id: &PublicationIdentity,
         name: DisplayName,
+    ) -> Result<(), CatalogStoreError>;
+
+    /// Append a provider-state change for the record `id` (HAP-001-R25,
+    /// R30, R37): the latest change of a record wins when it is read. Takes
+    /// `&self` because the append is the only mutation, the explicit retry
+    /// holds the Catalog shared, and the caller serializes writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CatalogStoreError::Unknown`] if no record has `id`, and
+    /// [`CatalogStoreError::WriteFailed`] for an incoherent change or a
+    /// write that did not complete.
+    fn record_provider_state(
+        &self,
+        id: &PublicationIdentity,
+        change: ProviderStateChange,
     ) -> Result<(), CatalogStoreError>;
 }

@@ -91,6 +91,7 @@ import { HandoffSection, type HandoffResumeAnswer, type HandoffResumeRequest } f
 import { handoffResumeStart } from './ipc/handoff'
 import { requestVaultRefresh } from './ipc/vault'
 import { PlainTextLine } from './PlainTextLine'
+import { PublicationActions } from './PublicationActions'
 import { PROMPT_MAX_BYTES, promptByteLength } from './promptLimits'
 import { SwitchCheckLine } from './SwitchCheckLine'
 import { SwitchSection, type SwitchRestartAnswer, type SwitchRestartRequest } from './SwitchSection'
@@ -498,6 +499,8 @@ function formatAvailability(availability: Availability): string {
   switch (availability) {
     case 'local':
       return 'local'
+    case 'remote-only':
+      return 'remote-only'
     case 'unknown':
       return 'unknown'
     default:
@@ -6296,6 +6299,22 @@ export function AgentPanel() {
               ))}
             </tbody>
           </table>
+          {/* The provider states that call for a word or an explicit action
+              (issue #269): a retry of the upload, a download of an asset
+              this device has not verified. A separate list, so the table's
+              own columns stay the record's facts. */}
+          <PublicationActions
+            publications={publications}
+            onUpdated={(updated) =>
+              setPublications((current) =>
+                current === null
+                  ? current
+                  : current.map((known) =>
+                      known.publicationId === updated.publicationId ? updated : known,
+                    ),
+              )
+            }
+          />
         </section>
       )}
     </section>

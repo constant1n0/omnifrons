@@ -14,6 +14,7 @@ mod health;
 mod ipc;
 mod lock_recovery;
 mod outbox_state;
+mod provider_state;
 mod publication_state;
 mod vault_state;
 mod wrong_root_state;
@@ -44,6 +45,10 @@ use ipc::handoff::{
     handoff_resume_prepare, handoff_resume_release, handoff_resume_release_preview,
     handoff_resume_start,
 };
+use ipc::provider::{
+    artifact_hydrate, artifact_retry_upload, provider_approve, provider_pick_and_probe,
+    provider_status,
+};
 use ipc::publication::{artifact_approve, artifact_publish, publications_list};
 use ipc::recovery::{recovery_approve, recovery_list};
 use ipc::switch::{SwitchCheckpoints, switch_cancel, switch_prepare, switch_restart};
@@ -51,6 +56,7 @@ use ipc::vault::{vault_check, vault_pick, vault_status};
 use ipc::wrong_root::{misplaced_list, misplaced_remedy, wrongroot_scan, wrongroot_status};
 use omnifrons_supervisor::TokioProcessSupervisor;
 use outbox_state::OutboxState;
+use provider_state::ProviderSetup;
 use publication_state::PublicationState;
 use std::io::Write as _;
 use tauri::Manager as _;
@@ -83,6 +89,7 @@ fn shell_health() -> ShellHealth {
 /// application-local data directory cannot be resolved, or if the
 /// approval store under it could not be opened.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[allow(clippy::too_many_lines)] // the managed state and one handler listing every command
 pub fn run() {
     install_panic_hook();
     tauri::Builder::default()
@@ -149,6 +156,10 @@ pub fn run() {
             // so a stored vault is `checking`, and the gated handoff
             // commands are refused, until it answers.
             app.manage(VaultState::open(&store_dir));
+            // The Proton Drive provider's device configuration sits beside
+            // it (`crate::provider_state`): the approved binary's approval
+            // id and path, read on use and never sent over IPC.
+            app.manage(ProviderSetup::under(&store_dir));
             app.manage(ExecutableState::open(store_dir)?);
 
             // The closed, built-in adapter catalog and the single active-
@@ -188,6 +199,11 @@ pub fn run() {
             artifact_approve,
             artifact_publish,
             publications_list,
+            artifact_retry_upload,
+            artifact_hydrate,
+            provider_status,
+            provider_pick_and_probe,
+            provider_approve,
             guidance_status,
             guidance_preview,
             guidance_apply,
