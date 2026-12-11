@@ -218,6 +218,11 @@ impl BlobStorePort for LocalDirBlobStore {
         }
     }
 
+    fn upload(&self, _locator: &ProviderLocator) -> Result<(), BlobStoreError> {
+        // No remote: there is nothing to send, and the record stays pending.
+        Ok(())
+    }
+
     fn confirm(
         &self,
         _locator: &ProviderLocator,

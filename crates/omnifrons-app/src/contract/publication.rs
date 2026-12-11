@@ -107,6 +107,11 @@ struct BlobStoreState {
     aborted: AtomicUsize,
     discarded: Mutex<Vec<String>>,
     corrupt_next: AtomicBool,
+    object_limit: Mutex<Option<u64>>,
+    upload_script: Mutex<VecDeque<Result<(), BlobStoreError>>>,
+    confirm_script: Mutex<VecDeque<Result<Option<ProviderConfirmation>, BlobStoreError>>>,
+    uploads: AtomicUsize,
+    confirms: AtomicUsize,
 }
 
 impl InMemoryBlobStore {
@@ -121,8 +126,66 @@ impl InMemoryBlobStore {
                 aborted: AtomicUsize::new(0),
                 discarded: Mutex::new(Vec::new()),
                 corrupt_next: AtomicBool::new(false),
+                object_limit: Mutex::new(None),
+                upload_script: Mutex::new(VecDeque::new()),
+                confirm_script: Mutex::new(VecDeque::new()),
+                uploads: AtomicUsize::new(0),
+                confirms: AtomicUsize::new(0),
             }),
         }
+    }
+
+    /// Declare `limit` as the adapter's object limit (HAP-001-R31).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store's mutex was poisoned by a prior panic.
+    pub fn set_object_limit(&self, limit: u64) {
+        *self
+            .inner
+            .object_limit
+            .lock()
+            .expect("limit mutex poisoned") = Some(limit);
+    }
+
+    /// Script the next `upload` call's result; with nothing scripted an
+    /// upload succeeds as a no-op (no remote).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store's mutex was poisoned by a prior panic.
+    pub fn script_upload(&self, result: Result<(), BlobStoreError>) {
+        self.inner
+            .upload_script
+            .lock()
+            .expect("upload script mutex poisoned")
+            .push_back(result);
+    }
+
+    /// Script the next `confirm` call's result; with nothing scripted a
+    /// confirmation is never observed (`Ok(None)`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store's mutex was poisoned by a prior panic.
+    pub fn script_confirm(&self, result: Result<Option<ProviderConfirmation>, BlobStoreError>) {
+        self.inner
+            .confirm_script
+            .lock()
+            .expect("confirm script mutex poisoned")
+            .push_back(result);
+    }
+
+    /// How many `upload` calls were made.
+    #[must_use]
+    pub fn upload_count(&self) -> usize {
+        self.inner.uploads.load(Ordering::Acquire)
+    }
+
+    /// How many `confirm` calls were made.
+    #[must_use]
+    pub fn confirm_count(&self) -> usize {
+        self.inner.confirms.load(Ordering::Acquire)
     }
 
     /// Flip one byte of the next committed copy.
@@ -218,7 +281,11 @@ impl BlobStorePort for InMemoryBlobStore {
             adapter_id: self.inner.adapter_id.clone(),
             publish_mode: PublishMode::Copy,
             confirmation_kind: "in-memory".to_string(),
-            object_limit: None,
+            object_limit: *self
+                .inner
+                .object_limit
+                .lock()
+                .expect("limit mutex poisoned"),
             quota_visibility: QuotaVisibility::Unknown,
             native_placeholder: false,
         }
@@ -263,11 +330,29 @@ impl BlobStorePort for InMemoryBlobStore {
         removed.map(|_| ()).ok_or(BlobStoreError::NotFound)
     }
 
+    fn upload(&self, _locator: &ProviderLocator) -> Result<(), BlobStoreError> {
+        self.inner.uploads.fetch_add(1, Ordering::AcqRel);
+        // Nothing scripted: no remote, a successful no-op; the record stays
+        // pending.
+        self.inner
+            .upload_script
+            .lock()
+            .expect("upload script mutex poisoned")
+            .pop_front()
+            .unwrap_or(Ok(()))
+    }
+
     fn confirm(
         &self,
         _locator: &ProviderLocator,
     ) -> Result<Option<ProviderConfirmation>, BlobStoreError> {
-        Ok(None)
+        self.inner.confirms.fetch_add(1, Ordering::AcqRel);
+        self.inner
+            .confirm_script
+            .lock()
+            .expect("confirm script mutex poisoned")
+            .pop_front()
+            .unwrap_or(Ok(None))
     }
 }
 
@@ -732,4 +817,40 @@ pub fn blob_store_contract<B: BlobStorePort>(make: impl Fn() -> B) {
         store.open_published(&locator).map(|_| ()),
         Err(BlobStoreError::NotFound)
     ));
+}
+
+/// The contract of a [`BlobStorePort`] with no remote (HAP-001 § Provider
+/// states): `upload` after a commit is a successful no-op, safe to repeat,
+/// that changes nothing at the locator, and `confirm` still observes
+/// nothing, so a record built on it stays `pending`.
+///
+/// # Panics
+///
+/// Panics on any contract violation.
+pub fn no_remote_blob_store_contract<B: BlobStorePort>(make: impl Fn() -> B) {
+    let store = make();
+    let identity = PublicationIdentity(Sha256Digest([0x33; 32]));
+    let mut staged = store.stage(&identity).expect("stage");
+    staged.write_all(b"%PDF-1.7\nlocal\n").expect("write");
+    let locator = staged.commit().expect("commit");
+
+    store.upload(&locator).expect("upload is a no-op success");
+    store
+        .upload(&locator)
+        .expect("a repeated upload is a no-op success");
+    assert_eq!(
+        store.confirm(&locator).expect("confirm runs"),
+        None,
+        "an upload is never a confirmation"
+    );
+    let mut read_back = Vec::new();
+    store
+        .open_published(&locator)
+        .expect("open")
+        .read_to_end(&mut read_back)
+        .expect("read");
+    assert_eq!(
+        read_back, b"%PDF-1.7\nlocal\n",
+        "upload left the copy as it was"
+    );
 }
