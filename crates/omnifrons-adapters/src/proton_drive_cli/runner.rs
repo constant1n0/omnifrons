@@ -11,6 +11,30 @@
 //! process; another process using the same session is outside this
 //! adapter's reach.
 //!
+//! The deadline of a call starts when the call holds that lock, never
+//! before: time spent queued behind another call (an upload can hold the
+//! lock for hours) is not the call's own time, and a quick call must not be
+//! killed the moment it finally starts.
+//!
+//! Signals to the call's process group: only while the child is still
+//! unreaped (the deadline, an over-cap output, a wait error). Once
+//! `try_wait` has reaped the child its pid is free, and the group id equal
+//! to it may be reused by an unrelated group if the old one emptied, so a
+//! reaped call's group is never signalled. A process that outlives the
+//! child holding its pipes is therefore not killed: the call waits
+//! [`PIPE_GRACE`] for the pipes, returns what it read, and leaves that
+//! process alone. (Signalling safely after the exit needs `waitid` with
+//! `WNOWAIT`, which is `nix`'s `process` feature; this crate does not enable
+//! it.)
+//!
+//! The wait for the child does not spin: it blocks on the stdout channel for
+//! a step that starts at [`MIN_POLL`] (2 ms), doubles while the call is
+//! silent up to [`MAX_POLL`] (50 ms) and returns to the minimum on any
+//! output. The exit of the child is therefore seen within 50 ms, and the
+//! step is clamped to the time left, so the deadline is exact to the
+//! scheduler. Output arriving on stdout wakes the wait at once; the output
+//! caps are checked as each chunk is taken.
+//!
 //! The environment is cleared, then only these reach the CLI. `HOME` (and on
 //! Windows `USERPROFILE`, `HOMEDRIVE`/`HOMEPATH`, `SYSTEMROOT`),
 //! `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` are what the keychain
@@ -52,6 +76,10 @@ const CHANNEL_CHUNKS: usize = 16;
 const CHUNK_BYTES: usize = 64 * 1024;
 /// How long an exited call waits for its pipes to reach end-of-file.
 const PIPE_GRACE: Duration = Duration::from_secs(2);
+/// The first wait step of a call, and the step after any output.
+const MIN_POLL: Duration = Duration::from_millis(2);
+/// The longest wait step of a silent call.
+const MAX_POLL: Duration = Duration::from_millis(50);
 
 /// The process-wide lock behind "one CLI call at a time".
 static CLI_LOCK: Mutex<()> = Mutex::new(());
@@ -163,12 +191,13 @@ impl Runner {
         owner_only_builder(true)
             .create(&self.cache_dir)
             .map_err(|_| BlobStoreError::Unavailable)?;
+        let _serial = CLI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        // After the lock, so the time spent queued is not this call's.
         let deadline = Instant::now()
             + match class {
                 Class::Quick => self.limits.deadline,
                 Class::Transfer => self.limits.transfer_deadline,
             };
-        let _serial = CLI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let mut command = Command::new(&self.binary);
         command
             .args(args)
@@ -197,28 +226,40 @@ impl Runner {
         let mut child = spawned.map_err(|_| BlobStoreError::Unavailable)?;
         let mut stdout = Pipe::new(read_pipe(child.stdout.take()), self.limits.stdout_limit);
         let mut stderr = Pipe::new(read_pipe(child.stderr.take()), STDERR_LIMIT);
+        let mut step = MIN_POLL;
+        let mut seen = 0;
         let code = loop {
             if stdout.drain().and_then(|()| stderr.drain()).is_err() {
                 return Err(stop(&mut child));
             }
             match child.try_wait() {
                 Ok(Some(status)) => break status.code(),
-                Ok(None) if Instant::now() >= deadline => return Err(stop(&mut child)),
-                Ok(None) => thread::sleep(Duration::from_millis(2)),
+                Ok(None) => {}
                 Err(_) => return Err(stop(&mut child)),
             }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(stop(&mut child));
+            }
+            let received = stdout.bytes.len() + stderr.bytes.len();
+            step = if received == seen {
+                (step * 2).min(MAX_POLL)
+            } else {
+                MIN_POLL
+            };
+            seen = received;
+            if stdout.wait(step.min(deadline - now)).is_err() {
+                return Err(stop(&mut child));
+            }
         };
+        // The child is reaped: its group is never signalled from here on.
         let grace = Instant::now() + PIPE_GRACE;
         if stdout
             .finish(grace)
             .and_then(|()| stderr.finish(grace))
             .is_err()
         {
-            kill_leftovers(&child);
             return Err(BlobStoreError::Unavailable);
-        }
-        if !(stdout.closed && stderr.closed) {
-            kill_leftovers(&child);
         }
         Ok(Output {
             code,
@@ -228,20 +269,14 @@ impl Runner {
     }
 }
 
-/// Kill the call (and, on Unix, its group), reap it, and say why.
+/// Kill the call (and, on Unix, its group), reap it, and say why. Only for a
+/// child that is not yet reaped: the group id is still its own.
 fn stop(child: &mut Child) -> BlobStoreError {
     #[cfg(unix)]
     kill_group(child);
     let _ = child.kill();
     let _ = child.wait();
     BlobStoreError::Unavailable
-}
-
-fn kill_leftovers(child: &Child) {
-    #[cfg(unix)]
-    kill_group(child);
-    #[cfg(not(unix))]
-    let _ = child;
 }
 
 #[cfg(unix)]
@@ -318,6 +353,22 @@ impl Pipe {
         Ok(())
     }
 
+    /// Wait up to `step` for the next chunk (or for end-of-file).
+    fn wait(&mut self, step: Duration) -> Result<(), OverLimit> {
+        if self.closed {
+            thread::sleep(step);
+            return Ok(());
+        }
+        match self.receiver.recv_timeout(step) {
+            Ok(chunk) => self.push(&chunk),
+            Err(RecvTimeoutError::Disconnected) => {
+                self.closed = true;
+                Ok(())
+            }
+            Err(RecvTimeoutError::Timeout) => Ok(()),
+        }
+    }
+
     fn finish(&mut self, until: Instant) -> Result<(), OverLimit> {
         while !self.closed {
             match self
@@ -339,6 +390,8 @@ mod tests {
     use std::path::Path;
 
     use super::build_environment;
+    #[cfg(target_os = "linux")]
+    use super::{Class, CliLimits, Runner};
 
     fn pair(key: &str, value: &str) -> (OsString, OsString) {
         (OsString::from(key), OsString::from(value))
@@ -376,5 +429,53 @@ mod tests {
             pair("XDG_RUNTIME_DIR", "/run/user/1000"),
         ];
         assert_eq!(environment, expected);
+    }
+
+    /// A process that outlives the child and holds its pipes is not
+    /// signalled once the child is reaped (its group id may be reused): the
+    /// call returns after the pipe grace, the leftover still runs, and the
+    /// test ends it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_left_holding_the_pipes_is_not_signalled_after_the_reap() {
+        let dir = std::env::temp_dir().join(format!("omnifrons-runner-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let pid_file = dir.join("leftover.pid");
+        let runner = Runner::new(
+            std::path::PathBuf::from("/bin/sh"),
+            dir.join("cache"),
+            CliLimits::default(),
+        );
+        let script = format!("/bin/sleep 30 & echo $! > '{}'; exit 0", pid_file.display());
+
+        let started = std::time::Instant::now();
+        let output = runner
+            .run(
+                &[OsString::from("-c"), OsString::from(script)],
+                Class::Quick,
+            )
+            .map_err(|_| "unavailable")
+            .expect("the call ends with the child");
+        let elapsed = started.elapsed();
+
+        assert!(output.success());
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("pid file")
+            .trim()
+            .parse()
+            .expect("pid");
+        let proc_stat = format!("/proc/{pid}/stat");
+        let state = std::fs::read_to_string(&proc_stat).unwrap_or_default();
+        let alive = state.contains(") S ") || state.contains(") R ");
+        // Clean up first, whatever the assertions say.
+        let _ = std::process::Command::new("/bin/kill")
+            .arg(pid.to_string())
+            .status();
+        assert!(alive, "the leftover must be left alone, saw {state:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "the call waits the pipe grace, not the leftover"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

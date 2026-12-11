@@ -2182,3 +2182,15 @@ The shell selects the Proton Drive CLI adapter once the user has chosen and appr
 - **Availability.** `remote-only` joins `local` and `unknown`. `local` comes from this device's publish journal or from `verified-copies.json`, a device-local, owner-only list of publication ids written after a verified hydration; it never enters the Catalog (HAP-001-R27).
 - **Renderer.** A provider section chooses and approves the binary; the publications list offers Retry upload and Download with one fixed sentence per failure.
 - **Debt.** The binary is hashed at approval and at resolution, then spawned by path, so a swap between the two is not covered; the surface lock is held for a whole upload or download, so the list waits behind it; Retry upload also shows on local-directory records, where it answers `provider-not-configured`.
+
+## Proton Drive provider review fixes (T6, crates)
+
+Triage of the native review advisories for the adapter, step 9 and the catalog (issue #269).
+
+- **Runner deadline.** A call's deadline starts when it holds the process-wide CLI lock, so a quick call queued behind an upload is not killed on its first poll. Test: `time_queued_behind_another_call_does_not_count_against_the_deadline` (fails when the deadline is taken before the lock).
+- **Runner group signals.** The process group is signalled only while the child is unreaped (deadline, over-cap output, wait error). After the reap its pid, and so the group id, may be reused, so a leftover pipe holder is no longer killed: the call returns after the 2 s pipe grace and leaves it alone. A safe post-exit kill needs `waitid` with `WNOWAIT` (`nix` feature `process`), which the crate does not enable; an issue is the follow-up. Test: `a_process_left_holding_the_pipes_is_not_signalled_after_the_reap`.
+- **Runner wait.** The 2 ms busy poll is a blocking wait on the stdout channel with a step that backs off from 2 ms to 50 ms while the call is silent and returns to 2 ms on output: the exit is seen within 50 ms, the deadline is exact (the step is clamped to the time left), and stdout wakes the wait at once.
+- **LocalDir upload.** A locator the adapter did not issue is `ForeignLocator` and a missing committed copy is `NotFound`; a present copy stays a no-op success.
+- **Catalog repair.** No rule drops a record that is the only registration of its identity (a dropped duplicate leaves the first line, so its provider-state lines resolve and are kept; the existing keep test covers it), so there is no provider-state line to drop with a record. A new test pins that an incoherent or unknown-state line is refused.
+- **Step 9 tests.** Recovery with synced, unavailable and unprovisioned outcomes; the retry's `NoLocator` and `Catalog` errors; a failed `provider-upload` journal append still persists the state and runs the cleanup (the documented silent drop). The unprovisioned outcome emits a second `registered`/`pending` event, which is pinned as today's behavior.
+

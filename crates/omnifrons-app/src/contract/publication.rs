@@ -448,6 +448,7 @@ impl CatalogStore for InMemoryCatalogStore {
 pub struct InMemoryJournal {
     entries: Vec<JournalEntry>,
     fail_next: bool,
+    fail_step: Option<JournalStep>,
 }
 
 impl InMemoryJournal {
@@ -461,12 +462,24 @@ impl InMemoryJournal {
     pub const fn fail_next_append(&mut self) {
         self.fail_next = true;
     }
+
+    /// Fail the next `append` of a `step` entry with `WriteFailed`,
+    /// recording nothing; every other append succeeds.
+    pub const fn fail_next_append_of(&mut self, step: JournalStep) {
+        self.fail_step = Some(step);
+    }
 }
 
 impl PublicationJournal for InMemoryJournal {
     fn append(&mut self, entry: &JournalEntry) -> Result<(), JournalError> {
         if self.fail_next {
             self.fail_next = false;
+            return Err(JournalError::WriteFailed);
+        }
+        if let JournalEntry::Step(written) = entry
+            && self.fail_step == Some(written.step)
+        {
+            self.fail_step = None;
             return Err(JournalError::WriteFailed);
         }
         self.entries.push(entry.clone());

@@ -1012,6 +1012,42 @@ fn a_catalog_with_provider_state_lines_and_no_fault_has_nothing_to_drop() {
     assert_eq!(plan.kept_records, 1);
 }
 
+/// A provider-state line the reader would refuse for its own content -- a
+/// state with no coherent shape (`synced` with no confirmation kind) or a
+/// state token no change writes -- is refused by the preview and never
+/// dropped or kept, even though its identity is registered.
+#[test]
+fn an_incoherent_provider_state_line_refuses_the_repair() {
+    let dir = temp_dir("provider-state-incoherent");
+    let a = id(ID_A);
+    let workspace = project_with_catalog(
+        &dir,
+        &[
+            record_line(&a, "root", &format!("root/{a}"), "first.pdf"),
+            provider_state_line(&a, "synced", None),
+            provider_state_line(&a, "teleported", None),
+        ],
+    );
+    let store = JsonlCatalogStore::open(&workspace).expect("store");
+
+    let plan = store.preview().expect("preview");
+
+    assert!(plan.drops.is_empty(), "{plan:?}");
+    let refused: Vec<(u32, RepairRefusal)> = plan
+        .refusals
+        .iter()
+        .map(|refusal| (refusal.line, refusal.refusal))
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            (2, RepairRefusal::Unparsable),
+            (3, RepairRefusal::Unparsable)
+        ],
+        "{plan:?}"
+    );
+}
+
 /// A provider-state line naming no earlier record is never dropped (it
 /// would be a content-driven deletion of a line this repair cannot prove
 /// is only a display fact): the repair is refused, like any line it

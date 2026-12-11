@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 
 use omnifrons_app::WorkspaceRoot;
 use omnifrons_app::blob_store::{BlobStoreError, BlobStorePort, ProviderConfirmation};
-use omnifrons_app::catalog_store::CatalogStore;
+use omnifrons_app::catalog_store::{CatalogStore, CatalogStoreError};
 use omnifrons_app::content_hasher::{
     ContentHasher, derive_artifact_approval_id, derive_publication_identity,
 };
@@ -39,9 +39,9 @@ use omnifrons_app::work_area::WorkAreaRoot;
 use omnifrons_domain::executable::{DeviceLocalUser, Sha256Digest};
 use omnifrons_domain::outbox::{ArtifactClass, Attribution, DetectedType, RunId};
 use omnifrons_domain::publication::{
-    ApprovalSource, ArtifactApproval, ArtifactState, AssetRootId, DisplayName, JournalEntry,
-    JournalStep, PortableReference, Producer, ProjectIdentity, ProviderState, RECORD_VERSION,
-    StepOutcome,
+    ApprovalSource, ArtifactApproval, ArtifactState, AssetRootId, CatalogRecord, DisplayName,
+    JournalEntry, JournalStep, PortableReference, Producer, ProjectIdentity, ProviderState,
+    ProviderStateChange, PublicationIdentity, RECORD_VERSION, StepOutcome,
 };
 
 /// Open a directory handle for a fixture. Windows refuses a plain
@@ -1695,4 +1695,217 @@ fn recovery_runs_step_9_and_journals_it() {
     assert_eq!(resumed.len(), 1);
     assert_eq!(only_record(&fixture).provider.state, ProviderState::Synced);
     assert_eq!(upload_entry(&fixture), (StepOutcome::Ok, None));
+}
+
+/// Recovery runs step 9 for each provider outcome, with its events, its
+/// Catalog state and its journal: a resumed registration is treated as a
+/// fresh one. The unprovisioned outcome emits a second `registered` event
+/// carrying `pending`, which cannot be told from an ordinary pending (a
+/// known gap, to be filed as an issue; this pins today's behavior).
+#[test]
+fn recovery_step_9_covers_synced_unavailable_and_unprovisioned() {
+    struct Case {
+        label: &'static str,
+        upload: Result<(), BlobStoreError>,
+        confirms: bool,
+        journaled: StepOutcome,
+        state: ProviderState,
+        reason: Option<&'static str>,
+    }
+    let cases = [
+        Case {
+            label: "synced",
+            upload: Ok(()),
+            confirms: true,
+            journaled: StepOutcome::Ok,
+            state: ProviderState::Synced,
+            reason: None,
+        },
+        Case {
+            label: "unavailable",
+            upload: Err(BlobStoreError::Unavailable),
+            confirms: false,
+            journaled: StepOutcome::Failed,
+            state: ProviderState::Unavailable,
+            reason: Some("provider-unavailable"),
+        },
+        Case {
+            label: "unprovisioned",
+            upload: Err(BlobStoreError::Unprovisioned),
+            confirms: false,
+            journaled: StepOutcome::Deferred,
+            state: ProviderState::Pending,
+            reason: Some("unprovisioned-secret"),
+        },
+    ];
+    for Case {
+        label,
+        upload,
+        confirms,
+        journaled,
+        state,
+        reason,
+    } in cases
+    {
+        let mut fixture = Fixture::new(&format!("recover-9-{label}"));
+        let approval = fixture.approval("report.pdf", PDF);
+        let source = fixture.source("report.pdf");
+        let entry_ops = ScriptedEntryOps::always(EntryIdentity::SameFile);
+        let workspace = fixture.workspace();
+        fixture.catalog.fail_next_register();
+        publish(
+            fixture.ports(&entry_ops, &[&workspace]),
+            &approval,
+            source,
+            &mut |_| {},
+        )
+        .expect("registration-pending is not an error");
+        fixture.provider.script_upload(upload);
+        if confirms {
+            fixture
+                .provider
+                .script_confirm(Ok(Some(ProviderConfirmation {
+                    kind: "listing-size".to_string(),
+                })));
+        }
+        let mut events = Vec::new();
+
+        let resumed = recover(
+            fixture.ports(&entry_ops, &[&workspace]),
+            &approval.project,
+            &mut |event| events.push(event),
+        )
+        .expect("recover");
+
+        assert_eq!(resumed.len(), 1, "{label}");
+        assert_eq!(events.len(), 2, "{label}: {events:?}");
+        assert_eq!(events[0].state, ArtifactState::Registered, "{label}");
+        if let Some(last) = events.get(1) {
+            assert_eq!(last.provider_state, Some(state), "{label}");
+        }
+        let stored = only_record(&fixture);
+        assert_eq!(stored.provider.state, state, "{label}");
+        assert_eq!(stored.provider.reason.as_deref(), reason, "{label}");
+        assert_eq!(resumed[0].record, stored, "{label}");
+        assert!(resumed[0].provider_recorded, "{label}");
+        assert_eq!(
+            fixture.steps(),
+            vec![
+                (JournalStep::PublishedLocal, StepOutcome::Ok),
+                (JournalStep::RegistrationPending, StepOutcome::Failed),
+                (JournalStep::Registered, StepOutcome::Ok),
+                (JournalStep::ProviderUpload, journaled),
+                (JournalStep::Cleanup, StepOutcome::Deferred),
+            ],
+            "{label}"
+        );
+        assert_eq!(fixture.provider.upload_count(), 1, "{label}");
+    }
+}
+
+/// A Catalog that cannot be read: every read fails.
+struct UnreadableCatalog;
+
+impl CatalogStore for UnreadableCatalog {
+    fn list(&self) -> Result<Vec<CatalogRecord>, CatalogStoreError> {
+        Err(CatalogStoreError::Unreadable)
+    }
+
+    fn register(&mut self, _record: CatalogRecord) -> Result<(), CatalogStoreError> {
+        Err(CatalogStoreError::WriteFailed)
+    }
+
+    fn add_alias(
+        &mut self,
+        _id: &PublicationIdentity,
+        _name: DisplayName,
+    ) -> Result<(), CatalogStoreError> {
+        Err(CatalogStoreError::WriteFailed)
+    }
+
+    fn record_provider_state(
+        &self,
+        _id: &PublicationIdentity,
+        _change: ProviderStateChange,
+    ) -> Result<(), CatalogStoreError> {
+        Err(CatalogStoreError::WriteFailed)
+    }
+}
+
+/// A retry for a record with no provider locator is `NoLocator` and calls
+/// nothing; a Catalog that cannot be read is `Catalog`, also before any
+/// provider call.
+#[test]
+fn a_retry_without_a_locator_or_with_an_unreadable_catalog_calls_nothing() {
+    let mut fixture = Fixture::new("retry-no-locator");
+    let (published, _) = publish_report(&mut fixture);
+    let uploads = fixture.provider.upload_count();
+    let id = published.record.publication_id;
+
+    let mut record = published.record.clone();
+    record.provider.locator = None;
+    let mut catalog = InMemoryCatalogStore::new();
+    catalog.register(record).expect("register");
+    let result = retry_provider_upload(
+        &RetryPorts {
+            provider: &fixture.provider,
+            catalog: &catalog,
+        },
+        &id,
+        &mut |_| {},
+    );
+    assert_eq!(result, Err(RetryError::NoLocator));
+
+    let result = retry_provider_upload(
+        &RetryPorts {
+            provider: &fixture.provider,
+            catalog: &UnreadableCatalog,
+        },
+        &id,
+        &mut |_| {},
+    );
+    assert_eq!(
+        result,
+        Err(RetryError::Catalog(CatalogStoreError::Unreadable))
+    );
+    assert_eq!(fixture.provider.upload_count(), uploads, "nothing ran");
+}
+
+/// A lost `provider-upload` journal line is dropped on purpose (the
+/// Catalog is the truth and the retry is the recovery): the publication
+/// still persists the provider state, emits its event, and runs the
+/// cleanup, which is journaled right after.
+#[test]
+fn a_failed_provider_upload_journal_append_still_persists_and_cleans_up() {
+    let mut fixture = Fixture::new("persist-journal-fails");
+    fixture
+        .provider
+        .script_upload(Err(BlobStoreError::Unavailable));
+    fixture
+        .journal
+        .fail_next_append_of(JournalStep::ProviderUpload);
+
+    let (published, events) = publish_report(&mut fixture);
+
+    assert_eq!(published.provider, Some(ProviderOutcome::Unavailable));
+    assert!(published.provider_recorded);
+    assert_eq!(published.cleanup, CleanupOutcome::Removed);
+    assert_eq!(
+        only_record(&fixture).provider.state,
+        ProviderState::Unavailable,
+        "the Catalog still holds the state"
+    );
+    assert_eq!(
+        events.last().and_then(|e| e.provider_state),
+        Some(ProviderState::Unavailable)
+    );
+    assert_eq!(
+        fixture.steps(),
+        vec![
+            (JournalStep::PublishedLocal, StepOutcome::Ok),
+            (JournalStep::Registered, StepOutcome::Ok),
+            (JournalStep::Cleanup, StepOutcome::Ok),
+        ],
+        "no provider-upload line, and the cleanup line follows"
+    );
 }

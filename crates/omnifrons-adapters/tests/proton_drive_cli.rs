@@ -692,6 +692,43 @@ fn a_call_past_the_deadline_is_killed_and_unavailable() {
     );
 }
 
+/// The deadline starts when the call holds the lock: a call queued behind a
+/// call that uses its whole deadline still gets its own.
+#[test]
+fn time_queued_behind_another_call_does_not_count_against_the_deadline() {
+    let harness = Harness::with(Some(CliLimits {
+        deadline: Duration::from_millis(1500),
+        transfer_deadline: Duration::from_millis(1500),
+        ..CliLimits::default()
+    }));
+    let locator = harness.publish();
+    harness.set_mode(&["hang"]);
+
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| harness.store.confirm(&locator));
+        // The first call is running (it has been recorded) and hangs; the
+        // mode is cleared so the queued call, which starts after the first
+        // has used its whole deadline, does not hang.
+        let waited = Instant::now();
+        while harness.count("list") == 0 {
+            assert!(waited.elapsed() < Duration::from_secs(10), "no first call");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        harness.set_mode(&[]);
+        let second = scope.spawn(|| harness.store.confirm(&locator));
+
+        assert_eq!(
+            first.join().expect("first"),
+            Err(BlobStoreError::Unavailable)
+        );
+        assert_ne!(
+            second.join().expect("second"),
+            Err(BlobStoreError::Unavailable),
+            "the queued call never got its own deadline"
+        );
+    });
+}
+
 #[test]
 fn a_binary_that_cannot_start_is_unavailable() {
     let tmp = TempDir::new();

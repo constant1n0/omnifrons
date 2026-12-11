@@ -48,7 +48,7 @@ use omnifrons_domain::executable::{DeviceLocalUser, Sha256Digest};
 use omnifrons_domain::outbox::{ArtifactClass, Attribution, DetectedType, RunId};
 use omnifrons_domain::publication::{
     ApprovalSource, ArtifactApproval, ArtifactState, AssetRootId, DisplayName, JournalEntry,
-    Producer, PublicationIdentity,
+    Producer, ProviderLocator, PublicationIdentity,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -124,6 +124,29 @@ fn local_dir_upload_is_a_no_op_with_no_confirmation() {
     let base = TempDir::new("upload-noop");
     let project = TempDir::new("upload-noop-project");
     no_remote_blob_store_contract(|| open_provider(&base, &project));
+}
+
+/// The port's documented errors: a locator the adapter did not issue is
+/// foreign, and a committed copy that is gone is not found; a present copy
+/// stays a no-op success.
+#[test]
+fn local_dir_upload_reports_a_foreign_locator_and_a_missing_copy() {
+    let base = TempDir::new("upload-errors");
+    let project = TempDir::new("upload-errors-project");
+    let provider = open_provider(&base, &project);
+    let mut staged = provider
+        .stage(&PublicationIdentity(Sha256Digest([0x44; 32])))
+        .expect("stage");
+    staged.write_all(b"%PDF-1.7\nlocal\n").expect("write");
+    let locator = staged.commit().expect("commit");
+
+    assert_eq!(provider.upload(&locator), Ok(()));
+    assert_eq!(
+        provider.upload(&ProviderLocator::new("elsewhere:not-ours".to_string())),
+        Err(BlobStoreError::ForeignLocator)
+    );
+    provider.discard(&locator).expect("discard");
+    assert_eq!(provider.upload(&locator), Err(BlobStoreError::NotFound));
 }
 
 #[test]
