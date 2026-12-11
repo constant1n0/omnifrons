@@ -38,6 +38,12 @@
 //! scheduler. Output arriving on stdout wakes the wait at once; the output
 //! caps are checked as each chunk is taken.
 //!
+//! A call may also carry a [`Watch`]: a directory whose total file size the
+//! call polls while the CLI runs (at most every [`WATCH_EVERY`], and once more
+//! after the exit). A size past the watch's bound kills the group exactly as
+//! the deadline does, and the call returns `Output { exceeded: true, .. }`;
+//! what the CLI wrote is the caller's to remove.
+//!
 //! The environment is cleared, then only these reach the CLI. `HOME` (and on
 //! Windows `USERPROFILE`, `HOMEDRIVE`/`HOMEPATH`, `SYSTEMROOT`),
 //! `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` are what the keychain
@@ -83,6 +89,8 @@ const PIPE_GRACE: Duration = Duration::from_secs(2);
 const MIN_POLL: Duration = Duration::from_millis(2);
 /// The longest wait step of a silent call.
 const MAX_POLL: Duration = Duration::from_millis(50);
+/// How often a call's [`Watch`] is measured.
+const WATCH_EVERY: Duration = Duration::from_millis(10);
 
 /// The process-wide lock behind "one CLI call at a time".
 static CLI_LOCK: Mutex<()> = Mutex::new(());
@@ -119,14 +127,55 @@ pub(crate) enum Class {
 /// A call that ran to completion, successfully or not. Not `Debug`: its
 /// stderr is never to be printed.
 pub(crate) struct Output {
+    /// The exit code; `None` when a signal ended the call, or when the
+    /// call was killed for exceeding its [`Watch`].
     pub code: Option<i32>,
+    /// The call was killed because the watched directory grew past its
+    /// bound; its other fields are then partial.
+    pub exceeded: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
 
 impl Output {
     pub(crate) fn success(&self) -> bool {
-        self.code == Some(0)
+        !self.exceeded && self.code == Some(0)
+    }
+}
+
+/// A bound on what a call writes: the call is killed once the files under
+/// `dir` total more than `max_bytes`.
+#[derive(Debug)]
+struct Watch {
+    dir: PathBuf,
+    max_bytes: u64,
+}
+
+impl Watch {
+    /// Whether the files under the directory (two levels at most) total more
+    /// than the bound. A directory that cannot be read counts as within it.
+    fn exceeded(&self) -> bool {
+        let mut total = 0_u64;
+        let mut pending = vec![(self.dir.clone(), 0_u8)];
+        while let Some((dir, depth)) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.filter_map(Result::ok) {
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                if metadata.is_file() {
+                    total = total.saturating_add(metadata.len());
+                    if total > self.max_bytes {
+                        return true;
+                    }
+                } else if metadata.is_dir() && depth < 2 {
+                    pending.push((entry.path(), depth + 1));
+                }
+            }
+        }
+        false
     }
 }
 
@@ -188,6 +237,31 @@ impl Runner {
     /// failure, a deadline, or output past a cap is
     /// [`BlobStoreError::Unavailable`].
     pub(crate) fn run(&self, args: &[OsString], class: Class) -> Result<Output, BlobStoreError> {
+        self.run_watched(args, class, None)
+    }
+
+    /// [`Self::run`] bounded by `bound`, a directory and the most bytes the
+    /// files under it may total while the call runs: a call that outgrows it
+    /// is killed and returned as an `Ok(Output)` with `exceeded` set.
+    pub(crate) fn run_within(
+        &self,
+        args: &[OsString],
+        class: Class,
+        bound: (&Path, u64),
+    ) -> Result<Output, BlobStoreError> {
+        let watch = Watch {
+            dir: bound.0.to_path_buf(),
+            max_bytes: bound.1,
+        };
+        self.run_watched(args, class, Some(&watch))
+    }
+
+    fn run_watched(
+        &self,
+        args: &[OsString],
+        class: Class,
+        watch: Option<&Watch>,
+    ) -> Result<Output, BlobStoreError> {
         if args.is_empty() {
             return Err(BlobStoreError::Unavailable);
         }
@@ -231,6 +305,7 @@ impl Runner {
         let mut stderr = Pipe::new(read_pipe(child.stderr.take()), STDERR_LIMIT);
         let mut step = MIN_POLL;
         let mut seen = 0;
+        let mut next_watch = Instant::now();
         let code = loop {
             if stdout.drain().and_then(|()| stderr.drain()).is_err() {
                 return Err(stop(&mut child));
@@ -243,6 +318,12 @@ impl Runner {
             let now = Instant::now();
             if now >= deadline {
                 return Err(stop(&mut child));
+            }
+            if let Some(watch) = watch.filter(|_| now >= next_watch) {
+                if watch.exceeded() {
+                    return Ok(killed_over_bound(&mut child));
+                }
+                next_watch = now + WATCH_EVERY;
             }
             let received = stdout.bytes.len() + stderr.bytes.len();
             step = if received == seen {
@@ -257,6 +338,10 @@ impl Runner {
         };
         // The child is reaped: its group is never signalled from here on
         // (on Unix with `waitid`, the group was killed before the reap).
+        // A last measure: a call that wrote it all between two polls.
+        if watch.is_some_and(Watch::exceeded) {
+            return Ok(over_bound());
+        }
         let grace = Instant::now() + PIPE_GRACE;
         if stdout
             .finish(grace)
@@ -267,9 +352,25 @@ impl Runner {
         }
         Ok(Output {
             code,
+            exceeded: false,
             stdout: stdout.bytes,
             stderr: stderr.bytes,
         })
+    }
+}
+
+/// Kill a call that outgrew its [`Watch`] and describe it.
+fn killed_over_bound(child: &mut Child) -> Output {
+    let _ = stop(child);
+    over_bound()
+}
+
+fn over_bound() -> Output {
+    Output {
+        code: None,
+        exceeded: true,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
     }
 }
 

@@ -459,6 +459,69 @@ fn without_the_device_copy_the_object_is_downloaded_into_a_scratch_directory() {
     );
 }
 
+/// Publish `body` (not `BODY`) through the port and upload it, then drop the
+/// device copy so a read has to download.
+fn publish_remote_only(harness: &Harness, body: &[u8]) -> ProviderLocator {
+    let mut staged = harness.store.stage(&identity()).expect("stage");
+    staged.write_all(body).expect("write");
+    let locator = staged.commit().expect("commit");
+    harness.store.upload(&locator).expect("upload");
+    std::fs::remove_file(harness.device_copy()).expect("remove the device copy");
+    locator
+}
+
+#[test]
+fn an_object_listed_larger_than_the_bound_is_refused_before_any_download() {
+    let harness = Harness::new();
+    let locator = publish_remote_only(&harness, BODY);
+    let bound = BODY.len() as u64 - 1;
+
+    let result = harness.store.open_published_within(&locator, bound);
+
+    assert!(matches!(result, Err(BlobStoreError::Refused)));
+    assert_eq!(harness.count("download"), 0, "nothing was downloaded");
+    assert!(harness.scratch_entries().is_empty(), "no scratch is left");
+}
+
+#[test]
+fn an_object_grown_past_its_claim_is_cut_off_during_the_download() {
+    let harness = Harness::new();
+    let locator = publish_remote_only(&harness, BODY);
+    harness.set_mode(&["grow-download"]);
+    let bound = BODY.len() as u64;
+
+    let started = Instant::now();
+    let result = harness.store.open_published_within(&locator, bound);
+    let elapsed = started.elapsed();
+
+    assert!(matches!(result, Err(BlobStoreError::Refused)));
+    assert_eq!(harness.count("download"), 1);
+    assert!(harness.scratch_entries().is_empty(), "no scratch is left");
+    // The fake would run for about 1.5 s and then leave its marker: a call
+    // that was killed never does.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(
+        !harness.fake().join("grow-finished").exists(),
+        "the download ran to the end ({elapsed:?}): it was not killed"
+    );
+}
+
+#[test]
+fn an_object_within_the_bound_is_read_as_before() {
+    let harness = Harness::new();
+    let locator = publish_remote_only(&harness, BODY);
+
+    let bytes = read_all(
+        harness
+            .store
+            .open_published_within(&locator, BODY.len() as u64)
+            .expect("open"),
+    );
+
+    assert_eq!(bytes, BODY);
+    assert_eq!(harness.count("download"), 1);
+}
+
 #[test]
 fn dropping_the_reader_early_removes_the_scratch_file() {
     let harness = Harness::new();

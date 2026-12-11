@@ -107,6 +107,30 @@ impl Listing {
     }
 }
 
+impl Listing {
+    /// How the listing describes the file named `name`.
+    pub(crate) fn file(&self, name: &str) -> Option<ListedFile> {
+        self.0
+            .iter()
+            .find(|node| {
+                node.name.ok && node.name.value.as_deref() == Some(name) && node.kind == "file"
+            })
+            .map(|node| ListedFile {
+                claimed_size: node
+                    .active_revision
+                    .as_ref()
+                    .and_then(|revision| revision.claimed_size),
+            })
+    }
+}
+
+/// A file a listing shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ListedFile {
+    /// The size its active revision claims, when it claims one.
+    pub claimed_size: Option<u64>,
+}
+
 /// The streamed array exactly as the CLI prints it (`[\n`, items joined by
 /// `,\n`, `\n]\n`), or `None` if `stdout` is not a JSON array of entries.
 pub(crate) fn parse_listing(stdout: &[u8]) -> Option<Listing> {
@@ -145,6 +169,11 @@ mod tests {
         assert!(listing.has_file("f", 5));
         assert!(!listing.has_file("f", 6));
         assert!(!listing.has_file("g", 5));
+        assert_eq!(
+            listing.file("f").map(|file| file.claimed_size),
+            Some(Some(5))
+        );
+        assert!(listing.file("g").is_none());
         assert!(parse_listing(b"[\n\n]\n").is_some());
         assert!(parse_listing(b"not json").is_none());
     }

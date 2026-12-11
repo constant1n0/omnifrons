@@ -151,6 +151,30 @@ pub trait BlobStorePort {
         locator: &ProviderLocator,
     ) -> Result<Box<dyn Read + '_>, BlobStoreError>;
 
+    /// Read the published copy at `locator` back, for an object that must
+    /// not exceed `max_size` bytes (hydration passes the record's size).
+    ///
+    /// An adapter that materializes the object before it returns a reader
+    /// (a remote download into scratch) overrides this to refuse an object
+    /// larger than `max_size`, and to stop a transfer that grows past it,
+    /// before the bytes fill the device. The default is for an adapter whose
+    /// reader streams: the caller's own size bound applies as the bytes are
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlobStoreError`] if the copy cannot be opened;
+    /// [`BlobStoreError::Refused`] when the object is larger than
+    /// `max_size`.
+    fn open_published_within(
+        &self,
+        locator: &ProviderLocator,
+        max_size: u64,
+    ) -> Result<Box<dyn Read + '_>, BlobStoreError> {
+        let _ = max_size;
+        self.open_published(locator)
+    }
+
     /// Discard the published copy at `locator` (a copy that failed
     /// re-verification, HAP-001-R21).
     ///

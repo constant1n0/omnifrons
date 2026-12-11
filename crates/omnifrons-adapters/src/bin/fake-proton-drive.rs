@@ -28,7 +28,7 @@
 //! `remote/` is `/my-files`, `trash/` receives trashed nodes, `mode` lists
 //! failure modes (one per line: `logged-out`, `network-error`, `hang`,
 //! `flood`, `partial-upload-failure`, `upload-login-failure`, `size-mismatch`,
-//! `noisy-list`, `trash-fails`; read once, when the call starts), `calls.jsonl` records every call's argv and
+//! `noisy-list`, `trash-fails`, `grow-download`; read once, when the call starts), `calls.jsonl` records every call's argv and
 //! the environment the process saw, and a call that finds another one running
 //! writes `overlap` (the serialization check).
 
@@ -397,8 +397,28 @@ impl Fake {
             }
             let _ = fs::remove_file(&destination);
         }
+        if self.has("grow-download") {
+            return self.grow(&destination);
+        }
         fs::write(&destination, &bytes).map_err(|_| fail(1, "The download failed"))?;
         println!("{}", summary((1, bytes.len() as u64), 0, &[]));
+        Ok(())
+    }
+
+    /// `grow-download`: the object is larger than its listing claims. It
+    /// keeps writing 64 KiB chunks to `destination` (about 1.5 s in all) and
+    /// only a download that runs to the end leaves the `grow-finished`
+    /// marker, so a test sees whether the call was cut off.
+    fn grow(&self, destination: &Path) -> Outcome {
+        let mut file = fs::File::create(destination).map_err(|_| fail(1, "The download failed"))?;
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..300 {
+            file.write_all(&chunk)
+                .map_err(|_| fail(1, "The download failed"))?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = fs::write(self.dir.join("grow-finished"), b"1");
+        println!("{}", summary((1, 300 * 64 * 1024), 0, &[]));
         Ok(())
     }
 

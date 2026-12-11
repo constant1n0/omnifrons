@@ -23,6 +23,7 @@
 //! | `upload` | `list` to find a missing `Omnifrons` / asset-root folder, `create-folder` one level at a time, then `upload <committed file> <root folder> -f create-new-revision -d skip -t` |
 //! | `confirm` | `list <root folder>`; an entry with a readable name equal to the hex, type `file`, and `activeRevision.claimedSize` equal to the committed size |
 //! | `open_published` | the device copy when it exists; otherwise `download <remote file> <scratch dir> -f remove` |
+//! | `open_published_within` | the same, bounded: the device copy when it exists; otherwise `list <root folder>` (an object claiming more than the bound is refused), then the download with the scratch directory watched, killing the call past the bound |
 //! | `discard` | the local discard, then `trash <remote file>` |
 //!
 //! Confirmation is by size only, by decision (D6): the claimed SHA-1 is
@@ -36,8 +37,10 @@
 //! an unreadable output is `Unavailable` (retryable); a `Node not found` is
 //! `NotFound` on a download or a trash and "not there yet" (`None`) on a
 //! confirm. The CLI prints no machine-readable error kind, so this adapter
-//! never produces `Refused`: it treats every other failure as retryable and
-//! leaves retrying to an explicit user action (HAP-001-R30).
+//! treats every other failure as retryable and
+//! leaves retrying to an explicit user action (HAP-001-R30). The one `Refused` it
+//! produces is a bounded open (`open_published_within`) of an object larger
+//! than the bound, which retrying cannot fix.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -151,10 +154,76 @@ impl ProtonDriveCliBlobStore {
     /// caller's to interpret.
     fn invoke(&self, args: &[OsString], class: Class) -> Result<Output, BlobStoreError> {
         let output = self.runner.run(args, class)?;
+        Self::checked(output)
+    }
+
+    /// [`Self::invoke`] for a transfer whose writes under `bound.0` may not
+    /// total more than `bound.1` bytes.
+    fn invoke_within(
+        &self,
+        args: &[OsString],
+        bound: (&Path, u64),
+    ) -> Result<Output, BlobStoreError> {
+        Self::checked(self.runner.run_within(args, Class::Transfer, bound)?)
+    }
+
+    fn checked(output: Output) -> Result<Output, BlobStoreError> {
         if !output.success() && classify(&output.stderr) == Failure::LoggedOut {
             return Err(BlobStoreError::Unprovisioned);
         }
         Ok(output)
+    }
+
+    /// The size the remote listing claims for `hex`: `NotFound` when the
+    /// folder or the file is not there, `None` when the file claims no size.
+    fn remote_claimed_size(&self, hex: &str) -> Result<Option<u64>, BlobStoreError> {
+        let args = filesystem("list", &[OsStr::new(&self.root_folder())]);
+        let output = self.invoke(&args, Class::Quick)?;
+        if !output.success() {
+            return Err(match classify(&output.stderr) {
+                Failure::NotFound => BlobStoreError::NotFound,
+                _ => BlobStoreError::Unavailable,
+            });
+        }
+        let listing = parse_listing(&output.stdout).ok_or(BlobStoreError::Unavailable)?;
+        listing
+            .file(hex)
+            .map(|file| file.claimed_size)
+            .ok_or(BlobStoreError::NotFound)
+    }
+
+    /// The device copy when it exists; otherwise the remote copy downloaded
+    /// into scratch, bounded by `max_size` when there is one.
+    fn open_bounded(
+        &self,
+        locator: &ProviderLocator,
+        max_size: Option<u64>,
+    ) -> Result<Box<dyn Read + '_>, BlobStoreError> {
+        let hex = self
+            .parse_locator(locator)
+            .ok_or(BlobStoreError::ForeignLocator)?;
+        match self.local.open_published(locator) {
+            Err(BlobStoreError::NotFound) => {}
+            other => return other,
+        }
+        if let Some(max) = max_size {
+            // Before any byte moves: an object that claims more than the
+            // bound is never downloaded.
+            if self
+                .remote_claimed_size(&hex)?
+                .is_some_and(|claimed| claimed > max)
+            {
+                return Err(BlobStoreError::Refused);
+            }
+        }
+        let scratch =
+            ScratchDir::create(&self.cache_dir).map_err(|_| BlobStoreError::Unavailable)?;
+        let downloaded = self.download(&hex, &scratch.path, max_size)?;
+        let file = File::open(downloaded).map_err(|_| BlobStoreError::ReadFailed)?;
+        Ok(Box::new(ScratchReader {
+            file,
+            _scratch: scratch,
+        }))
     }
 }
 
@@ -221,13 +290,27 @@ impl ProtonDriveCliBlobStore {
 
     /// Download the remote copy of `hex` into `scratch` and return the file's
     /// path. The summary must show exactly one transferred item.
-    fn download(&self, hex: &str, scratch: &Path) -> Result<PathBuf, BlobStoreError> {
+    ///
+    /// With `max_size`, the scratch directory is watched while the CLI runs:
+    /// a transfer that writes more than that is killed and refused.
+    fn download(
+        &self,
+        hex: &str,
+        scratch: &Path,
+        max_size: Option<u64>,
+    ) -> Result<PathBuf, BlobStoreError> {
         let mut args = filesystem(
             "download",
             &[OsStr::new(&self.remote_file(hex)), scratch.as_os_str()],
         );
         args.extend([OsString::from("-f"), OsString::from("remove")]);
-        let output = self.invoke(&args, Class::Transfer)?;
+        let output = match max_size {
+            Some(max) => self.invoke_within(&args, (scratch, max))?,
+            None => self.invoke(&args, Class::Transfer)?,
+        };
+        if output.exceeded {
+            return Err(BlobStoreError::Refused);
+        }
         if !output.success() {
             return Err(match classify(&output.stderr) {
                 Failure::NotFound => BlobStoreError::NotFound,
@@ -321,21 +404,20 @@ impl BlobStorePort for ProtonDriveCliBlobStore {
         &self,
         locator: &ProviderLocator,
     ) -> Result<Box<dyn Read + '_>, BlobStoreError> {
-        let hex = self
-            .parse_locator(locator)
-            .ok_or(BlobStoreError::ForeignLocator)?;
-        match self.local.open_published(locator) {
-            Err(BlobStoreError::NotFound) => {}
-            other => return other,
-        }
-        let scratch =
-            ScratchDir::create(&self.cache_dir).map_err(|_| BlobStoreError::Unavailable)?;
-        let downloaded = self.download(&hex, &scratch.path)?;
-        let file = File::open(downloaded).map_err(|_| BlobStoreError::ReadFailed)?;
-        Ok(Box::new(ScratchReader {
-            file,
-            _scratch: scratch,
-        }))
+        self.open_bounded(locator, None)
+    }
+
+    /// [`Self::open_published`] for an object of at most `max_size` bytes:
+    /// a remote copy whose listing claims more is refused before any
+    /// download, and a download that writes more than `max_size` (a listing
+    /// that understated it) is killed with its process group and its scratch
+    /// removed. Both are [`BlobStoreError::Refused`].
+    fn open_published_within(
+        &self,
+        locator: &ProviderLocator,
+        max_size: u64,
+    ) -> Result<Box<dyn Read + '_>, BlobStoreError> {
+        self.open_bounded(locator, Some(max_size))
     }
 
     /// Remove the device copy and trash the remote one. Both are attempted;

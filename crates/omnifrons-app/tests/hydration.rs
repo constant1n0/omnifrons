@@ -38,6 +38,8 @@ struct FakeSource {
     body: Vec<u8>,
     script: Script,
     opens: AtomicUsize,
+    /// The bound each `open_published_within` was given.
+    bounds: std::sync::Mutex<Vec<u64>>,
 }
 
 impl FakeSource {
@@ -96,6 +98,15 @@ impl BlobStorePort for FakeSource {
         }))
     }
 
+    fn open_published_within(
+        &self,
+        locator: &ProviderLocator,
+        max_size: u64,
+    ) -> Result<Box<dyn Read + '_>, BlobStoreError> {
+        self.bounds.lock().expect("bounds").push(max_size);
+        self.open_published(locator)
+    }
+
     fn discard(&self, _locator: &ProviderLocator) -> Result<(), BlobStoreError> {
         panic!("hydration never discards at the source provider");
     }
@@ -118,6 +129,7 @@ fn source(body: &[u8], script: Script) -> FakeSource {
         body: body.to_vec(),
         script,
         opens: AtomicUsize::new(0),
+        bounds: std::sync::Mutex::new(Vec::new()),
     }
 }
 
@@ -263,6 +275,36 @@ fn a_missing_object_and_a_transient_open_failure_are_told_apart() {
         assert_eq!(destination.stage_count(), 1, "the destination staged first");
         assert_eq!(destination.aborted(), 1, "and the staged copy was aborted");
     }
+}
+
+#[test]
+fn the_source_is_opened_within_the_records_size() {
+    let record = synced_record();
+    let destination = InMemoryBlobStore::new("device");
+    let source = source(BODY, Script::Serve);
+
+    run(&record, &source, &destination).expect("hydrates");
+
+    assert_eq!(*source.bounds.lock().expect("bounds"), [record.size]);
+}
+
+#[test]
+fn an_object_the_source_refuses_as_too_large_is_an_integrity_mismatch() {
+    let record = synced_record();
+    let destination = InMemoryBlobStore::new("device");
+    let result = run(
+        &record,
+        &source(BODY, Script::OpenFails(BlobStoreError::Refused)),
+        &destination,
+    );
+    let failure = result.expect_err("an oversized object is refused");
+    assert_eq!(failure, HydrationError::IntegrityMismatch);
+    assert_eq!(
+        failure.availability(record.provider.state),
+        Availability::RemoteOnly
+    );
+    assert_nothing_visible(&destination);
+    assert_eq!(destination.aborted(), 1, "the staged copy was aborted");
 }
 
 #[test]

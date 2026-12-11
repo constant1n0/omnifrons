@@ -5,13 +5,16 @@
 //!
 //! The destination is staged first, so a device that cannot hold the copy
 //! never costs a provider round trip. The bytes then stream from a source
-//! provider's `open_published` into the staged copy. The same pass digests them and
-//! counts them through the [`ContentHasher`] port. The copy is committed --
+//! provider's `open_published_within`, bounded by the record's size, into the
+//! staged copy. The same pass digests them and counts them through the [`ContentHasher`] port. The copy is committed --
 //! and so becomes visible at the destination -- only when both the digest
 //! and the size equal the Catalog record's; on any other outcome it is
 //! aborted, so nothing becomes visible and the asset stays `remote-only`.
 //! A body longer than the record's size is cut off once it exceeds it, so
-//! a hostile or broken provider cannot fill the disk.
+//! a hostile or broken provider cannot fill the disk; a provider that
+//! materializes the object before it returns a reader bounds that transfer
+//! with the same size (the port's `open_published_within`), and its refusal
+//! is an integrity mismatch.
 //!
 //! Availability is not a record field (no Catalog schema change): the
 //! result is this device's observation, computed by
@@ -122,13 +125,17 @@ pub fn hydrate(
         .destination
         .stage(&record.publication_id)
         .map_err(|_| HydrationError::DestinationFailed)?;
-    let mut body = match ports.source.open_published(locator) {
+    let mut body = match ports.source.open_published_within(locator, record.size) {
         Ok(body) => body,
         Err(error) => {
             staged.abort();
             return Err(match error {
                 BlobStoreError::ForeignLocator => HydrationError::BrokenLocator,
                 BlobStoreError::NotFound => HydrationError::ObjectMissing,
+                // An object larger than the record claims, refused before
+                // or during the transfer: the same verdict as an oversize
+                // body.
+                BlobStoreError::Refused => HydrationError::IntegrityMismatch,
                 _ => HydrationError::ProviderFailed,
             });
         }
