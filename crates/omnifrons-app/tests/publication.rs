@@ -2281,6 +2281,40 @@ fn a_device_without_the_copy_refuses_without_failing_the_record() {
     assert_eq!(kept.provider.state, ProviderState::Pending, "never failed");
 }
 
+/// A device that verified only the remote object (its own copy is gone)
+/// has nothing to upload: the upload's `NotFound` is a device-local
+/// refusal, and nothing is recorded (Codex 4888958599).
+#[test]
+fn an_upload_without_a_local_copy_is_refused_and_records_nothing() {
+    let mut fixture = Fixture::new("retry-remote-only");
+    let (published, _) = publish_report(&mut fixture);
+    let catalog = catalog_with(&published, ProviderState::Pending, Some("no remote"));
+    fixture
+        .provider
+        .script_upload(Err(BlobStoreError::NotFound));
+    let mut events = Vec::new();
+
+    let retry = retry_provider_upload(
+        &RetryPorts {
+            hasher: &fixture.hasher,
+            provider: &fixture.provider,
+            catalog: &catalog,
+        },
+        &published.record.publication_id,
+        &mut |event| events.push(event),
+    );
+
+    assert_eq!(retry, Err(RetryError::NoLocalCopy));
+    assert!(events.is_empty(), "nothing is emitted");
+    let kept = omnifrons_app::catalog_store::CatalogStore::find(
+        &catalog,
+        &published.record.publication_id,
+    )
+    .expect("the catalog reads")
+    .expect("the record stands");
+    assert_eq!(kept.provider.state, ProviderState::Pending, "never failed");
+}
+
 /// Settling a result that never registered does nothing.
 #[test]
 fn settling_an_unregistered_result_does_nothing() {

@@ -890,7 +890,8 @@ mod tests {
 
     /// A copy of the fake CLI the test may change after approving it.
     fn copy_of_the_fake(dir: &Path) -> PathBuf {
-        let target = dir.join("proton-drive");
+        // Windows recognizes an executable by its extension.
+        let target = dir.join(format!("proton-drive{}", std::env::consts::EXE_SUFFIX));
         std::fs::copy(fake_proton_drive(), &target).expect("copy of the fake");
         target
     }

@@ -385,7 +385,24 @@ pub fn transfer_retained_copy(
         Err(_) => return Ok(ProviderOutcome::Unavailable),
     }
     drop(copy);
-    Ok(run_provider_step(provider, locator))
+    // The upload sends this device's committed copy. A device that only
+    // verified the remote object (its own copy is gone) has nothing to
+    // upload: that is a device-local refusal, never a failed record in the
+    // shared Catalog.
+    match provider.upload(locator) {
+        Ok(()) => {}
+        Err(BlobStoreError::NotFound) => return Err(TransferRefusal::NoLocalCopy),
+        Err(error) => return Ok(outcome_of_error(error)),
+    }
+    Ok(match provider.confirm(locator) {
+        Ok(Some(confirmation)) => ProviderOutcome::Synced {
+            kind: confirmation.kind,
+        },
+        Ok(None) => ProviderOutcome::Pending {
+            reason: NO_CONFIRMATION_REASON.to_string(),
+        },
+        Err(error) => outcome_of_error(error),
+    })
 }
 
 /// A publication that reached `registered` or `registration-pending`.
