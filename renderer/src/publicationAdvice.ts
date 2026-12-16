@@ -13,6 +13,8 @@ export interface PublicationAdvice {
 const SENTENCES = {
   unprovisioned:
     'Not uploaded: Proton Drive is not signed in. Run "proton-drive auth login" yourself in a terminal, then retry.',
+  unapproved:
+    'Not uploaded: the proton-drive program changed since you approved it. Choose and approve it again in the provider settings, then retry.',
   noRemote: 'Not uploaded: no Proton Drive provider has confirmed this file.',
   pending: 'Not uploaded yet.',
   unavailable: 'Not uploaded: Proton Drive could not be reached. Retry later.',
@@ -36,9 +38,11 @@ export function publicationAdvice(publication: Publication): PublicationAdvice {
         sentence:
           providerReason === 'unprovisioned-secret'
             ? SENTENCES.unprovisioned
-            : providerReason === 'no-remote'
-              ? SENTENCES.noRemote
-              : SENTENCES.pending,
+            : providerReason === 'provider-unapproved'
+              ? SENTENCES.unapproved
+              : providerReason === 'no-remote'
+                ? SENTENCES.noRemote
+                : SENTENCES.pending,
         retry: true,
         download: false,
       }

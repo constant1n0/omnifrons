@@ -109,6 +109,11 @@ pub enum BlobStoreError {
     /// HAP-001-R30).
     #[error("the provider refused the object")]
     Refused,
+    /// The provider's approved executable no longer matches the digest the
+    /// user approved (`provider-unapproved`): nothing ran, and nothing will
+    /// until the user re-approves the binary.
+    #[error("the provider binary no longer matches its approval; re-approve it")]
+    Unapproved,
 }
 
 /// A staged object the transaction writes into, then commits or aborts.

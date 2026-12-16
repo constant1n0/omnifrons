@@ -826,13 +826,15 @@ fn a_binary_that_cannot_start_is_unavailable() {
 
 /// A store over a copy of the fake at `tmp/bin/proton-drive`, approved with
 /// `approved`, and one committed device copy to call it about.
-#[cfg(target_os = "linux")]
 fn store_over_a_copy(
     tmp: &TempDir,
     approved: Sha256Digest,
 ) -> (ProtonDriveCliBlobStore, ProviderLocator, PathBuf) {
     let (fake, _) = fake_proton_drive();
-    let binary = tmp.0.join("bin").join("proton-drive");
+    let binary = tmp
+        .0
+        .join("bin")
+        .join(format!("proton-drive{}", std::env::consts::EXE_SUFFIX));
     std::fs::create_dir_all(binary.parent().expect("parent")).expect("bin dir");
     std::fs::copy(fake, &binary).expect("copy of the fake");
     let device = DeviceAssetPath::open(&tmp.0.join("device"), &[]).expect("device path");
@@ -895,9 +897,9 @@ fn a_binary_swapped_after_the_check_does_not_run() {
     assert!(!marker.exists(), "the swapped binary never ran");
 }
 
-/// #274: a binary that is not the approved one (swapped before the first
-/// call, or approved under another digest) makes every call unavailable and
-/// runs nothing.
+/// #274, #280: a binary swapped in before the first call (the CLI updated in
+/// place after the approval) is `Unapproved`, on every call, and runs
+/// nothing.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_binary_that_is_not_the_approved_one_never_runs() {
@@ -907,8 +909,8 @@ fn a_binary_that_is_not_the_approved_one_never_runs() {
     let marker = tmp.0.join("swapped-binary-ran");
     swap_in_a_marker_script(&binary, &marker);
 
-    assert_eq!(store.upload(&locator), Err(BlobStoreError::Unavailable));
-    assert_eq!(store.confirm(&locator), Err(BlobStoreError::Unavailable));
+    assert_eq!(store.upload(&locator), Err(BlobStoreError::Unapproved));
+    assert_eq!(store.confirm(&locator), Err(BlobStoreError::Unapproved));
     assert!(!marker.exists(), "the swapped binary never ran");
     assert!(
         !tmp.0
@@ -917,6 +919,34 @@ fn a_binary_that_is_not_the_approved_one_never_runs() {
             .join("calls.jsonl")
             .exists(),
         "the approved binary did not run either"
+    );
+}
+
+/// #280: a binary the prober accepts (the real fake CLI), approved under
+/// another digest, is `Unapproved` on every platform, so the shell can tell
+/// the user to re-approve it, and nothing ran. Only the digest comparison
+/// rejects it.
+#[test]
+fn a_launchable_binary_under_another_digest_is_unapproved_and_never_runs() {
+    let tmp = TempDir::new();
+    let (_, approved) = fake_proton_drive();
+    assert_ne!(approved, Sha256Digest([9; 32]), "the digest really differs");
+    let (store, locator, _) = store_over_a_copy(&tmp, Sha256Digest([9; 32]));
+
+    assert_eq!(store.upload(&locator), Err(BlobStoreError::Unapproved));
+    assert_eq!(store.confirm(&locator), Err(BlobStoreError::Unapproved));
+    assert!(
+        !tmp.0
+            .join("cache")
+            .join("fake")
+            .join("calls.jsonl")
+            .exists(),
+        "the fake never ran: it would have recorded its call"
+    );
+    assert_eq!(
+        std::fs::read(tmp.0.join("device").join(hex())).expect("the device copy"),
+        BODY,
+        "the refusal left the device copy as it was"
     );
 }
 

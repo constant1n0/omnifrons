@@ -1877,6 +1877,7 @@ describe('slice 5b closed sets', () => {
         case 'provider-approval-stale':
         case 'provider-config-unavailable':
         case 'provider-unprovisioned':
+        case 'provider-unapproved':
         case 'provider-unavailable':
         case 'provider-refused':
         case 'provider-object-missing':
@@ -2009,6 +2010,7 @@ describe('slice 5b closed sets', () => {
       'provider-approval-stale',
       'provider-config-unavailable',
       'provider-unprovisioned',
+      'provider-unapproved',
       'provider-unavailable',
       'provider-refused',
       'provider-object-missing',
@@ -2016,7 +2018,7 @@ describe('slice 5b closed sets', () => {
       'observation-unavailable',
       'transfer-in-flight',
     ]
-    expect(new Set(codes).size).toBe(123)
+    expect(new Set(codes).size).toBe(124)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -4095,6 +4097,7 @@ const SHELL_ERROR_CODES = [
   'provider-approval-stale',
   'provider-config-unavailable',
   'provider-unprovisioned',
+  'provider-unapproved',
   'provider-unavailable',
   'provider-refused',
   'provider-object-missing',
@@ -4149,6 +4152,7 @@ const AVAILABILITIES = ['local', 'remote-only', 'unknown'] as const
 const PROVIDER_REASONS = [
   'no-remote',
   'unprovisioned-secret',
+  'provider-unapproved',
   'provider-unavailable',
   'provider-failed',
   'locator-broken',

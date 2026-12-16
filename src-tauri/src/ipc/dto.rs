@@ -1083,6 +1083,10 @@ pub enum ProviderReasonTag {
     ProviderUnavailable,
     /// A non-retryable provider refusal.
     ProviderFailed,
+    /// The approved provider binary no longer matches its approval (the CLI
+    /// was updated in place): nothing ran. Approve the binary again in the
+    /// provider settings; the upload can be retried after that.
+    ProviderUnapproved,
     /// The provider locator resolves nowhere: no device copy and no remote
     /// object. Terminal.
     LocatorBroken,
@@ -1096,13 +1100,14 @@ impl ProviderReasonTag {
     pub fn from_reason(reason: &str) -> Self {
         use omnifrons_app::publication::{
             LOCATOR_BROKEN_REASON, NO_CONFIRMATION_REASON, PROVIDER_FAILED_REASON,
-            PROVIDER_UNAVAILABLE_REASON, UNPROVISIONED_REASON,
+            PROVIDER_UNAPPROVED_REASON, PROVIDER_UNAVAILABLE_REASON, UNPROVISIONED_REASON,
         };
         match reason {
             NO_CONFIRMATION_REASON => Self::NoRemote,
             UNPROVISIONED_REASON => Self::UnprovisionedSecret,
             PROVIDER_UNAVAILABLE_REASON => Self::ProviderUnavailable,
             PROVIDER_FAILED_REASON => Self::ProviderFailed,
+            PROVIDER_UNAPPROVED_REASON => Self::ProviderUnapproved,
             LOCATOR_BROKEN_REASON => Self::LocatorBroken,
             _ => Self::Other,
         }
@@ -2474,6 +2479,12 @@ pub enum ShellErrorCode {
     /// auth login`, outside Omnifrons (HAP-001-R37). Blocks the upload or
     /// the download only.
     ProviderUnprovisioned,
+    /// The provider's binary no longer matches the digest the user
+    /// approved (the CLI was updated in place), so it was not run: no
+    /// upload, no download. The user approves the binary again in the
+    /// provider settings, then retries. Distinct from
+    /// `provider-approval-stale`, which the shell finds before any call.
+    ProviderUnapproved,
     /// The provider could not be reached or failed in a way worth
     /// retrying later (HAP-001-R30).
     ProviderUnavailable,
@@ -8757,6 +8768,7 @@ mod tests {
                 ShellErrorCode::ProviderUnprovisioned,
                 "provider-unprovisioned",
             ),
+            (ShellErrorCode::ProviderUnapproved, "provider-unapproved"),
             (ShellErrorCode::ProviderUnavailable, "provider-unavailable"),
             (ShellErrorCode::ProviderRefused, "provider-refused"),
             (
@@ -8799,6 +8811,7 @@ mod tests {
             ("unprovisioned-secret", "unprovisioned-secret"),
             ("provider-unavailable", "provider-unavailable"),
             ("provider-failed", "provider-failed"),
+            ("provider-unapproved", "provider-unapproved"),
             ("locator-broken", "locator-broken"),
             ("anything else at /home/user", "other"),
         ] {

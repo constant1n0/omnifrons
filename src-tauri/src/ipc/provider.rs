@@ -506,6 +506,7 @@ fn hydration_failure(error: HydrationError, provider: Option<BlobStoreError>) ->
                 ShellErrorCode::ProviderUnprovisioned,
                 "no provider session is available; sign in with proton-drive auth login",
             ),
+            Some(BlobStoreError::Unapproved) => provider_unapproved(),
             Some(BlobStoreError::Refused) => ShellError::new(
                 ShellErrorCode::ProviderRefused,
                 "the provider refused to deliver this asset",
@@ -524,6 +525,16 @@ fn hydration_failure(error: HydrationError, provider: Option<BlobStoreError>) ->
             "the asset could not be written on this device",
         ),
     }
+}
+
+/// The refusal for a provider binary that no longer matches its approval:
+/// nothing ran, and nothing will until the user approves the binary again.
+pub(crate) fn provider_unapproved() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::ProviderUnapproved,
+        "the provider binary changed since it was approved; approve it again in the provider \
+         settings",
+    )
 }
 
 /// The refusal for an observation this device could not (or could not have)
@@ -564,6 +575,7 @@ fn observation_unavailable() -> ShellError {
 /// `synced` (R27); `observation-unavailable` when the verified-copies file
 /// cannot take the observation (checked before the download) or could not
 /// record it after; `transfer-in-flight`; `provider-unprovisioned`,
+/// `provider-unapproved` (the binary changed since its approval),
 /// `provider-unavailable`, `provider-refused`, `provider-object-missing`,
 /// `integrity-mismatch` (nothing kept), `destination-invalid`; and the
 /// work-area and catalog codes of the other publication commands.
@@ -1033,6 +1045,11 @@ mod tests {
                 Some(B::Refused),
                 ShellErrorCode::ProviderRefused,
             ),
+            (
+                H::ProviderFailed,
+                Some(B::Unapproved),
+                ShellErrorCode::ProviderUnapproved,
+            ),
         ];
         for (error, provider, code) in cases {
             let mapped = hydration_failure(error, provider);
@@ -1225,6 +1242,88 @@ mod tests {
         assert_eq!(
             recording.last_open_error.get(),
             Some(BlobStoreError::Refused)
+        );
+    }
+
+    /// No supervised process is running.
+    struct Idle;
+
+    impl super::RunActivity for Idle {
+        fn any_running(&self) -> bool {
+            false
+        }
+    }
+
+    /// #280, S3d: a retry on a device that never held the verified bytes
+    /// (its journal says nothing) finds the copy missing here and at the
+    /// remote. That is "another device has not uploaded yet", not a broken
+    /// locator: the answer is the device-local refusal, and the shared
+    /// record is left exactly as it was (never `failed`/`locator-broken`).
+    #[test]
+    fn a_retry_on_a_device_that_never_held_the_copy_is_a_local_refusal() {
+        use omnifrons_app::content_hasher::ContentHasher as _;
+        let project = TempDir::new("held-here-project");
+        let device = TempDir::new("held-here-device");
+        let workspace = omnifrons_app::WorkspaceRoot::new(project.path()).expect("workspace");
+        let publication = crate::publication_state::PublicationState::under(device.path());
+        let binary = fake_proton_drive();
+        let approved = std::fs::File::open(&binary)
+            .and_then(|mut file| omnifrons_adapters::Sha2Hasher::new().digest_reader(&mut file))
+            .expect("the binary hashes")
+            .0;
+        let choice = ProviderChoice::Proton { binary, approved };
+
+        // A record another device registered and left pending: its locator
+        // names this adapter and asset root, and nothing is on this device.
+        let mut record = pending_record(ProviderState::Pending);
+        let id = record.publication_id;
+        record.provider.locator = Some(ProviderLocator::new(format!(
+            "local-dir:root-1/{}",
+            id.to_hex()
+        )));
+        let mut catalog = omnifrons_adapters::JsonlCatalogStore::open(&workspace).expect("catalog");
+        catalog.register(record.clone()).expect("registered");
+        let catalog_file = project
+            .path()
+            .join(omnifrons_adapters::JsonlCatalogStore::FILE_PATH);
+        let before = std::fs::read(&catalog_file).expect("the catalog bytes");
+
+        let error = super::retry_upload(&workspace, &publication, &Idle, &choice, &id.to_hex())
+            .expect_err("the retry is refused on this device");
+
+        assert_eq!(error.code, ShellErrorCode::ProviderObjectMissing);
+        assert!(
+            error
+                .message
+                .contains("retry on the device that published it"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            std::fs::read(&catalog_file).expect("the catalog bytes"),
+            before,
+            "the shared record is unchanged"
+        );
+        let stored = omnifrons_adapters::JsonlCatalogStore::open(&workspace)
+            .expect("catalog")
+            .find(&id)
+            .expect("read")
+            .expect("the record");
+        assert_eq!(stored.provider.state, ProviderState::Pending);
+        assert_ne!(
+            stored.provider.reason.as_deref(),
+            Some("locator-broken"),
+            "never marked broken from a device that never held the copy"
+        );
+        let calls = std::fs::read_to_string(
+            device
+                .path()
+                .join("work-area/proton-drive-cache/fake/calls.jsonl"),
+        )
+        .unwrap_or_default();
+        assert!(
+            !calls.contains("\"upload\""),
+            "nothing was uploaded: {calls}"
         );
     }
 }

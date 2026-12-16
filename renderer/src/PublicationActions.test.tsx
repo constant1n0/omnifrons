@@ -38,6 +38,7 @@ describe('publicationAdvice', () => {
   it('says each provider state in its own fixed sentence', () => {
     const sentences = [
       publicationAdvice(publication({ providerReason: 'unprovisioned-secret' })).sentence,
+      publicationAdvice(publication({ providerReason: 'provider-unapproved' })).sentence,
       publicationAdvice(publication({ providerReason: 'no-remote' })).sentence,
       publicationAdvice(publication({ providerReason: 'other' })).sentence,
       publicationAdvice(publication({ providerState: 'unavailable', providerReason: 'provider-unavailable' })).sentence,
@@ -45,7 +46,7 @@ describe('publicationAdvice', () => {
       publicationAdvice(publication({ providerState: 'failed', providerReason: 'locator-broken' })).sentence,
       publicationAdvice(SYNCED_REMOTE).sentence,
     ]
-    expect(new Set(sentences).size).toBe(7)
+    expect(new Set(sentences).size).toBe(8)
     for (const sentence of sentences) expect(sentence).toEqual(expect.any(String))
   })
 
@@ -53,6 +54,13 @@ describe('publicationAdvice', () => {
     expect(publicationAdvice(publication({ providerReason: 'unprovisioned-secret' })).sentence).toContain(
       'proton-drive auth login',
     )
+  })
+
+  it('tells the user to approve the changed program again in the provider settings, and offers the retry for after it', () => {
+    const advice = publicationAdvice(publication({ providerReason: 'provider-unapproved' }))
+    expect(advice.sentence).toContain('approve it again in the provider settings')
+    expect(advice.retry).toBe(true)
+    expect(advice.download).toBe(false)
   })
 
   it('offers a retry for pending and unavailable records only, and a download for a synced remote-only one only', () => {
@@ -122,6 +130,10 @@ describe('PublicationActions', () => {
 
   it.each([
     ['provider-unprovisioned', 'Proton Drive is not signed in. Run "proton-drive auth login" yourself in a terminal, then try again.'],
+    [
+      'provider-unapproved',
+      'The proton-drive program changed since you approved it, so it was not run. Choose and approve it again in the provider settings, then try again.',
+    ],
     ['provider-unavailable', 'Proton Drive could not be reached. Try again later.'],
     ['provider-refused', 'Proton Drive refused this file. Trying again will not help until that changes.'],
     ['provider-object-missing', 'Proton Drive no longer holds this file.'],

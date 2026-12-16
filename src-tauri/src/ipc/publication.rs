@@ -204,6 +204,10 @@ impl From<PublishError> for ShellError {
                         "no provider session or credential is available"
                     }
                     BlobStoreError::Refused => "the provider refused the object",
+                    // The user has to approve the binary again; a retry
+                    // alone cannot help, so it is its own code rather than
+                    // a destination fault.
+                    BlobStoreError::Unapproved => return super::provider::provider_unapproved(),
                 },
             ),
         }
@@ -2543,6 +2547,12 @@ mod tests {
             (
                 PublishError::Provider(omnifrons_app::blob_store::BlobStoreError::Refused),
                 ShellErrorCode::DestinationInvalid,
+            ),
+            // A provider binary that changed since its approval is its own
+            // code: the user has to re-approve it, not retry.
+            (
+                PublishError::Provider(omnifrons_app::blob_store::BlobStoreError::Unapproved),
+                ShellErrorCode::ProviderUnapproved,
             ),
         ];
         for (error, code) in cases {

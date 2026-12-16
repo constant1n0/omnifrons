@@ -212,6 +212,10 @@ pub const PROVIDER_FAILED_REASON: &str = "provider-failed";
 /// (HAP-001-R25).
 pub const LOCATOR_BROKEN_REASON: &str = "locator-broken";
 
+/// The reason token a provider whose approved executable changed since its
+/// approval carries: retryable once the user re-approves the binary.
+pub const PROVIDER_UNAPPROVED_REASON: &str = "provider-unapproved";
+
 /// What step 9 (the explicit provider upload and its confirmation) ended
 /// as (HAP-001-R25, R30, R37). Persisted as a `provider-state` line the
 /// Catalog appends when the outcome differs from what the record already
@@ -241,6 +245,11 @@ pub enum ProviderOutcome {
     /// object. `provider-failed` with the `locator-broken` reason
     /// (HAP-001-R25); a terminal state, since nothing is left to retry.
     LocatorBroken,
+    /// The provider's approved executable no longer matches its approval.
+    /// Like `Unprovisioned`, it blocks the upload only and waits on the
+    /// user: `pending` with the `provider-unapproved` reason, so a retry
+    /// after the user re-approves the binary can still upload it.
+    Unapproved,
 }
 
 impl ProviderOutcome {
@@ -251,7 +260,7 @@ impl ProviderOutcome {
     pub const fn provider_state(&self) -> ProviderState {
         match self {
             Self::Synced { .. } => ProviderState::Synced,
-            Self::Pending { .. } | Self::Unprovisioned => ProviderState::Pending,
+            Self::Pending { .. } | Self::Unprovisioned | Self::Unapproved => ProviderState::Pending,
             Self::Unavailable => ProviderState::Unavailable,
             Self::Failed | Self::LocatorBroken => ProviderState::Failed,
         }
@@ -267,6 +276,7 @@ impl ProviderOutcome {
             Self::Unprovisioned => Some(UNPROVISIONED_REASON),
             Self::Failed => Some(PROVIDER_FAILED_REASON),
             Self::LocatorBroken => Some(LOCATOR_BROKEN_REASON),
+            Self::Unapproved => Some(PROVIDER_UNAPPROVED_REASON),
         }
     }
 
@@ -292,7 +302,7 @@ impl ProviderOutcome {
     pub const fn step_outcome(&self) -> StepOutcome {
         match self {
             Self::Synced { .. } => StepOutcome::Ok,
-            Self::Pending { .. } | Self::Unprovisioned => StepOutcome::Deferred,
+            Self::Pending { .. } | Self::Unprovisioned | Self::Unapproved => StepOutcome::Deferred,
             Self::Unavailable | Self::Failed | Self::LocatorBroken => StepOutcome::Failed,
         }
     }
@@ -321,6 +331,7 @@ const fn outcome_of_error(error: BlobStoreError) -> ProviderOutcome {
         BlobStoreError::Unavailable | BlobStoreError::WriteFailed | BlobStoreError::ReadFailed => {
             ProviderOutcome::Unavailable
         }
+        BlobStoreError::Unapproved => ProviderOutcome::Unapproved,
     }
 }
 

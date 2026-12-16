@@ -38,7 +38,9 @@
 //! `NotFound` on a download or a trash and "not there yet" (`None`) on a
 //! confirm. The CLI prints no machine-readable error kind, so this adapter
 //! treats every other failure as retryable and
-//! leaves retrying to an explicit user action (HAP-001-R30). The one `Refused` it
+//! leaves retrying to an explicit user action (HAP-001-R30). A binary whose
+//! digest is not the approved one (the CLI updated in place) is `Unapproved`:
+//! nothing ran, and nothing will until the user re-approves it. The one `Refused` it
 //! produces is a bounded open (`open_published_within`) of an object larger
 //! than the bound, which retrying cannot fix.
 
@@ -97,8 +99,10 @@ impl ProtonDriveCliBlobStore {
     /// the binary is read once into a sealed in-memory copy that must hash
     /// to it, and every call runs that copy: a file put at `binary`'s path
     /// afterwards never runs, and a binary that does not match makes every
-    /// call `Unavailable`. Elsewhere the binary is still spawned by its path
-    /// (a residual: docs/threat-model.md, HAR-4).
+    /// call `Unapproved` (the user must re-approve it). Elsewhere the binary
+    /// is hashed at first use and again before a spawn when its length or
+    /// modification time changed, with the same refusal; it is still spawned
+    /// by its path (a residual: docs/threat-model.md, HAR-4).
     ///
     /// `device_path` is a parameter of its own because the committed file's
     /// path is the argument of `upload`, and `LocalDirBlobStore` exposes no

@@ -34,6 +34,7 @@ export const PROVIDER_SHELL_CODES = [
   'provider-approval-stale',
   'provider-config-unavailable',
   'provider-unprovisioned',
+  'provider-unapproved',
   'provider-unavailable',
   'provider-refused',
   'provider-object-missing',
@@ -174,6 +175,7 @@ export async function artifactRetryUpload(publicationId: string): Promise<Public
  * # Errors
  * Rejects with `provider-not-configured`, `provider-approval-stale`,
  * `refused` (the record is not `synced`), `provider-unprovisioned`,
+ * `provider-unapproved` (the program changed since its approval),
  * `provider-unavailable`, `provider-refused`, `provider-object-missing`,
  * `integrity-mismatch` (nothing kept), `destination-invalid`,
  * `observation-unavailable`, `transfer-in-flight`, `invalid-request`,
@@ -191,6 +193,8 @@ export const PROVIDER_FAILURE_SENTENCES: Record<ProviderShellCode | 'integrity-m
   'provider-config-unavailable': 'The Proton Drive setting could not be read or saved on this device.',
   'provider-unprovisioned':
     'Proton Drive is not signed in. Run "proton-drive auth login" yourself in a terminal, then try again.',
+  'provider-unapproved':
+    'The proton-drive program changed since you approved it, so it was not run. Choose and approve it again in the provider settings, then try again.',
   'provider-unavailable': 'Proton Drive could not be reached. Try again later.',
   'provider-refused': 'Proton Drive refused this file. Trying again will not help until that changes.',
   'provider-object-missing': 'Proton Drive no longer holds this file.',

@@ -18,14 +18,23 @@
 //! then executes that copy through `/proc/self/fd/<n>`, made inheritable only
 //! inside the process-wide spawn lock (threat-model PRC-6), so replacing the
 //! file at the path after the check cannot change what runs (#274). On the
-//! other platforms the binary is still spawned by its path, so a swap between
-//! the shell's approval check and the spawn stays a residual risk there
+//! other platforms the binary is hashed at first use, and again before a
+//! later spawn whenever its length or modification time changed; a digest
+//! that is not the approved one refuses the spawn. The binary is still
+//! spawned by its path, so a swap between that check and the spawn, or one
+//! that keeps both length and modification time, stays a residual risk there
 //! (docs/threat-model.md, HAR-4).
 //!
-//! The deadline of a call starts when the call holds that lock, never
-//! before: time spent queued behind another call (an upload can hold the
-//! lock for hours) is not the call's own time, and a quick call must not be
-//! killed the moment it finally starts.
+//! A digest that is not the approved one is [`BlobStoreError::Unapproved`] on
+//! every platform, apart from a spawn or read failure, which stays
+//! `Unavailable`: the user is told to re-approve the binary, and nothing
+//! runs until they do.
+//!
+//! The deadline of a call starts when the call holds that lock and its binary
+//! is ready, never before: time spent queued behind another call (an upload
+//! can hold the lock for hours) and the one-time read, hash and seal of the
+//! binary are not the call's own time, and a quick call must not be killed
+//! the moment it finally starts.
 //!
 //! Signals to the call's process group, and the pid-reuse rule. The exit of
 //! the child is detected with `waitid(P_PID, WEXITED | WNOHANG | WNOWAIT)`,
@@ -75,6 +84,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
 use omnifrons_app::blob_store::BlobStoreError;
@@ -213,15 +224,100 @@ pub(crate) struct Runner {
     cache_dir: PathBuf,
     limits: CliLimits,
     environment: Vec<(OsString, OsString)>,
-    /// The digest the approval recorded. Read on Linux only, where the
-    /// sealed copy is checked against it; the other platforms spawn by path.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// The digest the approval recorded, which the sealed copy must match.
+    #[cfg(target_os = "linux")]
     approved: Sha256Digest,
     /// The sealed copy of the binary, made on the first call and kept for
     /// the runner's life; a copy whose digest differs from `approved` is
     /// never kept.
     #[cfg(target_os = "linux")]
     sealed: Mutex<Option<std::fs::File>>,
+    /// The approved digest and the last hash of the file at the path: the
+    /// other platforms spawn by path, so the file is hashed before a spawn
+    /// whenever it may have changed.
+    #[cfg(not(target_os = "linux"))]
+    path_check: PathCheck,
+}
+
+/// What a call executes, made ready before the call's deadline starts.
+struct Prepared {
+    /// A descriptor of the sealed copy (Linux).
+    #[cfg(target_os = "linux")]
+    sealed: std::fs::File,
+}
+
+/// The length and modification time of the file a digest was taken from: a
+/// file whose stamp is unchanged is taken to hold the same bytes.
+#[cfg(any(not(target_os = "linux"), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: SystemTime,
+}
+
+/// The approval check of a binary spawned by its path (macOS, Windows): the
+/// file is hashed at first use, and again before a later spawn only when its
+/// stamp changed, so a call costs one `stat` rather than a read of the whole
+/// binary. A swap that keeps both length and modification time, and a swap
+/// between this check and the spawn, remain residuals (HAR-4).
+#[cfg(any(not(target_os = "linux"), test))]
+struct PathCheck {
+    approved: Sha256Digest,
+    /// The stamp of the file the last hash matched the approval for.
+    verified: Mutex<Option<Stamp>>,
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+impl PathCheck {
+    const fn new(approved: Sha256Digest) -> Self {
+        Self {
+            approved,
+            verified: Mutex::new(None),
+        }
+    }
+
+    /// `Ok` when the file at `path` holds the approved bytes as far as the
+    /// stamp can tell. A file that cannot be read is `Unavailable`, as a
+    /// spawn failure is; one that hashes to another digest is `Unapproved`.
+    fn verify(&self, path: &Path) -> Result<(), BlobStoreError> {
+        let mut verified = self.verified.lock().unwrap_or_else(PoisonError::into_inner);
+        let stamp_now = std::fs::metadata(path)
+            .ok()
+            .and_then(|metadata| Some((metadata.len(), metadata.modified().ok()?)))
+            .map(|(len, modified)| Stamp { len, modified });
+        if stamp_now.is_some() && *verified == stamp_now {
+            return Ok(());
+        }
+        *verified = None;
+        // The stamp of the handle that is hashed, taken before the read: a
+        // change during the read makes the next call hash again.
+        let (stamp, digest) = Self::hash(path).map_err(|_| BlobStoreError::Unavailable)?;
+        if digest != self.approved {
+            return Err(BlobStoreError::Unapproved);
+        }
+        *verified = Some(stamp);
+        Ok(())
+    }
+
+    fn hash(path: &Path) -> std::io::Result<(Stamp, Sha256Digest)> {
+        use sha2::{Digest, Sha256};
+        let mut file = std::fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        let stamp = Stamp {
+            len: metadata.len(),
+            modified: metadata.modified()?,
+        };
+        let mut hasher = Sha256::new();
+        let mut chunk = vec![0_u8; CHUNK_BYTES];
+        loop {
+            let read = file.read(&mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&chunk[..read]);
+        }
+        Ok((stamp, Sha256Digest(hasher.finalize().into())))
+    }
 }
 
 /// The environment of a call: the allowlisted entries of `source`, then the
@@ -272,15 +368,19 @@ impl Runner {
             cache_dir,
             limits,
             environment,
+            #[cfg(target_os = "linux")]
             approved,
             #[cfg(target_os = "linux")]
             sealed: Mutex::new(None),
+            #[cfg(not(target_os = "linux"))]
+            path_check: PathCheck::new(approved),
         }
     }
 
     /// A descriptor of the sealed copy of the approved binary, sealing it on
-    /// first use. Unavailable when the binary cannot be read, is not what
-    /// the approval recorded, or is not a launchable executable.
+    /// first use. Unavailable when the binary cannot be read or is not a
+    /// launchable executable; `Unapproved` when it is not what the approval
+    /// recorded.
     #[cfg(target_os = "linux")]
     fn sealed_copy(&self) -> Result<std::fs::File, BlobStoreError> {
         use omnifrons_app::{ExecHandle, ExecutableProber, ProbeOutcome};
@@ -296,7 +396,7 @@ impl Runner {
                 return Err(BlobStoreError::Unavailable);
             };
             if probed.identity.sha256 != self.approved {
-                return Err(BlobStoreError::Unavailable);
+                return Err(BlobStoreError::Unapproved);
             }
             *held = Some(file);
         }
@@ -330,12 +430,33 @@ impl Runner {
         self.run_watched(args, class, Some(&watch))
     }
 
+    /// Make the approved binary ready to run: on Linux seal it (reading and
+    /// hashing the whole file on the first call), elsewhere check its digest
+    /// when the file changed since the last check. Only the first call, or
+    /// one after a change, pays for the read.
+    fn prepare(&self) -> Result<Prepared, BlobStoreError> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Prepared {
+                sealed: self.sealed_copy()?,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.path_check.verify(&self.binary)?;
+            Ok(Prepared {})
+        }
+    }
+
     /// Start the approved binary with `args`: on Linux the sealed copy, on
     /// the other platforms the path.
-    fn spawn(&self, args: &[OsString]) -> Result<Child, BlobStoreError> {
-        // The approved bytes, sealed, before anything is spawned.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(unused_variables, clippy::needless_pass_by_value)
+    )]
+    fn spawn(&self, args: &[OsString], prepared: Prepared) -> Result<Child, BlobStoreError> {
         #[cfg(target_os = "linux")]
-        let sealed = self.sealed_copy()?;
+        let sealed = prepared.sealed;
         #[cfg(target_os = "linux")]
         let mut command = {
             use std::os::fd::AsRawFd as _;
@@ -382,6 +503,17 @@ impl Runner {
         class: Class,
         watch: Option<&Watch>,
     ) -> Result<Output, BlobStoreError> {
+        self.run_prepared(args, class, watch, Self::prepare)
+    }
+
+    /// [`Self::run_watched`] with the preparation of the binary as a seam.
+    fn run_prepared(
+        &self,
+        args: &[OsString],
+        class: Class,
+        watch: Option<&Watch>,
+        prepare: impl FnOnce(&Self) -> Result<Prepared, BlobStoreError>,
+    ) -> Result<Output, BlobStoreError> {
         if args.is_empty() {
             return Err(BlobStoreError::Unavailable);
         }
@@ -389,13 +521,18 @@ impl Runner {
             .create(&self.cache_dir)
             .map_err(|_| BlobStoreError::Unavailable)?;
         let _serial = CLI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        // After the lock, so the time spent queued is not this call's.
+        // The one-time read, hash and seal of the binary (or the digest
+        // check of a changed file) comes before the deadline: it is not the
+        // call's own time, and a quick call must not be killed for it.
+        let prepared = prepare(self)?;
+        // After the lock and the preparation, so neither the time spent
+        // queued nor the time spent preparing is this call's.
         let deadline = Instant::now()
             + match class {
                 Class::Quick => self.limits.deadline,
                 Class::Transfer => self.limits.transfer_deadline,
             };
-        let mut child = self.spawn(args)?;
+        let mut child = self.spawn(args, prepared)?;
         let mut stdout = Pipe::new(read_pipe(child.stdout.take()), self.limits.stdout_limit);
         let mut stderr = Pipe::new(read_pipe(child.stderr.take()), STDERR_LIMIT);
         let mut step = MIN_POLL;
@@ -641,9 +778,10 @@ mod tests {
     use std::ffi::OsString;
     use std::path::Path;
 
+    use super::{BlobStoreError, Class, CliLimits, PathCheck, Runner, Watch, build_environment};
     #[cfg(target_os = "linux")]
-    use super::{Class, CliLimits, Runner, exit_status, exit_status_with};
-    use super::{Watch, build_environment};
+    use super::{exit_status, exit_status_with};
+    use omnifrons_domain::executable::Sha256Digest;
 
     /// The digest an approval of the executable at `path` records.
     #[cfg(target_os = "linux")]
@@ -874,5 +1012,180 @@ mod tests {
         let seen = exit_status_with(&mut child, |_| Ok(nix::sys::wait::WaitStatus::StillAlive));
         assert!(matches!(seen, Ok(None)));
         let _ = child.wait();
+    }
+
+    /// The digest of the bytes at `path`.
+    fn digest_of(path: &Path) -> Sha256Digest {
+        use sha2::{Digest, Sha256};
+        Sha256Digest(Sha256::digest(std::fs::read(path).expect("the file")).into())
+    }
+
+    /// A scratch directory under the system temp dir, removed on drop.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "omnifrons-runner-unit-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// #280: the one-time read, hash and seal of the binary happens before
+    /// the deadline starts. A first preparation slower than the whole
+    /// deadline must not eat the call's own time.
+    #[test]
+    fn a_slow_first_preparation_does_not_count_against_the_deadline() {
+        use std::time::{Duration, Instant};
+
+        let scratch = Scratch::new();
+        let fake = omnifrons_test_fakes::fake_proton_drive();
+        let runner = Runner::new(
+            fake.clone(),
+            scratch.0.join("cache"),
+            CliLimits {
+                deadline: Duration::from_secs(2),
+                transfer_deadline: Duration::from_secs(2),
+                ..CliLimits::default()
+            },
+            digest_of(&fake),
+        );
+        let args: Vec<OsString> = ["filesystem", "list", "/my-files", "--json"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+
+        let started = Instant::now();
+        let output = runner.run_prepared(&args, Class::Quick, None, |runner| {
+            std::thread::sleep(Duration::from_secs(3));
+            runner.prepare()
+        });
+
+        assert!(
+            started.elapsed() >= Duration::from_secs(3),
+            "the preparation was slow"
+        );
+        assert!(
+            output.is_ok(),
+            "the call ran on its own deadline, after the preparation"
+        );
+        assert!(
+            scratch
+                .0
+                .join("cache")
+                .join("fake")
+                .join("calls.jsonl")
+                .exists(),
+            "the fake ran"
+        );
+    }
+
+    /// A preparation that fails is the call's error, and nothing is spawned.
+    #[test]
+    fn a_failed_preparation_spawns_nothing() {
+        let scratch = Scratch::new();
+        let fake = omnifrons_test_fakes::fake_proton_drive();
+        let runner = Runner::new(
+            fake.clone(),
+            scratch.0.join("cache"),
+            CliLimits::default(),
+            digest_of(&fake),
+        );
+        let args = [OsString::from("filesystem")];
+
+        let output = runner.run_prepared(&args, Class::Quick, None, |_| {
+            Err(BlobStoreError::Unapproved)
+        });
+
+        assert!(matches!(output, Err(BlobStoreError::Unapproved)));
+        assert!(
+            !scratch.0.join("cache").join("fake").exists(),
+            "nothing ran"
+        );
+    }
+
+    /// The path check of macOS and Windows (compiled everywhere, so Linux
+    /// tests it): hashed at first use, re-hashed only when the length or the
+    /// modification time changed, and a mismatch refuses.
+    #[test]
+    fn the_path_check_hashes_at_first_use_and_refuses_a_mismatch() {
+        let scratch = Scratch::new();
+        let binary = scratch.0.join("proton-drive");
+        std::fs::write(&binary, b"approved bytes").expect("binary");
+        let approved = digest_of(&binary);
+
+        assert_eq!(PathCheck::new(approved).verify(&binary), Ok(()));
+        assert_eq!(
+            PathCheck::new(Sha256Digest([1; 32])).verify(&binary),
+            Err(BlobStoreError::Unapproved),
+            "another approved digest refuses on the first use"
+        );
+        assert_eq!(
+            PathCheck::new(approved).verify(&scratch.0.join("missing")),
+            Err(BlobStoreError::Unavailable),
+            "a file that cannot be read is unavailable, not unapproved"
+        );
+    }
+
+    #[test]
+    fn the_path_check_rehashes_only_when_the_length_or_time_changed() {
+        let scratch = Scratch::new();
+        let binary = scratch.0.join("proton-drive");
+        std::fs::write(&binary, b"approved bytes").expect("binary");
+        let approved = digest_of(&binary);
+        let check = PathCheck::new(approved);
+        assert_eq!(check.verify(&binary), Ok(()));
+        let original_time = std::fs::metadata(&binary)
+            .and_then(|metadata| metadata.modified())
+            .expect("modification time");
+
+        // Same length, same time, other bytes: not re-hashed, the residual
+        // the stamp cannot see (documented in HAR-4).
+        std::fs::write(&binary, b"swapped  bytes").expect("same length");
+        set_modified(&binary, original_time);
+        assert_eq!(
+            check.verify(&binary),
+            Ok(()),
+            "an unchanged stamp is trusted"
+        );
+
+        // Same length, later time: re-hashed, and now refused.
+        set_modified(&binary, original_time + std::time::Duration::from_secs(60));
+        assert_eq!(check.verify(&binary), Err(BlobStoreError::Unapproved));
+        assert_eq!(
+            check.verify(&binary),
+            Err(BlobStoreError::Unapproved),
+            "a refused file stays refused: it is hashed again, never trusted"
+        );
+
+        // Another length, whatever the time: refused.
+        std::fs::write(&binary, b"swapped, and longer").expect("longer");
+        set_modified(&binary, original_time);
+        assert_eq!(check.verify(&binary), Err(BlobStoreError::Unapproved));
+
+        // The approved bytes back (a re-install): accepted again.
+        std::fs::write(&binary, b"approved bytes").expect("restored");
+        set_modified(&binary, original_time + std::time::Duration::from_secs(120));
+        assert_eq!(check.verify(&binary), Ok(()));
+    }
+
+    fn set_modified(path: &Path, time: std::time::SystemTime) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(time))
+            .expect("set the modification time");
     }
 }

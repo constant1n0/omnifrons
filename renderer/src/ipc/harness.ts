@@ -1083,14 +1083,16 @@ export type Availability = 'local' | 'remote-only' | 'unknown'
  * Why a record's provider state is not `synced`, as a closed set
  * (`dto.rs`'s `ProviderReasonTag`): `no-remote` (the local-directory
  * provider never confirms), `unprovisioned-secret` (no provider session:
- * the user signs in with `proton-drive auth login`), `provider-unavailable`
- * (retry later), `provider-failed` (a refusal), `locator-broken` (the
+ * the user signs in with `proton-drive auth login`), `provider-unapproved`
+ * (the approved program changed: approve it again in the provider settings),
+ * `provider-unavailable` (retry later), `provider-failed` (a refusal), `locator-broken` (the
  * provider copy and the device copy are both gone: terminal), `other` (a
  * token this version does not know).
  */
 export type ProviderReason =
   | 'no-remote'
   | 'unprovisioned-secret'
+  | 'provider-unapproved'
   | 'provider-unavailable'
   | 'provider-failed'
   | 'locator-broken'
