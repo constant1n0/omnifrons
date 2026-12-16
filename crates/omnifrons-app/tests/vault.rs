@@ -239,6 +239,72 @@ fn a_sibling_whose_name_starts_like_a_workspace_is_not_inside_it() {
     assert!(VaultRoot::new(&sibling, &[&ws], &area).is_ok());
 }
 
+/// An absent work area is compared where it would canonicalize: behind a
+/// link that resolves into the vault, it lies inside the vault even though
+/// its configured path names a different directory. Nothing is created
+/// while the check runs.
+#[test]
+#[cfg(unix)]
+fn an_absent_work_area_behind_a_link_into_the_vault_is_refused() {
+    let fixture = Fixture::new("area-link");
+    let ws = workspace(&fixture.dir("ws"));
+    let vault = fixture.dir("vault");
+    let link = fixture.0.join("state");
+    std::os::unix::fs::symlink(&vault, &link).expect("symlink");
+    let area = link.join("omnifrons").join("area");
+
+    assert_eq!(
+        VaultRoot::new(&vault, &[&ws], &area),
+        Err(VaultRootError::ContainsWorkArea)
+    );
+    assert!(
+        !vault.join("omnifrons").exists(),
+        "the check must create nothing behind the link"
+    );
+}
+
+/// A work area whose projection has no existing ancestor to anchor on (a
+/// relative path that does not exist) cannot be compared, so the vault is
+/// refused as unusable rather than accepted unchecked.
+#[test]
+fn a_work_area_with_no_existing_ancestor_makes_the_vault_unusable() {
+    let fixture = Fixture::new("area-unanchored");
+    let ws = workspace(&fixture.dir("ws"));
+    let vault = fixture.dir("vault");
+    let relative = PathBuf::from(format!(
+        "omnifrons-absent-relative-area-{}",
+        std::process::id()
+    ));
+    assert!(!relative.exists(), "the relative path must not exist");
+
+    assert_eq!(
+        VaultRoot::new(&vault, &[&ws], &relative),
+        Err(VaultRootError::Unusable)
+    );
+    assert!(!relative.exists(), "the check must create nothing");
+}
+
+/// A work area path that ends in `..` under a missing directory has no
+/// last component to project, so the vault is refused as unusable. POSIX
+/// only: Windows resolves `..` lexically before the lookup.
+#[test]
+#[cfg(unix)]
+fn a_work_area_that_cannot_be_projected_makes_the_vault_unusable() {
+    let fixture = Fixture::new("area-unprojectable");
+    let ws = workspace(&fixture.dir("ws"));
+    let vault = fixture.dir("vault");
+    let area = fixture.0.join("absent").join("..");
+
+    assert_eq!(
+        VaultRoot::new(&vault, &[&ws], &area),
+        Err(VaultRootError::Unusable)
+    );
+    assert!(
+        !fixture.0.join("absent").exists(),
+        "the check must create nothing"
+    );
+}
+
 /// A port that answers a fixed listing and counts its calls.
 struct FakePort {
     answer: Result<VaultListing, VaultInventoryError>,
