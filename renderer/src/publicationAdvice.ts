@@ -17,7 +17,7 @@ const SENTENCES = {
   pending: 'Not uploaded yet.',
   unavailable: 'Not uploaded: Proton Drive could not be reached. Retry later.',
   failed: 'Proton Drive refused this file. Retrying will not help until that changes.',
-  locatorBroken: 'The file is gone from this device and from Proton Drive. Publish it again from a copy you still have.',
+  locatorBroken: 'The file is gone from this device and from Proton Drive, so it can no longer be uploaded or downloaded.',
   remoteOnly: 'Stored in Proton Drive only. Download it to use it on this device.',
 } as const
 
