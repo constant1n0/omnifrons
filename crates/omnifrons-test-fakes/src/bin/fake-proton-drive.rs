@@ -1,5 +1,5 @@
-//! A fake `proton-drive` for `tests/proton_drive_cli.rs`: it reproduces, for
-//! exactly the commands `ProtonDriveCliBlobStore` runs, the contract of the
+//! A fake `proton-drive` for the adapters' `tests/proton_drive_cli.rs`: it
+//! reproduces, for exactly the commands `ProtonDriveCliBlobStore` runs, the contract of the
 //! official CLI read from ProtonDriveApps/sdk at commit
 //! f62d64338074b566cd5a3d1710a24fa38afacdd6 (tag cs/v0.34.0, `cli/src`):
 //!

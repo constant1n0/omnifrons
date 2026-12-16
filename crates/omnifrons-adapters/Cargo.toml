@@ -40,3 +40,6 @@ nix = { version = "0.31.3", default-features = false, features = ["dir", "fs", "
 
 [dev-dependencies]
 omnifrons-app = { path = "../omnifrons-app", features = ["contract-tests"] }
+# The fake `proton-drive` CLI the Proton adapter tests run: a package of its
+# own, so no build of this crate ships it (#276).
+omnifrons-test-fakes = { path = "../omnifrons-test-fakes" }

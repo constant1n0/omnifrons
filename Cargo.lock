@@ -2153,6 +2153,7 @@ dependencies = [
  "nix",
  "omnifrons-app",
  "omnifrons-domain",
+ "omnifrons-test-fakes",
  "serde",
  "serde_json",
  "sha2",
@@ -2204,6 +2205,13 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "omnifrons-test-fakes"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

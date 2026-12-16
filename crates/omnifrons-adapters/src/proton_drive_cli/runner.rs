@@ -11,6 +11,17 @@
 //! process; another process using the same session is outside this
 //! adapter's reach.
 //!
+//! Which bytes run. On Linux the binary is read once, through the same
+//! prober the launch gate uses ([`crate::FsExecutableProber`]), into a sealed
+//! in-memory copy (a `memfd` with every write and resize sealed), and its
+//! digest must equal the approved one: otherwise no call runs. Every call
+//! then executes that copy through `/proc/self/fd/<n>`, made inheritable only
+//! inside the process-wide spawn lock (threat-model PRC-6), so replacing the
+//! file at the path after the check cannot change what runs (#274). On the
+//! other platforms the binary is still spawned by its path, so a swap between
+//! the shell's approval check and the spawn stays a residual risk there
+//! (docs/threat-model.md, HAR-4).
+//!
 //! The deadline of a call starts when the call holds that lock, never
 //! before: time spent queued behind another call (an upload can hold the
 //! lock for hours) is not the call's own time, and a quick call must not be
@@ -67,6 +78,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use omnifrons_app::blob_store::BlobStoreError;
+use omnifrons_domain::executable::Sha256Digest;
 
 /// The variables forwarded when the process has them.
 const INHERITED: [&str; 7] = [
@@ -155,6 +167,12 @@ impl Watch {
     /// Whether the files under the directory (two levels at most) total more
     /// than the bound. A directory that cannot be read counts as within it.
     fn exceeded(&self) -> bool {
+        self.exceeded_with(open_size)
+    }
+
+    /// [`Self::exceeded`] with the open-handle size of a file as a seam: a
+    /// file the seam cannot size counts at its listing size alone.
+    fn exceeded_with(&self, open_size: impl Fn(&Path) -> std::io::Result<u64>) -> bool {
         let mut total = 0_u64;
         let mut pending = vec![(self.dir.clone(), 0_u8)];
         while let Some((dir, depth)) = pending.pop() {
@@ -169,9 +187,7 @@ impl Watch {
                     // The size through an open handle: Windows keeps a stale
                     // directory-entry size for a file another process is
                     // still writing, so the listing alone would miss growth.
-                    let current = std::fs::File::open(entry.path())
-                        .and_then(|file| file.metadata())
-                        .map_or(0, |live| live.len());
+                    let current = open_size(&entry.path()).unwrap_or(0);
                     total = total.saturating_add(current.max(metadata.len()));
                     if total > self.max_bytes {
                         return true;
@@ -185,11 +201,27 @@ impl Watch {
     }
 }
 
+/// The size of the file at `path` read through an open handle.
+fn open_size(path: &Path) -> std::io::Result<u64> {
+    std::fs::File::open(path)
+        .and_then(|file| file.metadata())
+        .map(|live| live.len())
+}
+
 pub(crate) struct Runner {
     binary: PathBuf,
     cache_dir: PathBuf,
     limits: CliLimits,
     environment: Vec<(OsString, OsString)>,
+    /// The digest the approval recorded. Read on Linux only, where the
+    /// sealed copy is checked against it; the other platforms spawn by path.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    approved: Sha256Digest,
+    /// The sealed copy of the binary, made on the first call and kept for
+    /// the runner's life; a copy whose digest differs from `approved` is
+    /// never kept.
+    #[cfg(target_os = "linux")]
+    sealed: Mutex<Option<std::fs::File>>,
 }
 
 /// The environment of a call: the allowlisted entries of `source`, then the
@@ -228,14 +260,50 @@ pub(crate) fn owner_only_builder(recursive: bool) -> std::fs::DirBuilder {
 }
 
 impl Runner {
-    pub(crate) fn new(binary: PathBuf, cache_dir: PathBuf, limits: CliLimits) -> Self {
+    pub(crate) fn new(
+        binary: PathBuf,
+        cache_dir: PathBuf,
+        limits: CliLimits,
+        approved: Sha256Digest,
+    ) -> Self {
         let environment = build_environment(std::env::vars_os(), &cache_dir);
         Self {
             binary,
             cache_dir,
             limits,
             environment,
+            approved,
+            #[cfg(target_os = "linux")]
+            sealed: Mutex::new(None),
         }
+    }
+
+    /// A descriptor of the sealed copy of the approved binary, sealing it on
+    /// first use. Unavailable when the binary cannot be read, is not what
+    /// the approval recorded, or is not a launchable executable.
+    #[cfg(target_os = "linux")]
+    fn sealed_copy(&self) -> Result<std::fs::File, BlobStoreError> {
+        use omnifrons_app::{ExecHandle, ExecutableProber, ProbeOutcome};
+
+        let mut held = self.sealed.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.is_none() {
+            let ProbeOutcome::Identity(probed) =
+                crate::FsExecutableProber::new().probe(&self.binary)
+            else {
+                return Err(BlobStoreError::Unavailable);
+            };
+            let ExecHandle::SealedMemory(file) = probed.handle else {
+                return Err(BlobStoreError::Unavailable);
+            };
+            if probed.identity.sha256 != self.approved {
+                return Err(BlobStoreError::Unavailable);
+            }
+            *held = Some(file);
+        }
+        held.as_ref()
+            .ok_or(BlobStoreError::Unavailable)?
+            .try_clone()
+            .map_err(|_| BlobStoreError::Unavailable)
     }
 
     /// Run the binary with `args` (never empty: the binary with no
@@ -262,25 +330,18 @@ impl Runner {
         self.run_watched(args, class, Some(&watch))
     }
 
-    fn run_watched(
-        &self,
-        args: &[OsString],
-        class: Class,
-        watch: Option<&Watch>,
-    ) -> Result<Output, BlobStoreError> {
-        if args.is_empty() {
-            return Err(BlobStoreError::Unavailable);
-        }
-        owner_only_builder(true)
-            .create(&self.cache_dir)
-            .map_err(|_| BlobStoreError::Unavailable)?;
-        let _serial = CLI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        // After the lock, so the time spent queued is not this call's.
-        let deadline = Instant::now()
-            + match class {
-                Class::Quick => self.limits.deadline,
-                Class::Transfer => self.limits.transfer_deadline,
-            };
+    /// Start the approved binary with `args`: on Linux the sealed copy, on
+    /// the other platforms the path.
+    fn spawn(&self, args: &[OsString]) -> Result<Child, BlobStoreError> {
+        // The approved bytes, sealed, before anything is spawned.
+        #[cfg(target_os = "linux")]
+        let sealed = self.sealed_copy()?;
+        #[cfg(target_os = "linux")]
+        let mut command = {
+            use std::os::fd::AsRawFd as _;
+            Command::new(format!("/proc/self/fd/{}", sealed.as_raw_fd()))
+        };
+        #[cfg(not(target_os = "linux"))]
         let mut command = Command::new(&self.binary);
         command
             .args(args)
@@ -302,11 +363,39 @@ impl Runner {
             // CREATE_NO_WINDOW: a desktop app must not flash a console.
             command.creation_flags(0x0800_0000);
         }
-        let spawned = {
-            let _spawn = omnifrons_app::spawn_lock::spawn_lock();
-            command.spawn()
-        };
-        let mut child = spawned.map_err(|_| BlobStoreError::Unavailable)?;
+        let _spawn = omnifrons_app::spawn_lock::spawn_lock();
+        // The duplicate is close-on-exec like every descriptor here; it is
+        // inheritable only while the lock is held, so no other fork of this
+        // process can carry it (PRC-6), and the parent's copy is closed
+        // before the lock is released.
+        #[cfg(target_os = "linux")]
+        inheritable(&sealed, true).map_err(|_| BlobStoreError::Unavailable)?;
+        let spawned = command.spawn();
+        #[cfg(target_os = "linux")]
+        drop(sealed);
+        spawned.map_err(|_| BlobStoreError::Unavailable)
+    }
+
+    fn run_watched(
+        &self,
+        args: &[OsString],
+        class: Class,
+        watch: Option<&Watch>,
+    ) -> Result<Output, BlobStoreError> {
+        if args.is_empty() {
+            return Err(BlobStoreError::Unavailable);
+        }
+        owner_only_builder(true)
+            .create(&self.cache_dir)
+            .map_err(|_| BlobStoreError::Unavailable)?;
+        let _serial = CLI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        // After the lock, so the time spent queued is not this call's.
+        let deadline = Instant::now()
+            + match class {
+                Class::Quick => self.limits.deadline,
+                Class::Transfer => self.limits.transfer_deadline,
+            };
+        let mut child = self.spawn(args)?;
         let mut stdout = Pipe::new(read_pipe(child.stdout.take()), self.limits.stdout_limit);
         let mut stderr = Pipe::new(read_pipe(child.stderr.take()), STDERR_LIMIT);
         let mut step = MIN_POLL;
@@ -365,6 +454,18 @@ impl Runner {
     }
 }
 
+/// Make `file` inheritable across `exec` (or close-on-exec again).
+#[cfg(target_os = "linux")]
+fn inheritable(file: &std::fs::File, yes: bool) -> nix::Result<()> {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+    let flags = if yes {
+        FdFlag::empty()
+    } else {
+        FdFlag::FD_CLOEXEC
+    };
+    fcntl(file, FcntlArg::F_SETFD(flags)).map(|_| ())
+}
+
 /// Kill a call that outgrew its [`Watch`] and describe it.
 fn killed_over_bound(child: &mut Child) -> Output {
     let _ = stop(child);
@@ -397,16 +498,35 @@ fn stop(child: &mut Child) -> BlobStoreError {
 fn exit_status(child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
     #[cfg(any(target_os = "android", target_os = "freebsd", target_os = "linux",))]
     {
-        use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
-        let pid = nix::unistd::Pid::from_raw(
-            i32::try_from(child.id()).map_err(|_| std::io::ErrorKind::InvalidInput)?,
-        );
-        let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
-        match waitid(Id::Pid(pid), flags) {
-            Ok(WaitStatus::StillAlive) | Err(nix::errno::Errno::EINTR) => return Ok(None),
-            Ok(_) => kill_group(child),
-            Err(errno) => return Err(std::io::Error::from(errno)),
-        }
+        exit_status_with(child, |pid| {
+            use nix::sys::wait::{Id, WaitPidFlag, waitid};
+            let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+            waitid(Id::Pid(pid), flags)
+        })
+    }
+    #[cfg(not(any(target_os = "android", target_os = "freebsd", target_os = "linux",)))]
+    {
+        child.try_wait()
+    }
+}
+
+/// [`exit_status`] with the `waitid(WNOWAIT)` call of the child as a seam, so
+/// a test can inject its result. `EINTR` is "not seen exited yet" (the next
+/// poll asks again); any other errno is an error that stops the call; an
+/// exit kills the group first and only then reaps.
+#[cfg(any(target_os = "android", target_os = "freebsd", target_os = "linux",))]
+fn exit_status_with(
+    child: &mut Child,
+    waitid: impl FnOnce(nix::unistd::Pid) -> nix::Result<nix::sys::wait::WaitStatus>,
+) -> std::io::Result<Option<ExitStatus>> {
+    use nix::sys::wait::WaitStatus;
+    let pid = nix::unistd::Pid::from_raw(
+        i32::try_from(child.id()).map_err(|_| std::io::ErrorKind::InvalidInput)?,
+    );
+    match waitid(pid) {
+        Ok(WaitStatus::StillAlive) | Err(nix::errno::Errno::EINTR) => return Ok(None),
+        Ok(_) => kill_group(child),
+        Err(errno) => return Err(std::io::Error::from(errno)),
     }
     child.try_wait()
 }
@@ -521,9 +641,19 @@ mod tests {
     use std::ffi::OsString;
     use std::path::Path;
 
-    use super::build_environment;
     #[cfg(target_os = "linux")]
-    use super::{Class, CliLimits, Runner};
+    use super::{Class, CliLimits, Runner, exit_status, exit_status_with};
+    use super::{Watch, build_environment};
+
+    /// The digest an approval of the executable at `path` records.
+    #[cfg(target_os = "linux")]
+    fn approved_digest(path: &str) -> omnifrons_domain::executable::Sha256Digest {
+        use omnifrons_app::{ExecutableProber, ProbeOutcome};
+        match crate::FsExecutableProber::new().probe(Path::new(path)) {
+            ProbeOutcome::Identity(probed) => probed.identity.sha256,
+            _ => panic!("{path} is a launchable executable"),
+        }
+    }
 
     fn pair(key: &str, value: &str) -> (OsString, OsString) {
         (OsString::from(key), OsString::from(value))
@@ -577,6 +707,7 @@ mod tests {
             std::path::PathBuf::from("/bin/sh"),
             dir.join("cache"),
             CliLimits::default(),
+            approved_digest("/bin/sh"),
         );
         let script = format!("/bin/sleep 30 & echo $! > '{}'; exit 0", pid_file.display());
 
@@ -619,5 +750,129 @@ mod tests {
             "the call returns once the group is killed: {elapsed:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// A directory with one file of `len` bytes, and a watch of `max_bytes`
+    /// over it.
+    fn watched_file(name: &str, len: usize, max_bytes: u64) -> (std::path::PathBuf, Watch) {
+        let dir =
+            std::env::temp_dir().join(format!("omnifrons-watch-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        std::fs::write(dir.join("download"), vec![0_u8; len]).expect("file");
+        let watch = Watch {
+            dir: dir.clone(),
+            max_bytes,
+        };
+        (dir, watch)
+    }
+
+    /// #279: the size is also read through an open handle, because Windows
+    /// keeps a stale listing size for a file another process still writes;
+    /// growth only the handle shows counts. The seam answers what the handle
+    /// reports.
+    #[test]
+    fn the_watch_counts_growth_seen_through_an_open_handle() {
+        let (dir, watch) = watched_file("grown", 10, 50);
+
+        assert!(
+            !watch.exceeded_with(|_| Ok(10)),
+            "no growth: within the bound"
+        );
+        assert!(
+            watch.exceeded_with(|_| Ok(100)),
+            "the handle reports more than the listing: past the bound"
+        );
+        assert!(
+            !watch.exceeded_with(|_| Ok(0)),
+            "a handle smaller than the listing never lowers the count below it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #279: a file that cannot be opened still counts at its listing size.
+    #[test]
+    fn the_watch_counts_the_listing_size_when_the_open_fails() {
+        let (dir, watch) = watched_file("unopened", 100, 50);
+        let refuse = |_: &Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+
+        assert!(watch.exceeded_with(refuse), "100 listed bytes are past 50");
+        let (other, within) = watched_file("unopened-within", 10, 50);
+        assert!(
+            !within.exceeded_with(refuse),
+            "10 listed bytes are within 50"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// The real open-handle read, with no seam, agrees with the listing.
+    #[test]
+    fn the_watch_reads_a_real_file_through_a_handle() {
+        let (dir, watch) = watched_file("real", 100, 50);
+        assert!(watch.exceeded());
+        let (other, within) = watched_file("real-within", 10, 50);
+        assert!(!within.exceeded());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// A child that has exited but is not reaped, in its own group.
+    #[cfg(target_os = "linux")]
+    fn exited_child() -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("/bin/true")
+            .process_group(0)
+            .spawn()
+            .expect("spawns");
+        // Let it exit without reaping it (`waitid` with `WNOWAIT`).
+        let flags = nix::sys::wait::WaitPidFlag::WEXITED | nix::sys::wait::WaitPidFlag::WNOWAIT;
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("pid"));
+        nix::sys::wait::waitid(nix::sys::wait::Id::Pid(pid), flags).expect("it exits");
+        assert!(child.stdout.is_none());
+        child
+    }
+
+    /// #277: `EINTR` from `waitid` means "not seen exited yet", even for a
+    /// child that has exited: the call goes on and the next poll asks
+    /// again, and the real wait then reports the exit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_interrupted_waitid_is_not_exited_yet() {
+        let mut child = exited_child();
+
+        let seen = exit_status_with(&mut child, |_| Err(nix::errno::Errno::EINTR));
+        assert!(matches!(seen, Ok(None)), "EINTR reads as still running");
+
+        let next = exit_status(&mut child).expect("the next poll");
+        assert!(next.is_some_and(|status| status.success()), "then the exit");
+    }
+
+    /// #277: any other errno stops the call with an `io::Error` of that
+    /// errno, and the child is left unreaped and unsignalled for the caller
+    /// to stop.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_waitid_errno_is_an_error_that_stops_the_call() {
+        let mut child = exited_child();
+
+        let seen = exit_status_with(&mut child, |_| Err(nix::errno::Errno::ECHILD));
+        let error = seen.expect_err("ECHILD is an error, not a finished call");
+        assert_eq!(error.raw_os_error(), Some(nix::errno::Errno::ECHILD as i32));
+
+        let reaped = child.try_wait().expect("still its child");
+        assert!(
+            reaped.is_some_and(|status| status.success()),
+            "never reaped by the error"
+        );
+    }
+
+    /// The injected result of a still-running child reads as running.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_waitid_that_sees_nothing_is_not_exited_yet() {
+        let mut child = exited_child();
+
+        let seen = exit_status_with(&mut child, |_| Ok(nix::sys::wait::WaitStatus::StillAlive));
+        assert!(matches!(seen, Ok(None)));
+        let _ = child.wait();
     }
 }

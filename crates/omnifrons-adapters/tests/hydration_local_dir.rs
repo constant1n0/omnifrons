@@ -329,6 +329,15 @@ fn a_failed_commit_leaves_no_staged_file_and_no_visible_copy() {
     );
 }
 
+/// The fake `proton-drive` CLI (built on demand by `omnifrons-test-fakes`)
+/// and the digest an approval of it would record.
+fn fake_proton_drive() -> (PathBuf, Sha256Digest) {
+    use sha2::{Digest, Sha256};
+    let path = omnifrons_test_fakes::fake_proton_drive();
+    let digest = Sha256Digest(Sha256::digest(std::fs::read(&path).expect("the fake")).into());
+    (path, digest)
+}
+
 /// A Proton Drive source (the fake CLI) whose device copy is gone, so every
 /// read downloads: the remote holds `BODY`, and `record` describes it.
 fn remote_only_proton(
@@ -341,12 +350,14 @@ fn remote_only_proton(
     let local = store(dir, "src");
     let record = seed(&local, BODY);
     let device_path = DeviceAssetPath::open(&dir.path().join("src"), &[]).expect("device path");
+    let (binary, approved) = fake_proton_drive();
     let proton = omnifrons_adapters::ProtonDriveCliBlobStore::new(
-        PathBuf::from(env!("CARGO_BIN_EXE_fake-proton-drive")),
+        binary,
         local,
         &device_path,
         AssetRootId::new("src").expect("valid"),
         dir.path().join("cache"),
+        approved,
     );
     let locator = record.provider.locator.clone().expect("a locator");
     proton.upload(&locator).expect("upload to the fake remote");

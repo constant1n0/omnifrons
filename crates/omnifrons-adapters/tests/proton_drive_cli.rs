@@ -21,6 +21,15 @@ use serde_json::Value;
 const ROOT: &str = "root-one";
 const BODY: &[u8] = b"the heavy asset bytes, sent to the remote and read back";
 
+/// The fake `proton-drive` CLI (built on demand by `omnifrons-test-fakes`)
+/// and the digest an approval of it would record.
+fn fake_proton_drive() -> (PathBuf, Sha256Digest) {
+    use sha2::{Digest, Sha256};
+    let path = omnifrons_test_fakes::fake_proton_drive();
+    let digest = Sha256Digest(Sha256::digest(std::fs::read(&path).expect("the fake")).into());
+    (path, digest)
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -64,12 +73,14 @@ impl Harness {
         let tmp = TempDir::new();
         let device = DeviceAssetPath::open(&tmp.0.join("device"), &[]).expect("device path");
         let local = LocalDirBlobStore::open(&device, AssetRootId::new(ROOT).expect("root"));
+        let (binary, approved) = fake_proton_drive();
         let mut store = ProtonDriveCliBlobStore::new(
-            PathBuf::from(env!("CARGO_BIN_EXE_fake-proton-drive")),
+            binary,
             local,
             &device,
             AssetRootId::new(ROOT).expect("root"),
             tmp.0.join("cache").join("proton"),
+            approved,
         );
         if let Some(limits) = limits {
             store = store.with_limits(limits);
@@ -803,6 +814,7 @@ fn a_binary_that_cannot_start_is_unavailable() {
         &device,
         AssetRootId::new(ROOT).expect("root"),
         tmp.0.join("cache"),
+        Sha256Digest([0; 32]),
     );
     let mut staged = store.stage(&identity()).expect("stage");
     staged.write_all(BODY).expect("write");
@@ -810,6 +822,102 @@ fn a_binary_that_cannot_start_is_unavailable() {
 
     assert_eq!(store.upload(&locator), Err(BlobStoreError::Unavailable));
     assert_eq!(store.confirm(&locator), Err(BlobStoreError::Unavailable));
+}
+
+/// A store over a copy of the fake at `tmp/bin/proton-drive`, approved with
+/// `approved`, and one committed device copy to call it about.
+#[cfg(target_os = "linux")]
+fn store_over_a_copy(
+    tmp: &TempDir,
+    approved: Sha256Digest,
+) -> (ProtonDriveCliBlobStore, ProviderLocator, PathBuf) {
+    let (fake, _) = fake_proton_drive();
+    let binary = tmp.0.join("bin").join("proton-drive");
+    std::fs::create_dir_all(binary.parent().expect("parent")).expect("bin dir");
+    std::fs::copy(fake, &binary).expect("copy of the fake");
+    let device = DeviceAssetPath::open(&tmp.0.join("device"), &[]).expect("device path");
+    let local = LocalDirBlobStore::open(&device, AssetRootId::new(ROOT).expect("root"));
+    let store = ProtonDriveCliBlobStore::new(
+        binary.clone(),
+        local,
+        &device,
+        AssetRootId::new(ROOT).expect("root"),
+        tmp.0.join("cache"),
+        approved,
+    );
+    let mut staged = store.stage(&identity()).expect("stage");
+    staged.write_all(BODY).expect("write");
+    let locator = staged.commit().expect("commit");
+    (store, locator, binary)
+}
+
+/// Put an executable at `path` (through a rename, as a swap would) that
+/// leaves `marker` behind when it runs.
+#[cfg(target_os = "linux")]
+fn swap_in_a_marker_script(path: &Path, marker: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let staged = path.with_extension("swap");
+    std::fs::write(
+        &staged,
+        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+    )
+    .expect("script");
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    std::fs::rename(&staged, path).expect("swap");
+}
+
+/// #274: the call runs the bytes that were approved, never whatever the path
+/// holds by then. The path is swapped after the first call sealed the copy.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_binary_swapped_after_the_check_does_not_run() {
+    use sha2::{Digest, Sha256};
+    let tmp = TempDir::new();
+    let (_, approved) = fake_proton_drive();
+    let (store, locator, binary) = store_over_a_copy(&tmp, approved);
+    let marker = tmp.0.join("swapped-binary-ran");
+    assert_eq!(store.upload(&locator), Ok(()), "the approved bytes run");
+
+    swap_in_a_marker_script(&binary, &marker);
+    assert_ne!(
+        Sha256::digest(std::fs::read(&binary).expect("swapped")).as_slice(),
+        approved.0.as_slice(),
+        "the path now holds other bytes"
+    );
+
+    assert!(
+        store
+            .confirm(&locator)
+            .expect("the sealed copy answers")
+            .is_some(),
+        "the sealed copy still confirms the object"
+    );
+    assert!(!marker.exists(), "the swapped binary never ran");
+}
+
+/// #274: a binary that is not the approved one (swapped before the first
+/// call, or approved under another digest) makes every call unavailable and
+/// runs nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_binary_that_is_not_the_approved_one_never_runs() {
+    let tmp = TempDir::new();
+    let (_, approved) = fake_proton_drive();
+    let (store, locator, binary) = store_over_a_copy(&tmp, approved);
+    let marker = tmp.0.join("swapped-binary-ran");
+    swap_in_a_marker_script(&binary, &marker);
+
+    assert_eq!(store.upload(&locator), Err(BlobStoreError::Unavailable));
+    assert_eq!(store.confirm(&locator), Err(BlobStoreError::Unavailable));
+    assert!(!marker.exists(), "the swapped binary never ran");
+    assert!(
+        !tmp.0
+            .join("cache")
+            .join("fake")
+            .join("calls.jsonl")
+            .exists(),
+        "the approved binary did not run either"
+    );
 }
 
 #[test]

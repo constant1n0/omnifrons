@@ -53,6 +53,7 @@ use omnifrons_app::blob_store::{
     BlobStoreError, BlobStorePort, DeviceAssetPath, ProviderCapabilities, ProviderConfirmation,
     PublishMode, QuotaVisibility, StagedObject,
 };
+use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::publication::{AssetRootId, ProviderLocator, PublicationIdentity};
 
 use crate::LocalDirBlobStore;
@@ -73,6 +74,7 @@ pub struct ProtonDriveCliBlobStore {
     asset_root_id: AssetRootId,
     binary: PathBuf,
     cache_dir: PathBuf,
+    approved: Sha256Digest,
     runner: Runner,
 }
 
@@ -91,6 +93,13 @@ impl ProtonDriveCliBlobStore {
     /// directory (`PROTON_DRIVE_CACHE_DIR`) and this adapter's download
     /// scratch; it is created owner-only on first use.
     ///
+    /// `approved` is the SHA-256 the approval of `binary` recorded. On Linux
+    /// the binary is read once into a sealed in-memory copy that must hash
+    /// to it, and every call runs that copy: a file put at `binary`'s path
+    /// afterwards never runs, and a binary that does not match makes every
+    /// call `Unavailable`. Elsewhere the binary is still spawned by its path
+    /// (a residual: docs/threat-model.md, HAR-4).
+    ///
     /// `device_path` is a parameter of its own because the committed file's
     /// path is the argument of `upload`, and `LocalDirBlobStore` exposes no
     /// path.
@@ -101,21 +110,33 @@ impl ProtonDriveCliBlobStore {
         device_path: &DeviceAssetPath,
         asset_root_id: AssetRootId,
         cache_dir: PathBuf,
+        approved: Sha256Digest,
     ) -> Self {
         Self {
             local,
             device_root: device_path.path().to_path_buf(),
             asset_root_id,
-            runner: Runner::new(binary.clone(), cache_dir.clone(), CliLimits::default()),
+            runner: Runner::new(
+                binary.clone(),
+                cache_dir.clone(),
+                CliLimits::default(),
+                approved,
+            ),
             binary,
             cache_dir,
+            approved,
         }
     }
 
     /// The same provider with other call bounds (a test's).
     #[must_use]
     pub fn with_limits(mut self, limits: CliLimits) -> Self {
-        self.runner = Runner::new(self.binary.clone(), self.cache_dir.clone(), limits);
+        self.runner = Runner::new(
+            self.binary.clone(),
+            self.cache_dir.clone(),
+            limits,
+            self.approved,
+        );
         self
     }
 
