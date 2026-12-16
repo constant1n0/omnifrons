@@ -1315,12 +1315,19 @@ mod tests {
             Some("locator-broken"),
             "never marked broken from a device that never held the copy"
         );
+        // The fake must have run (its call log exists and shows the remote
+        // lookup), so "no upload" below is an observation, not a log that
+        // was never written.
         let calls = std::fs::read_to_string(
             device
                 .path()
                 .join("work-area/proton-drive-cache/fake/calls.jsonl"),
         )
-        .unwrap_or_default();
+        .expect("the fake's call log: the retry consulted the remote");
+        assert!(
+            calls.contains("\"list\""),
+            "the retry looked the object up at the remote: {calls}"
+        );
         assert!(
             !calls.contains("\"upload\""),
             "nothing was uploaded: {calls}"

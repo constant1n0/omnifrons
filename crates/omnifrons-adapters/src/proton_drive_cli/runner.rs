@@ -301,8 +301,24 @@ impl PathCheck {
 
     fn hash(path: &Path) -> std::io::Result<(Stamp, Sha256Digest)> {
         use sha2::{Digest, Sha256};
-        let mut file = std::fs::File::open(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        // Never wait on a FIFO with no writer: this runs under the CLI lock
+        // and before any deadline. The open returns at once, and the type
+        // check on the handle refuses anything but a regular file.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            nix::fcntl::OFlag::O_NONBLOCK.bits(),
+        );
+        let mut file = options.open(path)?;
         let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the approved binary is not a regular file",
+            ));
+        }
         let stamp = Stamp {
             len: metadata.len(),
             modified: metadata.modified()?,
@@ -1136,6 +1152,32 @@ mod tests {
             PathCheck::new(approved).verify(&scratch.0.join("missing")),
             Err(BlobStoreError::Unavailable),
             "a file that cannot be read is unavailable, not unapproved"
+        );
+    }
+
+    /// A path swapped for a FIFO is refused at once: the check runs under
+    /// the process-wide CLI lock and before any deadline, so an open that
+    /// waited for a writer would stall every later provider call.
+    #[cfg(unix)]
+    #[test]
+    fn the_path_check_refuses_a_fifo_without_blocking() {
+        let scratch = Scratch::new();
+        let fifo = scratch.0.join("proton-drive");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(PathCheck::new(Sha256Digest([1; 32])).verify(&path));
+        });
+
+        let verdict = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the check blocked on the FIFO");
+
+        assert_eq!(
+            verdict,
+            Err(BlobStoreError::Unavailable),
+            "not a regular file: unavailable, as an unreadable binary is"
         );
     }
 

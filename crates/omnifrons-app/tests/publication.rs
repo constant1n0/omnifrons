@@ -1220,6 +1220,47 @@ fn an_absent_session_renders_unprovisioned_and_blocks_only_the_upload() {
     assert_eq!(fixture.steps(), registered_steps(StepOutcome::Deferred));
 }
 
+/// #280: a provider binary that changed since its approval renders
+/// `provider-unapproved`. Like an absent session it blocks only the upload
+/// and waits on the user (`pending`, the step `deferred`), so a retry after
+/// the binary is approved again can still upload it. The Catalog keeps the
+/// reason the renderer turns into its advice.
+#[test]
+fn a_changed_provider_binary_renders_unapproved_and_blocks_only_the_upload() {
+    let mut fixture = Fixture::new("step9-unapproved");
+    fixture
+        .provider
+        .script_upload(Err(BlobStoreError::Unapproved));
+
+    let (published, events) = publish_report(&mut fixture);
+
+    assert_eq!(published.provider, Some(ProviderOutcome::Unapproved));
+    assert_eq!(
+        published
+            .provider
+            .as_ref()
+            .and_then(ProviderOutcome::reason),
+        Some("provider-unapproved")
+    );
+    assert_eq!(published.state, ArtifactState::Registered);
+    assert_eq!(published.cleanup, CleanupOutcome::Removed);
+    assert_eq!(fixture.provider.confirm_count(), 0);
+    let last = events.last().expect("a state event");
+    assert_eq!(last.provider_state, Some(ProviderState::Pending));
+    assert_eq!(last.provider_reason.as_deref(), Some("provider-unapproved"));
+    let record = fixture
+        .catalog
+        .find(&published.record.publication_id)
+        .expect("find")
+        .expect("the record");
+    assert_eq!(record.provider.state, ProviderState::Pending);
+    assert_eq!(
+        record.provider.reason.as_deref(),
+        Some("provider-unapproved")
+    );
+    assert_eq!(fixture.steps(), registered_steps(StepOutcome::Deferred));
+}
+
 /// HAP-001-R30: `failed` only for a non-retryable refusal.
 #[test]
 fn a_refusal_renders_provider_failed() {
@@ -2705,6 +2746,74 @@ fn an_error_for_a_later_publication_keeps_the_registered_ones_for_step_9() {
     assert_eq!(first.provider.state, ProviderState::Synced);
     assert!(pass.registered[0].published.provider_recorded);
     assert_eq!(upload_entry(&fixture).0, StepOutcome::Ok);
+}
+
+/// #280: a publication whose registration stands but whose deferred
+/// cleanup line cannot be journaled is still returned for step 9, beside
+/// the error that ends the pass. The publication after it is left for a
+/// later pass.
+#[test]
+fn a_failed_cleanup_line_still_returns_its_registration_for_step_9() {
+    let mut fixture = Fixture::new("recover-cleanup-fails");
+    let approvals = three_pending_registrations(&mut fixture);
+    let entry_ops = ScriptedEntryOps::always(EntryIdentity::SameFile);
+    let workspace = fixture.workspace();
+    let project = approvals[0].project;
+    // The second publication's deferred-cleanup line cannot be written.
+    let mut journal = FailingNthJournal {
+        inner: &mut fixture.journal,
+        step: JournalStep::Cleanup,
+        skip: 1,
+    };
+
+    let pass = recover_registered(
+        PublishPorts {
+            hasher: &fixture.hasher,
+            provider: &fixture.provider,
+            catalog: &mut fixture.catalog,
+            journal: &mut journal,
+            entry_ops: &entry_ops,
+            clock: &fixture.clock,
+            work_area: &fixture.work_area,
+            workspaces: &[&workspace],
+        },
+        &project,
+        &mut |_| {},
+    )
+    .expect("the pass starts");
+
+    assert!(
+        matches!(
+            pass.error,
+            Some(PublishError::Journal(JournalError::WriteFailed))
+        ),
+        "the error is surfaced: {:?}",
+        pass.error
+    );
+    let ids: Vec<_> = pass
+        .registered
+        .iter()
+        .map(|recovered| recovered.published.record.publication_id)
+        .collect();
+    assert_eq!(
+        ids,
+        [approvals[0].publication_id, approvals[1].publication_id],
+        "the second publication registered before its cleanup line failed"
+    );
+    assert!(
+        pass.registered
+            .iter()
+            .all(|recovered| recovered.published.state == ArtifactState::Registered)
+    );
+    assert!(
+        fixture
+            .catalog
+            .find(&approvals[2].publication_id)
+            .expect("find")
+            .is_none(),
+        "the third publication waits for a later pass"
+    );
+    assert_eq!(fixture.provider.upload_count(), 0, "step 9 has not run");
 }
 
 /// The inline `recover` keeps its contract: it runs step 9 for each

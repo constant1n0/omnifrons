@@ -142,6 +142,17 @@ impl PublicationState {
     pub fn lock_surface(&self) -> MutexGuard<'_, ()> {
         crate::lock_recovery::lock(&self.surface, "publication_surface")
     }
+
+    /// Whether the surface lock is free at this moment, without waiting:
+    /// for tests that assert a transfer runs outside it. Held by the caller
+    /// itself, it reads as taken rather than deadlocking.
+    #[cfg(test)]
+    pub fn surface_is_free(&self) -> bool {
+        !matches!(
+            self.surface.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
 }
 
 #[cfg(test)]

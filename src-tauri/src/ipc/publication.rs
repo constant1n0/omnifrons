@@ -1476,6 +1476,28 @@ fn settle_waiting_transfers(
     Ok(())
 }
 
+/// Record the outcomes of the registrations a restart pass made, then
+/// surface the replay error that ended the pass early, if any: the
+/// registrations made before it keep their step 9 whatever stopped the
+/// later ones. A failure to record an outcome is what the caller sees; the
+/// replay error, its root cause, is logged rather than lost.
+fn settle_then_surface(
+    settle: impl FnOnce() -> Result<(), ShellError>,
+    replay_error: Option<ShellError>,
+) -> Result<(), ShellError> {
+    if let Err(error) = settle() {
+        if let Some(replay) = &replay_error {
+            tracing::warn!(
+                replay = ?replay.code,
+                settlement = ?error.code,
+                "the restart replay ended early, then recording an earlier outcome failed"
+            );
+        }
+        return Err(error);
+    }
+    replay_error.map_or(Ok(()), Err)
+}
+
 /// Every publication of the active project: the Catalog's records, after
 /// the journal is replayed and any `published-local` left without a
 /// registration is registered (HAP-001-R29 -- the restart replay runs
@@ -1513,25 +1535,25 @@ pub fn publications_for_with(
     // Phases 2 and 3, one registration at a time: its retained copy is
     // reverified, uploaded and confirmed without the lock, then its outcome
     // is journaled and appended to the Catalog under the lock, before the
-    // next transfer starts. Each publication's transfer slot is held until
-    // its outcome is recorded, so a retry or hydrate of it is refused
-    // meanwhile. The registrations stand whatever happens here; an outcome
-    // that cannot be recorded is left to the explicit retry.
-    let mut deferred = None;
+    // next transfer starts. Each publication's upload slot is held until
+    // its outcome is recorded, so a publish or a retry of it is refused
+    // meanwhile; a hydrate holds the download slot and may run alongside.
+    // The registrations stand whatever happens here; an outcome that cannot
+    // be recorded is left to the explicit retry.
     if let Some(waiting) = waiting.as_mut() {
-        settle_waiting_transfers(
-            waiting,
-            workspace,
-            publication,
-            &hasher,
-            &mut |provider, record| initial_transfer_outcome(provider, &hasher, record),
+        let replay_error = waiting.error.take();
+        settle_then_surface(
+            || {
+                settle_waiting_transfers(
+                    waiting,
+                    workspace,
+                    publication,
+                    &hasher,
+                    &mut |provider, record| initial_transfer_outcome(provider, &hasher, record),
+                )
+            },
+            replay_error,
         )?;
-        deferred = waiting.error.take();
-    }
-    // A journal error that ended the replay early is surfaced once the
-    // registrations made before it have their outcomes recorded.
-    if let Some(error) = deferred {
-        return Err(error);
     }
 
     // The list is read under the lock.
@@ -4398,6 +4420,71 @@ mod tests {
             "the second transfer starts with the first outcome already recorded"
         );
         assert_eq!(catalog_provider_states(&fixture), 2);
+    }
+
+    /// No transfer of the restart replay runs under the publication surface
+    /// lock (#280): the lock is free while each recovered upload runs, and
+    /// is taken only to record its outcome.
+    #[test]
+    fn the_surface_lock_is_free_while_a_recovered_transfer_runs() {
+        let fixture = Fixture::new("recover-lock-free");
+        two_publications_awaiting_registration(&fixture, &ProviderChoice::Local);
+        let mut waiting = register_waiting_through(&fixture, &ProviderChoice::Local);
+        let hasher = Sha2Hasher::new();
+        let mut free_during_transfer = Vec::new();
+
+        super::settle_waiting_transfers(
+            &mut waiting,
+            &fixture.workspace(),
+            &fixture.publication,
+            &hasher,
+            &mut |provider, record| {
+                free_during_transfer.push(fixture.publication.surface_is_free());
+                super::initial_transfer_outcome(provider, &hasher, record)
+            },
+        )
+        .expect("the outcomes are settled");
+
+        assert_eq!(
+            free_during_transfer,
+            vec![true, true],
+            "neither transfer ran under the surface lock"
+        );
+        assert!(
+            fixture.publication.surface_is_free(),
+            "and none is left held"
+        );
+    }
+
+    /// A replay that ended early is surfaced only after the registrations
+    /// made before it are settled, and is never dropped; a failure to
+    /// settle is what the caller sees instead (#280).
+    #[test]
+    fn a_replay_error_is_surfaced_after_the_earlier_outcomes_are_settled() {
+        let mut settled = false;
+        let surfaced = super::settle_then_surface(
+            || {
+                settled = true;
+                Ok(())
+            },
+            Some(super::invalid("the replay ended early")),
+        );
+        assert!(settled, "the earlier registrations are settled first");
+        assert_eq!(
+            surfaced.expect_err("the replay error is surfaced").message,
+            "the replay ended early"
+        );
+
+        let surfaced = super::settle_then_surface(
+            || Err(super::refused("an outcome could not be recorded")),
+            Some(super::invalid("the replay ended early")),
+        );
+        assert_eq!(
+            surfaced.expect_err("the settlement failure").code,
+            ShellErrorCode::Refused
+        );
+
+        assert_eq!(super::settle_then_surface(|| Ok(()), None), Ok(()));
     }
 
     /// Recovery no longer yields to a hydrate (#280): a hydrate holds the
