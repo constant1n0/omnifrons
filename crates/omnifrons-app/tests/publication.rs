@@ -2523,12 +2523,14 @@ fn a_recovery_that_registers_only_settles_like_the_inline_one() {
 
     let workspace = split.workspace();
     let mut events = Vec::new();
-    let mut recovered = recover_registered(
+    let recovered = recover_registered(
         split.ports(&entry_ops, &[&workspace]),
         &project,
         &mut |event| events.push(event),
     )
     .expect("recover");
+    assert!(recovered.error.is_none());
+    let mut recovered = recovered.registered;
 
     assert_eq!(recovered.len(), 1);
     assert_eq!(split.provider.upload_count(), 0, "no transfer yet");
@@ -2568,4 +2570,227 @@ fn a_recovery_that_registers_only_settles_like_the_inline_one() {
     assert_eq!(recovered[0].published.record, only_record(&split));
     assert!(recovered[0].published.provider_recorded);
     assert_eq!(inline_resumed.len(), 1);
+}
+
+/// A journal that refuses the `skip`-th (zero-based) append of `step` and
+/// forwards everything else, so a failure can land on one publication of a
+/// recovery pass.
+struct FailingNthJournal<'a> {
+    inner: &'a mut InMemoryJournal,
+    step: JournalStep,
+    skip: usize,
+}
+
+impl PublicationJournal for FailingNthJournal<'_> {
+    fn append(&mut self, entry: &JournalEntry) -> Result<(), JournalError> {
+        if let JournalEntry::Step(written) = entry
+            && written.step == self.step
+        {
+            if self.skip == 0 {
+                return Err(JournalError::WriteFailed);
+            }
+            self.skip -= 1;
+        }
+        self.inner.append(entry)
+    }
+
+    fn replay(&self) -> Result<Vec<JournalEntry>, JournalError> {
+        self.inner.replay()
+    }
+}
+
+/// Leave three publications `registration-pending` (published local, the
+/// registration failed) and return their approvals, in journal order.
+fn three_pending_registrations(fixture: &mut Fixture) -> Vec<ArtifactApproval> {
+    let entry_ops = ScriptedEntryOps::always(EntryIdentity::SameFile);
+    let workspace = fixture.workspace();
+    let mut approvals = Vec::new();
+    for (name, bytes) in [
+        ("one.pdf", &b"%PDF-1.7\none\n"[..]),
+        ("two.pdf", &b"%PDF-1.7\ntwo\n"[..]),
+        ("three.pdf", &b"%PDF-1.7\nthree\n"[..]),
+    ] {
+        std::fs::write(fixture.run_dir.join(name), bytes).expect("fixture file");
+        let approval = fixture.approval(name, bytes);
+        let source = fixture.source(name);
+        fixture.catalog.fail_next_register();
+        publish(
+            fixture.ports(&entry_ops, &[&workspace]),
+            &approval,
+            source,
+            &mut |_| {},
+        )
+        .expect("registration-pending is not an error");
+        approvals.push(approval);
+    }
+    approvals
+}
+
+/// #280: an error for one publication of the pass does not discard the
+/// publications already registered in it. The pass returns them with the
+/// error, and each still gets step 9 recorded.
+#[test]
+fn an_error_for_a_later_publication_keeps_the_registered_ones_for_step_9() {
+    let mut fixture = Fixture::new("recover-partial");
+    let approvals = three_pending_registrations(&mut fixture);
+    let entry_ops = ScriptedEntryOps::always(EntryIdentity::SameFile);
+    let workspace = fixture.workspace();
+    let project = approvals[0].project;
+    // The second publication's `registered` line cannot be written.
+    let mut journal = FailingNthJournal {
+        inner: &mut fixture.journal,
+        step: JournalStep::Registered,
+        skip: 1,
+    };
+    let mut events = Vec::new();
+
+    let mut pass = recover_registered(
+        PublishPorts {
+            hasher: &fixture.hasher,
+            provider: &fixture.provider,
+            catalog: &mut fixture.catalog,
+            journal: &mut journal,
+            entry_ops: &entry_ops,
+            clock: &fixture.clock,
+            work_area: &fixture.work_area,
+            workspaces: &[&workspace],
+        },
+        &project,
+        &mut |event| events.push(event),
+    )
+    .expect("the pass starts");
+
+    assert!(
+        matches!(
+            pass.error,
+            Some(PublishError::Journal(JournalError::WriteFailed))
+        ),
+        "the error is surfaced, not swallowed: {:?}",
+        pass.error
+    );
+    assert_eq!(pass.registered.len(), 1, "the first publication survives");
+    assert_eq!(
+        pass.registered[0].published.record.publication_id,
+        approvals[0].publication_id
+    );
+    assert_eq!(
+        pass.registered[0].published.state,
+        ArtifactState::Registered
+    );
+    assert_eq!(fixture.provider.upload_count(), 0, "step 9 has not run");
+
+    fixture
+        .provider
+        .script_confirm(Ok(Some(ProviderConfirmation {
+            kind: "listing-size".to_string(),
+        })));
+    let outcome = transfer_retained_copy(
+        &fixture.provider,
+        &fixture.hasher,
+        &pass.registered[0].published.record,
+    )
+    .expect("the copy verifies");
+    settle_recovered_provider_step(
+        fixture.ports(&entry_ops, &[&workspace]),
+        &mut pass.registered[0],
+        outcome,
+        &mut |event| events.push(event),
+    );
+
+    let first = fixture
+        .catalog
+        .find(&approvals[0].publication_id)
+        .expect("find")
+        .expect("the first publication is in the Catalog");
+    assert_eq!(first.provider.state, ProviderState::Synced);
+    assert!(pass.registered[0].published.provider_recorded);
+    assert_eq!(upload_entry(&fixture).0, StepOutcome::Ok);
+}
+
+/// The inline `recover` keeps its contract: it runs step 9 for each
+/// publication as it registers it, so an error for a later one loses no
+/// outcome. Its return value is the only thing the error discards, and it
+/// still reports the error.
+#[test]
+fn the_inline_recovery_has_recorded_step_9_for_the_first_when_a_later_one_fails() {
+    let mut fixture = Fixture::new("recover-inline-partial");
+    let approvals = three_pending_registrations(&mut fixture);
+    let entry_ops = ScriptedEntryOps::always(EntryIdentity::SameFile);
+    let workspace = fixture.workspace();
+    let project = approvals[0].project;
+    fixture
+        .provider
+        .script_confirm(Ok(Some(ProviderConfirmation {
+            kind: "listing-size".to_string(),
+        })));
+    let mut journal = FailingNthJournal {
+        inner: &mut fixture.journal,
+        step: JournalStep::Registered,
+        skip: 1,
+    };
+
+    let error = recover(
+        PublishPorts {
+            hasher: &fixture.hasher,
+            provider: &fixture.provider,
+            catalog: &mut fixture.catalog,
+            journal: &mut journal,
+            entry_ops: &entry_ops,
+            clock: &fixture.clock,
+            work_area: &fixture.work_area,
+            workspaces: &[&workspace],
+        },
+        &project,
+        &mut |_| {},
+    )
+    .expect_err("the second publication's journal write failed");
+
+    assert!(matches!(
+        error,
+        PublishError::Journal(JournalError::WriteFailed)
+    ));
+    let first = fixture
+        .catalog
+        .find(&approvals[0].publication_id)
+        .expect("find")
+        .expect("the first publication is in the Catalog");
+    assert_eq!(
+        first.provider.state,
+        ProviderState::Synced,
+        "its step 9 was recorded before the error"
+    );
+    assert_eq!(fixture.provider.upload_count(), 1);
+}
+
+/// A pass over one publication with nothing failing returns it and no
+/// error: the previous behavior of `recover_registered`.
+#[test]
+fn a_pass_without_a_failure_returns_every_registration_and_no_error() {
+    let mut fixture = Fixture::new("recover-clean");
+    let approvals = three_pending_registrations(&mut fixture);
+    let entry_ops = ScriptedEntryOps::always(EntryIdentity::SameFile);
+    let workspace = fixture.workspace();
+
+    let pass = recover_registered(
+        fixture.ports(&entry_ops, &[&workspace]),
+        &approvals[0].project,
+        &mut |_| {},
+    )
+    .expect("recover");
+
+    assert!(pass.error.is_none());
+    let ids: Vec<_> = pass
+        .registered
+        .iter()
+        .map(|recovered| recovered.published.record.publication_id)
+        .collect();
+    assert_eq!(
+        ids,
+        approvals
+            .iter()
+            .map(|approval| approval.publication_id)
+            .collect::<Vec<_>>(),
+        "journal order"
+    );
+    assert_eq!(fixture.catalog.list().expect("list").len(), 3);
 }

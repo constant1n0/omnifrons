@@ -64,25 +64,38 @@ pub struct PublicationState {
     /// The publication surface lock: held across a whole approve, publish,
     /// or list, so the Catalog's replay-then-append is never interleaved.
     surface: Mutex<()>,
-    /// The publications whose provider transfer (an upload retry or a
-    /// hydrate) is running, as lowercase hex. A transfer holds no surface
-    /// lock while the CLI moves bytes, so this set is what keeps a second
-    /// transfer of the same publication out.
-    transfers: Mutex<BTreeSet<String>>,
+    /// The provider transfers running, per publication (lowercase hex) and
+    /// kind. A transfer holds no surface lock while the CLI moves bytes, so
+    /// this set is what keeps a second transfer of the same publication and
+    /// kind out.
+    transfers: Mutex<BTreeSet<(String, TransferKind)>>,
 }
 
-/// The right to run one publication's provider transfer, released on drop
-/// (also when the transfer panics).
+/// Which way a provider transfer moves a publication's bytes. An upload
+/// and a download of one publication write different things (the remote
+/// object; this device's copy, which a download only replaces with bytes
+/// that verified against the record), so each kind has its own slot: a
+/// hydrate never holds back an upload, and an upload never a hydrate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TransferKind {
+    /// Step 9's upload: a publish, an explicit retry, or a restart
+    /// recovery.
+    Upload,
+    /// A hydrate: the provider's copy fetched onto this device.
+    Download,
+}
+
+/// The right to run one publication's provider transfer of one kind,
+/// released on drop (also when the transfer panics).
 #[derive(Debug)]
 pub struct TransferGuard<'a> {
-    transfers: &'a Mutex<BTreeSet<String>>,
-    publication: String,
+    transfers: &'a Mutex<BTreeSet<(String, TransferKind)>>,
+    slot: (String, TransferKind),
 }
 
 impl Drop for TransferGuard<'_> {
     fn drop(&mut self) {
-        crate::lock_recovery::lock(self.transfers, "publication_transfers")
-            .remove(&self.publication);
+        crate::lock_recovery::lock(self.transfers, "publication_transfers").remove(&self.slot);
     }
 }
 
@@ -102,20 +115,24 @@ impl PublicationState {
         }
     }
 
-    /// Claim `publication`'s provider transfer: `None` when one is already
-    /// running for it. Taken under the surface lock, together with the
-    /// validation that justifies the transfer, and held across the
-    /// transfer, which runs without the surface lock.
+    /// Claim `publication`'s provider transfer of `kind`: `None` when one of
+    /// that kind is already running for it. Taken under the surface lock,
+    /// together with the validation that justifies the transfer, and held
+    /// across the transfer, which runs without the surface lock.
     #[must_use]
-    pub fn begin_transfer(&self, publication: &PublicationIdentity) -> Option<TransferGuard<'_>> {
-        let hex = publication.to_hex();
+    pub fn begin_transfer(
+        &self,
+        publication: &PublicationIdentity,
+        kind: TransferKind,
+    ) -> Option<TransferGuard<'_>> {
+        let slot = (publication.to_hex(), kind);
         // Lazily: a guard built for a refused claim would release the
         // running transfer's entry when it dropped.
         let claimed = crate::lock_recovery::lock(&self.transfers, "publication_transfers")
-            .insert(hex.clone());
+            .insert(slot.clone());
         claimed.then(|| TransferGuard {
             transfers: &self.transfers,
-            publication: hex,
+            slot,
         })
     }
 
@@ -167,24 +184,66 @@ mod tests {
         assert!(state.surface.try_lock().is_ok(), "released");
     }
 
-    /// One transfer per publication: a second claim of the same one is
-    /// refused while the first guard lives, another publication's is not,
-    /// and dropping the guard (also by a panic) frees it.
+    /// One transfer per publication and kind: a second claim of the same
+    /// one is refused while the first guard lives, another publication's
+    /// is not, and dropping the guard (also by a panic) frees it.
     #[test]
-    fn a_publication_has_one_transfer_at_a_time() {
+    fn a_publication_has_one_transfer_of_a_kind_at_a_time() {
+        use super::TransferKind::Upload;
         let state = PublicationState::under(std::path::Path::new("/tmp/app-data"));
         let one = PublicationIdentity(omnifrons_domain::executable::Sha256Digest([1; 32]));
         let two = PublicationIdentity(omnifrons_domain::executable::Sha256Digest([2; 32]));
-        let guard = state.begin_transfer(&one).expect("claimed");
-        assert!(state.begin_transfer(&one).is_none(), "already running");
-        assert!(state.begin_transfer(&two).is_some(), "another publication");
+        let guard = state.begin_transfer(&one, Upload).expect("claimed");
+        assert!(
+            state.begin_transfer(&one, Upload).is_none(),
+            "already running"
+        );
+        assert!(
+            state.begin_transfer(&two, Upload).is_some(),
+            "another publication"
+        );
         drop(guard);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = state.begin_transfer(&one).expect("claimed again");
+            let _guard = state.begin_transfer(&one, Upload).expect("claimed again");
             panic!("the transfer panicked");
         }));
         assert!(panicked.is_err());
-        assert!(state.begin_transfer(&one).is_some(), "freed by the unwind");
+        assert!(
+            state.begin_transfer(&one, Upload).is_some(),
+            "freed by the unwind"
+        );
+    }
+
+    /// An upload and a download of one publication hold separate slots: a
+    /// hydrate never holds back an upload, nor an upload a hydrate. The
+    /// same kind still excludes itself, and each guard frees only its own.
+    #[test]
+    fn an_upload_and_a_download_of_one_publication_do_not_exclude_each_other() {
+        use super::TransferKind::{Download, Upload};
+        let state = PublicationState::under(std::path::Path::new("/tmp/app-data"));
+        let one = PublicationIdentity(omnifrons_domain::executable::Sha256Digest([1; 32]));
+        let download = state
+            .begin_transfer(&one, Download)
+            .expect("download claimed");
+        let upload = state
+            .begin_transfer(&one, Upload)
+            .expect("upload beside a download");
+        assert!(
+            state.begin_transfer(&one, Download).is_none(),
+            "one download"
+        );
+        assert!(state.begin_transfer(&one, Upload).is_none(), "one upload");
+        drop(upload);
+        assert!(
+            state.begin_transfer(&one, Download).is_none(),
+            "download still held"
+        );
+        assert!(state.begin_transfer(&one, Upload).is_some(), "upload freed");
+        drop(download);
+        assert!(
+            state.begin_transfer(&one, Download).is_some(),
+            "download freed"
+        );
     }
 
     /// S5: a panic while the surface is held poisons its lock; the surface

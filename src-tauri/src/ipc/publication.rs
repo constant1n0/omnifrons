@@ -1098,9 +1098,14 @@ fn initial_transfer_outcome(
     match transfer_retained_copy(provider, hasher, record) {
         Ok(outcome) => outcome,
         Err(refusal @ (TransferRefusal::NoLocalCopy | TransferRefusal::CopyGone)) => {
-            // The copy committed a moment ago is gone: the upload is not
-            // run, and the record is left retryable (never failed), so a
-            // later explicit retry can still upload it.
+            // The copy committed a moment ago is gone here: the upload is
+            // not run, and the record is left `provider-unavailable`, not
+            // failed, because a gone copy may still exist at the remote.
+            // An explicit retry on this device, which held the copy,
+            // decides it: when the remote has the object too, the retry
+            // goes on to the upload; when the remote lacks it, the record
+            // ends `provider-failed` / `locator-broken`, since nothing is
+            // left to upload.
             tracing::warn!(
                 ?refusal,
                 "the retained copy vanished before its upload; the upload was not run"
@@ -1226,11 +1231,15 @@ fn publish_until_registered<'a>(
         &mut sink,
     )?;
     let transfer = if published.state == ArtifactState::Registered {
-        let claimed = publication.begin_transfer(&published.record.publication_id);
+        let claimed = publication.begin_transfer(
+            &published.record.publication_id,
+            crate::publication_state::TransferKind::Upload,
+        );
         if claimed.is_none() {
-            // A retry or a hydrate of this publication holds its transfer
-            // slot: that transfer runs step 9 and records the outcome, so
-            // this publish leaves it alone rather than racing it.
+            // A retry of this publication holds its upload slot: that
+            // transfer runs step 9 and records the outcome, so this publish
+            // leaves it alone rather than racing it. A hydrate holds the
+            // download slot and does not stand in the way.
             tracing::info!("step 9 left to the transfer already in flight for this publication");
         }
         claimed
@@ -1321,6 +1330,10 @@ pub(crate) fn remembered_copies(
 struct WaitingTransfers<'a> {
     provider: OpenedProvider,
     items: Vec<(RecoveredRegistration, TransferGuard<'a>)>,
+    /// The error that ended the replay early, if any. The registrations
+    /// before it are in `items` and still get their step 9; the list
+    /// surfaces this error once they are settled.
+    error: Option<ShellError>,
 }
 
 /// Phase 1 of [`publications_for_with`], run under the surface lock: every
@@ -1370,7 +1383,7 @@ fn register_waiting<'a>(
     let provider = open_provider(publication, workspace, &work_area, asset_root_id, &choice)?;
     let entry_ops = FsOutboxEntryOps::new();
     let clock = SystemClock;
-    let recovered = recover_registered(
+    let pass = recover_registered(
         PublishPorts {
             hasher: &hasher,
             provider: provider.port(),
@@ -1384,18 +1397,83 @@ fn register_waiting<'a>(
         project,
         &mut |_| {},
     )?;
-    let items = recovered
+    let items = pass
+        .registered
         .into_iter()
         .filter(|recovered| recovered.published.state == ArtifactState::Registered)
         .filter_map(|recovered| {
-            // A retry or a hydrate of this publication holds its transfer
+            // A publish or a retry of this publication holds its upload
             // slot: that transfer runs step 9 and records the outcome, so
-            // the recovery leaves it alone rather than racing it.
-            let slot = publication.begin_transfer(&recovered.published.record.publication_id)?;
+            // the recovery leaves it alone rather than racing it. A hydrate
+            // holds the download slot and does not stand in the way.
+            let slot = publication.begin_transfer(
+                &recovered.published.record.publication_id,
+                crate::publication_state::TransferKind::Upload,
+            )?;
             Some((recovered, slot))
         })
         .collect();
-    Ok(Some(WaitingTransfers { provider, items }))
+    Ok(Some(WaitingTransfers {
+        provider,
+        items,
+        error: pass.error.map(ShellError::from),
+    }))
+}
+
+/// Phases 2 and 3 of [`publications_for_with`] for the registrations
+/// [`register_waiting`] made, one publication at a time: its retained copy
+/// is reverified, uploaded and confirmed by `transfer` without the surface
+/// lock, and the outcome is then journaled and appended to the Catalog
+/// under the lock, before the next transfer starts. A crash mid-batch
+/// therefore leaves every finished upload recorded. The publication's
+/// transfer slot is released once its outcome is recorded.
+///
+/// The registrations stand whatever happens here; an outcome that cannot
+/// be recorded is left to the explicit retry.
+///
+/// # Errors
+///
+/// `work-area-invalid` or `destination-invalid` when the work area or the
+/// Catalog cannot be opened to record an outcome; the publications after
+/// that one are left to the explicit retry.
+fn settle_waiting_transfers(
+    waiting: &mut WaitingTransfers<'_>,
+    workspace: &omnifrons_app::WorkspaceRoot,
+    publication: &PublicationState,
+    hasher: &dyn ContentHasher,
+    transfer: &mut dyn FnMut(
+        &dyn BlobStorePort,
+        &omnifrons_domain::publication::CatalogRecord,
+    ) -> ProviderOutcome,
+) -> Result<(), ShellError> {
+    for (mut recovered, slot) in std::mem::take(&mut waiting.items) {
+        let outcome = transfer(waiting.provider.port(), &recovered.published.record);
+        {
+            let _surface = publication.lock_surface();
+            let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
+            let mut journal = JsonlPublicationJournal::open(&work_area)?;
+            let mut catalog = JsonlCatalogStore::open(workspace)?;
+            let entry_ops = FsOutboxEntryOps::new();
+            let clock = SystemClock;
+            settle_recovered_provider_step(
+                PublishPorts {
+                    hasher,
+                    provider: waiting.provider.port(),
+                    catalog: &mut catalog,
+                    journal: &mut journal,
+                    entry_ops: &entry_ops,
+                    clock: &clock,
+                    work_area: &work_area,
+                    workspaces: &[workspace],
+                },
+                &mut recovered,
+                outcome,
+                &mut |_| {},
+            );
+        }
+        drop(slot);
+    }
+    Ok(())
 }
 
 /// Every publication of the active project: the Catalog's records, after
@@ -1432,56 +1510,35 @@ pub fn publications_for_with(
         register_waiting(outbox, workspace, publication, &project, resolve)?
     };
 
-    // Phase 2, without the lock: each registration's retained copy is
-    // reverified, then uploaded and confirmed. Each publication's transfer
-    // slot is held, so a retry or hydrate of it is refused while this runs.
-    let outcomes: Vec<ProviderOutcome> = waiting
-        .as_ref()
-        .map(|waiting| {
-            waiting
-                .items
-                .iter()
-                .map(|(recovered, _slot)| {
-                    initial_transfer_outcome(
-                        waiting.provider.port(),
-                        &hasher,
-                        &recovered.published.record,
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // Phase 3, under the lock again: each outcome is journaled and appended
-    // to the Catalog, then the list is read. The registrations stand
-    // whatever happens here; an outcome that cannot be recorded is left to
-    // the explicit retry.
-    let _surface = publication.lock_surface();
-    let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
-    let mut journal = JsonlPublicationJournal::open(&work_area)?;
-    let mut catalog = JsonlCatalogStore::open(workspace)?;
+    // Phases 2 and 3, one registration at a time: its retained copy is
+    // reverified, uploaded and confirmed without the lock, then its outcome
+    // is journaled and appended to the Catalog under the lock, before the
+    // next transfer starts. Each publication's transfer slot is held until
+    // its outcome is recorded, so a retry or hydrate of it is refused
+    // meanwhile. The registrations stand whatever happens here; an outcome
+    // that cannot be recorded is left to the explicit retry.
+    let mut deferred = None;
     if let Some(waiting) = waiting.as_mut() {
-        let entry_ops = FsOutboxEntryOps::new();
-        let clock = SystemClock;
-        for ((recovered, _slot), outcome) in waiting.items.iter_mut().zip(outcomes) {
-            settle_recovered_provider_step(
-                PublishPorts {
-                    hasher: &hasher,
-                    provider: waiting.provider.port(),
-                    catalog: &mut catalog,
-                    journal: &mut journal,
-                    entry_ops: &entry_ops,
-                    clock: &clock,
-                    work_area: &work_area,
-                    workspaces: &[workspace],
-                },
-                recovered,
-                outcome,
-                &mut |_| {},
-            );
-        }
+        settle_waiting_transfers(
+            waiting,
+            workspace,
+            publication,
+            &hasher,
+            &mut |provider, record| initial_transfer_outcome(provider, &hasher, record),
+        )?;
+        deferred = waiting.error.take();
+    }
+    // A journal error that ended the replay early is surfaced once the
+    // registrations made before it have their outcomes recorded.
+    if let Some(error) = deferred {
+        return Err(error);
     }
 
+    // The list is read under the lock.
+    let _surface = publication.lock_surface();
+    let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
+    let journal = JsonlPublicationJournal::open(&work_area)?;
+    let catalog = JsonlCatalogStore::open(workspace)?;
     let entries = journal.replay()?;
     let verified = remembered_copies(publication);
     let records = catalog.list()?;
@@ -4098,7 +4155,7 @@ mod tests {
 
     /// The publish path's step 9 maps a copy that vanished after the
     /// registration (no device copy to read, or none to upload) to
-    /// `provider-unavailable`: retryable, never failed (#279). A copy that
+    /// `provider-unavailable`: never failed here, the explicit retry decides (#279). A copy that
     /// no longer verifies, or an object larger than the record, is
     /// `provider-failed`.
     #[test]
@@ -4234,6 +4291,173 @@ mod tests {
         assert_eq!(provider_state_lines(&fixture), 1, "recorded once");
         let again = fixture.list_with(&proton());
         assert_eq!(again[0].provider_state, Some(ProviderStateTag::Synced));
+    }
+
+    /// The crash between publish and register, for every publication of the
+    /// fixture: each one's registration, cleanup and upload outcome are gone
+    /// from the journal and the Catalog.
+    fn forget_registrations(fixture: &Fixture) {
+        let journal_path = fixture
+            .publication
+            .work_area
+            .join("journal/publications.jsonl");
+        let journal = std::fs::read_to_string(&journal_path).expect("journal");
+        let kept: Vec<&str> = journal
+            .lines()
+            .filter(|line| {
+                !line.contains("\"step\":\"registered\"")
+                    && !line.contains("\"step\":\"cleanup\"")
+                    && !line.contains("\"step\":\"provider-upload\"")
+            })
+            .collect();
+        std::fs::write(&journal_path, format!("{}\n", kept.join("\n"))).expect("truncate");
+        std::fs::remove_file(fixture.project.path().join(".omnifrons/catalog.jsonl"))
+            .expect("erase the records");
+    }
+
+    /// How many provider-state lines the Catalog holds.
+    fn catalog_provider_states(fixture: &Fixture) -> usize {
+        fixture
+            .catalog_text()
+            .matches("\"event\":\"provider-state\"")
+            .count()
+    }
+
+    /// Publish `report.pdf` and `stray.png` through `choice`, then forget
+    /// both registrations, as a crash before the register would.
+    fn two_publications_awaiting_registration(
+        fixture: &Fixture,
+        choice: &ProviderChoice,
+    ) -> (String, String) {
+        let report = fixture.approve("report.pdf", PDF).expect("approved");
+        fixture
+            .publish_with(choice, &report.approval_id)
+            .0
+            .expect("published");
+        let stray = fixture.approve("stray.png", PNG).expect("approved");
+        fixture
+            .publish_with(choice, &stray.approval_id)
+            .0
+            .expect("published");
+        forget_registrations(fixture);
+        (report.publication_id, stray.publication_id)
+    }
+
+    /// Phase 1 of the restart replay through `choice`, run the way the list
+    /// runs it.
+    fn register_waiting_through<'a>(
+        fixture: &'a Fixture,
+        choice: &ProviderChoice,
+    ) -> super::WaitingTransfers<'a> {
+        let workspace = fixture.workspace();
+        let project = super::derive_project_identity(&Sha2Hasher::new(), &workspace);
+        let _surface = fixture.publication.lock_surface();
+        super::register_waiting(
+            &fixture.outbox,
+            &workspace,
+            &fixture.publication,
+            &project,
+            &mut || Ok(choice.clone()),
+        )
+        .expect("the replay registers")
+        .expect("something is waiting")
+    }
+
+    /// Each recovered publication's outcome is recorded as soon as its own
+    /// transfer ends, before the next transfer starts (#280): a crash
+    /// mid-batch leaves the finished uploads recorded.
+    #[test]
+    fn each_recovered_outcome_is_recorded_before_the_next_transfer_starts() {
+        let fixture = Fixture::new("recover-incremental");
+        two_publications_awaiting_registration(&fixture, &ProviderChoice::Local);
+        let mut waiting = register_waiting_through(&fixture, &ProviderChoice::Local);
+        assert_eq!(waiting.items.len(), 2);
+        assert_eq!(catalog_provider_states(&fixture), 0, "nothing recorded yet");
+        let hasher = Sha2Hasher::new();
+        let mut recorded_when_a_transfer_starts = Vec::new();
+
+        super::settle_waiting_transfers(
+            &mut waiting,
+            &fixture.workspace(),
+            &fixture.publication,
+            &hasher,
+            &mut |provider, record| {
+                recorded_when_a_transfer_starts.push(catalog_provider_states(&fixture));
+                // The local provider's own outcome equals the registered
+                // state and records nothing; a differing outcome does.
+                let real = super::initial_transfer_outcome(provider, &hasher, record);
+                assert!(matches!(real, super::ProviderOutcome::Pending { .. }));
+                super::ProviderOutcome::Unavailable
+            },
+        )
+        .expect("the outcomes are settled");
+
+        assert_eq!(
+            recorded_when_a_transfer_starts,
+            vec![0, 1],
+            "the second transfer starts with the first outcome already recorded"
+        );
+        assert_eq!(catalog_provider_states(&fixture), 2);
+    }
+
+    /// Recovery no longer yields to a hydrate (#280): a hydrate holds the
+    /// download slot, and the restart replay still claims the upload slot
+    /// and runs step 9.
+    #[cfg(unix)]
+    #[test]
+    fn recovery_proceeds_while_a_hydrate_holds_the_download_slot() {
+        use crate::publication_state::TransferKind;
+
+        let fixture = Fixture::new("recover-over-hydrate");
+        let (report, _) = two_publications_awaiting_registration(&fixture, &proton());
+        let identity = PublicationIdentity(
+            omnifrons_domain::executable::Sha256Digest::from_hex(&report).expect("a hex id"),
+        );
+        let _hydrate = fixture
+            .publication
+            .begin_transfer(&identity, TransferKind::Download)
+            .expect("the hydrate claims its slot");
+
+        let listed = fixture.list_with(&proton());
+
+        assert_eq!(listed.len(), 2);
+        assert!(
+            listed
+                .iter()
+                .all(|dto| dto.provider_state == Some(ProviderStateTag::Synced)),
+            "step 9 ran for both: {listed:?}"
+        );
+        assert_eq!(catalog_provider_states(&fixture), 2);
+    }
+
+    /// An upload in flight for a publication still makes the recovery leave
+    /// it alone: that transfer runs step 9 and records the outcome.
+    #[cfg(unix)]
+    #[test]
+    fn recovery_skips_a_publication_whose_upload_slot_is_held() {
+        use crate::publication_state::TransferKind;
+
+        let fixture = Fixture::new("recover-over-upload");
+        let (report, _) = two_publications_awaiting_registration(&fixture, &proton());
+        let identity = PublicationIdentity(
+            omnifrons_domain::executable::Sha256Digest::from_hex(&report).expect("a hex id"),
+        );
+        let upload = fixture
+            .publication
+            .begin_transfer(&identity, TransferKind::Upload)
+            .expect("the upload claims its slot");
+
+        let waiting = register_waiting_through(&fixture, &proton());
+        let claimed: Vec<_> = waiting
+            .items
+            .iter()
+            .map(|(recovered, _)| recovered.published.record.publication_id)
+            .collect();
+
+        assert_eq!(claimed.len(), 1, "only the free publication is claimed");
+        assert_ne!(claimed[0], identity);
+        drop(waiting);
+        drop(upload);
     }
 
     /// While a retry's upload is running, the surface answers: the list

@@ -386,7 +386,7 @@ pub fn retry_upload(
             choice,
         )?;
         let transfer = publication
-            .begin_transfer(&id)
+            .begin_transfer(&id, crate::publication_state::TransferKind::Upload)
             .ok_or_else(transfer_in_flight)?;
         // Whether this device ever held the verified bytes, read under the
         // lock with the record: a copy missing both here and at the remote
@@ -623,7 +623,7 @@ pub fn hydrate_publication(
         );
         let destination = LocalDirBlobStore::open(&device_path, asset_root);
         let transfer = publication
-            .begin_transfer(&id)
+            .begin_transfer(&id, crate::publication_state::TransferKind::Download)
             .ok_or_else(transfer_in_flight)?;
         (id, record, source, destination, transfer)
     };

@@ -1288,16 +1288,26 @@ fn publish_with(
 /// entry is left in place -- no handle survives a restart, so its removal
 /// is deferred and journaled, never silent.
 ///
+/// Step 9 runs for each publication as soon as it is registered, so an
+/// error for a later publication loses no outcome: the earlier ones are
+/// already recorded, and only this function's return value is discarded.
+///
 /// # Errors
 ///
 /// Returns [`PublishError::WorkAreaInvalid`] if the work area fails its
-/// re-check, or [`PublishError::Journal`] if the journal cannot be read.
+/// re-check, or [`PublishError::Journal`] if the journal cannot be read or
+/// written.
 pub fn recover(
     ports: PublishPorts<'_>,
     project: &ProjectIdentity,
     on_state: &mut dyn FnMut(StateEvent),
 ) -> Result<Vec<Published>, PublishError> {
-    Ok(recover_with(ports, project, on_state, true)?
+    let pass = recover_with(ports, project, on_state, true)?;
+    if let Some(error) = pass.error {
+        return Err(error);
+    }
+    Ok(pass
+        .registered
         .into_iter()
         .map(|recovered| recovered.published)
         .collect())
@@ -1315,21 +1325,41 @@ pub struct RecoveredRegistration {
     pub approval_id: omnifrons_domain::publication::ArtifactApprovalId,
 }
 
+/// What a recovery pass registered, and the error that ended it early.
+#[derive(Debug)]
+pub struct RecoveryPass {
+    /// Every publication registered before the pass ended, in journal
+    /// order. Each one still awaits (or has had) its step 9, whether or not
+    /// the pass ended in an error.
+    pub registered: Vec<RecoveredRegistration>,
+    /// The journal error that stopped the pass, if any. The publications
+    /// after the one that failed were not visited; a later pass resumes
+    /// them.
+    pub error: Option<PublishError>,
+}
+
 /// [`recover`] stopped after registration: every waiting publication is
 /// verified and registered and its cleanup deferral journaled, but step 9
 /// does not run. The caller runs the transfer of each result whose `state`
 /// is `registered` when it chooses (off its own locks, through
 /// [`transfer_retained_copy`]) and records its outcome with
-/// [`settle_recovered_provider_step`].
+/// [`settle_recovered_provider_step`], one publication at a time.
+///
+/// A journal error for one publication ends the pass but does not discard
+/// the publications registered before it: they come back in
+/// [`RecoveryPass::registered`] next to the error, so the caller can still
+/// give each its step 9 and then surface the error.
 ///
 /// # Errors
 ///
-/// As [`recover`].
+/// Returns [`PublishError::WorkAreaInvalid`] if the work area fails its
+/// re-check, or [`PublishError::Journal`] if the journal cannot be read:
+/// nothing was registered then.
 pub fn recover_registered(
     ports: PublishPorts<'_>,
     project: &ProjectIdentity,
     on_state: &mut dyn FnMut(StateEvent),
-) -> Result<Vec<RecoveredRegistration>, PublishError> {
+) -> Result<RecoveryPass, PublishError> {
     recover_with(ports, project, on_state, false)
 }
 
@@ -1360,7 +1390,7 @@ fn recover_with(
     project: &ProjectIdentity,
     on_state: &mut dyn FnMut(StateEvent),
     run_provider: bool,
-) -> Result<Vec<RecoveredRegistration>, PublishError> {
+) -> Result<RecoveryPass, PublishError> {
     ports.work_area.check(ports.workspaces)?;
     let entries = ports.journal.replay()?;
     let pending: Vec<_> = crate::publication_journal::pending_registrations(&entries)
@@ -1368,7 +1398,10 @@ fn recover_with(
         .filter(|(record, _)| record.provenance.scope_id == *project)
         .collect();
     let Some((first, first_approval)) = pending.first() else {
-        return Ok(Vec::new());
+        return Ok(RecoveryPass {
+            registered: Vec::new(),
+            error: None,
+        });
     };
     // One transaction context for every resumed publication: the ports
     // move in once, and the subject is set per publication below.
@@ -1377,42 +1410,74 @@ fn recover_with(
         subject: Subject::of_record(first, *first_approval),
         on_state,
     };
-    let mut resumed = Vec::new();
+    let mut pass = RecoveryPass {
+        registered: Vec::new(),
+        error: None,
+    };
     for (record, approval_id) in pending {
         transaction.subject = Subject::of_record(&record, approval_id);
-        if !transaction.copy_verifies(&record) {
-            // The retained entry needs a fresh handle and a fresh approval
-            // (HAP-001-R29); recorded, not repaired here.
-            transaction.journal(
-                JournalStep::IntegrityMismatch,
-                StepOutcome::Failed,
-                Some("published-copy-unverifiable-after-restart"),
-                None,
-                None,
-            )?;
-            transaction.emit(ArtifactState::IntegrityMismatch, None);
-            continue;
+        if let Err(error) = resume_one(
+            &mut transaction,
+            record,
+            approval_id,
+            run_provider,
+            &mut pass.registered,
+        ) {
+            // The publications registered so far stand and are returned;
+            // the ones after this are left for the next pass.
+            pass.error = Some(error);
+            break;
         }
-        let mut published = transaction.register(record, Some("resumed-after-restart"))?;
-        if published.state == ArtifactState::Registered {
-            if run_provider {
-                transaction.provider_step(&mut published);
-            }
-            transaction.journal(
-                JournalStep::Cleanup,
-                StepOutcome::Deferred,
-                Some("no-handle-after-restart"),
-                None,
-                None,
-            )?;
+    }
+    Ok(pass)
+}
+
+/// Resume one pending registration for [`recover_with`]. A publication
+/// that was registered is pushed onto `registered` even when the cleanup
+/// deferral then fails to journal: the registration stands, so it still
+/// gets its step 9.
+fn resume_one(
+    transaction: &mut Transaction<'_, '_>,
+    record: CatalogRecord,
+    approval_id: omnifrons_domain::publication::ArtifactApprovalId,
+    run_provider: bool,
+    registered: &mut Vec<RecoveredRegistration>,
+) -> Result<(), PublishError> {
+    if !transaction.copy_verifies(&record) {
+        // The retained entry needs a fresh handle and a fresh approval
+        // (HAP-001-R29); recorded, not repaired here.
+        transaction.journal(
+            JournalStep::IntegrityMismatch,
+            StepOutcome::Failed,
+            Some("published-copy-unverifiable-after-restart"),
+            None,
+            None,
+        )?;
+        transaction.emit(ArtifactState::IntegrityMismatch, None);
+        return Ok(());
+    }
+    let mut published = transaction.register(record, Some("resumed-after-restart"))?;
+    let mut deferred = Ok(());
+    if published.state == ArtifactState::Registered {
+        if run_provider {
+            transaction.provider_step(&mut published);
+        }
+        deferred = transaction.journal(
+            JournalStep::Cleanup,
+            StepOutcome::Deferred,
+            Some("no-handle-after-restart"),
+            None,
+            None,
+        );
+        if deferred.is_ok() {
             published.cleanup = CleanupOutcome::Deferred("no-handle-after-restart".to_string());
         }
-        resumed.push(RecoveredRegistration {
-            published,
-            approval_id,
-        });
     }
-    Ok(resumed)
+    registered.push(RecoveredRegistration {
+        published,
+        approval_id,
+    });
+    deferred
 }
 
 /// Journal a failure decided before the transaction could start (a
