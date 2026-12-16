@@ -42,9 +42,10 @@ describe('publicationAdvice', () => {
       publicationAdvice(publication({ providerReason: 'other' })).sentence,
       publicationAdvice(publication({ providerState: 'unavailable', providerReason: 'provider-unavailable' })).sentence,
       publicationAdvice(publication({ providerState: 'failed', providerReason: 'provider-failed' })).sentence,
+      publicationAdvice(publication({ providerState: 'failed', providerReason: 'locator-broken' })).sentence,
       publicationAdvice(SYNCED_REMOTE).sentence,
     ]
-    expect(new Set(sentences).size).toBe(6)
+    expect(new Set(sentences).size).toBe(7)
     for (const sentence of sentences) expect(sentence).toEqual(expect.any(String))
   })
 

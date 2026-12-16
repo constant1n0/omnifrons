@@ -39,9 +39,10 @@ use omnifrons_app::content_hasher::{
 };
 use omnifrons_app::outbox_policy::{ArtifactClassifier as _, OutboxPolicyStore as _};
 use omnifrons_app::publication::{
-    CandidateSource, ProviderOutcome, PublishError, PublishPorts, Published, StateEvent,
-    TransferRefusal, acknowledge_registered, journal_failure, publish_registered, recover,
-    settle_provider_step, transfer_retained_copy,
+    CandidateSource, ProviderOutcome, PublishError, PublishPorts, Published, RecoveredRegistration,
+    StateEvent, TransferRefusal, acknowledge_registered, journal_failure, publish_registered,
+    recover_registered, settle_provider_step, settle_recovered_provider_step,
+    transfer_retained_copy,
 };
 use omnifrons_app::publication_journal::{
     JournalError, PublicationJournal as _, find_approval, pending_registrations,
@@ -888,6 +889,7 @@ fn fail_before_publish(
         publication_id: approval.publication_id,
         state,
         provider_state: None,
+        provider_reason: None,
     }));
     error
 }
@@ -960,13 +962,14 @@ pub(crate) fn open_provider(
     let local = LocalDirBlobStore::open(&device_path, asset_root_id.clone());
     let cleaner = LocalDirBlobStore::open(&device_path, asset_root_id.clone());
     let kind = match choice {
-        ProviderChoice::Proton { binary } => {
+        ProviderChoice::Proton { binary, approved } => {
             OpenedKind::Proton(Box::new(ProtonDriveCliBlobStore::new(
                 binary.clone(),
                 local,
                 &device_path,
                 asset_root_id.clone(),
                 work_area.path().join(PROTON_CACHE_DIR),
+                *approved,
             )))
         }
         ProviderChoice::Local | ProviderChoice::Stale => OpenedKind::Local(local),
@@ -1032,25 +1035,7 @@ pub fn publish_approved_with(
     // Phase 2, without the lock: the retained copy is reverified, then
     // uploaded and confirmed. The publication's transfer slot is held, so
     // a retry or hydrate of it is refused while this runs.
-    let outcome = match transfer_retained_copy(provider.port(), &hasher, &published.record) {
-        Ok(outcome) => outcome,
-        Err(TransferRefusal::NoLocalCopy) => {
-            // The copy committed a moment ago is gone: the upload is not
-            // run, and the record is left retryable (never failed), so a
-            // later explicit retry can still upload it.
-            tracing::warn!("the retained copy vanished before its upload; the upload was not run");
-            ProviderOutcome::Unavailable
-        }
-        Err(refusal) => {
-            // The copy no longer matches the bytes it was registered
-            // with: it is never uploaded, and the record says so.
-            tracing::warn!(
-                ?refusal,
-                "the retained copy did not verify before its upload; the upload was not run"
-            );
-            ProviderOutcome::Failed
-        }
-    };
+    let outcome = initial_transfer_outcome(provider.port(), &hasher, &published.record);
 
     // Phase 3, under the lock again: the outcome is journaled, appended to
     // the Catalog and emitted. The registration stands whatever happens
@@ -1095,6 +1080,39 @@ pub fn publish_approved_with(
         &published,
         AvailabilityTag::Local,
     ))
+}
+
+/// Step 9 for a registration this process just made (the initial publish,
+/// or the restart recovery): the retained copy is reverified, uploaded and
+/// confirmed, and every way it does not start maps to the outcome the
+/// registration is left with. Runs without the surface lock.
+fn initial_transfer_outcome(
+    provider: &dyn BlobStorePort,
+    hasher: &dyn ContentHasher,
+    record: &omnifrons_domain::publication::CatalogRecord,
+) -> ProviderOutcome {
+    match transfer_retained_copy(provider, hasher, record) {
+        Ok(outcome) => outcome,
+        Err(refusal @ (TransferRefusal::NoLocalCopy | TransferRefusal::CopyGone)) => {
+            // The copy committed a moment ago is gone: the upload is not
+            // run, and the record is left retryable (never failed), so a
+            // later explicit retry can still upload it.
+            tracing::warn!(
+                ?refusal,
+                "the retained copy vanished before its upload; the upload was not run"
+            );
+            ProviderOutcome::Unavailable
+        }
+        Err(refusal) => {
+            // The copy no longer matches the bytes it was registered
+            // with: it is never uploaded, and the record says so.
+            tracing::warn!(
+                ?refusal,
+                "the retained copy did not verify before its upload; the upload was not run"
+            );
+            ProviderOutcome::Failed
+        }
+    }
 }
 
 /// What phase 1 of a publication hands to the transfer: the approval, the
@@ -1292,6 +1310,90 @@ pub(crate) fn remembered_copies(
     })
 }
 
+/// The registrations the restart replay made in phase 1 of
+/// [`publications_for_with`]: the opened provider and, for each
+/// registration awaiting its transfer, the result and the publication's
+/// claimed transfer slot.
+struct WaitingTransfers<'a> {
+    provider: OpenedProvider,
+    items: Vec<(RecoveredRegistration, TransferGuard<'a>)>,
+}
+
+/// Phase 1 of [`publications_for_with`], run under the surface lock: every
+/// publication whose journal shows a verified `published-local` without a
+/// registration is registered ([`recover_registered`]), and the transfer
+/// slot of each one that still awaits step 9 is claimed. `None` when
+/// nothing was resumed: no asset root, nothing waiting, or a provider that
+/// cannot be resolved.
+///
+/// The read-only list answers when the provider cannot be resolved: an
+/// unreadable or corrupt `provider.json` skips the replay exactly as a
+/// stale approval does (the waiting registrations stay listed as
+/// `registration-pending`). Publishing is the opposite on purpose: a
+/// configured provider never falls back to the local directory silently, so
+/// `artifact_publish` still refuses on the same fault.
+fn register_waiting<'a>(
+    outbox: &OutboxState,
+    workspace: &omnifrons_app::WorkspaceRoot,
+    publication: &'a PublicationState,
+    project: &ProjectIdentity,
+    resolve: &mut dyn FnMut() -> Result<ProviderChoice, ShellError>,
+) -> Result<Option<WaitingTransfers<'a>>, ShellError> {
+    let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
+    let mut journal = JsonlPublicationJournal::open(&work_area)?;
+    let hasher = Sha2Hasher::new();
+    let mut catalog = JsonlCatalogStore::open(workspace)?;
+
+    // Recovery resumes through the project's asset root; a project without
+    // one has nothing to resume through.
+    let policy = outbox.policy_store.load(workspace)?;
+    let Some(asset_root_id) = policy.asset_root_id() else {
+        return Ok(None);
+    };
+    if pending_registrations(&journal.replay()?).is_empty() {
+        return Ok(None);
+    }
+    let choice = resolve().unwrap_or_else(|error| {
+        tracing::warn!(
+            code = ?error.code,
+            "the provider configuration could not be read; the restart replay is skipped"
+        );
+        ProviderChoice::Stale
+    });
+    if matches!(choice, ProviderChoice::Stale) {
+        return Ok(None);
+    }
+    let provider = open_provider(publication, workspace, &work_area, asset_root_id, &choice)?;
+    let entry_ops = FsOutboxEntryOps::new();
+    let clock = SystemClock;
+    let recovered = recover_registered(
+        PublishPorts {
+            hasher: &hasher,
+            provider: provider.port(),
+            catalog: &mut catalog,
+            journal: &mut journal,
+            entry_ops: &entry_ops,
+            clock: &clock,
+            work_area: &work_area,
+            workspaces: &[workspace],
+        },
+        project,
+        &mut |_| {},
+    )?;
+    let items = recovered
+        .into_iter()
+        .filter(|recovered| recovered.published.state == ArtifactState::Registered)
+        .filter_map(|recovered| {
+            // A retry or a hydrate of this publication holds its transfer
+            // slot: that transfer runs step 9 and records the outcome, so
+            // the recovery leaves it alone rather than racing it.
+            let slot = publication.begin_transfer(&recovered.published.record.publication_id)?;
+            Some((recovered, slot))
+        })
+        .collect();
+    Ok(Some(WaitingTransfers { provider, items }))
+}
+
 /// Every publication of the active project: the Catalog's records, after
 /// the journal is replayed and any `published-local` left without a
 /// registration is registered (HAP-001-R29 -- the restart replay runs
@@ -1315,46 +1417,53 @@ pub fn publications_for_with(
     publication: &PublicationState,
     resolve: &mut dyn FnMut() -> Result<ProviderChoice, ShellError>,
 ) -> Result<Vec<PublicationDto>, ShellError> {
-    // R1-001: the restart replay registers records; it must not interleave
-    // with a publication.
+    let hasher = Sha2Hasher::new();
+    let project: ProjectIdentity = derive_project_identity(&hasher, workspace);
+
+    // Phase 1, under the surface lock (R1-001): the restart replay registers
+    // records; it must not interleave with a publication. It registers only:
+    // the step-9 transfer of what it registered is not part of it (#278).
+    let mut waiting = {
+        let _surface = publication.lock_surface();
+        register_waiting(outbox, workspace, publication, &project, resolve)?
+    };
+
+    // Phase 2, without the lock: each registration's retained copy is
+    // reverified, then uploaded and confirmed. Each publication's transfer
+    // slot is held, so a retry or hydrate of it is refused while this runs.
+    let outcomes: Vec<ProviderOutcome> = waiting
+        .as_ref()
+        .map(|waiting| {
+            waiting
+                .items
+                .iter()
+                .map(|(recovered, _slot)| {
+                    initial_transfer_outcome(
+                        waiting.provider.port(),
+                        &hasher,
+                        &recovered.published.record,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Phase 3, under the lock again: each outcome is journaled and appended
+    // to the Catalog, then the list is read. The registrations stand
+    // whatever happens here; an outcome that cannot be recorded is left to
+    // the explicit retry.
     let _surface = publication.lock_surface();
     let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
     let mut journal = JsonlPublicationJournal::open(&work_area)?;
-    let hasher = Sha2Hasher::new();
-    let project: ProjectIdentity = derive_project_identity(&hasher, workspace);
     let mut catalog = JsonlCatalogStore::open(workspace)?;
-
-    // Recovery resumes through the project's asset root; a project without
-    // one has nothing to resume through.
-    let policy = outbox.policy_store.load(workspace)?;
-    if let Some(asset_root_id) = policy.asset_root_id() {
-        let waiting = !pending_registrations(&journal.replay()?).is_empty();
-        // The read-only list answers when the provider cannot be resolved:
-        // an unreadable or corrupt `provider.json` skips the replay exactly
-        // as a stale approval does (the waiting registrations stay listed as
-        // `registration-pending`). Publishing is the opposite on purpose: a
-        // configured provider never falls back to the local directory
-        // silently, so `artifact_publish` still refuses on the same fault.
-        let choice = if waiting {
-            resolve().unwrap_or_else(|error| {
-                tracing::warn!(
-                    code = ?error.code,
-                    "the provider configuration could not be read; the restart replay is skipped"
-                );
-                ProviderChoice::Stale
-            })
-        } else {
-            ProviderChoice::Local
-        };
-        if !matches!(choice, ProviderChoice::Stale) {
-            let provider =
-                open_provider(publication, workspace, &work_area, asset_root_id, &choice)?;
-            let entry_ops = FsOutboxEntryOps::new();
-            let clock = SystemClock;
-            recover(
+    if let Some(waiting) = waiting.as_mut() {
+        let entry_ops = FsOutboxEntryOps::new();
+        let clock = SystemClock;
+        for ((recovered, _slot), outcome) in waiting.items.iter_mut().zip(outcomes) {
+            settle_recovered_provider_step(
                 PublishPorts {
                     hasher: &hasher,
-                    provider: provider.port(),
+                    provider: waiting.provider.port(),
                     catalog: &mut catalog,
                     journal: &mut journal,
                     entry_ops: &entry_ops,
@@ -1362,9 +1471,10 @@ pub fn publications_for_with(
                     work_area: &work_area,
                     workspaces: &[workspace],
                 },
-                &project,
+                recovered,
+                outcome,
                 &mut |_| {},
-            )?;
+            );
         }
     }
 
@@ -3231,9 +3341,17 @@ mod tests {
     use super::{availability_of, publications_for_with, publish_approved_with};
 
     fn proton() -> ProviderChoice {
-        ProviderChoice::Proton {
-            binary: fake_proton_drive(),
-        }
+        proton_at(fake_proton_drive())
+    }
+
+    /// The choice an approval of the file at `binary` resolves to: its own
+    /// SHA-256, read from the file, as the approval records it.
+    fn proton_at(binary: PathBuf) -> ProviderChoice {
+        let approved = std::fs::File::open(&binary)
+            .and_then(|mut file| Sha2Hasher::new().digest_reader(&mut file))
+            .expect("the binary hashes")
+            .0;
+        ProviderChoice::Proton { binary, approved }
     }
 
     /// The fake's state directory under a device's work area.
@@ -3519,8 +3637,10 @@ mod tests {
                 .count();
         assert_eq!(calls_before, calls_after, "no CLI call for a synced record");
 
-        // A copy gone from this device is refused here only (Codex
-        // 4888204332): nothing is recorded, so the record stays retryable.
+        // A copy this device published and that is now gone here and at the
+        // remote (the upload never ran) is terminal (#279): the retry
+        // records `provider-failed` / `locator-broken`, and the record is
+        // then no longer retryable.
         let gone_fixture = Fixture::new("retry-gone");
         set_fake_mode(gone_fixture.device.path(), &["logged-out"]);
         let (_, id) = gone_fixture.published_through(&proton());
@@ -3533,21 +3653,16 @@ mod tests {
         )
         .expect("the local copy goes");
         set_fake_mode(gone_fixture.device.path(), &[]);
-        let error = gone_fixture.retry(&proton(), &id).expect_err("refused");
-        assert_eq!(error.code, ShellErrorCode::ProviderObjectMissing);
-        let catalog = omnifrons_adapters::JsonlCatalogStore::open(&gone_fixture.workspace())
-            .expect("catalog");
-        let kept = omnifrons_app::catalog_store::CatalogStore::find(
-            &catalog,
-            &omnifrons_domain::publication::PublicationIdentity::from_hex(&id).expect("id"),
-        )
-        .expect("reads")
-        .expect("stands");
-        assert_ne!(
-            kept.provider.state,
-            omnifrons_domain::publication::ProviderState::Failed,
-            "never failed"
+        let broken = gone_fixture
+            .retry(&proton(), &id)
+            .expect("the outcome is recorded");
+        assert_eq!(broken.provider_state, Some(ProviderStateTag::Failed));
+        assert_eq!(
+            broken.provider_reason,
+            Some(ProviderReasonTag::LocatorBroken)
         );
+        let error = gone_fixture.retry(&proton(), &id).expect_err("refused");
+        assert_eq!(error.code, ShellErrorCode::Refused, "no longer retryable");
 
         // A failed record is refused.
         let failed_fixture = Fixture::new("retry-failed");
@@ -3861,9 +3976,7 @@ mod tests {
         }
 
         fn choice(&self) -> ProviderChoice {
-            ProviderChoice::Proton {
-                binary: self.binary.clone(),
-            }
+            proton_at(self.binary.clone())
         }
 
         /// Wait until a held call is running (bounded).
@@ -3899,6 +4012,218 @@ mod tests {
             .catalog_text()
             .matches("\"event\":\"provider-state\"")
             .count()
+    }
+
+    /// A provider over the device's local copies whose bounded read or
+    /// upload answers a scripted error, so the publish path's mapping of
+    /// each refusal can be driven.
+    struct Scripted<'a> {
+        inner: &'a dyn omnifrons_app::blob_store::BlobStorePort,
+        open_error: Option<omnifrons_app::blob_store::BlobStoreError>,
+        upload_error: Option<omnifrons_app::blob_store::BlobStoreError>,
+    }
+
+    impl omnifrons_app::blob_store::BlobStorePort for Scripted<'_> {
+        fn capabilities(&self) -> omnifrons_app::blob_store::ProviderCapabilities {
+            self.inner.capabilities()
+        }
+
+        fn stage(
+            &self,
+            identity: &PublicationIdentity,
+        ) -> Result<
+            Box<dyn omnifrons_app::blob_store::StagedObject + '_>,
+            omnifrons_app::blob_store::BlobStoreError,
+        > {
+            self.inner.stage(identity)
+        }
+
+        fn open_published(
+            &self,
+            locator: &omnifrons_domain::publication::ProviderLocator,
+        ) -> Result<Box<dyn std::io::Read + '_>, omnifrons_app::blob_store::BlobStoreError>
+        {
+            self.inner.open_published(locator)
+        }
+
+        fn open_published_within(
+            &self,
+            locator: &omnifrons_domain::publication::ProviderLocator,
+            max_size: u64,
+        ) -> Result<Box<dyn std::io::Read + '_>, omnifrons_app::blob_store::BlobStoreError>
+        {
+            match self.open_error {
+                Some(error) => Err(error),
+                None => self.inner.open_published_within(locator, max_size),
+            }
+        }
+
+        fn discard(
+            &self,
+            locator: &omnifrons_domain::publication::ProviderLocator,
+        ) -> Result<(), omnifrons_app::blob_store::BlobStoreError> {
+            self.inner.discard(locator)
+        }
+
+        fn upload(
+            &self,
+            locator: &omnifrons_domain::publication::ProviderLocator,
+        ) -> Result<(), omnifrons_app::blob_store::BlobStoreError> {
+            match self.upload_error {
+                Some(error) => Err(error),
+                None => self.inner.upload(locator),
+            }
+        }
+
+        fn confirm(
+            &self,
+            locator: &omnifrons_domain::publication::ProviderLocator,
+        ) -> Result<
+            Option<omnifrons_app::blob_store::ProviderConfirmation>,
+            omnifrons_app::blob_store::BlobStoreError,
+        > {
+            self.inner.confirm(locator)
+        }
+    }
+
+    /// The publish path's step 9 maps a copy that vanished after the
+    /// registration (no device copy to read, or none to upload) to
+    /// `provider-unavailable`: retryable, never failed (#279). A copy that
+    /// no longer verifies, or an object larger than the record, is
+    /// `provider-failed`.
+    #[test]
+    fn a_vanished_copy_ends_the_publish_unavailable_and_a_bad_one_failed() {
+        use omnifrons_app::blob_store::BlobStoreError;
+        use omnifrons_app::catalog_store::CatalogStore as _;
+
+        let fixture = Fixture::new("publish-vanished");
+        fixture.published_through(&ProviderChoice::Local);
+        let record = omnifrons_adapters::JsonlCatalogStore::open(&fixture.workspace())
+            .expect("catalog")
+            .list()
+            .expect("list")
+            .remove(0);
+        let device_path = omnifrons_app::blob_store::DeviceAssetPath::open(
+            &fixture.device.path().join("asset-roots/main"),
+            &[&fixture.workspace()],
+        )
+        .expect("device path");
+        let local = omnifrons_adapters::LocalDirBlobStore::open(
+            &device_path,
+            record.asset_root_id().clone(),
+        );
+        let hasher = Sha2Hasher::new();
+        let outcome = |open_error, upload_error| {
+            super::initial_transfer_outcome(
+                &Scripted {
+                    inner: &local,
+                    open_error,
+                    upload_error,
+                },
+                &hasher,
+                &record,
+            )
+        };
+
+        assert_eq!(
+            outcome(Some(BlobStoreError::NotFound), None),
+            super::ProviderOutcome::Unavailable,
+            "no copy anywhere"
+        );
+        assert_eq!(
+            outcome(None, Some(BlobStoreError::NotFound)),
+            super::ProviderOutcome::Unavailable,
+            "no copy to upload"
+        );
+        assert_eq!(
+            outcome(Some(BlobStoreError::Refused), None),
+            super::ProviderOutcome::Failed,
+            "an object larger than the record"
+        );
+    }
+
+    /// An absent provider session ends step 9 as `pending` with its reason,
+    /// and the emitted state events carry that reason: a consumer tells
+    /// "sign in" from an ordinary pending upload without re-reading the
+    /// Catalog (#275).
+    #[test]
+    fn the_unprovisioned_state_event_carries_the_provider_reason() {
+        let fixture = Fixture::new("event-unprovisioned");
+        set_fake_mode(fixture.device.path(), &["logged-out"]);
+        let approval = fixture.approve("report.pdf", PDF).expect("approved");
+        let (result, frames) = fixture.publish_with(&proton(), &approval.approval_id);
+        result.expect("published");
+
+        let reasons: Vec<Option<ProviderReasonTag>> = frames
+            .iter()
+            .map(|frame| match frame {
+                ArtifactStateFrame::ArtifactState {
+                    provider_reason, ..
+                } => *provider_reason,
+            })
+            .collect();
+        assert_eq!(
+            reasons.last(),
+            Some(&Some(ProviderReasonTag::UnprovisionedSecret)),
+            "{frames:?}"
+        );
+    }
+
+    /// A publication left awaiting registration is registered by the
+    /// restart replay under the lock, and its upload runs off it (#278):
+    /// while the recovered upload is held the list answers, a retry of the
+    /// same publication is refused with `transfer-in-flight`, and when the
+    /// upload ends the outcome is recorded once.
+    #[cfg(unix)]
+    #[test]
+    fn a_recovered_upload_in_flight_does_not_block_the_list() {
+        let fixture = Fixture::new("recover-in-flight");
+        let (_, id) = fixture.published_through(&proton());
+        // The crash between publish and register: the registration, its
+        // cleanup and the upload outcome are gone from journal and Catalog.
+        let journal_path = fixture
+            .publication
+            .work_area
+            .join("journal/publications.jsonl");
+        let journal = std::fs::read_to_string(&journal_path).expect("journal");
+        let kept: Vec<&str> = journal
+            .lines()
+            .filter(|line| {
+                !line.contains("\"step\":\"registered\"")
+                    && !line.contains("\"step\":\"cleanup\"")
+                    && !line.contains("\"step\":\"provider-upload\"")
+            })
+            .collect();
+        std::fs::write(&journal_path, format!("{}\n", kept.join("\n"))).expect("truncate");
+        std::fs::remove_file(fixture.project.path().join(".omnifrons/catalog.jsonl"))
+            .expect("erase the record");
+        let held = HeldCli::install(fixture.device.path());
+        let choice = held.choice();
+
+        let first = std::thread::scope(|scope| {
+            let release = held.release_on_drop();
+            let first = scope.spawn(|| fixture.list_with(&choice));
+            held.wait_until_held();
+
+            let listed = fixture.list_with(&choice);
+            assert_eq!(listed.len(), 1, "the list answered mid-recovery");
+            assert_eq!(listed[0].publication_id, id);
+            assert_eq!(listed[0].state, ArtifactStateTag::Registered);
+            assert_eq!(listed[0].provider_state, Some(ProviderStateTag::Pending));
+            assert_eq!(provider_state_lines(&fixture), 0, "nothing recorded yet");
+
+            let retry = fixture.retry(&choice, &id).expect_err("retry mid-upload");
+            assert_eq!(retry.code, ShellErrorCode::TransferInFlight);
+
+            drop(release);
+            first.join().expect("joined")
+        });
+
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].provider_state, Some(ProviderStateTag::Synced));
+        assert_eq!(provider_state_lines(&fixture), 1, "recorded once");
+        let again = fixture.list_with(&proton());
+        assert_eq!(again[0].provider_state, Some(ProviderStateTag::Synced));
     }
 
     /// While a retry's upload is running, the surface answers: the list

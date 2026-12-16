@@ -1084,14 +1084,16 @@ export type Availability = 'local' | 'remote-only' | 'unknown'
  * (`dto.rs`'s `ProviderReasonTag`): `no-remote` (the local-directory
  * provider never confirms), `unprovisioned-secret` (no provider session:
  * the user signs in with `proton-drive auth login`), `provider-unavailable`
- * (retry later), `provider-failed` (a refusal), `other` (a token this
- * version does not know).
+ * (retry later), `provider-failed` (a refusal), `locator-broken` (the
+ * provider copy and the device copy are both gone: terminal), `other` (a
+ * token this version does not know).
  */
 export type ProviderReason =
   | 'no-remote'
   | 'unprovisioned-secret'
   | 'provider-unavailable'
   | 'provider-failed'
+  | 'locator-broken'
   | 'other'
 
 /**
@@ -1218,6 +1220,8 @@ export type ArtifactStateFrame = {
     publicationId: PublicationId
     state: ArtifactState
     providerState: ProviderState | null
+    /** Why the provider state is not `synced`; `unprovisioned-secret` tells "sign in" from an ordinary pending upload. */
+    providerReason?: ProviderReason | null
   }
 }
 

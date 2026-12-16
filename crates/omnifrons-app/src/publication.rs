@@ -99,6 +99,11 @@ pub struct StateEvent {
     pub state: ArtifactState,
     /// The record's `provider_state`, once a record exists.
     pub provider_state: Option<ProviderState>,
+    /// The adapter's reason token for that state (`unprovisioned-secret`,
+    /// `provider-unavailable`, ...), so a consumer can tell "sign in to the
+    /// provider" from an ordinary pending upload without re-reading the
+    /// Catalog. `None` before a record exists and for `synced`.
+    pub provider_reason: Option<String>,
 }
 
 /// Why the published copy's digest did not match.
@@ -203,6 +208,10 @@ pub const PROVIDER_UNAVAILABLE_REASON: &str = "provider-unavailable";
 /// The reason token a non-retryable refusal carries (HAP-001-R30).
 pub const PROVIDER_FAILED_REASON: &str = "provider-failed";
 
+/// The reason token a record whose locator resolves nowhere carries
+/// (HAP-001-R25).
+pub const LOCATOR_BROKEN_REASON: &str = "locator-broken";
+
 /// What step 9 (the explicit provider upload and its confirmation) ended
 /// as (HAP-001-R25, R30, R37). Persisted as a `provider-state` line the
 /// Catalog appends when the outcome differs from what the record already
@@ -228,6 +237,10 @@ pub enum ProviderOutcome {
     Unprovisioned,
     /// A non-retryable refusal: `provider-failed` (HAP-001-R30).
     Failed,
+    /// The record's locator resolves nowhere: no device copy and no remote
+    /// object. `provider-failed` with the `locator-broken` reason
+    /// (HAP-001-R25); a terminal state, since nothing is left to retry.
+    LocatorBroken,
 }
 
 impl ProviderOutcome {
@@ -240,7 +253,7 @@ impl ProviderOutcome {
             Self::Synced { .. } => ProviderState::Synced,
             Self::Pending { .. } | Self::Unprovisioned => ProviderState::Pending,
             Self::Unavailable => ProviderState::Unavailable,
-            Self::Failed => ProviderState::Failed,
+            Self::Failed | Self::LocatorBroken => ProviderState::Failed,
         }
     }
 
@@ -253,6 +266,7 @@ impl ProviderOutcome {
             Self::Unavailable => Some(PROVIDER_UNAVAILABLE_REASON),
             Self::Unprovisioned => Some(UNPROVISIONED_REASON),
             Self::Failed => Some(PROVIDER_FAILED_REASON),
+            Self::LocatorBroken => Some(LOCATOR_BROKEN_REASON),
         }
     }
 
@@ -279,7 +293,7 @@ impl ProviderOutcome {
         match self {
             Self::Synced { .. } => StepOutcome::Ok,
             Self::Pending { .. } | Self::Unprovisioned => StepOutcome::Deferred,
-            Self::Unavailable | Self::Failed => StepOutcome::Failed,
+            Self::Unavailable | Self::Failed | Self::LocatorBroken => StepOutcome::Failed,
         }
     }
 
@@ -341,6 +355,15 @@ pub enum TransferRefusal {
     /// the record and has not uploaded it yet). Device-local: nothing is
     /// uploaded or recorded, so the device that holds the copy can retry.
     NoLocalCopy,
+    /// The object at the record's locator is larger than the record's size:
+    /// the bounded read refused it before it was held (the port's
+    /// `open_published_within` contract). Distinct from a digest or size
+    /// mismatch of a copy that was read in full.
+    ObjectTooLarge,
+    /// No device copy and no remote object: the bounded read found nothing
+    /// anywhere (a remote adapter looks at its listing before it answers
+    /// `NotFound`). The locator resolves nowhere.
+    CopyGone,
 }
 
 /// Step 9 over the copy this device retains, reverified first: the bytes at
@@ -359,7 +382,9 @@ pub enum TransferRefusal {
 ///
 /// # Errors
 ///
-/// [`TransferRefusal::NoLocator`] and [`TransferRefusal::IntegrityMismatch`].
+/// [`TransferRefusal`]: no locator, an oversize or mismatching copy, a
+/// copy gone everywhere ([`TransferRefusal::CopyGone`]), or a copy this
+/// device cannot upload ([`TransferRefusal::NoLocalCopy`]).
 pub fn transfer_retained_copy(
     provider: &dyn BlobStorePort,
     hasher: &dyn ContentHasher,
@@ -375,8 +400,13 @@ pub fn transfer_retained_copy(
     // the record is refused while it downloads, never held whole.
     let mut copy = match provider.open_published_within(locator, record.size) {
         Ok(copy) => copy,
-        Err(BlobStoreError::Refused) => return Err(TransferRefusal::IntegrityMismatch),
-        Err(BlobStoreError::NotFound) => return Err(TransferRefusal::NoLocalCopy),
+        // The port's contract: `Refused` from the bounded read is an object
+        // larger than `record.size`.
+        Err(BlobStoreError::Refused) => return Err(TransferRefusal::ObjectTooLarge),
+        // Nothing on this device and nothing at the remote: the bounded read
+        // fetches a missing device copy from the remote, so `NotFound` here
+        // means the remote has none either.
+        Err(BlobStoreError::NotFound) => return Err(TransferRefusal::CopyGone),
         Err(error) => return Ok(outcome_of_error(error)),
     };
     match hasher.digest_reader(&mut *copy) {
@@ -386,9 +416,9 @@ pub fn transfer_retained_copy(
     }
     drop(copy);
     // The upload sends this device's committed copy. A device that only
-    // verified the remote object (its own copy is gone) has nothing to
-    // upload: that is a device-local refusal, never a failed record in the
-    // shared Catalog.
+    // verified the remote object (its own copy is gone, the remote has it)
+    // has nothing to upload: that is a device-local refusal, never a failed
+    // record in the shared Catalog.
     match provider.upload(locator) {
         Ok(()) => {}
         Err(BlobStoreError::NotFound) => return Err(TransferRefusal::NoLocalCopy),
@@ -598,10 +628,20 @@ impl Transaction<'_, '_> {
     }
 
     fn emit(&mut self, state: ArtifactState, provider_state: Option<ProviderState>) {
+        self.emit_with_reason(state, provider_state, None);
+    }
+
+    fn emit_with_reason(
+        &mut self,
+        state: ArtifactState,
+        provider_state: Option<ProviderState>,
+        provider_reason: Option<String>,
+    ) {
         (self.on_state)(StateEvent {
             publication_id: self.subject.publication_id,
             state,
             provider_state,
+            provider_reason,
         });
     }
 
@@ -897,9 +937,10 @@ impl Transaction<'_, '_> {
             });
         }
         self.journal(JournalStep::Registered, StepOutcome::Ok, reason, None, None)?;
-        self.emit(
+        self.emit_with_reason(
             ArtifactState::Registered,
             Some(registered_record.provider.state),
+            registered_record.provider.reason.clone(),
         );
         let reference = registered_record.reference();
         Ok(Published {
@@ -959,7 +1000,11 @@ impl Transaction<'_, '_> {
             }
         }
         if !matches!(outcome, ProviderOutcome::Pending { .. }) {
-            self.emit(outcome.artifact_state(), Some(outcome.provider_state()));
+            self.emit_with_reason(
+                outcome.artifact_state(),
+                Some(outcome.provider_state()),
+                outcome.reason().map(str::to_string),
+            );
         }
         published.provider = Some(outcome);
     }
@@ -1066,6 +1111,7 @@ fn acknowledge_duplicate(
         publication_id: subject.publication_id,
         state: ArtifactState::DuplicatePublication,
         provider_state: Some(existing.provider.state),
+        provider_reason: existing.provider.reason.clone(),
     });
     PublishError::DuplicatePublication {
         existing: Box::new(existing),
@@ -1240,6 +1286,70 @@ pub fn recover(
     project: &ProjectIdentity,
     on_state: &mut dyn FnMut(StateEvent),
 ) -> Result<Vec<Published>, PublishError> {
+    Ok(recover_with(ports, project, on_state, true)?
+        .into_iter()
+        .map(|recovered| recovered.published)
+        .collect())
+}
+
+/// One publication [`recover_registered`] registered: the result as
+/// registered (step 9 not run) and the approval id its `published-local`
+/// step carried, which [`settle_recovered_provider_step`] needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveredRegistration {
+    /// The registered result; `published.provider` is `None` while its
+    /// transfer has not been settled.
+    pub published: Published,
+    /// The approval that authorized the recovered publication.
+    pub approval_id: omnifrons_domain::publication::ArtifactApprovalId,
+}
+
+/// [`recover`] stopped after registration: every waiting publication is
+/// verified and registered and its cleanup deferral journaled, but step 9
+/// does not run. The caller runs the transfer of each result whose `state`
+/// is `registered` when it chooses (off its own locks, through
+/// [`transfer_retained_copy`]) and records its outcome with
+/// [`settle_recovered_provider_step`].
+///
+/// # Errors
+///
+/// As [`recover`].
+pub fn recover_registered(
+    ports: PublishPorts<'_>,
+    project: &ProjectIdentity,
+    on_state: &mut dyn FnMut(StateEvent),
+) -> Result<Vec<RecoveredRegistration>, PublishError> {
+    recover_with(ports, project, on_state, false)
+}
+
+/// Record step 9's `outcome` for a [`RecoveredRegistration`]: the
+/// bookkeeping of [`settle_provider_step`], for a publication that
+/// [`recover_registered`] resumed (it has no [`ArtifactApproval`], only the
+/// approval id its journal carries). Nothing here touches the provider.
+/// Does nothing for a result that is not `registered`.
+pub fn settle_recovered_provider_step(
+    ports: PublishPorts<'_>,
+    recovered: &mut RecoveredRegistration,
+    outcome: ProviderOutcome,
+    on_state: &mut dyn FnMut(StateEvent),
+) {
+    if recovered.published.state != ArtifactState::Registered {
+        return;
+    }
+    let mut transaction = Transaction {
+        subject: Subject::of_record(&recovered.published.record, recovered.approval_id),
+        ports,
+        on_state,
+    };
+    transaction.finish_provider_step(&mut recovered.published, outcome);
+}
+
+fn recover_with(
+    ports: PublishPorts<'_>,
+    project: &ProjectIdentity,
+    on_state: &mut dyn FnMut(StateEvent),
+    run_provider: bool,
+) -> Result<Vec<RecoveredRegistration>, PublishError> {
     ports.work_area.check(ports.workspaces)?;
     let entries = ports.journal.replay()?;
     let pending: Vec<_> = crate::publication_journal::pending_registrations(&entries)
@@ -1274,7 +1384,9 @@ pub fn recover(
         }
         let mut published = transaction.register(record, Some("resumed-after-restart"))?;
         if published.state == ArtifactState::Registered {
-            transaction.provider_step(&mut published);
+            if run_provider {
+                transaction.provider_step(&mut published);
+            }
             transaction.journal(
                 JournalStep::Cleanup,
                 StepOutcome::Deferred,
@@ -1284,7 +1396,10 @@ pub fn recover(
             )?;
             published.cleanup = CleanupOutcome::Deferred("no-handle-after-restart".to_string());
         }
-        resumed.push(published);
+        resumed.push(RecoveredRegistration {
+            published,
+            approval_id,
+        });
     }
     Ok(resumed)
 }
@@ -1348,6 +1463,9 @@ pub enum RetryError {
     /// uploaded and nothing was recorded, so the shared Catalog keeps the
     /// record retryable for the device that holds the copy.
     NoLocalCopy,
+    /// The object at the record's locator is larger than the record's size.
+    /// Nothing was uploaded and nothing was recorded.
+    ObjectTooLarge,
     /// The Catalog could not be read.
     Catalog(CatalogStoreError),
     /// The upload ran and ended as the carried outcome, but the Catalog
@@ -1365,6 +1483,13 @@ pub struct RetryPorts<'a> {
     /// The project's Catalog: read for the record, and appended to with the
     /// retry's outcome (`CatalogStore::record_provider_state` takes `&self`).
     pub catalog: &'a dyn CatalogStore,
+    /// Whether this device once held the verified bytes (its journal says
+    /// `published-local`, or a hydrate here recorded them). Only then can a
+    /// copy that is missing both here and at the remote be a broken locator:
+    /// on a device that never held the bytes, the same observation is
+    /// "another device has not uploaded yet", which that device can still
+    /// do, so the record is never failed from here.
+    pub held_here: bool,
 }
 
 /// HAP-001-R30: re-run step 9 (`upload`, then `confirm`) for an already
@@ -1400,14 +1525,20 @@ pub fn retry_provider_upload(
     ) {
         return Err(RetryError::NotRetryable(record.provider.state));
     }
-    let outcome =
-        transfer_retained_copy(ports.provider, ports.hasher, &record).map_err(|refusal| {
-            match refusal {
-                TransferRefusal::NoLocator => RetryError::NoLocator,
-                TransferRefusal::IntegrityMismatch => RetryError::IntegrityMismatch,
-                TransferRefusal::NoLocalCopy => RetryError::NoLocalCopy,
-            }
-        })?;
+    let outcome = match transfer_retained_copy(ports.provider, ports.hasher, &record) {
+        Ok(outcome) => outcome,
+        // A copy this device held, now gone here and at the remote, is
+        // terminal: the locator resolves nowhere, so the record ends
+        // `provider-failed` / `locator-broken` instead of staying retryable
+        // forever. A device that never held it refuses locally.
+        Err(TransferRefusal::CopyGone) if ports.held_here => ProviderOutcome::LocatorBroken,
+        Err(TransferRefusal::CopyGone | TransferRefusal::NoLocalCopy) => {
+            return Err(RetryError::NoLocalCopy);
+        }
+        Err(TransferRefusal::NoLocator) => return Err(RetryError::NoLocator),
+        Err(TransferRefusal::IntegrityMismatch) => return Err(RetryError::IntegrityMismatch),
+        Err(TransferRefusal::ObjectTooLarge) => return Err(RetryError::ObjectTooLarge),
+    };
     // `RetryPorts` carries no clock and its shape is fixed for the shell, so
     // the retry stamps its own observation, as the store stamps an alias.
     let change = outcome.state_change(SystemTime::now());
@@ -1423,6 +1554,7 @@ pub fn retry_provider_upload(
             publication_id: record.publication_id,
             state: outcome.artifact_state(),
             provider_state: Some(outcome.provider_state()),
+            provider_reason: outcome.reason().map(str::to_string),
         });
     }
     if recorded {

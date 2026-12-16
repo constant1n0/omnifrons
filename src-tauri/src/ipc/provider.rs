@@ -247,6 +247,10 @@ fn retry_failure(error: &RetryError) -> ShellError {
             "the retained copy no longer matches its recorded digest and size; nothing was \
              uploaded",
         ),
+        RetryError::ObjectTooLarge => ShellError::new(
+            ShellErrorCode::IntegrityMismatch,
+            "the provider's object is larger than the recorded size; nothing was uploaded",
+        ),
         RetryError::NoLocalCopy => ShellError::new(
             ShellErrorCode::ProviderObjectMissing,
             "this device holds no copy of the publication to upload; retry on the device that \
@@ -362,7 +366,7 @@ pub fn retry_upload(
     publication_id: &str,
 ) -> Result<PublicationDto, ShellError> {
     // Phase 1: prepare.
-    let (id, deferred, provider, _transfer) = {
+    let (id, deferred, provider, held_here, _transfer) = {
         let _surface = publication.lock_surface();
         if run_activity.any_running() {
             return Err(run_active());
@@ -384,11 +388,17 @@ pub fn retry_upload(
         let transfer = publication
             .begin_transfer(&id)
             .ok_or_else(transfer_in_flight)?;
+        // Whether this device ever held the verified bytes, read under the
+        // lock with the record: a copy missing both here and at the remote
+        // is a broken locator only for a device that held it (#279). An
+        // unreadable journal is no observation.
+        let held_here = availability_for(publication, workspace, &id, record.provider.state)
+            .is_ok_and(|availability| availability == AvailabilityTag::Local);
         let deferred = DeferredCatalog {
             record,
             change: RefCell::new(None),
         };
-        (id, deferred, provider, transfer)
+        (id, deferred, provider, held_here, transfer)
     };
 
     // Phase 2: transfer, without the surface lock.
@@ -397,6 +407,7 @@ pub fn retry_upload(
             hasher: &Sha2Hasher::new(),
             provider: provider.port(),
             catalog: &deferred,
+            held_here,
         },
         &id,
         &mut |_| {},
@@ -567,7 +578,7 @@ pub fn hydrate_publication(
         let _surface = publication.lock_surface();
         let id = PublicationIdentity::from_hex(publication_id)
             .ok_or_else(|| invalid("the publication id is not 64 hex characters"))?;
-        let ProviderChoice::Proton { binary } = choice else {
+        let ProviderChoice::Proton { binary, approved } = choice else {
             return Err(require_proton(choice).expect_err("only a Proton choice passes"));
         };
         let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
@@ -596,6 +607,7 @@ pub fn hydrate_publication(
             work_area
                 .path()
                 .join(crate::provider_state::PROTON_CACHE_DIR),
+            *approved,
         );
         let destination = LocalDirBlobStore::open(&device_path, asset_root);
         let transfer = publication
@@ -811,7 +823,7 @@ pub(crate) mod test_support {
                     .args([
                         "build",
                         "-p",
-                        "omnifrons-adapters",
+                        "omnifrons-test-fakes",
                         "--bin",
                         "fake-proton-drive",
                         "--message-format=json",

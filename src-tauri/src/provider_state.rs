@@ -289,6 +289,10 @@ pub enum ProviderChoice {
     Proton {
         /// The approved binary.
         binary: PathBuf,
+        /// The SHA-256 the approval of `binary` recorded: the runner seals
+        /// a copy that must hash to it, so a file put at the path after the
+        /// approval never runs.
+        approved: omnifrons_domain::executable::Sha256Digest,
     },
     /// A provider is configured but its approval is stale: nothing runs.
     Stale,
@@ -362,6 +366,7 @@ impl ProviderSetup {
             {
                 ProviderChoice::Proton {
                     binary: configured.path,
+                    approved: executable.identity.sha256,
                 }
             }
             _ => ProviderChoice::Stale,
@@ -691,7 +696,10 @@ mod tests {
 
         setup.approve(&state, candidate).expect("approved");
         let choice = setup.resolve(&state).expect("resolved");
-        let ProviderChoice::Proton { binary: resolved } = &choice else {
+        let ProviderChoice::Proton {
+            binary: resolved, ..
+        } = &choice
+        else {
             panic!("expected the Proton provider, got {choice:?}");
         };
         assert_eq!(resolved, &binary.canonicalize().expect("canonical"));
@@ -763,6 +771,7 @@ mod tests {
     fn a_choice_and_a_configured_provider_never_debug_print_the_path() {
         let choice = ProviderChoice::Proton {
             binary: PathBuf::from("/secret-location/proton-drive"),
+            approved: omnifrons_domain::executable::Sha256Digest([0; 32]),
         };
         assert!(!format!("{choice:?}").contains("secret-location"));
         let configured = ConfiguredProvider {

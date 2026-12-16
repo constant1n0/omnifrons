@@ -1083,6 +1083,9 @@ pub enum ProviderReasonTag {
     ProviderUnavailable,
     /// A non-retryable provider refusal.
     ProviderFailed,
+    /// The provider locator resolves nowhere: no device copy and no remote
+    /// object. Terminal.
+    LocatorBroken,
     /// A token this version does not know.
     Other,
 }
@@ -1092,14 +1095,15 @@ impl ProviderReasonTag {
     #[must_use]
     pub fn from_reason(reason: &str) -> Self {
         use omnifrons_app::publication::{
-            NO_CONFIRMATION_REASON, PROVIDER_FAILED_REASON, PROVIDER_UNAVAILABLE_REASON,
-            UNPROVISIONED_REASON,
+            LOCATOR_BROKEN_REASON, NO_CONFIRMATION_REASON, PROVIDER_FAILED_REASON,
+            PROVIDER_UNAVAILABLE_REASON, UNPROVISIONED_REASON,
         };
         match reason {
             NO_CONFIRMATION_REASON => Self::NoRemote,
             UNPROVISIONED_REASON => Self::UnprovisionedSecret,
             PROVIDER_UNAVAILABLE_REASON => Self::ProviderUnavailable,
             PROVIDER_FAILED_REASON => Self::ProviderFailed,
+            LOCATOR_BROKEN_REASON => Self::LocatorBroken,
             _ => Self::Other,
         }
     }
@@ -1413,6 +1417,9 @@ pub enum ArtifactStateFrame {
         publication_id: String,
         state: ArtifactStateTag,
         provider_state: Option<ProviderStateTag>,
+        /// Why the provider state is not `synced`, so an event consumer can
+        /// tell `unprovisioned-secret` from an ordinary pending upload.
+        provider_reason: Option<ProviderReasonTag>,
     },
 }
 
@@ -1423,6 +1430,10 @@ impl ArtifactStateFrame {
             publication_id: event.publication_id.to_hex(),
             state: event.state.into(),
             provider_state: event.provider_state.map(Into::into),
+            provider_reason: event
+                .provider_reason
+                .as_deref()
+                .map(ProviderReasonTag::from_reason),
         }
     }
 }
@@ -6814,22 +6825,28 @@ mod tests {
             publication_id: "ab".repeat(32),
             state: super::ArtifactStateTag::PublishedLocal,
             provider_state: None,
+            provider_reason: None,
         };
         assert_eq!(
             json(&frame),
             serde_json::json!({
                 "kind": "artifact-state",
-                "payload": {"publicationId": "ab".repeat(32), "state": "published-local", "providerState": null}
+                "payload": {"publicationId": "ab".repeat(32), "state": "published-local", "providerState": null, "providerReason": null}
             })
         );
         let registered = super::ArtifactStateFrame::ArtifactState {
             publication_id: "ab".repeat(32),
             state: super::ArtifactStateTag::Registered,
             provider_state: Some(super::ProviderStateTag::Pending),
+            provider_reason: Some(super::ProviderReasonTag::UnprovisionedSecret),
         };
         assert_eq!(
             json(&registered)["payload"]["providerState"],
             serde_json::json!("pending")
+        );
+        assert_eq!(
+            json(&registered)["payload"]["providerReason"],
+            serde_json::json!("unprovisioned-secret")
         );
     }
 
@@ -8782,6 +8799,7 @@ mod tests {
             ("unprovisioned-secret", "unprovisioned-secret"),
             ("provider-unavailable", "provider-unavailable"),
             ("provider-failed", "provider-failed"),
+            ("locator-broken", "locator-broken"),
             ("anything else at /home/user", "other"),
         ] {
             assert_eq!(
@@ -8827,6 +8845,11 @@ mod tests {
         let failed = base.clone().with_provider_outcome(&ProviderOutcome::Failed);
         assert_eq!(json(&failed)["providerState"], "failed");
         assert_eq!(json(&failed)["providerReason"], "provider-failed");
+        let broken = base
+            .clone()
+            .with_provider_outcome(&ProviderOutcome::LocatorBroken);
+        assert_eq!(json(&broken)["providerState"], "failed");
+        assert_eq!(json(&broken)["providerReason"], "locator-broken");
         let unavailable = base.with_provider_outcome(&ProviderOutcome::Unavailable);
         assert_eq!(json(&unavailable)["providerState"], "unavailable");
         assert_eq!(json(&unavailable)["providerReason"], "provider-unavailable");

@@ -1549,7 +1549,7 @@ describe('artifactPublish (slice 5b)', () => {
     expect(publication.reference.kind).toBe('artifact')
   })
 
-  it('delivers artifact-state frames sent on the live Channel to onState, in order, each payload exactly { publicationId, state, providerState }', async () => {
+  it('delivers artifact-state frames sent on the live Channel to onState, in order, each payload exactly { publicationId, state, providerState, providerReason }', async () => {
     let channelRef: LiveStateChannel | undefined
     mockIPC((cmd, args) => {
       if (cmd === 'artifact_publish') {
@@ -1567,11 +1567,21 @@ describe('artifactPublish (slice 5b)', () => {
     const frames: ArtifactStateFrame[] = [
       {
         kind: 'artifact-state',
-        payload: { publicationId: PUBLICATION_ID, state: 'published-local', providerState: null },
+        payload: {
+          publicationId: PUBLICATION_ID,
+          state: 'published-local',
+          providerState: null,
+          providerReason: null,
+        },
       },
       {
         kind: 'artifact-state',
-        payload: { publicationId: PUBLICATION_ID, state: 'registered', providerState: 'pending' },
+        payload: {
+          publicationId: PUBLICATION_ID,
+          state: 'registered',
+          providerState: 'pending',
+          providerReason: 'unprovisioned-secret',
+        },
       },
     ]
     for (const frame of frames) channelRef.onmessage(frame)
@@ -1579,6 +1589,7 @@ describe('artifactPublish (slice 5b)', () => {
     expect(received).toEqual(frames)
     expect(received.map((frame) => frame.payload.state)).toEqual(['published-local', 'registered'])
     expect(Object.keys(received[0]!.payload).sort()).toEqual([
+      'providerReason',
       'providerState',
       'publicationId',
       'state',
@@ -4140,6 +4151,7 @@ const PROVIDER_REASONS = [
   'unprovisioned-secret',
   'provider-unavailable',
   'provider-failed',
+  'locator-broken',
   'other',
 ] as const
 /** Every token {@link ActAs} declares. */

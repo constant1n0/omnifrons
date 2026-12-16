@@ -32,7 +32,8 @@ use omnifrons_app::outbox_entry_ops::EntryIdentity;
 use omnifrons_app::publication::{
     CandidateSource, CleanupOutcome, ProviderOutcome, PublishError, PublishPorts, Published,
     RetryError, RetryPorts, StateEvent, TransferRefusal, publish, publish_registered, recover,
-    retry_provider_upload, settle_provider_step, transfer_retained_copy,
+    recover_registered, retry_provider_upload, settle_provider_step,
+    settle_recovered_provider_step, transfer_retained_copy,
 };
 use omnifrons_app::publication_journal::{JournalError, PublicationJournal};
 use omnifrons_app::run_outbox::DirectoryHandle;
@@ -1335,6 +1336,7 @@ fn an_explicit_retry_confirms_a_record_from_each_retryable_state() {
 
         let outcome = retry_provider_upload(
             &RetryPorts {
+                held_here: false,
                 hasher: &fixture.hasher,
                 provider: &fixture.provider,
                 catalog: &catalog,
@@ -1375,6 +1377,7 @@ fn an_explicit_retry_that_fails_again_reports_the_new_outcome() {
 
     let outcome = retry_provider_upload(
         &RetryPorts {
+            held_here: false,
             hasher: &fixture.hasher,
             provider: &fixture.provider,
             catalog: &catalog,
@@ -1400,6 +1403,7 @@ fn a_retry_refuses_synced_failed_and_unknown_records() {
         let catalog = catalog_with(&published, state, None);
         let result = retry_provider_upload(
             &RetryPorts {
+                held_here: false,
                 hasher: &fixture.hasher,
                 provider: &fixture.provider,
                 catalog: &catalog,
@@ -1412,6 +1416,7 @@ fn a_retry_refuses_synced_failed_and_unknown_records() {
     let empty = InMemoryCatalogStore::new();
     let result = retry_provider_upload(
         &RetryPorts {
+            held_here: false,
             hasher: &fixture.hasher,
             provider: &fixture.provider,
             catalog: &empty,
@@ -1605,6 +1610,7 @@ fn a_retry_persists_its_outcome() {
 
     retry_provider_upload(
         &RetryPorts {
+            held_here: false,
             hasher: &fixture.hasher,
             provider: &fixture.provider,
             catalog: &catalog,
@@ -1644,6 +1650,7 @@ fn a_retry_whose_append_fails_reports_the_observed_outcome() {
 
     let result = retry_provider_upload(
         &RetryPorts {
+            held_here: false,
             hasher: &fixture.hasher,
             provider: &fixture.provider,
             catalog: &catalog,
@@ -1706,9 +1713,10 @@ fn recovery_runs_step_9_and_journals_it() {
 
 /// Recovery runs step 9 for each provider outcome, with its events, its
 /// Catalog state and its journal: a resumed registration is treated as a
-/// fresh one. The unprovisioned outcome emits a second `registered` event
-/// carrying `pending`, which cannot be told from an ordinary pending (a
-/// known gap, to be filed as an issue; this pins today's behavior).
+/// fresh one. Each outcome's event carries the provider reason, so the
+/// unprovisioned outcome (`registered`, `pending`, `unprovisioned-secret`)
+/// is told from an ordinary pending upload without reading the Catalog
+/// (#275).
 #[test]
 fn recovery_step_9_covers_synced_unavailable_and_unprovisioned() {
     struct Case {
@@ -1787,9 +1795,14 @@ fn recovery_step_9_covers_synced_unavailable_and_unprovisioned() {
         assert_eq!(resumed.len(), 1, "{label}");
         assert_eq!(events.len(), 2, "{label}: {events:?}");
         assert_eq!(events[0].state, ArtifactState::Registered, "{label}");
-        if let Some(last) = events.get(1) {
-            assert_eq!(last.provider_state, Some(state), "{label}");
-        }
+        assert_eq!(
+            events[0].provider_reason.as_deref(),
+            Some("no remote"),
+            "{label}: the registration event carries the record's own reason"
+        );
+        let last = &events[1];
+        assert_eq!(last.provider_state, Some(state), "{label}");
+        assert_eq!(last.provider_reason.as_deref(), reason, "{label}");
         let stored = only_record(&fixture);
         assert_eq!(stored.provider.state, state, "{label}");
         assert_eq!(stored.provider.reason.as_deref(), reason, "{label}");
@@ -1855,6 +1868,7 @@ fn a_retry_without_a_locator_or_with_an_unreadable_catalog_calls_nothing() {
     catalog.register(record).expect("register");
     let result = retry_provider_upload(
         &RetryPorts {
+            held_here: false,
             hasher: &fixture.hasher,
             provider: &fixture.provider,
             catalog: &catalog,
@@ -1866,6 +1880,7 @@ fn a_retry_without_a_locator_or_with_an_unreadable_catalog_calls_nothing() {
 
     let result = retry_provider_upload(
         &RetryPorts {
+            held_here: false,
             hasher: &fixture.hasher,
             provider: &fixture.provider,
             catalog: &UnreadableCatalog,
@@ -1946,6 +1961,7 @@ fn a_retry_from_unavailable_to_pending_emits_the_transition() {
 
         let outcome = retry_provider_upload(
             &RetryPorts {
+                held_here: false,
                 hasher: &fixture.hasher,
                 provider: &fixture.provider,
                 catalog: &catalog,
@@ -2002,6 +2018,7 @@ fn a_retry_refuses_a_retained_copy_that_no_longer_matches_the_record() {
 
     let result = retry_provider_upload(
         &RetryPorts {
+            held_here: false,
             hasher: &fixture.hasher,
             provider: &fixture.provider,
             catalog: &catalog,
@@ -2031,6 +2048,7 @@ fn a_retry_refuses_a_retained_copy_of_another_size() {
 
     let result = retry_provider_upload(
         &RetryPorts {
+            held_here: false,
             hasher: &fixture.hasher,
             provider: &fixture.provider,
             catalog: &catalog,
@@ -2056,6 +2074,7 @@ fn a_retry_whose_copy_is_gone_is_refused_on_this_device() {
 
     let outcome = retry_provider_upload(
         &RetryPorts {
+            held_here: false,
             hasher: &fixture.hasher,
             provider: &fixture.provider,
             catalog: &catalog,
@@ -2216,7 +2235,8 @@ impl omnifrons_app::blob_store::BlobStorePort for RefusesBoundedOpen<'_> {
 
 /// The reverification opens the retained copy within the record's size, so
 /// a remote adapter never downloads an oversized object whole, and an
-/// object refused as too large is an integrity mismatch, never uploaded.
+/// object refused as too large is refused with its own error (not an
+/// integrity mismatch of a copy read in full), never uploaded.
 #[test]
 fn a_transfer_opens_the_retained_copy_within_the_records_size() {
     let mut fixture = Fixture::new("deferred-bounded");
@@ -2230,13 +2250,13 @@ fn a_transfer_opens_the_retained_copy_within_the_records_size() {
 
     let result = transfer_retained_copy(&provider, &fixture.hasher, &published.record);
 
-    assert_eq!(result, Err(TransferRefusal::IntegrityMismatch));
+    assert_eq!(result, Err(TransferRefusal::ObjectTooLarge));
     assert_eq!(provider.bound.get(), Some(published.record.size));
     assert_eq!(fixture.provider.upload_count(), uploads);
 }
 
-/// A device that holds no copy (another device registered the record and
-/// has not uploaded it) refuses the transfer on this device only: nothing
+/// A device that never held the copy (another device registered the record
+/// and has not uploaded it) refuses the retry on this device only: nothing
 /// is uploaded, and a retry records nothing, so the shared Catalog keeps
 /// the record retryable for the device that holds the copy.
 #[test]
@@ -2251,12 +2271,13 @@ fn a_device_without_the_copy_refuses_without_failing_the_record() {
     };
 
     let transfer = transfer_retained_copy(&provider, &fixture.hasher, &published.record);
-    assert_eq!(transfer, Err(TransferRefusal::NoLocalCopy));
+    assert_eq!(transfer, Err(TransferRefusal::CopyGone));
 
     let catalog = catalog_with(&published, ProviderState::Pending, Some("no remote"));
     let mut events = Vec::new();
     let retry = retry_provider_upload(
         &RetryPorts {
+            held_here: false,
             hasher: &fixture.hasher,
             provider: &provider,
             catalog: &catalog,
@@ -2296,6 +2317,7 @@ fn an_upload_without_a_local_copy_is_refused_and_records_nothing() {
 
     let retry = retry_provider_upload(
         &RetryPorts {
+            held_here: false,
             hasher: &fixture.hasher,
             provider: &fixture.provider,
             catalog: &catalog,
@@ -2344,4 +2366,206 @@ fn settling_an_unregistered_result_does_nothing() {
 
     assert!(events.is_empty());
     assert!(published.provider.is_none());
+}
+
+/// A copy this device held, now gone here and at the remote, is terminal
+/// (#279): the retry ends the record `provider-failed` with the
+/// `locator-broken` reason, emits it, records it, uploads nothing, and the
+/// record is then no longer retryable.
+#[test]
+fn a_retry_whose_copy_is_gone_everywhere_ends_locator_broken() {
+    let mut fixture = Fixture::new("retry-gone-everywhere");
+    let (published, _) = publish_report(&mut fixture);
+    let uploads = fixture.provider.upload_count();
+    let catalog = catalog_with(&published, ProviderState::Pending, Some("no remote"));
+    let locator = published.record.provider.locator.clone().expect("locator");
+    fixture.provider.discard(&locator).expect("discard");
+    let mut events = Vec::new();
+
+    let outcome = retry_provider_upload(
+        &RetryPorts {
+            held_here: true,
+            hasher: &fixture.hasher,
+            provider: &fixture.provider,
+            catalog: &catalog,
+        },
+        &published.record.publication_id,
+        &mut |event| events.push(event),
+    );
+
+    assert_eq!(outcome, Ok(ProviderOutcome::LocatorBroken));
+    assert_eq!(fixture.provider.upload_count(), uploads, "nothing uploaded");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].provider_state, Some(ProviderState::Failed));
+    assert_eq!(events[0].provider_reason.as_deref(), Some("locator-broken"));
+    let stored = omnifrons_app::catalog_store::CatalogStore::find(
+        &catalog,
+        &published.record.publication_id,
+    )
+    .expect("the catalog reads")
+    .expect("the record stands");
+    assert_eq!(stored.provider.state, ProviderState::Failed);
+    assert_eq!(stored.provider.reason.as_deref(), Some("locator-broken"));
+
+    let again = retry_provider_upload(
+        &RetryPorts {
+            held_here: true,
+            hasher: &fixture.hasher,
+            provider: &fixture.provider,
+            catalog: &catalog,
+        },
+        &published.record.publication_id,
+        &mut |_| {},
+    );
+    assert_eq!(again, Err(RetryError::NotRetryable(ProviderState::Failed)));
+}
+
+/// An object larger than the record's size is refused with its own error,
+/// distinct from a copy that fails its digest and from a provider refusal
+/// of the upload; nothing is uploaded or recorded.
+#[test]
+fn a_retry_refuses_an_oversize_object_with_its_own_error() {
+    let mut fixture = Fixture::new("retry-oversize");
+    let (published, _) = publish_report(&mut fixture);
+    let uploads = fixture.provider.upload_count();
+    let catalog = catalog_with(&published, ProviderState::Pending, Some("no remote"));
+    let provider = RefusesBoundedOpen {
+        inner: &fixture.provider,
+        bound: std::cell::Cell::new(None),
+        error: BlobStoreError::Refused,
+    };
+    let mut events = Vec::new();
+
+    let retry = retry_provider_upload(
+        &RetryPorts {
+            held_here: true,
+            hasher: &fixture.hasher,
+            provider: &provider,
+            catalog: &catalog,
+        },
+        &published.record.publication_id,
+        &mut |event| events.push(event),
+    );
+
+    assert_eq!(retry, Err(RetryError::ObjectTooLarge));
+    assert_ne!(retry, Err(RetryError::IntegrityMismatch));
+    assert!(events.is_empty(), "nothing is emitted");
+    assert_eq!(fixture.provider.upload_count(), uploads);
+    let kept = omnifrons_app::catalog_store::CatalogStore::find(
+        &catalog,
+        &published.record.publication_id,
+    )
+    .expect("the catalog reads")
+    .expect("the record stands");
+    assert_eq!(kept.provider.state, ProviderState::Pending, "not recorded");
+}
+
+/// A provider that refuses the upload itself still ends `provider-failed`
+/// (`provider-failed`, not `locator-broken`): the oversize error is only
+/// the bounded read's.
+#[test]
+fn a_refused_upload_is_still_a_provider_failure() {
+    let mut fixture = Fixture::new("retry-refused-upload");
+    let (published, _) = publish_report(&mut fixture);
+    let catalog = catalog_with(&published, ProviderState::Pending, Some("no remote"));
+    fixture.provider.script_upload(Err(BlobStoreError::Refused));
+
+    let outcome = retry_provider_upload(
+        &RetryPorts {
+            held_here: true,
+            hasher: &fixture.hasher,
+            provider: &fixture.provider,
+            catalog: &catalog,
+        },
+        &published.record.publication_id,
+        &mut |_| {},
+    );
+
+    assert_eq!(outcome, Ok(ProviderOutcome::Failed));
+}
+
+/// `recover_registered` registers every waiting publication and stops
+/// there: nothing is uploaded and the record still reads its registered
+/// state. The caller's transfer and `settle_recovered_provider_step` then
+/// leave the same Catalog record, events and `provider-upload` outcome as
+/// the inline `recover` (#278).
+#[test]
+fn a_recovery_that_registers_only_settles_like_the_inline_one() {
+    let mut inline = Fixture::new("recover-inline");
+    let mut split = Fixture::new("recover-split");
+    let mut inline_events = Vec::new();
+    for fixture in [&mut inline, &mut split] {
+        let approval = fixture.approval("report.pdf", PDF);
+        let source = fixture.source("report.pdf");
+        let entry_ops = ScriptedEntryOps::always(EntryIdentity::SameFile);
+        let workspace = fixture.workspace();
+        fixture.catalog.fail_next_register();
+        publish(
+            fixture.ports(&entry_ops, &[&workspace]),
+            &approval,
+            source,
+            &mut |_| {},
+        )
+        .expect("registration-pending is not an error");
+        fixture
+            .provider
+            .script_upload(Err(BlobStoreError::Unprovisioned));
+    }
+    let entry_ops = ScriptedEntryOps::always(EntryIdentity::SameFile);
+    let inline_workspace = inline.workspace();
+    let project = inline.approval("report.pdf", PDF).project;
+    let inline_resumed = recover(
+        inline.ports(&entry_ops, &[&inline_workspace]),
+        &project,
+        &mut |event| inline_events.push(event),
+    )
+    .expect("recover");
+
+    let workspace = split.workspace();
+    let mut events = Vec::new();
+    let mut recovered = recover_registered(
+        split.ports(&entry_ops, &[&workspace]),
+        &project,
+        &mut |event| events.push(event),
+    )
+    .expect("recover");
+
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(split.provider.upload_count(), 0, "no transfer yet");
+    assert_eq!(recovered[0].published.state, ArtifactState::Registered);
+    assert!(recovered[0].published.provider.is_none());
+    assert_eq!(only_record(&split).provider.state, ProviderState::Pending);
+    assert_eq!(
+        only_record(&split).provider.reason.as_deref(),
+        Some("no remote")
+    );
+    assert_eq!(states(&events), vec![ArtifactState::Registered]);
+
+    let outcome = transfer_retained_copy(
+        &split.provider,
+        &split.hasher,
+        &recovered[0].published.record,
+    )
+    .expect("the copy verifies");
+    settle_recovered_provider_step(
+        split.ports(&entry_ops, &[&workspace]),
+        &mut recovered[0],
+        outcome,
+        &mut |event| events.push(event),
+    );
+
+    assert_eq!(split.provider.upload_count(), 1);
+    assert_eq!(states(&events), states(&inline_events));
+    assert_eq!(events.last(), inline_events.last());
+    assert_eq!(
+        events
+            .last()
+            .and_then(|event| event.provider_reason.as_deref()),
+        Some("unprovisioned-secret")
+    );
+    assert_eq!(only_record(&split), only_record(&inline));
+    assert_eq!(upload_entry(&split), upload_entry(&inline));
+    assert_eq!(recovered[0].published.record, only_record(&split));
+    assert!(recovered[0].published.provider_recorded);
+    assert_eq!(inline_resumed.len(), 1);
 }
