@@ -122,13 +122,16 @@ impl Fake {
     /// Append one line with this call's argv and the environment it saw.
     fn record(&self, args: &[String]) {
         let environment: BTreeMap<String, String> = std::env::vars().collect();
-        let line = json!({ "argv": args, "env": environment });
+        // One write per record, newline included: a reader polling the log
+        // while this call runs sees the whole line or none of it, never the
+        // pieces a formatted write would issue one by one.
+        let line = format!("{}\n", json!({ "argv": args, "env": environment }));
         if let Ok(mut file) = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.dir.join("calls.jsonl"))
         {
-            let _ = writeln!(file, "{line}");
+            let _ = file.write_all(line.as_bytes());
         }
     }
 

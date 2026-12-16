@@ -112,11 +112,14 @@ impl Harness {
         staged.commit().expect("commit")
     }
 
+    /// The fake's complete call records. A call may be writing its record
+    /// while the log is read: a line without its newline is not one yet.
     fn calls(&self) -> Vec<Value> {
         std::fs::read_to_string(self.fake().join("calls.jsonl"))
             .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("a call record"))
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
+            .map(|line| serde_json::from_str(line.trim_end()).expect("a call record"))
             .collect()
     }
 
@@ -801,6 +804,22 @@ fn time_queued_behind_another_call_does_not_count_against_the_deadline() {
             "the queued call never got its own deadline"
         );
     });
+}
+
+/// The harness reads the fake's call log while a call may still be writing
+/// its record (the queued-call test polls it): a line without its newline
+/// is not a record yet, and is skipped instead of failing the parse.
+#[test]
+fn a_call_record_still_being_written_is_not_read() {
+    let harness = Harness::new();
+    std::fs::create_dir_all(harness.fake()).expect("fake dir");
+    std::fs::write(
+        harness.fake().join("calls.jsonl"),
+        "{\"argv\":[\"proton-drive\",\"list\"],\"env\":{}}\n{\"argv\":[\"proton-drive\",\"li",
+    )
+    .expect("call log");
+
+    assert_eq!(harness.count("list"), 1, "only the complete record counts");
 }
 
 #[test]
