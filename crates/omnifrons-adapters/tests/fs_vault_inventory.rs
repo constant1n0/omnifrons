@@ -19,7 +19,6 @@ use omnifrons_app::WorkspaceRoot;
 use omnifrons_app::vault::{
     VaultInventoryError, VaultInventoryPort as _, VaultListing, VaultRoot, diagnose,
 };
-use omnifrons_app::work_area::WorkAreaRoot;
 use omnifrons_domain::vault::{
     BlockReason, BlockingEntry, Incomplete, MarkdownState, VaultDiagnostic,
 };
@@ -44,8 +43,8 @@ impl Fixture {
             std::fs::create_dir_all(base.join(dir)).expect("fixture dir");
         }
         let workspace = WorkspaceRoot::new(base.join("ws")).expect("workspace");
-        let area = WorkAreaRoot::open(&base.join("area"), &[&workspace]).expect("work area");
-        let root = VaultRoot::new(&base.join("vault"), &[&workspace], &area).expect("vault");
+        let root =
+            VaultRoot::new(&base.join("vault"), &[&workspace], &base.join("area")).expect("vault");
         Self { base, root }
     }
 
@@ -334,12 +333,49 @@ fn a_tracked_note_is_listed_even_when_a_pattern_matches_it() {
     assert_eq!(states(&fixture.list()), vec![local("pinned.md")]);
 }
 
+/// Whether a deliberate read of a file under `dir` moves a backdated access
+/// time on `dir`'s filesystem. On a `noatime` (or `lazytime`-only) mount a
+/// read never does, and a test that watches the access time would pass
+/// without proving anything (issue #267). The probe file is removed again.
+fn a_read_moves_the_access_time(dir: &Path) -> bool {
+    use std::fs::FileTimes;
+    use std::io::Read as _;
+    use std::time::{Duration, SystemTime};
+
+    let probe = dir.join("atime-probe");
+    std::fs::write(&probe, b"probe\n").expect("probe file");
+    let year_ago = SystemTime::now() - Duration::from_hours(365 * 24);
+    let hour_ago = SystemTime::now() - Duration::from_hours(1);
+    std::fs::File::options()
+        .write(true)
+        .open(&probe)
+        .and_then(|file| {
+            file.set_times(
+                FileTimes::new()
+                    .set_accessed(year_ago)
+                    .set_modified(hour_ago),
+            )
+        })
+        .expect("set probe times");
+    let mut content = String::new();
+    std::fs::File::open(&probe)
+        .and_then(|mut file| file.read_to_string(&mut content))
+        .expect("read probe");
+    let after = std::fs::metadata(&probe)
+        .and_then(|meta| meta.accessed())
+        .expect("probe atime");
+    let _ = std::fs::remove_file(&probe);
+    after != year_ago
+}
+
 /// S4: asking Git for the ignore rules must not read a tracked note's
 /// content, or a placeholder filesystem that hydrates on read would
 /// download it before `classify` looks at its allocated blocks. `git
 /// status` hashes a tracked file whose stat data changed, which reads it.
 /// The observable is the note's access time: it is set a year back, so
-/// under `relatime` (and `strictatime`) any read moves it. `.git/index`
+/// under `relatime` (and `strictatime`) any read moves it. The test first
+/// proves a deliberate read moves it on this filesystem and skips, loudly,
+/// when it does not (issue #267). `.git/index`
 /// would not do, since the status call runs with `GIT_OPTIONAL_LOCKS=0`
 /// and leaves the index alone.
 #[test]
@@ -348,6 +384,14 @@ fn listing_a_git_vault_does_not_read_a_tracked_note() {
     use std::time::{Duration, SystemTime};
 
     let fixture = Fixture::new("no-read");
+    if !a_read_moves_the_access_time(&fixture.base.join("scratch")) {
+        eprintln!(
+            "SKIPPED listing_a_git_vault_does_not_read_a_tracked_note: a read does not move \
+             the access time on this filesystem (noatime or lazytime), so the test would \
+             prove nothing"
+        );
+        return;
+    }
     fixture.git(&["init", "--quiet"]);
     let note = fixture.write("tracked.md", b"same bytes\n");
     fixture.git(&["add", "tracked.md"]);

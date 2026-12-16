@@ -202,6 +202,44 @@ fn status_reports_a_dirty_submodule_with_its_flags() {
     );
 }
 
+/// Whether a deliberate read of a file beside `repo` moves a backdated
+/// access time on its filesystem. On a `noatime` (or `lazytime`-only) mount
+/// a read never does, and a test that watches the access time would pass
+/// without proving anything (issue #267). The probe file is removed again.
+fn a_read_moves_the_access_time(repo: &std::path::Path) -> bool {
+    use std::fs::FileTimes;
+    use std::io::Read as _;
+    use std::time::{Duration, SystemTime};
+
+    let probe = repo
+        .parent()
+        .expect("the repository has a parent directory")
+        .join("atime-probe");
+    std::fs::write(&probe, b"probe\n").expect("probe file");
+    let year_ago = SystemTime::now() - Duration::from_hours(365 * 24);
+    let hour_ago = SystemTime::now() - Duration::from_hours(1);
+    std::fs::File::options()
+        .write(true)
+        .open(&probe)
+        .and_then(|file| {
+            file.set_times(
+                FileTimes::new()
+                    .set_accessed(year_ago)
+                    .set_modified(hour_ago),
+            )
+        })
+        .expect("set probe times");
+    let mut content = String::new();
+    std::fs::File::open(&probe)
+        .and_then(|mut file| file.read_to_string(&mut content))
+        .expect("read probe");
+    let after = std::fs::metadata(&probe)
+        .and_then(|meta| meta.accessed())
+        .expect("probe atime");
+    let _ = std::fs::remove_file(&probe);
+    after != year_ago
+}
+
 #[test]
 fn ignored_untracked_lists_ignored_paths_never_tracked_ones_and_reads_no_content() {
     use std::fs::FileTimes;
@@ -226,7 +264,16 @@ fn ignored_untracked_lists_ignored_paths_never_tracked_ones_and_reads_no_content
     write(&repo, "build/out.bin", b"ignored dir\n");
     write(&repo, "plain.txt", b"untracked, not ignored\n");
     // Same bytes, new stat data, an access time far in the past: a read of
-    // the tracked file would move it.
+    // the tracked file would move it, but only where a read moves an access
+    // time at all (issue #267).
+    let atime_is_observable = a_read_moves_the_access_time(&repo);
+    if !atime_is_observable {
+        eprintln!(
+            "ignored_untracked: a read does not move the access time on this filesystem \
+             (noatime or lazytime), so the no-read assertion is skipped; the listing and the \
+             index are still checked"
+        );
+    }
     let year_ago = SystemTime::now() - Duration::from_hours(365 * 24);
     let hour_ago = SystemTime::now() - Duration::from_hours(1);
     std::fs::File::options()
@@ -247,9 +294,11 @@ fn ignored_untracked_lists_ignored_paths_never_tracked_ones_and_reads_no_content
 
     assert_eq!(ignored, ["build/", "debug.log", "sub/trace.log"]);
     assert_eq!(index_bytes(&repo), index_before, "the index changed");
-    let atime = std::fs::metadata(repo.join("keep.txt"))
-        .expect("stat")
-        .accessed()
-        .expect("atime");
-    assert_eq!(atime, year_ago, "a tracked file was read");
+    if atime_is_observable {
+        let atime = std::fs::metadata(repo.join("keep.txt"))
+            .expect("stat")
+            .accessed()
+            .expect("atime");
+        assert_eq!(atime, year_ago, "a tracked file was read");
+    }
 }

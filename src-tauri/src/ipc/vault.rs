@@ -78,7 +78,7 @@ fn root_refused(error: VaultRootError) -> ShellError {
 ///
 /// `vault-unusable`, `vault-inside-workspace`, `vault-inside-work-area`,
 /// `vault-contains-workspace`, `vault-contains-work-area`,
-/// `work-area-invalid` (the work area cannot be opened, so the vault
+/// `work-area-invalid` (the work area cannot be checked, so the vault
 /// cannot be validated against it) and `vault-config-unavailable`; nothing
 /// is stored and the earlier vault stands.
 pub(crate) fn register(
@@ -88,14 +88,14 @@ pub(crate) fn register(
     work_area: &Path,
 ) -> Result<(), ShellError> {
     let workspaces: Vec<&WorkspaceRoot> = workspace.into_iter().collect();
-    let work_area = WorkAreaRoot::open(work_area, &workspaces).map_err(|error| {
-        tracing::debug!(%error, "the product work area could not be opened for the vault");
+    WorkAreaRoot::check_configured(work_area, &workspaces).map_err(|error| {
+        tracing::debug!(%error, "the product work area could not be checked for the vault");
         ShellError::new(
             ShellErrorCode::WorkAreaInvalid,
             "the product work area could not be used, so the vault cannot be validated",
         )
     })?;
-    let root = VaultRoot::new(candidate, &workspaces, &work_area).map_err(root_refused)?;
+    let root = VaultRoot::new(candidate, &workspaces, work_area).map_err(root_refused)?;
     vault.configure(&root).map_err(|error| match error {
         VaultConfigError::NotStorable => root_refused(VaultRootError::Unusable),
         VaultConfigError::Unreadable
@@ -509,6 +509,8 @@ mod tests {
         std::fs::create_dir(&inside).expect("dir");
         let holder = s.scratch.dir("holder");
         let holder_work_area = holder.join("work-area");
+        // A directory can be chosen as the vault only when it exists.
+        std::fs::create_dir(&s.work_area).expect("work area");
         let cases: [(&str, PathBuf, PathBuf, ShellErrorCode); 5] = [
             (
                 "inside a workspace",
@@ -558,6 +560,22 @@ mod tests {
             assert_eq!(vault.recorded(), VaultStatus::NotConfigured, "{label}");
             assert_eq!(stored(&s), None, "{label}: nothing is stored");
         }
+    }
+
+    /// Issue #268: a vault registration and a vault check leave the product
+    /// work area absent when it did not exist.
+    #[test]
+    fn registering_and_checking_a_vault_create_no_work_area() {
+        let s = setup();
+        let vault = VaultState::open(&s.app_data);
+        register(&vault, &s.vault_dir, Some(&s.workspace), &s.work_area).expect("register");
+        assert!(!s.work_area.exists(), "registration created the work area");
+        let notes = Notes::new(Vec::new());
+        let status = run_check(&vault, Some(&s.workspace), &s.work_area, &notes);
+        assert_eq!(status, VaultStatus::Clear);
+        let dto = vault_dto(&vault, Some(&s.workspace), &s.work_area);
+        assert_eq!(dto.state, VaultStateTag::Clear);
+        assert!(!s.work_area.exists(), "a check created the work area");
     }
 
     /// A refused pick keeps the vault that was configured.

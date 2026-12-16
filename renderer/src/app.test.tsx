@@ -501,6 +501,49 @@ describe('App vault banner', () => {
     expect((await screen.findByRole('alert')).textContent).toContain('journal/2026-12-01.md')
   })
 
+  it('drives a vault pick from checking to clear: the pick answers checking at once and polling finds the walk clear', async () => {
+    // `vault_pick` answers `checking` without waiting for the walk; the
+    // final answer is read with `vault_status` under the existing polling.
+    const timeout = { timeout: 4000 }
+    const calls = mockVault({
+      vault_status: [NO_VAULT, vaultAnswer({ state: 'checking' }), vaultAnswer({ state: 'clear' })],
+      vault_pick: [vaultAnswer({ state: 'checking' })],
+    })
+    render(<App />)
+    await screen.findByRole('button', { name: 'Choose vault folder' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Choose vault folder' }))
+
+    await screen.findByRole('heading', { name: 'Checking the vault…' })
+    expect(screen.getByLabelText('Vault state').textContent).toBe('Checking the vault…')
+    expect(screen.queryByRole('alert')).toBeNull()
+    await waitFor(() => expect(screen.getByLabelText('Vault state').textContent).toBe('Clear: every note is local and readable.'), timeout)
+    expect(screen.queryByRole('heading', { name: 'Checking the vault…' })).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(calls).toEqual(['vault_status', 'vault_pick', 'vault_status', 'vault_status'])
+  })
+
+  it('drives a vault pick from checking to blocked: the banner lists the notes once the walk answers', async () => {
+    const timeout = { timeout: 4000 }
+    const calls = mockVault({
+      vault_status: [NO_VAULT, vaultAnswer({ state: 'checking' }), BLOCKED],
+      vault_pick: [vaultAnswer({ state: 'checking' })],
+    })
+    render(<App />)
+    await screen.findByRole('button', { name: 'Choose vault folder' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Choose vault folder' }))
+
+    await screen.findByRole('heading', { name: 'Checking the vault…' })
+    expect(screen.queryByRole('alert')).toBeNull()
+    const banner = await screen.findByRole('alert', undefined, timeout)
+    expect(banner.textContent).toContain('journal/2026-12-01.md')
+    expect(banner.textContent).toContain('broken.md')
+    expect(screen.getByLabelText('Vault state').textContent).toBe('Blocked: 2 notes are not local and readable.')
+    expect(screen.queryByRole('heading', { name: 'Checking the vault…' })).toBeNull()
+    expect(calls).toEqual(['vault_status', 'vault_pick', 'vault_status', 'vault_status'])
+  })
+
   it('leaves the agent panels in place while the vault is blocked (S3: the agents keep working)', async () => {
     mockVault({ vault_status: [BLOCKED] })
 

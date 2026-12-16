@@ -22,7 +22,6 @@ use std::path::{Path, PathBuf};
 use omnifrons_domain::vault::{Incomplete, MarkdownEntry, VaultDiagnostic, evaluate};
 
 use crate::WorkspaceRoot;
-use crate::work_area::WorkAreaRoot;
 
 /// Why a directory cannot be the vault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -55,25 +54,34 @@ impl VaultRoot {
     /// it overlaps a registered workspace root or the product work area in
     /// either direction (see the module documentation).
     ///
+    /// `work_area` is the work area's configured path, compared by its
+    /// projected canonical form (its nearest existing ancestor
+    /// canonicalized, the rest appended): checking where the vault may live
+    /// never creates the work area (HAP-001-R7), so it may not exist yet.
+    /// A work area path that cannot be projected at all is
+    /// [`VaultRootError::Unusable`]; callers that must tell the two apart
+    /// check it first with `WorkAreaRoot::check_configured`.
+    ///
     /// # Errors
     ///
     /// The [`VaultRootError`] naming the first refusal.
     pub fn new(
         chosen: &Path,
         workspaces: &[&WorkspaceRoot],
-        work_area: &WorkAreaRoot,
+        work_area: &Path,
     ) -> Result<Self, VaultRootError> {
         let path = std::fs::canonicalize(chosen).map_err(|_| VaultRootError::Unusable)?;
         if !path.is_dir() {
             return Err(VaultRootError::Unusable);
         }
+        let work_area = projected_canonical(work_area).ok_or(VaultRootError::Unusable)?;
         if workspaces
             .iter()
             .any(|workspace| path.starts_with(workspace.path()))
         {
             return Err(VaultRootError::InsideWorkspace);
         }
-        if path.starts_with(work_area.path()) {
+        if path.starts_with(&work_area) {
             return Err(VaultRootError::InsideWorkArea);
         }
         if workspaces
@@ -82,7 +90,7 @@ impl VaultRoot {
         {
             return Err(VaultRootError::ContainsWorkspace);
         }
-        if work_area.path().starts_with(&path) {
+        if work_area.starts_with(&path) {
             return Err(VaultRootError::ContainsWorkArea);
         }
         Ok(Self { path })
@@ -94,6 +102,23 @@ impl VaultRoot {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Where `path` would canonicalize, whether or not it exists: its nearest
+/// existing ancestor canonicalized, joined with the remaining components.
+/// Creates nothing. `None` when no ancestor can be canonicalized.
+fn projected_canonical(path: &Path) -> Option<PathBuf> {
+    let mut existing = path.to_path_buf();
+    let mut remainder: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        remainder.push(existing.file_name()?.to_os_string());
+        if !existing.pop() {
+            return None;
+        }
+    }
+    let mut canonical = std::fs::canonicalize(&existing).ok()?;
+    canonical.extend(remainder.into_iter().rev());
+    Some(canonical)
 }
 
 /// What a port found when it listed the vault.

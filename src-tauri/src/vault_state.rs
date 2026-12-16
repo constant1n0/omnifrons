@@ -257,7 +257,7 @@ pub enum Unavailable {
     ContainsWorkspace,
     /// The product work area lies inside the vault.
     ContainsWorkArea,
-    /// The product work area could not be opened, so the vault cannot be
+    /// The product work area could not be checked, so the vault cannot be
     /// checked against it.
     WorkAreaUnusable,
     /// The vault could not be listed.
@@ -324,9 +324,10 @@ pub enum GateRefusal {
     Unavailable(Unavailable),
 }
 
-/// The location checks a diagnostic starts with: the work area opened (the
-/// publication surface re-opens it at every use the same way) and the
-/// chosen directory validated against the workspace and the work area.
+/// The location checks a diagnostic starts with: the work area checked
+/// against the workspace and the chosen directory validated against both.
+/// Neither check creates anything: the product work area is created only
+/// when something is published (HAP-001-R7), never by looking at the vault.
 ///
 /// # Errors
 ///
@@ -337,9 +338,9 @@ fn validate_root(
     work_area: &Path,
 ) -> Result<VaultRoot, Unavailable> {
     let workspaces: Vec<&WorkspaceRoot> = workspace.into_iter().collect();
-    let work_area = WorkAreaRoot::open(work_area, &workspaces)
+    WorkAreaRoot::check_configured(work_area, &workspaces)
         .map_err(|_: WorkAreaError| Unavailable::WorkAreaUnusable)?;
-    VaultRoot::new(path, &workspaces, &work_area).map_err(Unavailable::from)
+    VaultRoot::new(path, &workspaces, work_area).map_err(Unavailable::from)
 }
 
 /// Run the diagnostic of the vault at `path`: validate its location
@@ -368,6 +369,9 @@ pub fn diagnose_vault(
         Err(error) => VaultStatus::Unavailable(Unavailable::from(error)),
     }
 }
+
+/// The unlocked re-validation of a `Clear` vault, injectable for tests.
+type Revalidate<'a> = dyn Fn(&Path, Option<&WorkspaceRoot>, &Path) -> Result<(), Unavailable> + 'a;
 
 /// The configured vault and its status.
 struct Slot {
@@ -515,6 +519,20 @@ impl VaultState {
     /// walk rules.
     #[must_use]
     pub fn current(&self, workspace: Option<&WorkspaceRoot>, work_area: &Path) -> VaultStatus {
+        self.current_validated(workspace, work_area, &|path, workspace, work_area| {
+            validate_root(path, workspace, work_area).map(|_| ())
+        })
+    }
+
+    /// [`Self::current`] with the unlocked re-validation injected: tests
+    /// drive the interleaving between that validation and the re-lock
+    /// through `validate` (issue #265).
+    fn current_validated(
+        &self,
+        workspace: Option<&WorkspaceRoot>,
+        work_area: &Path,
+        validate: &Revalidate<'_>,
+    ) -> VaultStatus {
         let (path, generation, observed) = {
             let mut slot = self.slot();
             match (&slot.status, &slot.path) {
@@ -532,11 +550,11 @@ impl VaultState {
                 _ => return slot.status.clone(),
             }
         };
-        match validate_root(&path, workspace, work_area) {
+        match validate(&path, workspace, work_area) {
             // The validation ran without the lock, so a pick, a check or an
             // answer may have changed the state meanwhile: the recorded
             // state has the last word, never the earlier `Clear` snapshot.
-            Ok(_) => self.slot().status.clone(),
+            Ok(()) => self.slot().status.clone(),
             Err(reason) => {
                 let mut slot = self.slot();
                 // A pick, a check or an answer that came meanwhile has the
@@ -771,18 +789,13 @@ mod tests {
         /// The same, with a check deadline of `deadline`.
         fn clear_state_within(&self, deadline: std::time::Duration) -> VaultState {
             let state = VaultState::open_with_deadline(&self.app_data(), deadline);
-            let root = VaultRoot::new(&self.vault, &[&self.workspace], &open_work_area(self))
-                .expect("root");
+            let root =
+                VaultRoot::new(&self.vault, &[&self.workspace], &self.work_area).expect("root");
             state.configure(&root).expect("configure");
             let run = state.begin_check().expect("a vault is configured");
             run.finish(VaultStatus::Clear);
             state
         }
-    }
-
-    fn open_work_area(layout: &Layout) -> omnifrons_app::work_area::WorkAreaRoot {
-        omnifrons_app::work_area::WorkAreaRoot::open(&layout.work_area, &[&layout.workspace])
-            .expect("work area")
     }
 
     // ---- The device configuration file ------------------------------------
@@ -919,12 +932,8 @@ mod tests {
             state.gate(None, &layout.work_area),
             Err(GateRefusal::Unavailable(Unavailable::ConfigUnreadable))
         );
-        let root = VaultRoot::new(
-            &layout.vault,
-            &[&layout.workspace],
-            &open_work_area(&layout),
-        )
-        .expect("root");
+        let root =
+            VaultRoot::new(&layout.vault, &[&layout.workspace], &layout.work_area).expect("root");
         state.configure(&root).expect("configure");
         assert_eq!(state.recorded(), VaultStatus::Checking);
     }
@@ -936,12 +945,8 @@ mod tests {
         let layout = Layout::new();
         let dir = layout.app_data();
         let state = VaultState::open(&dir);
-        let root = VaultRoot::new(
-            &layout.vault,
-            &[&layout.workspace],
-            &open_work_area(&layout),
-        )
-        .expect("root");
+        let root =
+            VaultRoot::new(&layout.vault, &[&layout.workspace], &layout.work_area).expect("root");
         state.configure(&root).expect("configure");
         assert_eq!(state.recorded(), VaultStatus::Checking);
         assert_eq!(state.path(), Some(root.path().to_path_buf()));
@@ -955,12 +960,8 @@ mod tests {
         let layout = Layout::new();
         let dir = layout.app_data();
         let state = VaultState::open(&dir);
-        let root = VaultRoot::new(
-            &layout.vault,
-            &[&layout.workspace],
-            &open_work_area(&layout),
-        )
-        .expect("root");
+        let root =
+            VaultRoot::new(&layout.vault, &[&layout.workspace], &layout.work_area).expect("root");
         // A non-empty directory at the temporary file's name makes the
         // write fail.
         let temp = dir.join(format!(".{VAULT_CONFIG_FILE}.{}.tmp", std::process::id()));
@@ -999,8 +1000,7 @@ mod tests {
         let state = layout.clear_state();
         let run = state.begin_check().expect("configured");
         let other = layout.scratch.dir("other-vault");
-        let root =
-            VaultRoot::new(&other, &[&layout.workspace], &open_work_area(&layout)).expect("root");
+        let root = VaultRoot::new(&other, &[&layout.workspace], &layout.work_area).expect("root");
         state.configure(&root).expect("configure");
         assert_eq!(run.finish(VaultStatus::Clear), VaultStatus::Checking);
         assert_eq!(state.recorded(), VaultStatus::Checking);
@@ -1187,8 +1187,7 @@ mod tests {
             .map(|_| state.begin_check().expect("below the cap"))
             .collect();
         let other = layout.scratch.dir("other-vault");
-        let root =
-            VaultRoot::new(&other, &[&layout.workspace], &open_work_area(&layout)).expect("root");
+        let root = VaultRoot::new(&other, &[&layout.workspace], &layout.work_area).expect("root");
         state.configure(&root).expect("configure");
         assert!(state.begin_check().is_none(), "at the cap");
         // The oldest walk ends; the newest stays hung.
@@ -1214,8 +1213,7 @@ mod tests {
         let state = layout.clear_state_within(std::time::Duration::from_hours(1));
         let earlier = state.begin_check().expect("configured");
         let other = layout.scratch.dir("other-vault");
-        let root =
-            VaultRoot::new(&other, &[&layout.workspace], &open_work_area(&layout)).expect("root");
+        let root = VaultRoot::new(&other, &[&layout.workspace], &layout.work_area).expect("root");
         state.configure(&root).expect("configure");
         assert!(
             state.begin_check().is_none(),
@@ -1263,8 +1261,7 @@ mod tests {
         let state = layout.clear_state_within(std::time::Duration::from_secs(3600));
         let run = state.begin_check().expect("configured");
         let other = layout.scratch.dir("other-vault");
-        let root =
-            VaultRoot::new(&other, &[&layout.workspace], &open_work_area(&layout)).expect("root");
+        let root = VaultRoot::new(&other, &[&layout.workspace], &layout.work_area).expect("root");
         state.configure(&root).expect("configure");
         assert!(state.begin_check().is_none(), "the old walk still runs");
         let (answer, follow_up) = run.finish_with_follow_up(VaultStatus::Clear);
@@ -1285,8 +1282,7 @@ mod tests {
         let state = layout.clear_state_within(std::time::Duration::ZERO);
         let old = state.begin_check().expect("configured");
         let other = layout.scratch.dir("other-vault");
-        let root =
-            VaultRoot::new(&other, &[&layout.workspace], &open_work_area(&layout)).expect("root");
+        let root = VaultRoot::new(&other, &[&layout.workspace], &layout.work_area).expect("root");
         state.configure(&root).expect("configure");
         assert_eq!(
             state.current(Some(&layout.workspace), &layout.work_area),
@@ -1391,7 +1387,9 @@ mod tests {
             check(&layout.scratch.0, &empty_listing()),
             VaultStatus::Unavailable(Unavailable::ContainsWorkspace)
         );
-        // The work area is created under the scratch directory by the check.
+        // The work area must exist to be chosen as a vault: the check
+        // itself never creates it.
+        std::fs::create_dir(&layout.work_area).expect("work area");
         assert_eq!(
             check(&layout.work_area, &empty_listing()),
             VaultStatus::Unavailable(Unavailable::InsideWorkArea)
@@ -1465,6 +1463,112 @@ mod tests {
         assert_eq!(
             state.current(Some(&layout.workspace), &layout.work_area),
             VaultStatus::Unavailable(Unavailable::NotUsable)
+        );
+    }
+
+    /// Issue #265: the re-validation of a `Clear` vault runs without the
+    /// slot lock. A pick that lands while it runs has the last word: the
+    /// reader sees the recorded state, never the earlier `Clear` snapshot.
+    #[test]
+    fn a_pick_landing_during_the_revalidation_wins_over_the_clear_snapshot() {
+        let layout = Layout::new();
+        let state = layout.clear_state();
+        let other = layout.scratch.dir("other-vault");
+        let root = VaultRoot::new(&other, &[&layout.workspace], &layout.work_area).expect("root");
+        let seen = state.current_validated(
+            Some(&layout.workspace),
+            &layout.work_area,
+            &|_path, _workspace, _work_area| {
+                // The interleaving: a pick between the unlock and the re-lock.
+                state.configure(&root).expect("configure");
+                Ok(())
+            },
+        );
+        assert_eq!(seen, VaultStatus::Checking);
+        assert_eq!(state.recorded(), VaultStatus::Checking);
+    }
+
+    /// The same interleaving when the re-validation fails: a pick that
+    /// landed meanwhile is for another vault, so the failure is not applied.
+    #[test]
+    fn a_pick_landing_during_a_failed_revalidation_is_not_overwritten() {
+        let layout = Layout::new();
+        let state = layout.clear_state();
+        let other = layout.scratch.dir("other-vault");
+        let root = VaultRoot::new(&other, &[&layout.workspace], &layout.work_area).expect("root");
+        let seen = state.current_validated(
+            Some(&layout.workspace),
+            &layout.work_area,
+            &|_path, _workspace, _work_area| {
+                state.configure(&root).expect("configure");
+                Err(Unavailable::NotUsable)
+            },
+        );
+        assert_eq!(seen, VaultStatus::Checking);
+        assert_eq!(state.recorded(), VaultStatus::Checking);
+    }
+
+    /// A walk's answer landing during the re-validation also wins.
+    #[test]
+    fn an_answer_landing_during_the_revalidation_wins_over_the_clear_snapshot() {
+        let layout = Layout::new();
+        let state = layout.clear_state();
+        let blocked = VaultStatus::Blocked {
+            entries: Vec::new(),
+            incomplete: Some(Incomplete::EntryCapReached),
+        };
+        let seen = state.current_validated(
+            Some(&layout.workspace),
+            &layout.work_area,
+            &|_path, _workspace, _work_area| {
+                let run = state.begin_check().expect("configured");
+                run.finish(blocked.clone());
+                Ok(())
+            },
+        );
+        assert_eq!(seen, blocked);
+    }
+
+    /// A re-validation that succeeds with nothing in between answers
+    /// `Clear`, through the injected seam as through the real one.
+    #[test]
+    fn a_plain_successful_revalidation_answers_clear() {
+        let layout = Layout::new();
+        let state = layout.clear_state();
+        let seen = state.current_validated(
+            Some(&layout.workspace),
+            &layout.work_area,
+            &|_path, _workspace, _work_area| Ok(()),
+        );
+        assert_eq!(seen, VaultStatus::Clear);
+        assert_eq!(
+            state.current(Some(&layout.workspace), &layout.work_area),
+            VaultStatus::Clear
+        );
+    }
+
+    /// Issue #268: validating, diagnosing and re-validating the vault never
+    /// creates the product work area when it does not exist.
+    #[test]
+    fn checking_the_vault_leaves_an_absent_work_area_absent() {
+        let layout = Layout::new();
+        let state = layout.clear_state();
+        assert_eq!(
+            state.current(Some(&layout.workspace), &layout.work_area),
+            VaultStatus::Clear
+        );
+        assert_eq!(
+            diagnose_vault(
+                &layout.vault,
+                Some(&layout.workspace),
+                &layout.work_area,
+                &empty_listing()
+            ),
+            VaultStatus::Clear
+        );
+        assert!(
+            !layout.work_area.exists(),
+            "the work area must not be created by a vault check"
         );
     }
 
