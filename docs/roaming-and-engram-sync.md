@@ -207,15 +207,17 @@ The public vocabulary column uses the states in the [compatibility policy](versi
 
 ## Open decisions
 
+On 2026-12-17 the owner selected Profile A (Git Sync) as the pre-alpha profile, and accepted the default proposals of D1, D2, D5 and D7 as decided; they are marked in the table. The other rows stay open. The Engram binary is pinned and approved the way the Proton Drive binary is: the user picks it, Omnifrons checks that it is Engram, and only the approved SHA-256 fingerprint is ever run. The supported range is Engram 3.7.x; any other version reads as `uncertain` with reason `engram-version-unsupported`.
+
 | ID | Question | Options | Default proposal |
 | --- | --- | --- | --- |
-| D1 | Staleness threshold | Fixed interval; per-posture interval; session-boundary trigger | `continuous`: 15 minutes past the last acknowledged replication while newer observations exist; `manual`: at session end and at handoff preparation, plus 24 hours; shared with the Orb specification's staleness decision |
-| D2 | Product-run scheduler for Git Sync | None (external only); opt-in product scheduler with explicit interval; session-end proposal | Opt-in scheduler deferred; a session-end proposal ("publish memory now?") ships first |
+| D1 (decided 2026-12-17) | Staleness threshold | Fixed interval; per-posture interval; session-boundary trigger | `continuous`: 15 minutes past the last acknowledged replication while newer observations exist; `manual`: at session end and at handoff preparation, plus 24 hours; shared with the Orb specification's staleness decision |
+| D2 (decided 2026-12-17) | Product-run scheduler for Git Sync | None (external only); opt-in product scheduler with explicit interval; session-end proposal | Opt-in scheduler deferred; a session-end proposal ("publish memory now?") ships first |
 | D3 | Does a Cloud namespace require autosync to be labelled `continuous`? | Yes; no, manual sync within D1 counts | Yes — `continuous` is a claim about the future, and only a supervised daemon can make it |
 | D4 | Treatment of Cloud devices with autosync disabled | `degraded`; `manual`; block | `degraded` with a supervision proposal; never silent `manual` |
-| D5 | Is `current` added to the public state vocabulary? | Add `current`; express as absence of pending/stale states | Add `current`, emitted only with a proving watermark; rides the compatibility policy |
+| D5 (decided 2026-12-17) | Is `current` added to the public state vocabulary? | Add `current`; express as absence of pending/stale states | Add `current`, emitted only with a proving watermark; rides the compatibility policy |
 | D6 | Secret-detection heuristics for chunks before publish | None (rely on `<private>`); known-pattern scan with warning; block on detection | Known-pattern scan with warning before the publish proposal; detection cannot prove absence and residual risk is disclosed |
-| D7 | Handling of a manifest merge conflict | Block for human resolution; product-assisted union | Block for human resolution; union tooling deferred |
+| D7 (decided 2026-12-17) | Handling of a manifest merge conflict | Block for human resolution; product-assisted union | Block for human resolution; union tooling deferred |
 | D8 | Cloud pull scope, given enrollment governs push only | One shared memory pool per credential (accept, no warning); the same, with a one-time warning when the server allowlist has no restriction; per-device pull scoping (needs an upstream server-side allowlist per credential, not available today) | One shared memory pool per credential, accepted without a warning — the owner was asked directly and chose it. Revisit if Engram ever exposes a per-device or per-credential pull filter. |
 
 ## Acceptance evidence and follow-up
@@ -248,5 +250,5 @@ RSP-001 depends on Engram runtime behavior that changes between releases. A late
 ## References
 
 - Engram documentation, Git Sync section (`DOCS.md` in the upstream repository, <https://github.com/Gentleman-Programming/engram>) — chunked export/import, content-hashed chunks, manifest, status, and the `<private>` redaction spans.
-- Engram documentation, Cloud Autosync section (same source, together with `docs/engram-cloud/README.md`) — enrollment, explicit replication, daemon environment, phases, and reason codes. Statements in this draft were checked against Engram CLI 1.20.0.
+- Engram documentation, Cloud Autosync section (same source, together with `docs/engram-cloud/README.md`) — enrollment, explicit replication, daemon environment, phases, and reason codes. Statements in this draft were checked against Engram CLI 1.20.0. The Profile A statements were re-checked against Engram CLI 3.7.2 (source tag `v3.7.2`): `engram sync --status` prints plain text in three lines (`Local chunks:`, `Remote chunks:`, `Pending import:`); `.engram` is resolved against the process working directory, so the adapter runs it from the memory repository; and `--status` opens and migrates the local Engram store but writes nothing to the repository.
 - [Context Orb specification](context-orb.md) — Sync health gadget and memory binding per context scope.

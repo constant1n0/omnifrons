@@ -14,6 +14,7 @@ mod fences;
 pub mod guidance;
 pub mod handoff;
 pub mod hosts;
+pub mod memory_sync;
 pub mod nesting;
 pub mod outbox;
 pub mod output;
