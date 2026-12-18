@@ -96,6 +96,7 @@
 mod apply_record_dto;
 mod catalog_record_dto;
 mod cli_runner;
+pub mod engram_cli;
 pub mod fs_apply_record;
 pub mod fs_candidate_prober;
 pub mod fs_checkpoint_store;
@@ -131,6 +132,7 @@ pub mod proton_drive_cli_blob_store;
 pub mod pty_cli;
 pub mod sha2_hasher;
 
+pub use engram_cli::EngramCli;
 pub use fs_apply_record::FsApplyRecordStore;
 pub use fs_candidate_prober::FsCandidateProber;
 pub use fs_checkpoint_store::FsCheckpointStore;

@@ -1,0 +1,289 @@
+//! The Engram CLI adapter of the Git Sync memory profile (RSP-001 Profile A):
+//! the one place that runs `engram`. Product code reaches Engram only through
+//! [`MemorySyncPort`] and never reads Engram's store (RSP-001, Engram
+//! upstream tracking).
+//!
+//! The binary is the one the user approved: its absolute path as given and
+//! the SHA-256 digest recorded at approval, run through the shared
+//! [`crate::cli_runner`] (a sealed in-memory copy on Linux, a re-hash on a
+//! changed file elsewhere). A digest that is not the approved one is
+//! [`MemorySyncError::Unapproved`] and nothing runs; a spawn failure, a
+//! deadline or output past a cap is [`MemorySyncError::Unavailable`].
+//!
+//! What runs, from the source of Engram v3.7.2 (`cmd/engram/main.go`,
+//! `internal/sync/sync.go`, `internal/version/check.go`):
+//! - `engram version` prints `engram <version>` and runs before any store is
+//!   opened (`main.go:776-781` handles it config-free, `main.go:924-926`).
+//! - `engram sync --status --project <name>` prints the three chunk counts
+//!   (`main.go:2479-2482`). The counts come from the manifest under the
+//!   process working directory's `.engram` (`main.go:2384`,
+//!   `sync.go:2173-2194`), which is why the call runs with the memory
+//!   repository as its working directory, and from the device's own list of
+//!   synced chunks in the Engram store. They are not project-scoped:
+//!   `--project` only pins how the project name is resolved
+//!   (`main.go:2391-2398`), so that no detection from the working directory
+//!   can fail or turn ambiguous. The call opens, and may migrate, the store
+//!   under `ENGRAM_DATA_DIR` or `~/.engram` (`main.go:803-805`); it writes
+//!   nothing into the repository.
+//! - Every command but `version` first checks for a newer release over the
+//!   network (`main.go:776-778`, `shouldCheckForUpdates` `main.go:905-915`,
+//!   `check.go:49-84`), printing a banner on stderr. `ENGRAM_NO_UPDATE_CHECK=1`
+//!   turns that off (`check.go:20`, `check.go:119-122`), so it is pinned.
+//!   The banner is on stderr, which this adapter never reads as a result.
+//! - `ENGRAM_CLOUD_SYNC` switches `sync` to the cloud path (`main.go:2367`),
+//!   and `ENGRAM_PROJECT` overrides project resolution: neither is ever
+//!   forwarded.
+//!
+//! The environment is cleared, then only these reach Engram: `HOME` (where
+//! Engram looks for its default store), `ENGRAM_DATA_DIR` when Omnifrons' own
+//! environment has it (it moves the store, and isolates the tests), and the
+//! pinned `LC_ALL=C` and `ENGRAM_NO_UPDATE_CHECK=1`. No token, no `PATH`, no
+//! `ENGRAM_CLOUD_*` and no `GITHUB_TOKEN` or `GH_TOKEN` (the update check
+//! would send those to GitHub, `check.go:74-76`, `check.go:200-205`) are forwarded.
+
+mod wire;
+
+use std::ffi::OsString;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use omnifrons_app::memory_sync::{MemorySyncError, MemorySyncPort};
+use omnifrons_domain::executable::Sha256Digest;
+use omnifrons_domain::memory_sync::{EngramVersion, ManifestState, SyncStatusCounts};
+
+use crate::cli_runner::{self, Class, CliError, CliLimits, Output};
+
+/// The variables forwarded when the process has them.
+const INHERITED: [&str; 2] = ["HOME", "ENGRAM_DATA_DIR"];
+
+/// The deadline of a call: `version` and `sync --status` answer at once.
+const DEADLINE: Duration = Duration::from_secs(10);
+
+/// The most stdout a call may write: three short lines in practice.
+const STDOUT_LIMIT: usize = 64 * 1024;
+
+/// The largest manifest read. One chunk entry is a line of about a hundred
+/// bytes, so this holds tens of thousands of chunks.
+const MANIFEST_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// The lock behind "one Engram call at a time" in this process: `--status`
+/// opens and may migrate the one SQLite store, so calls do not overlap.
+static ENGRAM_LOCK: Mutex<()> = Mutex::new(());
+
+/// The Engram CLI as a [`MemorySyncPort`].
+pub struct EngramCli {
+    runner: cli_runner::Runner,
+}
+
+/// The environment of a call: the allowlisted entries of `source`, then the
+/// pinned ones.
+fn build_environment(
+    source: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
+    cli_runner::build_environment(
+        source,
+        &INHERITED,
+        [
+            ("LC_ALL".into(), "C".into()),
+            ("ENGRAM_NO_UPDATE_CHECK".into(), "1".into()),
+        ],
+    )
+}
+
+fn memory_error(error: CliError) -> MemorySyncError {
+    match error {
+        CliError::Unavailable => MemorySyncError::Unavailable,
+        CliError::Unapproved => MemorySyncError::Unapproved,
+    }
+}
+
+impl EngramCli {
+    /// An adapter of the Engram binary at `binary`, approved under
+    /// `approved`, run with the environment of this process (scrubbed).
+    #[must_use]
+    pub fn new(binary: PathBuf, approved: Sha256Digest) -> Self {
+        Self::with_environment_and_deadline(binary, approved, DEADLINE, std::env::vars_os())
+    }
+
+    /// [`Self::new`] with the process environment given as `environment`
+    /// (the allowlist still applies) and a deadline of `deadline` per call:
+    /// what a test uses to isolate Engram from the real home and data
+    /// directory.
+    #[must_use]
+    pub fn with_environment_and_deadline(
+        binary: PathBuf,
+        approved: Sha256Digest,
+        deadline: Duration,
+        environment: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Self {
+        let limits = CliLimits {
+            deadline,
+            transfer_deadline: deadline,
+            stdout_limit: STDOUT_LIMIT,
+        };
+        Self {
+            runner: cli_runner::Runner::new(
+                binary,
+                build_environment(environment),
+                limits,
+                approved,
+                &ENGRAM_LOCK,
+            ),
+        }
+    }
+
+    /// Run `engram` with `args` in `cwd`; a call that did not exit with
+    /// status 0 is [`MemorySyncError::Unreadable`].
+    fn call(&self, args: &[&str], cwd: &Path) -> Result<Output, MemorySyncError> {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let output = self
+            .runner
+            .run(&args, cwd, Class::Quick)
+            .map_err(memory_error)?;
+        if output.success() {
+            Ok(output)
+        } else {
+            Err(MemorySyncError::Unreadable)
+        }
+    }
+}
+
+/// A project name Engram takes as the value of `--project`: not blank, not
+/// starting with `-` (Engram rejects that, `main.go:224-231`), and one
+/// line.
+fn is_valid_project(project: &str) -> bool {
+    !project.trim().is_empty()
+        && !project.starts_with('-')
+        && !project.chars().any(char::is_control)
+}
+
+impl MemorySyncPort for EngramCli {
+    /// Runs `engram version`; the working directory is the system temporary
+    /// directory, which `version` never reads.
+    fn version(&self) -> Result<EngramVersion, MemorySyncError> {
+        let output = self.call(&["version"], &std::env::temp_dir())?;
+        wire::parse_version(&output.stdout).ok_or(MemorySyncError::Unreadable)
+    }
+
+    /// Runs `engram sync --status --project <project>` in `repository`.
+    /// An invalid project name is `Unreadable` and nothing runs.
+    fn status(
+        &self,
+        repository: &Path,
+        project: &str,
+    ) -> Result<SyncStatusCounts, MemorySyncError> {
+        if !is_valid_project(project) {
+            return Err(MemorySyncError::Unreadable);
+        }
+        let output = self.call(&["sync", "--status", "--project", project], repository)?;
+        wire::parse_status(&output.stdout).ok_or(MemorySyncError::Unreadable)
+    }
+
+    /// Reads `repository/.engram/manifest.json` directly, at most
+    /// [`MANIFEST_LIMIT`] bytes; Engram does not run.
+    fn manifest(&self, repository: &Path) -> Result<ManifestState, MemorySyncError> {
+        let path = repository.join(".engram").join("manifest.json");
+        let mut file = match open_regular(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ManifestState::Absent);
+            }
+            Err(_) => return Err(MemorySyncError::Unreadable),
+        };
+        let mut bytes = Vec::new();
+        file.by_ref()
+            .take(MANIFEST_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| MemorySyncError::Unreadable)?;
+        if bytes.len() as u64 > MANIFEST_LIMIT {
+            return Err(MemorySyncError::Unreadable);
+        }
+        Ok(wire::manifest_state(&bytes))
+    }
+}
+
+/// Open `path` for reading if it is a regular file. On Unix the open never
+/// waits for a writer, so a FIFO in the manifest's place cannot stall the
+/// caller; the type check on the handle refuses anything but a file.
+fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        nix::fcntl::OFlag::O_NONBLOCK.bits(),
+    );
+    let file = options.open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the manifest is not a regular file",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    fn pair(key: &str, value: &str) -> (OsString, OsString) {
+        (OsString::from(key), OsString::from(value))
+    }
+
+    fn contains(environment: &[(OsString, OsString)], key: &str) -> Option<OsString> {
+        environment
+            .iter()
+            .find(|(name, _)| name == OsStr::new(key))
+            .map(|(_, value)| value.clone())
+    }
+
+    /// `ENGRAM_DATA_DIR` reaches Engram only when this process has it, and
+    /// is never invented; the pinned entries are always there.
+    #[test]
+    fn the_data_directory_passes_through_only_when_set() {
+        let without = build_environment([pair("HOME", "/home/user")]);
+        assert_eq!(contains(&without, "ENGRAM_DATA_DIR"), None);
+        assert_eq!(contains(&without, "LC_ALL"), Some("C".into()));
+        assert_eq!(
+            contains(&without, "ENGRAM_NO_UPDATE_CHECK"),
+            Some("1".into())
+        );
+
+        let with = build_environment([pair("ENGRAM_DATA_DIR", "/data")]);
+        assert_eq!(contains(&with, "ENGRAM_DATA_DIR"), Some("/data".into()));
+    }
+
+    /// A forwarded value never overrides a pinned one, and the Cloud, token
+    /// and `PATH` variables never pass.
+    #[test]
+    fn nothing_but_the_allowlist_and_the_pins_passes() {
+        let source = [
+            pair("HOME", "/home/user"),
+            pair("LC_ALL", "de_DE.UTF-8"),
+            pair("ENGRAM_NO_UPDATE_CHECK", "0"),
+            pair("PATH", "/usr/bin"),
+            pair("ENGRAM_CLOUD_SYNC", "1"),
+            pair("ENGRAM_CLOUD_TOKEN", "t"),
+            pair("ENGRAM_PROJECT", "p"),
+            pair("GITHUB_TOKEN", "g"),
+        ];
+
+        let mut environment = build_environment(source);
+        environment.sort();
+
+        assert_eq!(
+            environment,
+            [
+                pair("ENGRAM_NO_UPDATE_CHECK", "1"),
+                pair("HOME", "/home/user"),
+                pair("LC_ALL", "C"),
+            ]
+        );
+    }
+}

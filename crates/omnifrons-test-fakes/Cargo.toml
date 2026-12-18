@@ -17,3 +17,7 @@ serde_json = { workspace = true }
 [[bin]]
 name = "fake-proton-drive"
 path = "src/bin/fake-proton-drive.rs"
+
+[[bin]]
+name = "fake-engram"
+path = "src/bin/fake-engram.rs"
