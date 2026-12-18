@@ -16,8 +16,9 @@
 //! Modes: `version=<x.y.z>` (default `3.7.2`), `counts=<local>,<remote>,
 //! <pending>` (default `0,0,0`), `banner` (an update banner on stderr),
 //! `version-garbage` and `status-garbage` (output no parser accepts, exit 0),
-//! `fail` (stderr `engram: parse manifest: invalid character`, exit 1) and
-//! `hang` (sleeps for a minute, so a deadline has to end the call).
+//! `fail` (stderr `engram: parse manifest: invalid character`, exit 1),
+//! `fail-late` (the normal answer on stdout, then exit 1) and `hang` (sleeps
+//! for a minute, so a deadline has to end the call).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -102,6 +103,16 @@ impl Fake {
             eprintln!("engram: parse manifest: invalid character");
             return ExitCode::from(1);
         }
+        if self.has("fail-late") {
+            // A complete, well-formed answer, then a failing exit status.
+            let _ = self.answer(args);
+            return ExitCode::from(1);
+        }
+        self.answer(args)
+    }
+
+    /// The answer to `args`, printed on stdout, and its exit status.
+    fn answer(&self, args: &[String]) -> ExitCode {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         match args.as_slice() {
             ["version"] => {

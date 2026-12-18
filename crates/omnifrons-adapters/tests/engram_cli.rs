@@ -98,6 +98,7 @@ impl Harness {
             pair("GITHUB_TOKEN", "ghp_x"),
             pair("GH_TOKEN", "ghp_y"),
             pair("SSH_AUTH_SOCK", "/tmp/agent"),
+            pair("ENGRAM_NO_UPDATE_CHECK", "0"),
         ]
     }
 
@@ -368,6 +369,44 @@ fn the_manifest_is_absent_present_or_conflicted() {
     assert!(
         !harness.fake().join("calls.jsonl").exists(),
         "reading the manifest ran nothing"
+    );
+}
+
+/// A call that prints a well-formed answer but exits non-zero is still
+/// `Unreadable`: the exit status decides, never the output alone.
+#[test]
+fn a_well_formed_answer_with_a_failing_exit_is_unreadable() {
+    let harness = Harness::new();
+    harness.set_modes(&["fail-late", "counts=1,2,0"]);
+    assert_eq!(harness.cli().version(), Err(MemorySyncError::Unreadable));
+    assert_eq!(
+        harness.cli().status(&harness.repo(), "omnifrons"),
+        Err(MemorySyncError::Unreadable)
+    );
+    assert_eq!(harness.calls().len(), 2, "both calls ran");
+}
+
+/// A manifest that is a FIFO is refused at once: opening it never waits for
+/// a writer, so a planted FIFO cannot hang the status read.
+#[cfg(unix)]
+#[test]
+fn a_fifo_manifest_is_unreadable_without_blocking() {
+    use nix::sys::stat::Mode;
+
+    let harness = Harness::new();
+    std::fs::create_dir_all(harness.repo().join(".engram")).expect(".engram");
+    nix::unistd::mkfifo(&harness.manifest_path(), Mode::S_IRUSR | Mode::S_IWUSR)
+        .expect("a FIFO in the manifest's place");
+    let cli = harness.cli();
+    let repo = harness.repo();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(cli.manifest(&repo));
+    });
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(10)),
+        Ok(Err(MemorySyncError::Unreadable)),
+        "the manifest check blocked on the FIFO"
     );
 }
 
