@@ -95,6 +95,7 @@
 
 mod apply_record_dto;
 mod catalog_record_dto;
+mod cli_runner;
 pub mod fs_apply_record;
 pub mod fs_candidate_prober;
 pub mod fs_checkpoint_store;
