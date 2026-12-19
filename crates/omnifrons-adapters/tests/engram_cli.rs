@@ -293,6 +293,11 @@ fn a_missing_repository_is_unavailable() {
             .status(&harness.tmp.0.join("no-such-repo"), "omnifrons"),
         Err(MemorySyncError::Unavailable)
     );
+    assert_eq!(
+        harness.cli().manifest(&harness.tmp.0.join("no-such-repo")),
+        Err(MemorySyncError::Unavailable),
+        "a missing repository is not one with no manifest yet"
+    );
     assert!(harness.calls().is_empty());
 }
 

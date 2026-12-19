@@ -182,13 +182,20 @@ impl MemorySyncPort for EngramCli {
     }
 
     /// Reads `repository/.engram/manifest.json` directly, at most
-    /// [`MANIFEST_LIMIT`] bytes; Engram does not run.
+    /// [`MANIFEST_LIMIT`] bytes; Engram does not run. A repository that is
+    /// not a directory is `Unavailable`, as it is for [`Self::status`]: a
+    /// missing or mistyped repository is never read as one with no
+    /// manifest yet.
     fn manifest(&self, repository: &Path) -> Result<ManifestState, MemorySyncError> {
         let path = repository.join(".engram").join("manifest.json");
         let mut file = match open_regular(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ManifestState::Absent);
+                return if repository.is_dir() {
+                    Ok(ManifestState::Absent)
+                } else {
+                    Err(MemorySyncError::Unavailable)
+                };
             }
             Err(_) => return Err(MemorySyncError::Unreadable),
         };
