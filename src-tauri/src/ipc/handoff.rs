@@ -104,7 +104,8 @@ use omnifrons_domain::handoff::manifest::{Manifest, RepoPath};
 use omnifrons_domain::handoff::remote::RemoteUrlError;
 use omnifrons_domain::handoff::vector::{MemoryPlane, TaskError};
 use omnifrons_domain::memory_sync::{
-    ContinuityReason, ContinuityState, ManifestState, MemoryProbe, derive_memory_continuity,
+    ContinuityReason, ContinuityState, ManifestState, MemoryContinuity, MemoryProbe,
+    derive_memory_continuity,
 };
 use omnifrons_domain::outbox::OutboxPath;
 use omnifrons_supervisor::TokioProcessSupervisor;
@@ -642,17 +643,11 @@ pub(crate) fn handoff_memory_plane(
     factory: EngineFactory<'_>,
     now: u64,
 ) -> MemoryPlane {
-    let continuity = match observe_reading(setup, executables, factory, now) {
-        Ok((_, continuity)) => continuity,
-        // The configuration file is there but cannot be read: the device is
-        // configured and its memory cannot be observed, which is an
-        // observation (never an unconfigured device).
-        Err(_) => derive_memory_continuity(MemoryProbe::Read {
-            version: None,
-            manifest: ManifestState::Absent,
-            status: None,
-        }),
-    };
+    // The configuration file is there but cannot be read: the device is
+    // configured and its memory cannot be observed, which is an
+    // observation (never an unconfigured device).
+    let continuity = observe_reading(setup, executables, factory, now)
+        .map_or_else(|_| unreadable_continuity(), |(_, continuity)| continuity);
     if continuity.reason() == ContinuityReason::NotConfigured {
         return MemoryPlane::NotObserved;
     }
@@ -670,7 +665,31 @@ fn observe_now(app: &AppHandle) -> MemoryPlane {
     )
 }
 
-/// [`observe_now`] on the blocking pool. A panicked task is no observation.
+/// What a configured device observed when its memory could not be read
+/// at all: `uncertain`, `status-unreadable`.
+fn unreadable_continuity() -> MemoryContinuity {
+    derive_memory_continuity(MemoryProbe::Read {
+        version: None,
+        manifest: ManifestState::Absent,
+        status: None,
+    })
+}
+
+/// The observed plane of a memory reading that could not complete (a
+/// panicked observation, a task that never reported): the observation
+/// failed, so it is `uncertain`, never "not observed".
+fn unreadable_plane() -> MemoryPlane {
+    MemoryPlane::Observed(unreadable_continuity())
+}
+
+/// Run `reader`, a panic in it becoming [`unreadable_plane`].
+fn read_guarded(reader: MemoryReader) -> MemoryPlane {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(reader))
+        .unwrap_or_else(|_| unreadable_plane())
+}
+
+/// [`observe_now`] on the blocking pool. A panicked observation or task
+/// is an observed `uncertain` plane.
 async fn observe_for_handoff(app: &AppHandle) -> MemoryPlane {
     let app = app.clone();
     run_blocking(
@@ -678,10 +697,10 @@ async fn observe_for_handoff(app: &AppHandle) -> MemoryPlane {
             ShellErrorCode::HandoffStoreUnavailable,
             "the memory could not be observed",
         ),
-        move || observe_now(&app),
+        move || read_guarded(Box::new(move || observe_now(&app))),
     )
     .await
-    .unwrap_or(MemoryPlane::NotObserved)
+    .unwrap_or_else(|_| unreadable_plane())
 }
 
 /// What `handoff_prepare` asks for, once validated.
@@ -690,14 +709,60 @@ pub(crate) struct PrepareInput {
     pub outbox: OutboxPath,
     pub agent: LogicalAgentId,
     pub selected: Vec<RepoPath>,
-    /// Reads what this device observes of its memory (see
-    /// [`handoff_memory_plane`]); `prepare_for` calls it once, after its
-    /// cheap refusals, because it may hash and run Engram.
-    pub memory: MemoryReader,
+    /// What this device observed of its memory (see
+    /// [`handoff_memory_plane`]), read by [`read_memory_for_prepare`]
+    /// outside the launch slot and the ports.
+    pub memory: MemoryPlane,
 }
 
 /// A deferred memory observation.
 pub(crate) type MemoryReader = Box<dyn FnOnce() -> MemoryPlane + Send>;
+
+/// The refusals of a prepare that cost nothing to check: a supervised
+/// process runs (`run-active`), or the harness run is not proven stopped.
+/// The coordinator refuses the second the same way; checking here keeps
+/// the memory reading (which may run Engram) behind both.
+///
+/// # Errors
+///
+/// `run-active`; the mapped coordinator error, `harness-not-stopped`
+/// among them.
+fn prepare_refusals(
+    activity: &(impl RunActivity + ?Sized),
+    tracker: &RunTracker,
+    workspace: &WorkspaceRoot,
+) -> Result<HarnessRun, ShellError> {
+    if activity.any_running() {
+        return Err(process_running());
+    }
+    let harness = harness_run(tracker, workspace);
+    harness
+        .outcome()
+        .map_err(|unproven| handoff_error(HandoffError::HarnessActive(unproven)))?;
+    Ok(harness)
+}
+
+/// Read the memory plane a prepare of `workspace` carries: the cheap
+/// refusals first, in a launch slot released before `reader` runs (the
+/// reading may take as long as Engram's deadline, and no other handoff
+/// step waits on it), then the reading, a panic in it an observed
+/// `uncertain` plane. A refused prepare reads nothing.
+///
+/// # Errors
+///
+/// The slot's `run-active`, then [`prepare_refusals`]'s.
+pub(crate) fn read_memory_for_prepare(
+    activity: &(impl RunActivity + ?Sized),
+    tracker: &RunTracker,
+    workspace: &WorkspaceRoot,
+    reader: MemoryReader,
+) -> Result<MemoryPlane, ShellError> {
+    {
+        let _slot = begin_step(tracker)?;
+        prepare_refusals(activity, tracker, workspace)?;
+    }
+    Ok(read_guarded(reader))
+}
 
 /// Prepare a handoff of `input.workspace` within the launch slot `_slot`
 /// holds: refuse while a supervised process runs, then hand the harness
@@ -715,16 +780,8 @@ pub(crate) fn prepare_for(
     ports: &HandoffPorts<'_>,
     input: PrepareInput,
 ) -> Result<HandoffPrepareDto, ShellError> {
-    if activity.any_running() {
-        return Err(process_running());
-    }
-    let harness = harness_run(tracker, &input.workspace);
-    // The coordinator refuses the same way; checking here keeps the
-    // memory reading (which may run Engram) behind the cheap refusals.
-    harness
-        .outcome()
-        .map_err(|unproven| handoff_error(HandoffError::HarnessActive(unproven)))?;
-    let memory = (input.memory)();
+    let harness = prepare_refusals(activity, tracker, &input.workspace)?;
+    let memory = input.memory;
     let request = PrepareRequest {
         repo: input.workspace.path().to_path_buf(),
         agent: input.agent,
@@ -1361,19 +1418,43 @@ pub async fn handoff_prepare(
     let agent = parse_agent(&adapter_id)?;
     let selected = parse_selection(selected)?;
     let tracker = app.state::<AdapterState>().runs.clone();
-    let slot = begin_step(&tracker)?;
     let workspace = workspace(&app)?;
     let policy = app.state::<OutboxState>().policy_store.load(&workspace)?;
     let outbox = policy.outbox().clone();
     let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
-    let observer = app.clone();
+    // The reading may run Engram: it is taken outside the launch slot and
+    // the ports, after the cheap refusals, on the blocking pool.
+    let memory = {
+        let (observer, tracker, supervisor, workspace) = (
+            app.clone(),
+            tracker.clone(),
+            supervisor.clone(),
+            workspace.clone(),
+        );
+        run_blocking(
+            task_panicked(
+                ShellErrorCode::HandoffStoreUnavailable,
+                "the handoff could not be prepared",
+            ),
+            move || {
+                read_memory_for_prepare(
+                    &supervisor,
+                    &tracker,
+                    &workspace,
+                    Box::new(move || observe_now(&observer)),
+                )
+            },
+        )
+        .await??
+    };
+    let slot = begin_step(&tracker)?;
     with_ports(app, "the handoff could not be prepared", move |ports| {
         let input = PrepareInput {
             workspace,
             outbox,
             agent,
             selected,
-            memory: Box::new(move || observe_now(&observer)),
+            memory,
         };
         prepare_for(&supervisor, &tracker, &slot, ports, input)
     })
@@ -2005,7 +2086,7 @@ mod tests {
     use omnifrons_app::handoff::git_port::GitFailure;
     use omnifrons_app::handoff::{
         ConsentRequest, GitPortError, HandoffError, HandoffPorts, HandoffStoreError,
-        InvalidHandoff, RemoteRejection, Terminal, UncertainReason,
+        InvalidHandoff, PrepareRequest, RemoteRejection, Terminal, UncertainReason, prepare,
     };
     use omnifrons_app::{ProcessId, ProcessTerminalState, WorkspaceRoot};
     use omnifrons_domain::adapter::{AdapterId, AgentPrompt};
@@ -2025,7 +2106,7 @@ mod tests {
         PrepareInput, approve_for, begin_step, consent_check_for, consent_grant_for, git_failed,
         handoff_error, harness_run, parse_agent, parse_commit, parse_digest, parse_handoff_id,
         parse_managed_ref, parse_remote, parse_selection, parse_worktree, prepare_for,
-        slot_refused, workspace_in,
+        prepare_refusals, slot_refused, workspace_in,
     };
     use crate::adapter_state::{AdapterState, RunTracker, SlotRefusal, TrackedRun};
     use crate::executable_state::SystemClock;
@@ -2474,6 +2555,60 @@ mod tests {
         assert!(harness_run(&tracker, &workspace).quiescence().is_ok());
     }
 
+    /// The shell's cheap pre-check repeats the coordinator's harness
+    /// refusal, so both must answer the same code for every run state the
+    /// pre-check covers: a live run, a finished run whose end was not
+    /// observed, and one whose descendants are unproven.
+    #[test]
+    fn the_shell_precheck_refuses_with_the_coordinators_code() {
+        let scratch = Scratch::new("precheck-parity");
+        scratch.init(&[("a.txt", "a\n")]);
+        scratch.write("a.txt", "changed\n");
+        let workspace = scratch.workspace();
+        let real = scratch.ports();
+        let unproven = [
+            ("live", None, false),
+            ("finished, end not observed", None, true),
+            (
+                "finished, orphan risk",
+                Some(ProcessTerminalState::OrphanRiskUncertain),
+                true,
+            ),
+        ];
+        for (label, terminal, finished) in unproven {
+            let tracker = RunTracker::default();
+            let run = tracked(&workspace, "run-1790000000-0-3");
+            tracker.record_live(run.clone());
+            if finished {
+                tracker.record_finished(&run.run_id, terminal);
+            }
+            let precheck = prepare_refusals(&Idle, &tracker, &workspace)
+                .expect_err("the precheck refuses an unproven run");
+            let coordinator = prepare(
+                &real.ports(),
+                PrepareRequest {
+                    repo: workspace.path().to_path_buf(),
+                    agent: parse_agent("claude-code").expect("agent"),
+                    harness: harness_run(&tracker, &workspace),
+                    outbox: OutboxPath::default_path(),
+                    selected: Vec::new(),
+                    memory: MemoryPlane::NotObserved,
+                },
+            )
+            .map(|_| ())
+            .expect_err("the coordinator refuses the same run");
+            assert_eq!(
+                precheck.code,
+                handoff_error(coordinator).code,
+                "{label}: the two refusals differ"
+            );
+            assert_eq!(precheck.code, ShellErrorCode::HarnessNotStopped, "{label}");
+        }
+        // And the proven cases pass both.
+        let tracker = RunTracker::default();
+        assert!(prepare_refusals(&Idle, &tracker, &workspace).is_ok());
+    }
+
     /// A temporary root holding a repository, a sandboxed `HOME` and the
     /// app data directory, removed on drop. Neither the test-side `git`
     /// nor the adapter reads the user's global configuration.
@@ -2615,7 +2750,7 @@ mod tests {
             agent: parse_agent("claude-code").expect("agent"),
             selected: parse_selection(selected.iter().map(|path| (*path).to_string()).collect())
                 .expect("selection"),
-            memory: Box::new(|| MemoryPlane::NotObserved),
+            memory: MemoryPlane::NotObserved,
         }
     }
 
@@ -4330,8 +4465,11 @@ mod tests {
         use crate::adapter_state::RunTracker;
         use crate::executable_state::{CandidateId, ExecutableState};
         use crate::ipc::dto::{HandoffVectorDto, ShellErrorCode};
-        use crate::ipc::handoff::{claim_for, handoff_memory_plane, prepare_for};
-        use crate::ipc::memory::{approve_memory, configure_memory};
+        use crate::ipc::handoff::{
+            MemoryReader, claim_for, handoff_memory_plane, prepare_for, read_guarded,
+            read_memory_for_prepare, unreadable_plane,
+        };
+        use crate::ipc::memory::{approve_memory, configure_memory, observe_reading};
         use crate::ipc::provider::probe_candidate;
         use crate::memory_state::MemorySetup;
         use serde_json::Value;
@@ -4553,8 +4691,7 @@ mod tests {
                 MemoryPlane::NotObserved,
             ] {
                 let mut request = input(&scratch, &[]);
-                let seen = plane.clone();
-                request.memory = Box::new(move || seen);
+                request.memory = plane.clone();
                 let wire = json_of(
                     &prepare_for(&Idle, &tracker, &slot, &real.ports(), request).expect("prepared"),
                 );
@@ -4784,23 +4921,130 @@ mod tests {
             let scratch = Scratch::new("prepare-refused-scratch");
             scratch.init(&[("a.txt", "a\n")]);
             let device = std::sync::Arc::new(device);
-            let observing = |scratch: &Scratch| {
+            let observing = || -> MemoryReader {
                 let observer = std::sync::Arc::clone(&device);
-                let mut request = input(scratch, &[]);
-                request.memory = Box::new(move || observer.plane());
-                request
+                Box::new(move || observer.plane())
             };
             let tracker = RunTracker::default();
-            let slot = begin_step(&tracker).expect("slot");
-            let real = scratch.ports();
-            let refused = prepare_for(&Busy, &tracker, &slot, &real.ports(), observing(&scratch))
+            let workspace = scratch.workspace();
+            let refused = read_memory_for_prepare(&Busy, &tracker, &workspace, observing())
                 .expect_err("a process runs");
             assert_eq!(refused.code, ShellErrorCode::RunActive);
-            tracker.record_live(tracked(&scratch.workspace(), "run-1790000000-0-2"));
-            let refused = prepare_for(&Idle, &tracker, &slot, &real.ports(), observing(&scratch))
+            tracker.record_live(tracked(&workspace, "run-1790000000-0-2"));
+            let refused = read_memory_for_prepare(&Idle, &tracker, &workspace, observing())
                 .expect_err("the run has not ended");
             assert_eq!(refused.code, ShellErrorCode::HarnessNotStopped);
             assert_eq!(device.runs(), before, "no Engram call was made");
+            // A taken slot refuses too, and reads nothing.
+            let free = RunTracker::default();
+            let _held = begin_step(&free).expect("slot");
+            let refused = read_memory_for_prepare(&Idle, &free, &workspace, observing())
+                .expect_err("the slot is taken");
+            assert_eq!(refused.code, ShellErrorCode::RunActive);
+            assert_eq!(device.runs(), before, "no Engram call was made");
+            // An accepted prepare does read.
+            let free = RunTracker::default();
+            let plane =
+                read_memory_for_prepare(&Idle, &free, &workspace, observing()).expect("accepted");
+            assert!(matches!(plane, MemoryPlane::Observed(_)), "{plane:?}");
+            assert!(device.runs() > before, "the accepted prepare ran Engram");
+        }
+
+        /// The reading may take as long as Engram's deadline: the launch
+        /// slot is free while it runs, so no other handoff step is refused
+        /// for it. Observed from inside the reader.
+        #[test]
+        fn the_launch_slot_is_free_while_the_memory_is_read() {
+            let scratch = Scratch::new("slot-free");
+            scratch.init(&[("a.txt", "a\n")]);
+            let tracker = RunTracker::default();
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let inside = std::sync::Arc::clone(&seen);
+            let probe = tracker.clone();
+            let reader: MemoryReader = Box::new(move || {
+                // A step taken now would be refused if the slot were held.
+                let taken = begin_step(&probe).map(|_| ());
+                *inside.lock().expect("seen") = Some(taken.map_err(|error| error.code));
+                MemoryPlane::NotObserved
+            });
+            read_memory_for_prepare(&Idle, &tracker, &scratch.workspace(), reader)
+                .expect("accepted");
+            assert_eq!(*seen.lock().expect("seen"), Some(Ok(())));
+            assert!(begin_step(&tracker).is_ok(), "released after the reading");
+        }
+
+        /// A panic in the observation of a configured device is an observed
+        /// `uncertain` plane and the prepare still proceeds with it; never
+        /// "not observed" and never a failed prepare.
+        #[test]
+        fn a_panicking_observation_is_an_observed_uncertain_plane_and_prepare_proceeds() {
+            let scratch = Scratch::new("panicking-reader");
+            scratch.init(&[("a.txt", "a\n")]);
+            scratch.write("a.txt", "changed\n");
+            let tracker = RunTracker::default();
+            let reader: MemoryReader = Box::new(|| panic!("the observer panicked"));
+            let plane = read_memory_for_prepare(&Idle, &tracker, &scratch.workspace(), reader)
+                .expect("the reading never fails the prepare");
+            assert_eq!(
+                plane,
+                observed(
+                    ContinuityState::Uncertain,
+                    ContinuityReason::StatusUnreadable
+                )
+            );
+            let real = scratch.ports();
+            let slot = begin_step(&tracker).expect("slot");
+            let mut request = input(&scratch, &[]);
+            request.memory = plane.clone();
+            let wire = json_of(
+                &prepare_for(&Idle, &tracker, &slot, &real.ports(), request).expect("prepared"),
+            );
+            let id =
+                parse_handoff_id(wire["preview"]["handoffId"].as_str().expect("id")).expect("id");
+            let text = real.store.load(Role::Sender, &id).expect("record");
+            assert_eq!(SentRecord::decode(&text).expect("decode").memory, plane);
+        }
+
+        /// The guard is the same for a panicking observation on the claim
+        /// path: the reading `handoff_claim` takes is guarded too.
+        #[test]
+        fn a_guarded_reading_turns_a_panic_into_observed_uncertain() {
+            let plane = read_guarded(Box::new(|| panic!("boom")));
+            assert_eq!(plane, unreadable_plane());
+            assert_eq!(
+                plane,
+                observed(
+                    ContinuityState::Uncertain,
+                    ContinuityReason::StatusUnreadable
+                )
+            );
+            assert_eq!(
+                read_guarded(Box::new(|| MemoryPlane::NotObserved)),
+                MemoryPlane::NotObserved
+            );
+        }
+
+        /// A device with no memory configuration, whether the file is
+        /// absent or even its directory is, is never an error path: the
+        /// reading is `NotConfigured` and the plane `NotObserved`
+        /// (envelope 1.1), with nothing run.
+        #[test]
+        fn an_unconfigured_device_never_takes_an_error_path() {
+            let device = Device::new("never-errors");
+            let reading =
+                observe_reading(&device.setup, &device.executables, &device.factory(), NOW)
+                    .expect("an absent configuration is a reading, not an error");
+            assert_eq!(reading.1.reason(), ContinuityReason::NotConfigured);
+            assert_eq!(device.plane(), MemoryPlane::NotObserved);
+            let absent = MemorySetup::under(&device.root.join("no-such-dir/deeper"));
+            let reading = observe_reading(&absent, &device.executables, &device.factory(), NOW)
+                .expect("a missing directory is a reading, not an error");
+            assert_eq!(reading.1.reason(), ContinuityReason::NotConfigured);
+            assert_eq!(
+                handoff_memory_plane(&absent, &device.executables, &device.factory(), NOW),
+                MemoryPlane::NotObserved
+            );
+            assert_eq!(device.runs(), 0, "nothing ran");
         }
 
         /// Every file under `dir` with its bytes, sorted by path.

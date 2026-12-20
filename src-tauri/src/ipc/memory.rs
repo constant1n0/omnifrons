@@ -1032,11 +1032,23 @@ mod tests {
         let device = Device::ready("late-observation");
         assert!(device.setup.reusable_reading(NOW).is_some(), "control");
         device.modes(&["hang"]);
+        let before = device.runs();
         std::thread::scope(|scope| {
             let observer = scope.spawn(|| {
                 observe_memory(&device.setup, &device.executables, &device.factory(), NOW)
             });
-            std::thread::sleep(Duration::from_millis(1500));
+            // The fake logs a call before it hangs, and the observation took
+            // its generation before it ran Engram: a logged call proves the
+            // observation spans the configuration below. Bounded, so a
+            // fake that never starts fails the test instead of hanging it.
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while device.runs() == before && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                device.runs() > before,
+                "the observation never reached Engram"
+            );
             let other = device.root().join("other-repo");
             std::fs::create_dir_all(&other).expect("other repository");
             device
