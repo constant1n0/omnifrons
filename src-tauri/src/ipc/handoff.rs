@@ -93,6 +93,7 @@ use omnifrons_app::WorkspaceRoot;
 use omnifrons_app::definition::DefinitionPorts;
 use omnifrons_app::handoff::git_port::GitFailure;
 use omnifrons_app::handoff::message::MessageError;
+use omnifrons_app::handoff::record::{ReceivedRecord, SenderWatermark};
 use omnifrons_app::handoff::{
     ClaimRequest, GitPortError, HandoffError, HandoffPorts, HarnessRun, InvalidHandoff,
     PlanRequest, PrepareRequest, RemoteRejection, ResumeEnd, ResumePlan, ResumeRefusal,
@@ -1095,23 +1096,39 @@ pub(crate) fn receive_preview_for(
 ///
 /// 1. While this device's own memory is `stale`, the claim is refused
 ///    (`memory-import-pending`, "import memory first").
-/// 2. When the sender's vector carries a `current` plane with watermark W
-///    (`sender` looks it up, only for a claim that reaches this step), the
-///    claim is refused with the same code unless W is among this device's
-///    local manifest chunk ids and nothing is pending import. A reading that
-///    could not establish either is a refusal, never a pass.
+/// 2. When the sender's vector carried a `current` plane with watermark W,
+///    the claim is refused with the same code unless W is among this
+///    device's local manifest chunk ids and nothing is pending import. A
+///    reading that could not establish either is a refusal, never a pass.
 ///
-/// A vector without a watermark, or a lookup that finds none (the handoff
-/// cannot be read again from the remote, as when an earlier claim already
-/// consumed it), keeps delivery 1's rule: only `stale` refuses.
+/// W is read from this device's own received record, where the preview
+/// kept it: the claim makes no remote call and writes nothing. A record
+/// from before the preview kept it holds no answer, and the claim is
+/// refused with `handoff-not-previewed` ("preview again"), because a
+/// watermark may have been there and delivery 1's rule would pass a
+/// receiver that lacks it. A vector without a watermark keeps delivery 1's
+/// rule: only `stale` refuses.
+///
+/// The terminal state is read only when a gate could refuse (`stale`, or a
+/// watermark present or unrecorded). Any other observed device goes
+/// straight to the coordinator, as at the baseline, so a store or record
+/// error there surfaces through the coordinator.
 fn require_memory_imported(
     ports: &HandoffPorts<'_>,
     handoff: &HandoffId,
     memory: &ReceiverMemory,
-    sender: impl FnOnce() -> Option<ChunkId>,
 ) -> Result<(), ShellError> {
     let Some(seen) = memory.plane.observed() else {
         return Ok(());
+    };
+    let stale = seen.state() == ContinuityState::Stale;
+    let sender = if stale {
+        None
+    } else {
+        match recorded_sender_watermark(ports, handoff) {
+            Some(SenderWatermark::Absent) | None => return Ok(()),
+            recorded => recorded,
+        }
     };
     match ports.store.terminal(Role::Receiver, handoff) {
         Ok(None) => {}
@@ -1119,21 +1136,17 @@ fn require_memory_imported(
         Ok(Some(_)) | Err(HandoffStoreError::NotFound) => return Ok(()),
         Err(error) => return Err(handoff_error(HandoffError::Store(error))),
     }
-    if seen.state() == ContinuityState::Stale {
+    if stale {
         return Err(ShellError::new(
             ShellErrorCode::MemoryImportPending,
             "import memory first",
         ));
     }
-    // The sender's watermark is only known from the vector on the remote
-    // ref: the receiver's record does not store the vector, so the lookup
-    // is a fetch of that ref (a `receive_preview`). It cannot be skipped
-    // for a configured receiver without weakening the gate, because the
-    // vector is what says whether a watermark exists; it is lazy, so it
-    // runs only after the `stale` gate and only for a claim still to be
-    // made on a device that observes its memory.
-    let Some(watermark) = sender() else {
-        return Ok(());
+    let Some(SenderWatermark::Published(watermark)) = sender else {
+        return Err(ShellError::new(
+            ShellErrorCode::HandoffNotPreviewed,
+            "preview the handoff again before claiming: this device's record of it does not say whether the sender's memory has to be imported first",
+        ));
     };
     let imported = memory.pending_import == Some(0)
         && memory
@@ -1149,22 +1162,17 @@ fn require_memory_imported(
     ))
 }
 
-/// The watermark the sender's vector carries for `managed_ref`: the
-/// previewed handoff read again, as its preview does. `None` for a vector
-/// without a `current` plane, and when the handoff cannot be read (a failed
-/// reading never makes a claim refuse; the claim itself reports it).
-fn sender_watermark(
+/// The sender's watermark this device's preview recorded for `handoff`.
+/// `None` when the record cannot be read (never previewed, a store failure
+/// or a damaged record): the claim itself reports that.
+fn recorded_sender_watermark(
     ports: &HandoffPorts<'_>,
-    workspace: &WorkspaceRoot,
-    managed_ref: &ManagedRef,
-) -> Option<ChunkId> {
-    let preview = receive_preview(ports, workspace.path(), managed_ref).ok()?;
-    preview
-        .vector?
-        .memory
-        .observed()
-        .and_then(MemoryContinuity::watermark)
-        .cloned()
+    handoff: &HandoffId,
+) -> Option<SenderWatermark> {
+    let text = ports.store.load(Role::Receiver, handoff).ok()?;
+    ReceivedRecord::decode(&text)
+        .ok()
+        .map(|record| record.sender_watermark)
 }
 
 /// Claim the previewed `managed_ref` into a new worktree, unless this
@@ -1176,9 +1184,8 @@ pub(crate) fn claim_for(
     managed_ref: ManagedRef,
     worktree: Option<PathBuf>,
     memory: &ReceiverMemory,
-    sender: impl FnOnce() -> Option<ChunkId>,
 ) -> Result<HandoffClaimDto, ShellError> {
-    require_memory_imported(ports, managed_ref.handoff(), memory, sender)?;
+    require_memory_imported(ports, managed_ref.handoff(), memory)?;
     let handoff_id = managed_ref.handoff().as_str().to_string();
     let request = ClaimRequest {
         repo: workspace.path().to_path_buf(),
@@ -1892,15 +1899,7 @@ pub async fn handoff_claim(
     let workspace = workspace(&app)?;
     let memory = observe_for_claim(&app).await;
     with_ports(app, "the handoff could not be claimed", move |ports| {
-        let sender = || sender_watermark(ports, &workspace, &managed_ref);
-        claim_for(
-            ports,
-            &workspace,
-            managed_ref.clone(),
-            worktree,
-            &memory,
-            sender,
-        )
+        claim_for(ports, &workspace, managed_ref.clone(), worktree, &memory)
     })
     .await
 }
@@ -4639,12 +4638,15 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::Duration;
 
-        use omnifrons_adapters::EngramCli;
-        use omnifrons_app::handoff::record::{ReceivedRecord, SentRecord};
-        use omnifrons_app::handoff::{HandoffStore as _, Role, Terminal};
+        use omnifrons_adapters::{EngramCli, FsHandoffStore};
+        use omnifrons_app::handoff::record::{ReceivedRecord, SenderWatermark, SentRecord};
+        use omnifrons_app::handoff::store::ConsentKey;
+        use omnifrons_app::handoff::{
+            HandoffPorts, HandoffStore, HandoffStoreError, Role, Terminal,
+        };
         use omnifrons_domain::executable::Sha256Digest;
         use omnifrons_domain::handoff::ids::{
-            LogicalAgentId, ManagedRef, ManifestDigest, ProjectIdentity,
+            HandoffId, LogicalAgentId, ManagedRef, ManifestDigest, ProjectIdentity,
         };
         use omnifrons_domain::handoff::state::HandoffState;
         use omnifrons_domain::handoff::vector::MemoryPlane;
@@ -4909,7 +4911,6 @@ mod tests {
                 managed,
                 None,
                 &memory.clone().into(),
-                || None,
             )
             .map(|_| ())
             .map_err(|error| error.code)
@@ -5010,6 +5011,7 @@ mod tests {
                 remote_deleted: true,
                 resume: None,
                 released: None,
+                sender_watermark: SenderWatermark::Absent,
             };
             real.store
                 .save(Role::Receiver, &handoff_id(), &record.encode())
@@ -5025,7 +5027,6 @@ mod tests {
                 managed,
                 None,
                 &stale.into(),
-                || None,
             )
             .expect("an earlier claim is acknowledged, not gated");
             assert_eq!(claimed.state, "claimed");
@@ -5428,8 +5429,15 @@ mod tests {
             String::from_utf8_lossy(&output.stdout).into_owned()
         }
 
-        /// A receiver record in `PublishedUnverified` that nobody has claimed.
+        /// A receiver record in `PublishedUnverified` that nobody has
+        /// claimed, whose preview saw no watermark.
         fn save_previewed_record(scratch: &Scratch) {
+            save_previewed_with(scratch, SenderWatermark::Absent);
+        }
+
+        /// The same record, holding what the preview kept of the sender's
+        /// watermark.
+        fn save_previewed_with(scratch: &Scratch, sender_watermark: SenderWatermark) {
             let record = ReceivedRecord {
                 handoff: handoff_id(),
                 agent: LogicalAgentId::new("claude-code").expect("agent"),
@@ -5444,6 +5452,7 @@ mod tests {
                 remote_deleted: false,
                 resume: None,
                 released: None,
+                sender_watermark,
             };
             scratch
                 .ports()
@@ -5577,6 +5586,16 @@ mod tests {
             device: &Device,
             sender: Option<ChunkId>,
         ) -> Result<(), ShellErrorCode> {
+            save_previewed_with(
+                scratch,
+                sender.map_or(SenderWatermark::Absent, SenderWatermark::Published),
+            );
+            claim_recorded(scratch, device)
+        }
+
+        /// Claim with whatever record the scratch holds, as the command
+        /// does: the device's own fresh reading, and the record's key.
+        fn claim_recorded(scratch: &Scratch, device: &Device) -> Result<(), ShellErrorCode> {
             let memory = receiver_memory(
                 &device.setup,
                 &device.executables,
@@ -5589,34 +5608,97 @@ mod tests {
                 LogicalAgentId::new("claude-code").expect("agent"),
                 handoff_id(),
             );
-            claim_for(
-                &real.ports(),
-                &scratch.workspace(),
-                managed,
-                None,
-                &memory,
-                || sender,
-            )
-            .map(|_| ())
-            .map_err(|error| error.code)
+            claim_for(&real.ports(), &scratch.workspace(), managed, None, &memory)
+                .map(|_| ())
+                .map_err(|error| error.code)
         }
 
+        /// A store that counts the terminal reads it is asked for.
+        struct CountingStore<'a> {
+            inner: &'a FsHandoffStore,
+            terminals: std::cell::Cell<u32>,
+        }
+
+        impl HandoffStore for CountingStore<'_> {
+            fn save(
+                &self,
+                role: Role,
+                id: &HandoffId,
+                record: &str,
+            ) -> Result<(), HandoffStoreError> {
+                self.inner.save(role, id, record)
+            }
+
+            fn load(&self, role: Role, id: &HandoffId) -> Result<String, HandoffStoreError> {
+                self.inner.load(role, id)
+            }
+
+            fn list(&self, role: Role) -> Result<Vec<HandoffId>, HandoffStoreError> {
+                self.inner.list(role)
+            }
+
+            fn terminal(
+                &self,
+                role: Role,
+                id: &HandoffId,
+            ) -> Result<Option<Terminal>, HandoffStoreError> {
+                self.terminals.set(self.terminals.get() + 1);
+                self.inner.terminal(role, id)
+            }
+
+            fn record_terminal(
+                &self,
+                role: Role,
+                id: &HandoffId,
+                terminal: Terminal,
+            ) -> Result<(), HandoffStoreError> {
+                self.inner.record_terminal(role, id, terminal)
+            }
+
+            fn discard(&self, role: Role, id: &HandoffId) -> Result<(), HandoffStoreError> {
+                self.inner.discard(role, id)
+            }
+
+            fn consent(&self, key: &ConsentKey) -> Result<Option<Sha256Digest>, HandoffStoreError> {
+                self.inner.consent(key)
+            }
+
+            fn save_consent(
+                &self,
+                key: &ConsentKey,
+                digest: &Sha256Digest,
+            ) -> Result<(), HandoffStoreError> {
+                self.inner.save_consent(key, digest)
+            }
+        }
+
+        /// What the coordinator answers for the scratch's made-up previewed
+        /// record once a gate lets the claim through: the scratch's remote
+        /// has no consent yet. The positive tests below pin it, so "past the
+        /// gate" means the coordinator really ran.
+        const PAST_THE_GATE: Result<(), ShellErrorCode> = Err(ShellErrorCode::ConsentNeeded);
+
         /// A configured receiver that does not hold the chunk the sender
-        /// published is refused, and the refusal creates nothing.
+        /// published is refused, and the refusal creates nothing and
+        /// leaves the received record byte for byte as it was.
         #[test]
         fn a_configured_receiver_missing_the_watermark_is_refused_and_creates_nothing() {
             let device = receiver("w-missing", "counts=3,3,0", &["deadbeef"]);
             let scratch = Scratch::new("w-missing-scratch");
             scratch.init(&[("a.txt", "a\n")]);
-            save_previewed_record(&scratch);
+            save_previewed_with(&scratch, SenderWatermark::Published(watermark()));
             let store = files_under(&scratch.store_dir());
             let refs = git_output(&scratch, &["for-each-ref"]);
             let siblings = std::fs::read_dir(&scratch.root).expect("root").count();
             assert_eq!(
-                claim_receiving(&scratch, &device, Some(watermark())),
+                claim_recorded(&scratch, &device),
                 Err(ShellErrorCode::MemoryImportPending)
             );
-            assert_eq!(files_under(&scratch.store_dir()), store, "store unchanged");
+            assert_eq!(
+                files_under(&scratch.store_dir()),
+                store,
+                "the received record and the store are byte-identical"
+            );
             assert_eq!(git_output(&scratch, &["for-each-ref"]), refs, "no ref");
             assert_eq!(
                 std::fs::read_dir(&scratch.root).expect("root").count(),
@@ -5633,14 +5715,25 @@ mod tests {
         }
 
         /// The same handoff, with the chunk in the local manifest and
-        /// nothing pending, is past the gate.
+        /// nothing pending, is past the gate: the coordinator answers.
         #[test]
         fn a_receiver_holding_the_watermark_with_nothing_pending_claims() {
             let device = receiver("w-held", "counts=3,3,0", &["deadbeef", WATERMARK]);
             let scratch = Scratch::new("w-held-scratch");
             scratch.init(&[("a.txt", "a\n")]);
-            save_previewed_record(&scratch);
-            assert_ne!(
+            assert_eq!(
+                claim_receiving(&scratch, &device, Some(watermark())),
+                PAST_THE_GATE
+            );
+        }
+
+        /// A chunk held but an import still pending is not enough.
+        #[test]
+        fn a_receiver_holding_the_watermark_with_an_import_pending_is_refused() {
+            let device = receiver("w-pending", "counts=3,3,1", &[WATERMARK]);
+            let scratch = Scratch::new("w-pending-scratch");
+            scratch.init(&[("a.txt", "a\n")]);
+            assert_eq!(
                 claim_receiving(&scratch, &device, Some(watermark())),
                 Err(ShellErrorCode::MemoryImportPending)
             );
@@ -5653,7 +5746,6 @@ mod tests {
             let device = receiver("w-unreadable", "status-garbage", &[WATERMARK]);
             let scratch = Scratch::new("w-unreadable-scratch");
             scratch.init(&[("a.txt", "a\n")]);
-            save_previewed_record(&scratch);
             assert_eq!(
                 claim_receiving(&scratch, &device, Some(watermark())),
                 Err(ShellErrorCode::MemoryImportPending)
@@ -5667,57 +5759,73 @@ mod tests {
             let device = receiver("w-none", "counts=3,3,0", &[]);
             let scratch = Scratch::new("w-none-scratch");
             scratch.init(&[("a.txt", "a\n")]);
-            save_previewed_record(&scratch);
-            assert_ne!(
-                claim_receiving(&scratch, &device, None),
+            assert_eq!(claim_receiving(&scratch, &device, None), PAST_THE_GATE);
+        }
+
+        /// A record from before the preview kept the watermark cannot say
+        /// whether one was there: the claim asks for a new preview (a
+        /// conservative refusal, not delivery 1's pass), and changes
+        /// nothing.
+        #[test]
+        fn a_record_without_the_recorded_watermark_asks_for_a_new_preview() {
+            let device = receiver("w-unrecorded", "counts=3,3,0", &[WATERMARK]);
+            let scratch = Scratch::new("w-unrecorded-scratch");
+            scratch.init(&[("a.txt", "a\n")]);
+            save_previewed_with(&scratch, SenderWatermark::Unrecorded);
+            let store = files_under(&scratch.store_dir());
+            assert_eq!(
+                claim_recorded(&scratch, &device),
+                Err(ShellErrorCode::HandoffNotPreviewed)
+            );
+            assert_eq!(files_under(&scratch.store_dir()), store, "nothing written");
+        }
+
+        /// The lookup is the stored record, with no remote call: the claim
+        /// never fetches. A record naming a commit the receiver does not
+        /// hold, on a repository whose remote is unreachable, still
+        /// reaches the same gate answer.
+        #[test]
+        fn the_watermark_lookup_reads_the_stored_record_and_fetches_nothing() {
+            let device = receiver("w-local", "counts=3,3,0", &["deadbeef"]);
+            let scratch = Scratch::new("w-local-scratch");
+            scratch.init(&[("a.txt", "a\n")]);
+            save_previewed_with(&scratch, SenderWatermark::Published(watermark()));
+            let refs = git_output(&scratch, &["for-each-ref"]);
+            assert_eq!(
+                claim_recorded(&scratch, &device),
                 Err(ShellErrorCode::MemoryImportPending)
+            );
+            assert_eq!(
+                git_output(&scratch, &["for-each-ref"]),
+                refs,
+                "no received ref was fetched"
+            );
+            assert!(
+                !scratch.root.join("repo/.git/FETCH_HEAD").exists(),
+                "nothing was fetched"
             );
         }
 
-        /// An unconfigured receiver is unchanged: the sender's watermark is
-        /// not even looked up, and Engram never runs.
+        /// An unconfigured receiver is unchanged: the record is not even
+        /// read (it is unreadable here), and Engram never runs.
         #[test]
-        fn an_unconfigured_receiver_never_looks_up_the_senders_watermark() {
+        fn an_unconfigured_receiver_never_reads_the_senders_watermark() {
             let device = Device::new("w-unconfigured");
             let scratch = Scratch::new("w-unconfigured-scratch");
             scratch.init(&[("a.txt", "a\n")]);
-            save_previewed_record(&scratch);
-            let memory = receiver_memory(
-                &device.setup,
-                &device.executables,
-                &device.factory(),
-                None,
-                NOW,
-            );
-            assert_eq!(memory.plane, MemoryPlane::NotObserved);
-            let real = scratch.ports();
-            let managed = ManagedRef::new(
-                LogicalAgentId::new("claude-code").expect("agent"),
-                handoff_id(),
-            );
-            let result = claim_for(
-                &real.ports(),
-                &scratch.workspace(),
-                managed,
-                None,
-                &memory,
-                || panic!("an unconfigured receiver looks nothing up"),
-            );
-            assert_ne!(
-                result.map_err(|error| error.code).err(),
-                Some(ShellErrorCode::MemoryImportPending)
-            );
+            save_previewed_with(&scratch, SenderWatermark::Unrecorded);
+            assert_eq!(claim_recorded(&scratch, &device), PAST_THE_GATE);
             assert_eq!(device.runs(), 0, "nothing ran");
         }
 
-        /// A stale receiver is refused by delivery 1's rule before any
-        /// lookup of the sender's watermark.
+        /// A stale receiver is refused by delivery 1's rule before the
+        /// watermark is considered, even when the record holds one.
         #[test]
-        fn a_stale_receiver_is_refused_before_the_watermark_is_looked_up() {
+        fn a_stale_receiver_is_refused_before_the_watermark_is_considered() {
             let device = receiver("w-stale", "counts=4,6,2", &[WATERMARK]);
             let scratch = Scratch::new("w-stale-scratch");
             scratch.init(&[("a.txt", "a\n")]);
-            save_previewed_record(&scratch);
+            save_previewed_with(&scratch, SenderWatermark::Published(watermark()));
             let memory = receiver_memory(
                 &device.setup,
                 &device.executables,
@@ -5730,17 +5838,97 @@ mod tests {
                 LogicalAgentId::new("claude-code").expect("agent"),
                 handoff_id(),
             );
-            let refused = claim_for(
-                &real.ports(),
-                &scratch.workspace(),
-                managed,
-                None,
-                &memory,
-                || panic!("a stale receiver is refused first"),
-            )
-            .expect_err("stale");
+            let refused = claim_for(&real.ports(), &scratch.workspace(), managed, None, &memory)
+                .expect_err("stale");
             assert_eq!(refused.code, ShellErrorCode::MemoryImportPending);
             assert_eq!(refused.message, "import memory first");
+        }
+
+        /// A claim on a configured receiver that is not stale, counted in
+        /// terminal reads, with the record holding `sender`.
+        fn terminal_reads(
+            label: &str,
+            chunks: &[&str],
+            sender: SenderWatermark,
+        ) -> (u32, Result<(), ShellErrorCode>) {
+            let device = receiver(label, "counts=3,3,0", chunks);
+            let scratch = Scratch::new(label);
+            scratch.init(&[("a.txt", "a\n")]);
+            save_previewed_with(&scratch, sender);
+            let memory = receiver_memory(
+                &device.setup,
+                &device.executables,
+                &device.factory(),
+                None,
+                NOW,
+            );
+            let real = scratch.ports();
+            let managed = ManagedRef::new(
+                LogicalAgentId::new("claude-code").expect("agent"),
+                handoff_id(),
+            );
+            let counted = CountingStore {
+                inner: &real.store,
+                terminals: std::cell::Cell::new(0),
+            };
+            let ports = HandoffPorts {
+                store: &counted,
+                ..real.ports()
+            };
+            let result = claim_for(&ports, &scratch.workspace(), managed, None, &memory)
+                .map(|_| ())
+                .map_err(|error| error.code);
+            (counted.terminals.get(), result)
+        }
+
+        /// The gate reads the terminal only when it could refuse: a vector
+        /// without a watermark goes straight to the coordinator, whose own
+        /// read is the only one (so a store error there surfaces through
+        /// the coordinator, as at the baseline); a watermark makes the gate
+        /// read it first.
+        #[test]
+        fn the_terminal_is_read_only_when_a_gate_could_refuse() {
+            assert_eq!(
+                terminal_reads("t-absent", &[], SenderWatermark::Absent),
+                (1, PAST_THE_GATE),
+                "the coordinator's read only"
+            );
+            assert_eq!(
+                terminal_reads(
+                    "t-held",
+                    &[WATERMARK],
+                    SenderWatermark::Published(watermark())
+                ),
+                (2, PAST_THE_GATE),
+                "the gate's read, then the coordinator's"
+            );
+            assert_eq!(
+                terminal_reads("t-missing", &[], SenderWatermark::Published(watermark())),
+                (1, Err(ShellErrorCode::MemoryImportPending)),
+                "the gate's read, then the refusal"
+            );
+        }
+
+        /// A watermark makes the gate read the terminal, and a store that
+        /// cannot say whether the handoff ended is a store failure there,
+        /// not an import-pending refusal.
+        #[test]
+        fn a_receiver_with_a_watermark_whose_store_cannot_be_read_gets_the_store_error() {
+            let device = receiver("w-store", "counts=3,3,0", &[WATERMARK]);
+            let scratch = Scratch::new("w-store-scratch");
+            scratch.init(&[("a.txt", "a\n")]);
+            save_previewed_with(&scratch, SenderWatermark::Published(watermark()));
+            let record = files_under(&scratch.store_dir())
+                .into_iter()
+                .map(|(path, _)| path)
+                .find(|path| path.extension().is_some_and(|e| e == "record"))
+                .expect("the record file");
+            std::fs::write(record.with_extension("terminal"), b"no-such-state")
+                .expect("a marker naming no state");
+            assert_eq!(
+                claim_recorded(&scratch, &device),
+                Err(ShellErrorCode::HandoffStoreUnavailable)
+            );
         }
 
         /// The sender is proposed, never blocked: a `publication-pending`

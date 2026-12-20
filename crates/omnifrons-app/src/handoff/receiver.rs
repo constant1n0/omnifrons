@@ -16,7 +16,7 @@ use omnifrons_domain::handoff::vector::StateVector;
 use super::candidate::{is_binary, manifest_entries};
 use super::git_port::{FetchResult, RefDeleted, RefMoved, RemoteDeleted, RemoteRejection};
 use super::message::{self, Decoded, MessageError};
-use super::record::{ReceivedRecord, UncertainReason};
+use super::record::{ReceivedRecord, SenderWatermark, UncertainReason};
 use super::store::{Role, Terminal};
 use super::{
     CLEANUP_AFTER, CheckedUrls, HandoffError, HandoffPorts, InvalidHandoff, RECEIVED_PREFIX,
@@ -260,11 +260,18 @@ fn preview_fetched(
     if project_of(&facts.root_commits).as_ref() != Some(&fields.project) {
         return Err(HandoffError::ProjectMismatch);
     }
+    let seen = SenderWatermark::of(fields.vector.as_ref().map(|vector| &vector.memory));
     let record = match ports.store.load(Role::Receiver, &fields.handoff) {
         Ok(text) => {
-            let record = ReceivedRecord::decode(&text)?;
+            let mut record = ReceivedRecord::decode(&text)?;
             if record.commit != commit {
                 return Err(HandoffError::Invalid(InvalidHandoff::RefMoved));
+            }
+            // A record from before the watermark was kept learns it now:
+            // the preview again that the claim asks for.
+            if record.sender_watermark == SenderWatermark::Unrecorded {
+                record.sender_watermark = seen;
+                save(ports, &record)?;
             }
             record
         }
@@ -283,6 +290,7 @@ fn preview_fetched(
                 remote_deleted: false,
                 resume: None,
                 released: None,
+                sender_watermark: seen,
             };
             save(ports, &record)?;
             record

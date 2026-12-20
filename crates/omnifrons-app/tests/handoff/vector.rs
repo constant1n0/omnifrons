@@ -5,7 +5,7 @@
 //! received task again and never makes anything `claimable`.
 
 use omnifrons_app::handoff::message;
-use omnifrons_app::handoff::record::SentRecord;
+use omnifrons_app::handoff::record::{ReceivedRecord, SenderWatermark, SentRecord};
 use omnifrons_app::handoff::store::Role;
 use omnifrons_app::handoff::{
     HandoffError, HandoffStore, HarnessRun, InvalidHandoff, approve, approve_with_task, claim,
@@ -382,12 +382,17 @@ struct Pair {
 
 impl Pair {
     fn new(task: Option<&str>, old: bool) -> Self {
+        Self::observing(task, old, MemoryPlane::NotObserved)
+    }
+
+    /// A pair whose sender observed `memory` at prepare.
+    fn observing(task: Option<&str>, old: bool, memory: MemoryPlane) -> Self {
         let world = World::new();
         let git = FakeGit::new(&world, &absolute("/work/sender"), &[("a.txt", b"a\n")]);
         let receiver = Device::new(FakeGit::clone_of(&git, &absolute("/work/receiver")));
         let sender = Device::new(git);
         sender.git.write("a.txt", b"changed\n");
-        let id = ready_with(&sender, &exited(Some(0)), task);
+        let id = ready_observing_task(&sender, memory, task);
         if old {
             make_old(&sender, &id);
         }
@@ -596,6 +601,11 @@ fn observed(state: ContinuityState, reason: ContinuityReason) -> MemoryPlane {
 
 /// Prepare with `memory`, approve with no task, consent and confirm.
 fn ready_observing(device: &Device, memory: MemoryPlane) -> HandoffId {
+    ready_observing_task(device, memory, None)
+}
+
+/// Prepare with `memory`, approve with `task`, consent and confirm.
+fn ready_observing_task(device: &Device, memory: MemoryPlane, task: Option<&str>) -> HandoffId {
     let mut prepared = request(device, &[]);
     prepared.harness = exited(Some(0));
     prepared.memory = memory;
@@ -604,7 +614,7 @@ fn ready_observing(device: &Device, memory: MemoryPlane) -> HandoffId {
         .preview
         .handoff()
         .clone();
-    approve_with_task(&device.ports(), device.repo(), &id, None, &exited(Some(0)))
+    approve_with_task(&device.ports(), device.repo(), &id, task, &exited(Some(0)))
         .expect("approve");
     consent(device);
     confirm_public_remote(&device.ports(), &id).expect("confirm");
@@ -809,4 +819,93 @@ fn a_current_plane_publishes_its_watermark_from_the_journal() {
     let text = message_of(&device, &published.commit);
     assert!(text.contains("omnifrons.handoff-envelope/1.2"), "{text}");
     assert!(text.contains("memory.observed.watermark"), "{text}");
+}
+
+fn watermark_chunk() -> ChunkId {
+    ChunkId::parse("0a1b2c3d").expect("chunk id")
+}
+
+/// The receiver's stored text for the pair's handoff.
+fn received_text(pair: &Pair) -> String {
+    pair.receiver
+        .store
+        .load(Role::Receiver, &pair.id)
+        .expect("received record")
+}
+
+/// RSP-001 R9: the preview keeps the sender's watermark in the received
+/// record, so the claim can read it locally; a vector without a `current`
+/// plane, and a 1.0 handoff, record that there is none.
+#[test]
+fn the_preview_keeps_the_senders_watermark_in_the_received_record() {
+    let current = MemoryPlane::Observed(MemoryContinuity::current(watermark_chunk()));
+    let stale = observed(ContinuityState::Stale, ContinuityReason::PendingImport);
+    for (memory, old, expected) in [
+        (
+            current,
+            false,
+            SenderWatermark::Published(watermark_chunk()),
+        ),
+        (stale, false, SenderWatermark::Absent),
+        (MemoryPlane::NotObserved, false, SenderWatermark::Absent),
+        (MemoryPlane::NotObserved, true, SenderWatermark::Absent),
+    ] {
+        let pair = Pair::observing(None, old, memory.clone());
+        pair.preview().expect("preview");
+        let record = ReceivedRecord::decode(&received_text(&pair)).expect("decode");
+        assert_eq!(record.sender_watermark, expected, "{memory:?} old={old}");
+    }
+}
+
+/// A received record written before the key existed reads as `Unrecorded`
+/// and re-encodes byte for byte; the preview again fills the key in and
+/// changes nothing else.
+#[test]
+fn a_received_record_from_before_the_watermark_reads_unrecorded_and_a_new_preview_fills_it() {
+    let current = MemoryPlane::Observed(MemoryContinuity::current(watermark_chunk()));
+    let pair = Pair::observing(None, false, current);
+    pair.preview().expect("preview");
+    let with_key = received_text(&pair);
+    assert!(
+        with_key.contains("sender-watermark=8:0a1b2c3d\n"),
+        "{with_key}"
+    );
+    let old = with_key.replace("sender-watermark=8:0a1b2c3d\n", "");
+    let decoded = ReceivedRecord::decode(&old).expect("an old record decodes");
+    assert_eq!(decoded.sender_watermark, SenderWatermark::Unrecorded);
+    assert_eq!(decoded.encode(), old, "re-encoding is byte-identical");
+    pair.receiver
+        .store
+        .save(Role::Receiver, &pair.id, &old)
+        .expect("store the old record");
+    pair.preview().expect("preview again");
+    assert_eq!(received_text(&pair), with_key, "only the key was added");
+}
+
+/// A preview of a handoff already recorded with its watermark leaves the
+/// record byte-identical.
+#[test]
+fn a_second_preview_leaves_a_recorded_watermark_alone() {
+    let current = MemoryPlane::Observed(MemoryContinuity::current(watermark_chunk()));
+    let pair = Pair::observing(None, false, current);
+    pair.preview().expect("preview");
+    let first = received_text(&pair);
+    pair.preview().expect("preview again");
+    assert_eq!(received_text(&pair), first);
+}
+
+/// A damaged key is a corrupt record, never a guess.
+#[test]
+fn a_damaged_sender_watermark_makes_a_received_record_corrupt() {
+    let pair = Pair::observing(None, false, MemoryPlane::NotObserved);
+    pair.preview().expect("preview");
+    let text = received_text(&pair);
+    let absent = "sender-watermark=4:none\n";
+    assert!(text.contains(absent), "{text}");
+    for bad in ["sender-watermark=3:xyz\n", "sender-watermark=0:\n"] {
+        assert!(
+            ReceivedRecord::decode(&text.replace(absent, bad)).is_err(),
+            "{bad}"
+        );
+    }
 }

@@ -229,6 +229,33 @@ pub struct SentRecord {
     pub memory: MemoryPlane,
 }
 
+/// The memory watermark the sender's vector carried, as this device's
+/// preview saw it (RSP-001 R9). The claim reads it from the record, so it
+/// needs no fetch and changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SenderWatermark {
+    /// The record was written before the preview kept this: nothing is
+    /// known, and the claim asks for a new preview (the one conservative
+    /// reading, since a watermark may have been there).
+    Unrecorded,
+    /// The preview read the vector (or its absence): it carried no
+    /// `current` plane.
+    Absent,
+    /// The sender's `current` plane named this chunk.
+    Published(ChunkId),
+}
+
+impl SenderWatermark {
+    /// What a preview learns from the handoff's vector memory plane.
+    #[must_use]
+    pub fn of(plane: Option<&MemoryPlane>) -> Self {
+        plane
+            .and_then(MemoryPlane::observed)
+            .and_then(MemoryContinuity::watermark)
+            .map_or(Self::Absent, |chunk| Self::Published(chunk.clone()))
+    }
+}
+
 /// A handoff this device fetched and previewed, and its claim journal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceivedRecord {
@@ -264,6 +291,10 @@ pub struct ReceivedRecord {
     /// last release cleared; `None` before any. An older reader ignores
     /// the field and reads the released resume as open.
     pub released: Option<ResumeRelease>,
+    /// The sender's memory watermark, kept at preview for the claim's
+    /// memory gate. An older record holds [`SenderWatermark::Unrecorded`];
+    /// an older reader ignores the `sender-watermark` key.
+    pub sender_watermark: SenderWatermark,
 }
 
 const SENT_SCHEMA: &str = "omnifrons.handoff-sent/1.0";
@@ -448,6 +479,13 @@ impl ReceivedRecord {
         if let Some(released) = self.released {
             push(&mut out, "released", &released.token());
         }
+        match &self.sender_watermark {
+            SenderWatermark::Unrecorded => {}
+            SenderWatermark::Absent => push(&mut out, "sender-watermark", "none"),
+            SenderWatermark::Published(chunk) => {
+                push(&mut out, "sender-watermark", chunk.as_str());
+            }
+        }
         out
     }
 
@@ -488,6 +526,13 @@ impl ReceivedRecord {
                 .optional("released")
                 .map(ResumeRelease::parse)
                 .transpose()?,
+            sender_watermark: match fields.optional("sender-watermark") {
+                None => SenderWatermark::Unrecorded,
+                Some("none") => SenderWatermark::Absent,
+                Some(chunk) => {
+                    SenderWatermark::Published(ChunkId::parse(chunk).map_err(|_| RecordError)?)
+                }
+            },
         })
     }
 }
