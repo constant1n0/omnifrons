@@ -389,8 +389,11 @@ impl MemoryRepoPort for GitCli {
         if !finished.success() {
             if finished.stderr.contains("couldn't find remote ref") {
                 // The remote branch is gone: its tracking ref must not
-                // keep answering for it.
-                self.drop_tracking_ref(repository, &upstream.tracking_ref)?;
+                // keep answering for it. Dropping it is best effort (a ref
+                // lock held by another git process makes it fail): the
+                // answer is `NoUpstream` either way, and a caller that sees
+                // `NoUpstream` never weighs the upstream manifest.
+                let _ = self.drop_tracking_ref(repository, &upstream.tracking_ref);
                 return Ok(port::FetchOutcome::NoUpstream);
             }
             return Err(network_error(&remote_failure(finished)));

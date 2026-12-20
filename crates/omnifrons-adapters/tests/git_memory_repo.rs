@@ -576,6 +576,29 @@ fn a_deleted_remote_branch_leaves_no_stale_manifest() {
 }
 
 #[test]
+fn a_gone_remote_branch_is_no_upstream_even_if_its_tracking_ref_cannot_be_dropped() {
+    let f = Fixture::new("fetch-gone-locked");
+    let s = &f.sandbox;
+    publish_manifest(s, &f.work, b"{\"chunks\":[]}\n");
+    assert!(matches!(
+        f.cli().fetch_upstream(&f.work),
+        Ok(FetchOutcome::Fetched(_))
+    ));
+    s.git(&f.bare, &["symbolic-ref", "HEAD", "refs/heads/elsewhere"]);
+    s.git(&f.bare, &["branch", "-D", "main"]);
+    // Another git process holds the tracking ref's lock, so dropping the
+    // ref fails; the branch is still gone, and that is what the fetch says.
+    let lock = f.work.join(".git/refs/remotes/origin/main.lock");
+    std::fs::create_dir_all(lock.parent().expect("refs dir")).expect("refs dir");
+    std::fs::write(&lock, b"").expect("a held ref lock");
+
+    assert_eq!(
+        f.cli().fetch_upstream(&f.work),
+        Ok(FetchOutcome::NoUpstream)
+    );
+}
+
+#[test]
 fn a_push_refused_for_another_reason_is_rejected() {
     let f = Fixture::new("push-rejected");
     let s = &f.sandbox;
