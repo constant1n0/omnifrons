@@ -289,3 +289,106 @@ fn opening_in_a_missing_directory_fails() {
         Some(LedgerError::WriteFailed)
     );
 }
+
+/// A crash mid-write leaves a final fragment with no newline: it is ignored
+/// on read, and the next append drops it so the new entry is its own line.
+#[test]
+fn a_torn_last_line_is_ignored_and_the_next_append_stands_alone() {
+    let tmp = TempDir::new();
+    let mut ledger = JsonlMemoryLedger::open(tmp.ledger_path()).expect("opens");
+    let first = entry(LedgerOutcome::Created, None, Some("aaaaaaaa"), 1);
+    ledger.append(&first).expect("appends");
+    let mut bytes = std::fs::read(tmp.ledger_path()).expect("ledger");
+    bytes.extend_from_slice(b"{\"schema\":1,\"command\":[\"engr");
+    std::fs::write(tmp.ledger_path(), &bytes).expect("tear");
+
+    assert_eq!(
+        ledger.last_publish(),
+        Ok(Some(first)),
+        "the fragment is ignored"
+    );
+
+    let second = entry(
+        LedgerOutcome::Created,
+        Some("aaaaaaaa"),
+        Some("bbbbbbbb"),
+        2,
+    );
+    ledger.append(&second).expect("appends after the tear");
+
+    assert_eq!(ledger.last_publish(), Ok(Some(second)));
+    assert_eq!(lines(&tmp).len(), 2, "two whole lines");
+    let text = std::fs::read_to_string(tmp.ledger_path()).expect("ledger");
+    assert!(text.ends_with('\n'));
+}
+
+/// Only an unterminated tail is forgiven: a complete bad line is `Corrupt`,
+/// and a tail torn in the middle of a multibyte character is forgiven too.
+#[test]
+fn a_complete_bad_line_is_still_corrupt_beside_a_torn_tail() {
+    let tmp = TempDir::new();
+    let ledger = JsonlMemoryLedger::open(tmp.ledger_path()).expect("opens");
+    std::fs::write(tmp.ledger_path(), b"garbage\n{\"sche").expect("write");
+    assert_eq!(ledger.last_publish(), Err(LedgerError::Corrupt));
+    std::fs::write(tmp.ledger_path(), b"\xe2\x82").expect("write");
+    assert_eq!(ledger.last_publish(), Ok(None));
+}
+
+/// Compaction keeps the newest entry that did not fail, even when more
+/// than `KEEP_ENTRIES` failures follow it.
+#[test]
+fn compaction_keeps_the_last_publish_behind_a_run_of_failures() {
+    let tmp = TempDir::new();
+    let mut ledger = JsonlMemoryLedger::open(tmp.ledger_path()).expect("opens");
+    let publish = entry(LedgerOutcome::Created, None, Some("cccccccc"), 1);
+    ledger.append(&publish).expect("appends");
+    for at in 2..=(MAX_ENTRIES as u64 + 1) {
+        ledger
+            .append(&entry(LedgerOutcome::Failed, None, None, at))
+            .expect("appends");
+    }
+    assert_eq!(
+        lines(&tmp).len(),
+        KEEP_ENTRIES + 1,
+        "compacted, plus the publish"
+    );
+    assert_eq!(ledger.last_publish(), Ok(Some(publish)));
+}
+
+/// A pre-existing ledger and a stale staging file both end up owner-only.
+#[cfg(unix)]
+#[test]
+fn a_looser_existing_ledger_or_staging_file_becomes_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = TempDir::new();
+    let mode = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    let staging = tmp.0.join("memory-ledger.jsonl.compact");
+    std::fs::write(tmp.ledger_path(), b"").expect("ledger");
+    std::fs::write(&staging, b"stale\n").expect("stale staging");
+    for path in [tmp.ledger_path(), staging.clone()] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    }
+
+    let mut ledger = JsonlMemoryLedger::open(tmp.ledger_path()).expect("opens");
+    assert_eq!(mode(&tmp.ledger_path()), 0o600, "fixed on open");
+
+    std::fs::set_permissions(tmp.ledger_path(), std::fs::Permissions::from_mode(0o644))
+        .expect("chmod");
+    let one = entry(LedgerOutcome::NothingNew, None, None, 1);
+    for _ in 0..=MAX_ENTRIES {
+        ledger.append(&one).expect("appends");
+    }
+    assert_eq!(lines(&tmp).len(), KEEP_ENTRIES, "compacted");
+    assert_eq!(
+        mode(&tmp.ledger_path()),
+        0o600,
+        "owner-only after the rewrite"
+    );
+    assert!(!staging.exists(), "the stale staging file is gone");
+}

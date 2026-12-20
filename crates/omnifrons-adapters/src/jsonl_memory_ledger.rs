@@ -21,7 +21,7 @@
 //! compaction never drops what a later reading needs. A ledger that cannot
 //! be parsed is never compacted: its evidence is left as it is.
 
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use omnifrons_app::memory_sync::{LedgerEntry, LedgerError, LedgerOutcome, MemoryLedger};
@@ -93,53 +93,105 @@ impl Line {
 
 /// The JSONL-backed [`MemoryLedger`]. Stateless beyond its path: every call
 /// re-reads or appends to the file.
+///
+/// An append and the compaction it may trigger are one critical section
+/// under an exclusive lock on a sibling `.lock` file, so a second handle (or
+/// process) appending meanwhile waits and its entry is never dropped by the
+/// rewrite. A crash mid-append leaves at most an unterminated last line:
+/// reading ignores it, and the next append drops it (it was never
+/// acknowledged) so the new entry is a line of its own.
 #[derive(Debug, Clone)]
 pub struct JsonlMemoryLedger {
     path: PathBuf,
 }
 
 impl JsonlMemoryLedger {
-    /// Open (creating if absent, owner-only on unix) the ledger at `path`.
-    /// The directory of `path` must exist.
+    /// Open (creating if absent) the ledger at `path`, owner-only on unix: a
+    /// ledger that exists with a looser mode is tightened. The directory of
+    /// `path` must exist.
     ///
     /// # Errors
     ///
     /// Returns [`LedgerError::WriteFailed`] if the file could not be
-    /// created or opened.
+    /// created or opened, or its mode could not be set.
     pub fn open(path: PathBuf) -> Result<Self, LedgerError> {
-        create_options()
+        let file = create_options()
             .append(true)
             .open(&path)
             .map_err(|_| LedgerError::WriteFailed)?;
+        owner_only(&file).map_err(|_| LedgerError::WriteFailed)?;
         Ok(Self { path })
     }
 
-    /// Every entry, oldest first. A line that is not an entry of this
-    /// version is [`LedgerError::Corrupt`].
+    /// Every entry, oldest first. A complete line that is not an entry of
+    /// this version is [`LedgerError::Corrupt`]; an unterminated last line
+    /// is ignored.
     fn entries(&self) -> Result<Vec<LedgerEntry>, LedgerError> {
-        parse(&read_bounded(&self.path)?)
+        Ok(parse(&read_bounded(&self.path)?)?
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect())
     }
 
-    /// Keep the last [`KEEP_ENTRIES`] lines when the ledger holds more than
+    /// Append `entry` and compact if the ledger outgrew [`MAX_ENTRIES`],
+    /// under the exclusive lock. `between` runs inside the compaction after
+    /// the ledger was read and before it is replaced (a seam for tests).
+    fn append_locked(
+        &self,
+        entry: &LedgerEntry,
+        between: impl FnOnce(),
+    ) -> Result<(), LedgerError> {
+        let line = serde_json::to_string(&Line::from_domain(entry))
+            .map_err(|_| LedgerError::WriteFailed)?;
+        let _lock = Lock::exclusive(&self.path).map_err(|_| LedgerError::WriteFailed)?;
+        append_line(&self.path, &line).map_err(|_| LedgerError::WriteFailed)?;
+        self.compact(between);
+        Ok(())
+    }
+
+    /// Keep the last [`KEEP_ENTRIES`] lines (and the newest entry that did
+    /// not fail, wherever it is) when the ledger holds more than
     /// [`MAX_ENTRIES`], through a sibling file and a rename. Best effort: a
     /// ledger that cannot be read, or parsed, or rewritten is left as it is.
-    fn compact(&self) {
+    fn compact(&self, between: impl FnOnce()) {
         let Ok(text) = read_bounded(&self.path) else {
             return;
         };
-        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-        if lines.len() <= MAX_ENTRIES || parse(&text).is_err() {
+        let Ok(parsed) = parse(&text) else {
+            return;
+        };
+        if parsed.len() <= MAX_ENTRIES {
             return;
         }
-        let kept = &lines[lines.len() - KEEP_ENTRIES..];
-        let _ = self.rewrite(kept);
+        let recent = parsed.len() - KEEP_ENTRIES;
+        let mut kept: Vec<&str> = Vec::with_capacity(KEEP_ENTRIES + 1);
+        // The publish that counts must outlive any run of failures.
+        if let Some((line, _)) = parsed[..recent]
+            .iter()
+            .rev()
+            .find(|(_, entry)| entry.outcome != LedgerOutcome::Failed)
+            && parsed[recent..]
+                .iter()
+                .all(|(_, entry)| entry.outcome == LedgerOutcome::Failed)
+        {
+            kept.push(line);
+        }
+        kept.extend(parsed[recent..].iter().map(|(line, _)| *line));
+        between();
+        let _ = self.rewrite(&kept);
     }
 
     fn rewrite(&self, lines: &[&str]) -> std::io::Result<()> {
         let mut staging = self.path.clone().into_os_string();
         staging.push(".compact");
         let staging = PathBuf::from(staging);
-        let mut file = create_options().truncate(true).open(&staging)?;
+        // A stale staging file keeps its old mode and content: start clean.
+        match std::fs::remove_file(&staging) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let mut file = create_options().create_new(true).open(&staging)?;
+        owner_only(&file)?;
         for line in lines {
             writeln!(file, "{line}")?;
         }
@@ -154,6 +206,62 @@ impl JsonlMemoryLedger {
     }
 }
 
+/// An exclusive advisory lock on `<ledger>.lock`, released on drop.
+struct Lock(std::fs::File);
+
+impl Lock {
+    fn exclusive(ledger: &Path) -> std::io::Result<Self> {
+        let mut name = ledger.to_path_buf().into_os_string();
+        name.push(".lock");
+        let file = create_options().open(PathBuf::from(name))?;
+        owner_only(&file)?;
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Write `line` and a newline at the end of the ledger, first dropping an
+/// unterminated last line (a torn write, never acknowledged). One `write`
+/// and a `sync_data`.
+fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let len = file.metadata()?.len();
+    if len > 0 {
+        let tail_len = len.min(TAIL_WINDOW);
+        file.seek(SeekFrom::Start(len - tail_len))?;
+        let mut tail = vec![0_u8; usize::try_from(tail_len).unwrap_or(0)];
+        file.read_exact(&mut tail)?;
+        if tail.last() != Some(&b'\n') {
+            let keep = match tail.iter().rposition(|&byte| byte == b'\n') {
+                Some(at) => len - tail_len + at as u64 + 1,
+                None if tail_len == len => 0,
+                // A fragment longer than any entry: not ours to cut.
+                None => return Err(std::io::Error::other("unterminated tail too long")),
+            };
+            file.set_len(keep)?;
+        }
+    }
+    file.seek(SeekFrom::End(0))?;
+    let mut bytes = Vec::with_capacity(line.len() + 1);
+    bytes.extend_from_slice(line.as_bytes());
+    bytes.push(b'\n');
+    file.write_all(&bytes)?;
+    file.sync_data()
+}
+
+/// How much of the end of the file is searched for the last newline when
+/// an append finds an unterminated line: far above one entry's size.
+const TAIL_WINDOW: u64 = 64 * 1024;
+
 /// Write-and-create options with the ledger's mode.
 fn create_options() -> std::fs::OpenOptions {
     let mut options = std::fs::OpenOptions::new();
@@ -164,6 +272,22 @@ fn create_options() -> std::fs::OpenOptions {
         options.mode(0o600);
     }
     options
+}
+
+/// Set `file` to owner-only (unix; elsewhere the profile's own ACLs apply).
+/// `mode` on creation does not change a file that already exists.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
+fn owner_only(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(())
+    }
 }
 
 /// Make a rename durable by syncing the directory that holds it.
@@ -178,7 +302,8 @@ fn sync_directory(path: &Path) {
     let _ = path;
 }
 
-/// The file's text, at most [`READ_LIMIT`] bytes.
+/// The file's text up to its last newline, at most [`READ_LIMIT`] bytes: an
+/// unterminated last line (a torn write) is not part of it.
 fn read_bounded(path: &Path) -> Result<String, LedgerError> {
     let file = std::fs::File::open(path).map_err(|_| LedgerError::Unreadable)?;
     let mut bytes = Vec::new();
@@ -188,33 +313,30 @@ fn read_bounded(path: &Path) -> Result<String, LedgerError> {
     if bytes.len() as u64 > READ_LIMIT {
         return Err(LedgerError::Unreadable);
     }
+    let complete = bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |at| at + 1);
+    bytes.truncate(complete);
     String::from_utf8(bytes).map_err(|_| LedgerError::Corrupt)
 }
 
-fn parse(text: &str) -> Result<Vec<LedgerEntry>, LedgerError> {
+/// Every non-blank line of `text` with its entry, oldest first.
+fn parse(text: &str) -> Result<Vec<(&str, LedgerEntry)>, LedgerError> {
     text.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| {
-            serde_json::from_str::<Line>(line)
+            let entry = serde_json::from_str::<Line>(line)
                 .map_err(|_| LedgerError::Corrupt)?
-                .into_domain()
+                .into_domain()?;
+            Ok((line, entry))
         })
         .collect()
 }
 
 impl MemoryLedger for JsonlMemoryLedger {
     fn append(&mut self, entry: &LedgerEntry) -> Result<(), LedgerError> {
-        let line = serde_json::to_string(&Line::from_domain(entry))
-            .map_err(|_| LedgerError::WriteFailed)?;
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&self.path)
-            .map_err(|_| LedgerError::WriteFailed)?;
-        writeln!(file, "{line}").map_err(|_| LedgerError::WriteFailed)?;
-        file.sync_data().map_err(|_| LedgerError::WriteFailed)?;
-        drop(file);
-        self.compact();
-        Ok(())
+        self.append_locked(entry, || {})
     }
 
     fn last_publish(&self) -> Result<Option<LedgerEntry>, LedgerError> {
@@ -223,5 +345,67 @@ impl MemoryLedger for JsonlMemoryLedger {
             .into_iter()
             .rev()
             .find(|entry| entry.outcome != LedgerOutcome::Failed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    fn entry(at: u64) -> LedgerEntry {
+        LedgerEntry {
+            command: ["engram", "sync"].map(String::from).to_vec(),
+            outcome: LedgerOutcome::NothingNew,
+            watermark_before: None,
+            watermark_after: None,
+            at_unix_secs: at,
+        }
+    }
+
+    /// An append from a second handle that lands between a compaction's
+    /// read and its rename waits for the lock, so the rewrite cannot drop it.
+    #[test]
+    fn an_append_during_a_compaction_is_not_lost() {
+        let dir =
+            std::env::temp_dir().join(format!("omnifrons-ledger-race-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("ledger.jsonl");
+        let first = JsonlMemoryLedger::open(path.clone()).expect("opens");
+        let mut second = JsonlMemoryLedger::open(path.clone()).expect("opens");
+        let mut text = String::new();
+        for at in 0..MAX_ENTRIES as u64 {
+            text.push_str(&serde_json::to_string(&Line::from_domain(&entry(at))).expect("line"));
+            text.push('\n');
+        }
+        std::fs::write(&path, text).expect("preload");
+
+        let (reached_tx, reached_rx) = mpsc::channel();
+        let compacting = std::thread::spawn(move || {
+            first
+                .append_locked(&entry(10_000), || {
+                    reached_tx.send(()).expect("signal");
+                    // Long enough for the other handle to try its append.
+                    std::thread::sleep(Duration::from_millis(400));
+                })
+                .expect("compacting append");
+        });
+        reached_rx.recv().expect("compaction reached its seam");
+        second
+            .append(&entry(20_000))
+            .expect("second handle appends");
+        compacting.join().expect("joined");
+
+        let times: Vec<u64> = parse(&read_bounded(&path).expect("read"))
+            .expect("parse")
+            .into_iter()
+            .map(|(_, entry)| entry.at_unix_secs)
+            .collect();
+        assert!(times.contains(&10_000), "the compacting append is kept");
+        assert!(times.contains(&20_000), "the concurrent append is kept");
+        assert_eq!(times.last(), Some(&20_000));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
