@@ -89,6 +89,7 @@ import {
 import { DefinitionSection } from './DefinitionSection'
 import { HandoffSection, type HandoffResumeAnswer, type HandoffResumeRequest } from './HandoffSection'
 import { handoffResumeStart } from './ipc/handoff'
+import { memoryFailureSentence, memoryPublish, memoryStatus } from './ipc/memory'
 import { requestVaultRefresh } from './ipc/vault'
 import { PlainTextLine } from './PlainTextLine'
 import { PublicationActions } from './PublicationActions'
@@ -2448,6 +2449,52 @@ export function AgentPanel() {
   const [pendingSpawns, setPendingSpawns] = useState(0)
   const isSpawning = pendingSpawns > 0
   const [badge, setBadge] = useState('idle')
+  /**
+   * RSP-001 D2: after an agent run ends, and only when the memory state is
+   * `publication-pending`, the panel proposes publishing the memory. It
+   * never publishes by itself: only the button calls `memory_publish`.
+   */
+  const [memoryProposal, setMemoryProposal] = useState<
+    { kind: 'proposed' } | { kind: 'publishing' } | { kind: 'published' } | { kind: 'failed'; text: string } | null
+  >(null)
+  const memoryProposalRequest = useRef(0)
+  useEffect(
+    () => () => {
+      memoryProposalRequest.current += 1
+    },
+    [],
+  )
+  const proposeMemoryPublish = useCallback(() => {
+    memoryProposalRequest.current += 1
+    const request = memoryProposalRequest.current
+    setMemoryProposal(null)
+    memoryStatus().then(
+      (status) => {
+        if (request !== memoryProposalRequest.current) return
+        setMemoryProposal(
+          status.binary === 'approved' && status.state === 'publication-pending' ? { kind: 'proposed' } : null,
+        )
+      },
+      () => {
+        if (request === memoryProposalRequest.current) setMemoryProposal(null)
+      },
+    )
+  }, [])
+  const publishMemoryNow = () => {
+    memoryProposalRequest.current += 1
+    const request = memoryProposalRequest.current
+    setMemoryProposal({ kind: 'publishing' })
+    memoryPublish().then(
+      () => {
+        if (request === memoryProposalRequest.current) setMemoryProposal({ kind: 'published' })
+      },
+      (error: unknown) => {
+        if (request === memoryProposalRequest.current) {
+          setMemoryProposal({ kind: 'failed', text: memoryFailureSentence(error) })
+        }
+      },
+    )
+  }
   const [transcript, setTranscriptState] = useState<TranscriptState>(EMPTY_TRANSCRIPT)
   /**
    * The transcript as every write so far has left it, ahead of the render
@@ -3617,6 +3664,7 @@ export function AgentPanel() {
       runActiveRef.current = false
       setActiveId(null)
       setBadge(formatTerminalToken(frame.body))
+      proposeMemoryPublish()
     } else if (frame.stream === 'event') {
       if (frame.body.kind === 'candidates') {
         // The run's subdirectory has been inventoried: fetch the rows behind
@@ -3637,7 +3685,7 @@ export function AgentPanel() {
     }
     const entry = frameTranscriptEntry(frame)
     if (entry !== null) updateTranscript((previous) => appendTranscriptEntry(previous, entry))
-  }, [appendRunEntry, fetchRunCandidates, refreshWrongRoot, updateTranscript])
+  }, [appendRunEntry, fetchRunCandidates, proposeMemoryPublish, refreshWrongRoot, updateTranscript])
 
   /**
    * Everything the panel holds for a project, refreshed for `picked`, the
@@ -5504,6 +5552,28 @@ export function AgentPanel() {
       <p>
         State: <strong>{badge}</strong>
       </p>
+      {memoryProposal !== null && (
+        <div aria-label="Memory publication proposal">
+          {memoryProposal.kind === 'published' ? (
+            <p role="status">Memory published.</p>
+          ) : (
+            <>
+              <p>
+                The run ended after your memory was last published. Publish memory now? Omnifrons never publishes on
+                its own.
+              </p>
+              <button type="button" disabled={memoryProposal.kind === 'publishing'} onClick={publishMemoryNow}>
+                {memoryProposal.kind === 'publishing' ? 'Publishing memory…' : 'Publish memory now'}
+              </button>
+            </>
+          )}
+          {memoryProposal.kind === 'failed' && (
+            <p role="alert">
+              <PlainTextLine text={memoryProposal.text} />
+            </p>
+          )}
+        </div>
+      )}
 
       <ul aria-label="Agent transcript">
         {transcript.trimmedCount > 0 && (

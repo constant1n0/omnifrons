@@ -486,7 +486,10 @@ fn forward_adapter_output(
                 scan,
             ),
             None => RunEndTracker::new(Arc::clone(&outbox_state.runs), id, outbox_state.inventory),
-        };
+        }
+        .with_run_end_clock(Arc::clone(
+            &app.state::<Arc<crate::memory_state::RunEndClock>>(),
+        ));
         let mut sequencer = AdapterWireSequencer::with_outbox(id_dto, tracker);
 
         // The run's harness log opens here, on the forwarder thread, before
@@ -811,6 +814,10 @@ struct RunEndTracker {
     /// HAP-001 D16): `None` for a launch with no active workspace, and in
     /// this module's own tests of the outbox half alone.
     scan: Option<RunEndScan>,
+    /// Told when the run ends (RSP-001 S5: an ended run makes an earlier
+    /// memory publish `publication-pending`). `None` in this module's own
+    /// tests of the outbox half alone.
+    run_end_clock: Option<Arc<crate::memory_state::RunEndClock>>,
 }
 
 /// What the run-end wrong-root scan needs, captured when the forwarder
@@ -833,7 +840,14 @@ impl RunEndTracker {
             id,
             inventory,
             scan: None,
+            run_end_clock: None,
         }
+    }
+
+    /// The same tracker, also recording the run's end on `clock`.
+    fn with_run_end_clock(mut self, clock: Arc<crate::memory_state::RunEndClock>) -> Self {
+        self.run_end_clock = Some(clock);
+        self
     }
 
     /// A tracker that also runs the wrong-root scan at run end.
@@ -848,6 +862,7 @@ impl RunEndTracker {
             id,
             inventory,
             scan: Some(scan),
+            run_end_clock: None,
         }
     }
 
@@ -901,6 +916,13 @@ impl RunEndTracker {
     /// then [`Self::conclude`]), so a concurrent `candidates_list` never
     /// waits on file hashing.
     fn finish(&self) -> Vec<AdapterEventDto> {
+        if let Some(clock) = &self.run_end_clock {
+            clock.record(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_secs()),
+            );
+        }
         let mut events = match self.snapshot() {
             RunEndPhase::NoRecord => Vec::new(),
             RunEndPhase::HandleUnavailable => vec![inventory_failed_diagnostic()],
@@ -5034,6 +5056,27 @@ mod tests {
             id,
             omnifrons_adapters::FsOutboxInventory::new(),
         )
+    }
+
+    /// RSP-001 S5: the end of an agent run is recorded for the memory
+    /// publication evidence, whatever else the run end finds.
+    #[test]
+    fn a_run_end_is_recorded_on_the_memory_run_end_clock() {
+        let runs = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::outbox_state::RunTable::default(),
+        ));
+        let clock = std::sync::Arc::new(crate::memory_state::RunEndClock::default());
+        let tracker = tracker_for(&runs, omnifrons_app::ProcessId(31))
+            .with_run_end_clock(std::sync::Arc::clone(&clock));
+        assert_eq!(clock.last(), None, "nothing is known before a run ends");
+        tracker.finish();
+        assert!(clock.last().is_some_and(|secs| secs > 1_700_000_000));
+        let plain = tracker_for(&runs, omnifrons_app::ProcessId(32));
+        plain.finish();
+        assert!(
+            plain.run_end_clock.is_none(),
+            "a tracker without a clock records nothing"
+        );
     }
 
     /// R1-001: the D22 cap of 32 held handles is enforced across every

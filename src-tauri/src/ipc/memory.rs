@@ -17,27 +17,38 @@
 //! message or a log line. The memory repository's path is shown, since it
 //! is the user's own choice and the section must say which one is read.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use omnifrons_adapters::EngramCli;
 use omnifrons_adapters::engram_cli::is_valid_project;
-use omnifrons_app::memory_sync::{MemorySyncError, MemorySyncPort as _};
+use omnifrons_adapters::git_cli::GitCliOptions;
+use omnifrons_adapters::{EngramCli, GitCli, JsonlMemoryLedger};
+use omnifrons_app::memory_repo::{
+    FetchOutcome as RepoFetch, MemoryRepoError, MemoryRepoPort, PushOutcome, RepoRemote,
+    UpstreamManifest,
+};
+use omnifrons_app::memory_sync::{
+    ExportOutcome, LedgerEntry, LedgerOutcome, MemoryLedger as _, MemorySyncError,
+    MemorySyncPort as _,
+};
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::memory_sync::{
-    ManifestState, MemoryContinuity, MemoryProbe, derive_memory_continuity,
-    is_supported_engram_version,
+    ChunkId, FetchOutcome, ManifestState, MemoryContinuity, MemoryProbe, PublicationEvidence,
+    PublishRecord, derive_memory_continuity_with, is_supported_engram_version,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Manager as _};
 use tauri_plugin_dialog::DialogExt as _;
 
+use crate::adapter_state::AdapterState;
 use crate::executable_state::{CandidateId, ExecutableState};
 use crate::ipc::commands::{run_blocking, task_panicked};
 use crate::ipc::dto::{CandidateIdDto, ProviderProbeDto, ShellError, ShellErrorCode};
 use crate::ipc::provider::probe_candidate;
 use crate::memory_state::{
-    ApproveError, BinaryStanding, MemorySetup, MemoryTarget, StoredReading, candidate_identity,
+    ApproveError, BinaryStanding, MemorySetup, MemoryTarget, RunEndClock, StoredReading,
+    candidate_identity,
 };
 use crate::provider_state::DeviceFileError;
 
@@ -98,6 +109,34 @@ pub struct MemoryStatusDto {
     pub project: Option<String>,
     /// The UTC unix time of the reading, in seconds.
     pub read_at: u64,
+    /// When the last recorded publish ended (UTC unix seconds), from this
+    /// device's ledger. Present only when the reading gathered publication
+    /// evidence.
+    pub last_published_at: Option<u64>,
+    /// RSP-001-R10: the memory repository has a remote, and none of them is
+    /// a remote of the active workspace's repository, so Omnifrons cannot
+    /// prove the memory repository is private. A warning, not a refusal.
+    pub visibility_unverified: bool,
+}
+
+/// What a reading learned from the ledger and the remotes, besides the
+/// continuity itself.
+#[derive(Debug, Clone, Copy, Default)]
+struct PublicationFacts {
+    last_published_at: Option<u64>,
+    visibility_unverified: bool,
+}
+
+/// What publication evidence needs from outside the Engram adapter: the
+/// Git port over the memory repository, the active workspace's repository
+/// (R10) and the latest agent run end (S5).
+pub struct PublicationEnv<'a> {
+    /// Fetches, reads and publishes the memory repository.
+    pub git: &'a dyn MemoryRepoPort,
+    /// The active workspace's root, when one is picked.
+    pub workspace: Option<&'a Path>,
+    /// The latest agent run end on this device, when one is known.
+    pub last_run_end: Option<u64>,
 }
 
 /// The current UTC unix time in seconds (0 before the epoch).
@@ -168,6 +207,7 @@ fn status_dto(
     stored: &StoredReading,
     binary: BinaryTag,
     target: Option<&MemoryTarget>,
+    facts: PublicationFacts,
 ) -> MemoryStatusDto {
     MemoryStatusDto {
         schema: MEMORY_SCHEMA,
@@ -190,6 +230,8 @@ fn status_dto(
         repository: target.and_then(|t| t.repository.to_str().map(str::to_string)),
         project: target.map(|t| t.project.clone()),
         read_at: stored.read_at_unix_secs,
+        last_published_at: facts.last_published_at,
+        visibility_unverified: facts.visibility_unverified,
     }
 }
 
@@ -222,13 +264,68 @@ pub(crate) fn observe_reading(
     factory: EngineFactory<'_>,
     now: u64,
 ) -> Result<(MemoryStatusDto, MemoryContinuity), ShellError> {
+    observe_inner(setup, executables, factory, None, now)
+}
+
+/// [`observe_memory`] with publication evidence (RSP-001 S4h): the fetched
+/// upstream, the ledger's last publish, the last agent run end and the R10
+/// remote check decide `current`, `publication-pending`, `offline`,
+/// `stale` and `authority-conflict`. It fetches, so it is network work
+/// bounded by the Git adapter's deadlines; it holds no lock while it does.
+/// Always fresh, and stored under the configuration generation captured
+/// when it started, so a reading taken across a reconfiguration is dropped.
+///
+/// Blocking: it hashes and runs the approved binary and runs Git.
+///
+/// # Errors
+///
+/// `memory-config-unavailable` when the configuration cannot be read.
+pub fn observe_publication(
+    setup: &MemorySetup,
+    executables: &ExecutableState,
+    factory: EngineFactory<'_>,
+    env: &PublicationEnv<'_>,
+    now: u64,
+) -> Result<MemoryStatusDto, ShellError> {
+    observe_inner(setup, executables, factory, Some(env), now).map(|(status, _)| status)
+}
+
+fn observe_inner(
+    setup: &MemorySetup,
+    executables: &ExecutableState,
+    factory: EngineFactory<'_>,
+    env: Option<&PublicationEnv<'_>>,
+    now: u64,
+) -> Result<(MemoryStatusDto, MemoryContinuity), ShellError> {
     let generation = setup.generation();
     let view = setup.resolve(executables).map_err(config_unavailable)?;
     let probe = match &view.target {
         None => MemoryProbe::NotConfigured,
         Some(target) => probe_memory(target, &view.binary, factory),
     };
-    let continuity = derive_memory_continuity(probe);
+    let gathered = match (env, &view.target, &view.binary, probe) {
+        (
+            Some(env),
+            Some(target),
+            BinaryStanding::Approved { path, digest },
+            MemoryProbe::Read {
+                manifest,
+                status: Some(counts),
+                ..
+            },
+        ) if manifest != ManifestState::Conflicted => Some(gather_evidence(
+            setup,
+            target,
+            &factory(path.clone(), *digest),
+            env,
+            counts.pending_import,
+            now,
+        )),
+        _ => None,
+    };
+    let (evidence, facts) =
+        gathered.map_or((None, PublicationFacts::default()), |(e, f)| (Some(e), f));
+    let continuity = derive_memory_continuity_with(probe, evidence.as_ref());
     let (version, counts) = match probe {
         MemoryProbe::Read {
             version, status, ..
@@ -247,8 +344,111 @@ pub(crate) fn observe_reading(
         BinaryStanding::ApprovalStale => BinaryTag::ApprovalStale,
         BinaryStanding::Approved { .. } => BinaryTag::Approved,
     };
-    let status = status_dto(&continuity, &stored, binary, view.target.as_ref());
+    let status = status_dto(&continuity, &stored, binary, view.target.as_ref(), facts);
     Ok((status, continuity))
+}
+
+/// Whether any remote of the memory repository shares a raw fetch or push
+/// URL with a remote of the workspace's repository (RSP-001-R10). A
+/// workspace that is not a repository, or none picked, shares none.
+fn shares_a_remote(memory: &[RepoRemote], workspace: &[RepoRemote]) -> bool {
+    let urls = |remotes: &[RepoRemote]| -> HashSet<String> {
+        remotes
+            .iter()
+            .flat_map(|remote| remote.fetch.iter().chain(&remote.push))
+            .map(|url| url.as_str().to_string())
+            .collect()
+    };
+    let workspace = urls(workspace);
+    urls(memory).iter().any(|url| workspace.contains(url))
+}
+
+/// The remotes of the memory repository and whether one is the workspace's.
+fn remote_facts(
+    env: &PublicationEnv<'_>,
+    repository: &Path,
+) -> Result<(Vec<RepoRemote>, bool), MemoryRepoError> {
+    let memory = env.git.remotes(repository)?;
+    let workspace = env
+        .workspace
+        .and_then(|root| env.git.remotes(root).ok())
+        .unwrap_or_default();
+    let equal = shares_a_remote(&memory, &workspace);
+    Ok((memory, equal))
+}
+
+/// The last non-failed export the ledger holds, as the domain's record. A
+/// ledger that does not exist (nothing was ever published) or cannot be
+/// read proves nothing. Reading never creates the file.
+fn last_publish(setup: &MemorySetup) -> Option<PublishRecord> {
+    if !setup.ledger_path().exists() {
+        return None;
+    }
+    let ledger = JsonlMemoryLedger::open(setup.ledger_path().to_path_buf()).ok()?;
+    let entry = ledger.last_publish().ok()??;
+    Some(PublishRecord {
+        watermark: entry.watermark_after?,
+        published_at_unix_secs: entry.at_unix_secs,
+    })
+}
+
+/// The fetch, mapped for the domain (S4h): an unreachable remote is
+/// `Unreachable`, no upstream is `NoUpstream`. Anything else that keeps the
+/// upstream's manifest from being read proves nothing, which the domain
+/// reads as `uncertain`, the same as no upstream.
+fn fetch_outcome(env: &PublicationEnv<'_>, cli: &EngramCli, repository: &Path) -> FetchOutcome {
+    match env.git.fetch_upstream(repository) {
+        Ok(RepoFetch::Fetched(_)) => {}
+        Err(MemoryRepoError::Offline) => return FetchOutcome::Unreachable,
+        Ok(RepoFetch::NoUpstream) | Err(_) => return FetchOutcome::NoUpstream,
+    }
+    let upstream = match env.git.manifest_at_upstream(repository) {
+        Ok(UpstreamManifest::Present(bytes)) => cli.chunk_ids_in(&bytes),
+        Ok(UpstreamManifest::Absent) => Ok(Vec::new()),
+        Ok(UpstreamManifest::NoUpstream) | Err(_) => return FetchOutcome::NoUpstream,
+    };
+    match (upstream, cli.chunk_ids(repository)) {
+        (Ok(upstream), Ok(local)) => FetchOutcome::Fetched {
+            upstream_chunks: upstream.into_iter().collect::<HashSet<ChunkId>>(),
+            local_chunks: local.into_iter().collect(),
+        },
+        _ => FetchOutcome::NoUpstream,
+    }
+}
+
+/// The publication evidence of a configured, approved, readable device.
+/// Nothing is fetched when the answer cannot depend on it: a remote shared
+/// with the workspace (`authority-conflict` comes first) or chunks pending
+/// import (`stale` comes first).
+fn gather_evidence(
+    setup: &MemorySetup,
+    target: &MemoryTarget,
+    cli: &EngramCli,
+    env: &PublicationEnv<'_>,
+    pending_import: u64,
+    now: u64,
+) -> (PublicationEvidence, PublicationFacts) {
+    let (has_remote, equal) = remote_facts(env, &target.repository)
+        .map(|(memory, equal)| (!memory.is_empty(), equal))
+        .unwrap_or_default();
+    let last_publish = last_publish(setup);
+    let fetch = if equal || pending_import > 0 {
+        FetchOutcome::NoUpstream
+    } else {
+        fetch_outcome(env, cli, &target.repository)
+    };
+    let facts = PublicationFacts {
+        last_published_at: last_publish.as_ref().map(|r| r.published_at_unix_secs),
+        visibility_unverified: has_remote && !equal,
+    };
+    let evidence = PublicationEvidence {
+        fetch,
+        last_publish,
+        last_agent_run_end_unix_secs: env.last_run_end,
+        now_unix_secs: now,
+        remote_equals_workspace_remote: equal,
+    };
+    (evidence, facts)
 }
 
 /// Set the memory repository and project, then observe. Nothing is stored
@@ -332,6 +532,191 @@ pub fn approve_memory(
     observe_memory(setup, executables, factory, now)
 }
 
+/// The shell error for a memory repository failure. Closed, and no
+/// message carries a path or a URL.
+fn repo_error(error: MemoryRepoError) -> ShellError {
+    use MemoryRepoError as E;
+    use ShellErrorCode as C;
+    let (code, message) = match error {
+        E::NonFastForward => (
+            C::MemoryReceiveFirst,
+            "the remote is ahead of this memory repository: receive the memory first, then \
+             publish again (the export is recorded on this device)",
+        ),
+        E::NoUpstream => (
+            C::MemoryNoUpstream,
+            "the memory repository needs a branch with an upstream to publish to",
+        ),
+        E::Offline => (C::MemoryOffline, "the memory remote could not be reached"),
+        E::AuthenticationFailed => (
+            C::MemoryAuthFailed,
+            "the memory remote refused the credentials Git holds",
+        ),
+        E::Rejected => (C::MemoryPushRejected, "the memory remote refused the push"),
+        E::NoIdentity => (
+            C::MemoryNoIdentity,
+            "the memory repository has no Git identity; set user.name and user.email there",
+        ),
+        E::EngramIgnored => (
+            C::MemoryEngramIgnored,
+            "the memory repository's ignore rules ignore .engram",
+        ),
+        E::Busy => (
+            C::MemoryRepoBusy,
+            "another Git process is using the memory repository",
+        ),
+        E::Unavailable | E::NotARepository | E::Unreadable | E::ManifestTooLarge => (
+            C::MemoryRepoUnusable,
+            "Git is unavailable, or the memory folder is not the top level of a readable \
+             Git repository",
+        ),
+    };
+    ShellError::new(code, message)
+}
+
+fn not_approved() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::MemoryNotEngram,
+        "the Engram binary is not approved on this device; approve it again",
+    )
+}
+
+/// The R12 command, as a fixed argv with no path.
+fn export_command(project: &str) -> Vec<String> {
+    ["engram", "sync", "--project", project]
+        .map(str::to_string)
+        .to_vec()
+}
+
+/// The steps of Publish that need the one Publish slot: the refusals, the
+/// export, its ledger entry, and the commit and push.
+fn publish_steps(
+    setup: &MemorySetup,
+    executables: &ExecutableState,
+    factory: EngineFactory<'_>,
+    env: &PublicationEnv<'_>,
+    now: u64,
+) -> Result<(), ShellError> {
+    let view = setup.resolve(executables).map_err(config_unavailable)?;
+    let Some(target) = view.target else {
+        return Err(ShellError::new(
+            ShellErrorCode::MemoryRepositoryInvalid,
+            "the memory repository is not configured",
+        ));
+    };
+    let BinaryStanding::Approved { path, digest } = view.binary else {
+        return Err(not_approved());
+    };
+    let cli = factory(path, digest);
+    // RSP-001 D7: a conflicted manifest blocks until a person resolves it.
+    match cli.manifest(&target.repository) {
+        Ok(ManifestState::Conflicted) => {
+            return Err(ShellError::new(
+                ShellErrorCode::MemoryConflicted,
+                "the memory manifest holds a merge conflict; resolve it first",
+            ));
+        }
+        Ok(_) => {}
+        Err(MemorySyncError::Unapproved) => return Err(not_approved()),
+        Err(MemorySyncError::Unavailable) => {
+            return Err(repo_error(MemoryRepoError::Unavailable));
+        }
+        Err(MemorySyncError::Unreadable) => return Err(export_failed()),
+    }
+    // RSP-001-R10: the memory must not travel with the product.
+    let (_, equal) = remote_facts(env, &target.repository).map_err(repo_error)?;
+    if equal {
+        return Err(ShellError::new(
+            ShellErrorCode::AuthorityConflict,
+            "the memory repository is the workspace's own repository",
+        ));
+    }
+    let mut ledger = JsonlMemoryLedger::open(setup.ledger_path().to_path_buf())
+        .map_err(|_| ledger_unavailable())?;
+    let before = cli
+        .chunk_ids(&target.repository)
+        .map_err(|_| export_failed())?
+        .pop();
+    let exported = cli.export(&target.repository, &target.project);
+    let (outcome, after) = match &exported {
+        Ok(ExportOutcome::Created(id)) => (LedgerOutcome::Created, Some(id.clone())),
+        Ok(ExportOutcome::NothingNew { latest }) => (LedgerOutcome::NothingNew, latest.clone()),
+        Ok(ExportOutcome::Unconfirmed { latest }) => (LedgerOutcome::Failed, latest.clone()),
+        Err(_) => (LedgerOutcome::Failed, before.clone()),
+    };
+    let recorded = ledger.append(&LedgerEntry {
+        command: export_command(&target.project),
+        outcome,
+        watermark_before: before,
+        watermark_after: after,
+        at_unix_secs: now,
+    });
+    match exported {
+        Ok(ExportOutcome::Created(_) | ExportOutcome::NothingNew { .. }) => {}
+        Err(MemorySyncError::Unapproved) => return Err(not_approved()),
+        Ok(ExportOutcome::Unconfirmed { .. }) | Err(_) => return Err(export_failed()),
+    }
+    // A chunk exported earlier but never pushed (a refused push) still has
+    // to travel, so an export with nothing new also commits and pushes.
+    env.git
+        .commit_engram(&target.repository)
+        .map_err(repo_error)?;
+    match env
+        .git
+        .push_current(&target.repository)
+        .map_err(repo_error)?
+    {
+        PushOutcome::NoUpstream => return Err(repo_error(MemoryRepoError::NoUpstream)),
+        PushOutcome::Pushed | PushOutcome::UpToDate => {}
+    }
+    recorded.map_err(|_| ledger_unavailable())
+}
+
+fn export_failed() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::MemoryExportFailed,
+        "Engram's export failed or could not be confirmed; nothing was committed or pushed. \
+         Check the memory, then publish again",
+    )
+}
+
+fn ledger_unavailable() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::MemoryLedgerUnavailable,
+        "the publish ledger of this device could not be written or read",
+    )
+}
+
+/// Publish the memory on the user's click (RSP-001 S4h), and only then:
+/// refusals first (configured, approved, D7, R10), then `engram sync
+/// --project`, one R12 ledger entry whatever the export did, and, for an
+/// export, a commit of `.engram` and a fast-forward push. The answer is a
+/// fresh status with publication evidence, which carries the R10 visibility
+/// warning. Publishes are serialized: a second waits for the first.
+///
+/// Blocking: it runs Engram and Git, and fetches.
+///
+/// # Errors
+///
+/// The existing configuration codes (`memory-repository-invalid` when
+/// unconfigured, `memory-not-engram` when the binary is not approved,
+/// `memory-config-unavailable`), then `memory-conflicted`,
+/// `authority-conflict`, `memory-ledger-unavailable`,
+/// `memory-export-failed`, and the Git codes of [`repo_error`].
+pub fn publish_memory(
+    setup: &MemorySetup,
+    executables: &ExecutableState,
+    factory: EngineFactory<'_>,
+    env: &PublicationEnv<'_>,
+    now: u64,
+) -> Result<MemoryStatusDto, ShellError> {
+    {
+        let _slot = setup.publish_slot();
+        publish_steps(setup, executables, factory, env, now)?;
+    }
+    observe_publication(setup, executables, factory, env, now)
+}
+
 fn unknown_candidate() -> ShellError {
     ShellError::new(
         ShellErrorCode::NoCandidate,
@@ -339,8 +724,30 @@ fn unknown_candidate() -> ShellError {
     )
 }
 
-/// Where this device's memory observation stands, read fresh. Run when the
-/// Memory section opens or refreshes.
+/// Run `body` over the memory repository's Git port and the facts the
+/// publication evidence needs from the shell. `None` for the port when Git
+/// cannot be located.
+fn with_publication_env<T>(
+    app: &AppHandle,
+    body: impl FnOnce(Option<&PublicationEnv<'_>>) -> T,
+) -> T {
+    let workspace = crate::ipc::handoff::workspace_in(&app.state::<AdapterState>())
+        .ok()
+        .map(|root| root.path().to_path_buf());
+    let last_run_end = app.state::<std::sync::Arc<RunEndClock>>().last();
+    match GitCli::locate(GitCliOptions::default()) {
+        Ok(git) => body(Some(&PublicationEnv {
+            git: &git,
+            workspace: workspace.as_deref(),
+            last_run_end,
+        })),
+        Err(_) => body(None),
+    }
+}
+
+/// Where this device's memory observation stands, read fresh, with the
+/// publication evidence when Git is available. Run when the Memory section
+/// opens or refreshes.
 ///
 /// # Errors
 ///
@@ -355,7 +762,37 @@ pub async fn memory_status(app: AppHandle) -> Result<MemoryStatusDto, ShellError
         move || {
             let setup = app.state::<MemorySetup>();
             let executables = app.state::<ExecutableState>();
-            observe_memory(&setup, &executables, &EngramCli::new, unix_now())
+            with_publication_env(&app, |env| match env {
+                Some(env) => {
+                    observe_publication(&setup, &executables, &EngramCli::new, env, unix_now())
+                }
+                None => observe_memory(&setup, &executables, &EngramCli::new, unix_now()),
+            })
+        },
+    )
+    .await?
+}
+
+/// Publish the memory now: the user's click, and nothing else, calls this.
+///
+/// # Errors
+///
+/// As [`publish_memory`]; `memory-repo-unusable` when Git cannot be
+/// located; `memory-export-failed` when its blocking task panicked.
+#[tauri::command]
+pub async fn memory_publish(app: AppHandle) -> Result<MemoryStatusDto, ShellError> {
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::MemoryExportFailed,
+            "the memory could not be published",
+        ),
+        move || {
+            let setup = app.state::<MemorySetup>();
+            let executables = app.state::<ExecutableState>();
+            with_publication_env(&app, |env| {
+                let env = env.ok_or_else(|| repo_error(MemoryRepoError::Unavailable))?;
+                publish_memory(&setup, &executables, &EngramCli::new, env, unix_now())
+            })
         },
     )
     .await?
@@ -986,6 +1423,7 @@ mod tests {
                 "binary",
                 "counts",
                 "engram",
+                "lastPublishedAt",
                 "posture",
                 "project",
                 "readAt",
@@ -993,6 +1431,7 @@ mod tests {
                 "repository",
                 "schema",
                 "state",
+                "visibilityUnverified",
                 "watermark"
             ]
         );
@@ -1108,5 +1547,463 @@ mod tests {
         assert_eq!(device.runs(), before, "a 257-byte name ran nothing");
         cli.status(&repo, &"p".repeat(256)).expect("256 bytes read");
         assert_eq!(device.runs(), before + 1);
+    }
+
+    // ---- Publish memory (RSP-001 S4h, delivery 2) -------------------------
+
+    use super::{PublicationEnv, observe_publication, publish_memory};
+    use omnifrons_adapters::GitCli;
+    use omnifrons_adapters::git_cli::{GitCliOptions, GitEnv};
+
+    /// A device whose memory repository is a real Git clone of a bare
+    /// upstream, plus a second clone that plays another device and a
+    /// workspace repository. Never the network.
+    struct Published {
+        device: Device,
+    }
+
+    impl Published {
+        fn new(label: &str) -> Self {
+            let device = Device::ready(label);
+            let published = Self { device };
+            let root = published.root();
+            std::fs::create_dir_all(root.join("scratch")).expect("scratch");
+            std::fs::create_dir_all(root.join("xdg")).expect("xdg");
+            published.git(&root, &["init", "-q", "--bare", "-b", "main", "bare.git"]);
+            let repo = published.device.repo();
+            published.git(&repo, &["init", "-q", "-b", "main"]);
+            published.identify(&repo);
+            std::fs::write(repo.join("README.md"), "memory\n").expect("readme");
+            published.git(&repo, &["add", "-A"]);
+            published.git(&repo, &["commit", "-q", "-m", "initial"]);
+            published.git(&repo, &["remote", "add", "origin", &published.bare()]);
+            published.git(&repo, &["push", "-q", "-u", "origin", "main"]);
+            published
+        }
+
+        fn root(&self) -> PathBuf {
+            self.device.root().to_path_buf()
+        }
+
+        fn bare(&self) -> String {
+            self.root()
+                .join("bare.git")
+                .to_str()
+                .expect("utf-8")
+                .to_string()
+        }
+
+        fn git_env(&self) -> GitEnv {
+            let root = self.root();
+            let mut env = GitEnv::from_process();
+            assert!(env.set("HOME", root.join("home")));
+            assert!(env.set("USERPROFILE", root.join("home")));
+            assert!(env.set("XDG_CONFIG_HOME", root.join("xdg")));
+            env.remove("HOMEDRIVE");
+            env.remove("HOMEPATH");
+            env.skip_system_config();
+            env
+        }
+
+        /// Run real `git` in `dir`, in the device's sandbox.
+        fn git(&self, dir: &Path, args: &[&str]) -> String {
+            let root = self.root();
+            let output = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("HOME", root.join("home"))
+                .env("XDG_CONFIG_HOME", root.join("xdg"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .expect("git runs");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        fn identify(&self, repo: &Path) {
+            self.git(repo, &["config", "user.name", "Test User"]);
+            self.git(repo, &["config", "user.email", "test@example.invalid"]);
+        }
+
+        /// Another device: a clone of the bare upstream.
+        fn other(&self) -> PathBuf {
+            let other = self.root().join("other");
+            self.git(&self.root(), &["clone", "-q", &self.bare(), "other"]);
+            self.identify(&other);
+            other
+        }
+
+        /// The other device pushes `file` with `bytes`.
+        fn push_from_other(&self, file: &str, bytes: &str) {
+            let other = if self.root().join("other").exists() {
+                self.root().join("other")
+            } else {
+                self.other()
+            };
+            if let Some(parent) = Path::new(file).parent() {
+                std::fs::create_dir_all(other.join(parent)).expect("dir");
+            }
+            std::fs::write(other.join(file), bytes).expect("file");
+            self.git(&other, &["add", "-A"]);
+            self.git(&other, &["commit", "-q", "-m", "other device"]);
+            self.git(&other, &["push", "-q", "origin", "main"]);
+        }
+
+        /// A workspace repository whose `origin` is `url`.
+        fn workspace(&self, url: &str) -> PathBuf {
+            let ws = self.root().join("workspace");
+            std::fs::create_dir_all(&ws).expect("workspace");
+            self.git(&ws, &["init", "-q", "-b", "main"]);
+            self.git(&ws, &["remote", "add", "origin", url]);
+            ws
+        }
+
+        fn git_cli(&self) -> GitCli {
+            GitCli::locate(GitCliOptions {
+                env: self.git_env(),
+                scratch_root: self.root().join("scratch"),
+                ..GitCliOptions::default()
+            })
+            .expect("git on PATH")
+        }
+
+        fn publish(
+            &self,
+            workspace: Option<&Path>,
+            last_run_end: Option<u64>,
+            now: u64,
+        ) -> Result<MemoryStatusDto, ShellErrorCode> {
+            let git = self.git_cli();
+            let env = PublicationEnv {
+                git: &git,
+                workspace,
+                last_run_end,
+            };
+            publish_memory(
+                &self.device.setup,
+                &self.device.executables,
+                &self.device.factory(),
+                &env,
+                now,
+            )
+            .map_err(|error| error.code)
+        }
+
+        fn status(
+            &self,
+            workspace: Option<&Path>,
+            last_run_end: Option<u64>,
+            now: u64,
+        ) -> MemoryStatusDto {
+            let git = self.git_cli();
+            let env = PublicationEnv {
+                git: &git,
+                workspace,
+                last_run_end,
+            };
+            observe_publication(
+                &self.device.setup,
+                &self.device.executables,
+                &self.device.factory(),
+                &env,
+                now,
+            )
+            .expect("observed")
+        }
+
+        fn ledger_lines(&self) -> Vec<String> {
+            std::fs::read_to_string(self.root().join("memory-ledger.jsonl"))
+                .map(|text| text.lines().map(str::to_string).collect())
+                .unwrap_or_default()
+        }
+
+        /// What the upstream holds at `main:<path>`, when it does.
+        fn upstream_file(&self, path: &str) -> Option<String> {
+            let output = std::process::Command::new("git")
+                .current_dir(self.root().join("bare.git"))
+                .args(["show", &format!("main:{path}")])
+                .output()
+                .expect("git runs");
+            output
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+    }
+
+    #[test]
+    fn publishing_exports_records_commits_pushes_and_reads_current() {
+        let p = Published::new("publish-happy");
+        let status = p.publish(None, None, NOW).expect("published");
+        assert_eq!(tokens(&status), ("current", "watermark-published"));
+        assert_eq!(status.watermark.as_deref(), Some("a1b2c3d4"));
+        assert_eq!(status.last_published_at, Some(NOW));
+        assert!(
+            status.visibility_unverified,
+            "a remote nobody proved private"
+        );
+        let ledger = p.ledger_lines();
+        assert_eq!(ledger.len(), 1);
+        assert!(ledger[0].contains("created") && ledger[0].contains("a1b2c3d4"));
+        assert!(
+            !ledger[0].contains("/tmp"),
+            "no path in the ledger: {}",
+            ledger[0]
+        );
+        let manifest = p.upstream_file(".engram/manifest.json").expect("pushed");
+        assert!(manifest.contains("a1b2c3d4"));
+        // A fresh status agrees, and an unpublished device does not claim it.
+        assert_eq!(p.status(None, None, NOW + 60).state, "current");
+    }
+
+    #[test]
+    fn an_unpublished_device_is_uncertain_and_reads_the_evidence() {
+        let p = Published::new("unpublished");
+        let status = p.status(None, None, NOW);
+        assert_eq!(tokens(&status), ("uncertain", "export-unproven"));
+        assert_eq!(status.last_published_at, None);
+        assert!(status.visibility_unverified);
+        assert!(p.ledger_lines().is_empty());
+        assert!(
+            !p.root().join("memory-ledger.jsonl").exists(),
+            "observing never creates the ledger"
+        );
+    }
+
+    #[test]
+    fn nothing_new_is_a_success_with_its_own_ledger_entry() {
+        let p = Published::new("nothing-new");
+        p.device.modes(&["nothing-new"]);
+        let status = p
+            .publish(None, None, NOW)
+            .expect("nothing new is not an error");
+        assert_eq!(status.state, "uncertain", "no chunk proves anything");
+        let ledger = p.ledger_lines();
+        assert_eq!(ledger.len(), 1);
+        assert!(ledger[0].contains("nothing-new"));
+        assert_eq!(p.upstream_file(".engram/manifest.json"), None);
+    }
+
+    #[test]
+    fn every_refusal_runs_nothing_and_records_nothing() {
+        // Unconfigured, then configured without an approved binary.
+        let bare = Device::new("refuse-unconfigured");
+        let env_git = Published::new("refuse-git");
+        let git = env_git.git_cli();
+        let env = PublicationEnv {
+            git: &git,
+            workspace: None,
+            last_run_end: None,
+        };
+        let refuse = |device: &Device| {
+            publish_memory(
+                &device.setup,
+                &device.executables,
+                &device.factory(),
+                &env,
+                NOW,
+            )
+            .expect_err("refused")
+            .code
+        };
+        assert_eq!(refuse(&bare), ShellErrorCode::MemoryRepositoryInvalid);
+        bare.configure();
+        assert_eq!(refuse(&bare), ShellErrorCode::MemoryNotEngram);
+        assert_eq!(bare.runs(), 0);
+        assert!(!bare.root().join("memory-ledger.jsonl").exists());
+
+        // D7: a conflicted manifest.
+        let p = Published::new("refuse-conflict");
+        let repo = p.device.repo();
+        std::fs::create_dir_all(repo.join(".engram")).expect(".engram");
+        std::fs::write(
+            repo.join(".engram").join("manifest.json"),
+            "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> other\n",
+        )
+        .expect("manifest");
+        let before = p.git(&repo, &["rev-parse", "HEAD"]);
+        let runs = p.device.runs();
+        assert_eq!(
+            p.publish(None, None, NOW).expect_err("refused"),
+            ShellErrorCode::MemoryConflicted
+        );
+        assert_eq!(p.device.runs(), runs, "Engram did not run");
+        assert_eq!(
+            p.git(&repo, &["rev-parse", "HEAD"]),
+            before,
+            "nothing committed"
+        );
+        assert_eq!(
+            p.upstream_file(".engram/manifest.json"),
+            None,
+            "nothing pushed"
+        );
+        assert!(p.ledger_lines().is_empty());
+
+        // R10: the memory repository's remote is the workspace's.
+        let p = Published::new("refuse-r10");
+        let workspace = p.workspace(&p.bare());
+        let runs = p.device.runs();
+        assert_eq!(
+            p.publish(Some(&workspace), None, NOW).expect_err("refused"),
+            ShellErrorCode::AuthorityConflict
+        );
+        assert_eq!(p.device.runs(), runs);
+        assert_eq!(p.upstream_file(".engram/manifest.json"), None);
+        assert!(p.ledger_lines().is_empty());
+        let status = p.status(Some(&workspace), None, NOW);
+        assert_eq!(tokens(&status), ("authority-conflict", "public-remote"));
+        assert!(
+            !status.visibility_unverified,
+            "it is a conflict, not a warning"
+        );
+
+        // A workspace with another remote only warns.
+        let other_ws = Published::new("r10-other");
+        let ws = other_ws.workspace("https://example.invalid/product.git");
+        assert!(other_ws.publish(Some(&ws), None, NOW).is_ok());
+    }
+
+    #[test]
+    fn a_refused_push_still_records_the_export_and_reads_publication_pending() {
+        let p = Published::new("non-fast-forward");
+        p.push_from_other("NOTES.md", "another device\n");
+        assert_eq!(
+            p.publish(None, None, NOW).expect_err("refused"),
+            ShellErrorCode::MemoryReceiveFirst
+        );
+        let ledger = p.ledger_lines();
+        assert_eq!(ledger.len(), 1, "the export is recorded");
+        assert!(ledger[0].contains("created"));
+        assert_eq!(p.upstream_file(".engram/manifest.json"), None);
+        let status = p.status(None, None, NOW + 1);
+        assert_eq!(
+            tokens(&status),
+            ("publication-pending", "export-not-published")
+        );
+    }
+
+    #[test]
+    fn two_publishes_never_overlap() {
+        let p = Published::new("serialized");
+        let runs = p.device.runs();
+        let slot = p.device.setup.publish_slot();
+        std::thread::scope(|scope| {
+            let publishing = scope.spawn(|| p.publish(None, None, NOW));
+            // A publish that ignored the slot would have reached Engram by now.
+            std::thread::sleep(Duration::from_millis(3000));
+            assert_eq!(p.device.runs(), runs, "the publish waits for the slot");
+            drop(slot);
+            assert!(publishing.join().expect("joined").is_ok());
+        });
+        assert!(
+            p.device.runs() > runs,
+            "the publish ran once the slot was free"
+        );
+    }
+
+    #[test]
+    fn a_run_end_after_the_publish_makes_current_pending() {
+        let p = Published::new("run-end");
+        p.publish(None, None, NOW).expect("published");
+        assert_eq!(p.status(None, Some(NOW), NOW + 5).state, "current");
+        assert_eq!(
+            tokens(&p.status(None, Some(NOW + 1), NOW + 5)),
+            ("publication-pending", "export-not-published")
+        );
+        assert_eq!(
+            p.status(None, None, NOW + 24 * 3600 + 1).state,
+            "publication-pending",
+            "24 hours is the other limit"
+        );
+    }
+
+    #[test]
+    fn a_memory_repository_without_an_upstream_proves_nothing() {
+        let p = Published::new("no-upstream");
+        p.publish(None, None, NOW).expect("published");
+        p.git(&p.device.repo(), &["branch", "--unset-upstream"]);
+        assert_eq!(
+            tokens(&p.status(None, None, NOW + 1)),
+            ("uncertain", "export-unproven")
+        );
+        p.device.modes(&["nothing-new"]);
+        assert_eq!(
+            p.publish(None, None, NOW + 2).expect_err("refused"),
+            ShellErrorCode::MemoryNoUpstream
+        );
+    }
+
+    #[test]
+    fn an_unreachable_upstream_reads_offline() {
+        let p = Published::new("offline");
+        p.publish(None, None, NOW).expect("published");
+        p.git(
+            &p.device.repo(),
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "/nonexistent/omnifrons/remote.git",
+            ],
+        );
+        assert_eq!(
+            tokens(&p.status(None, None, NOW + 1)),
+            ("offline", "remote-unreachable")
+        );
+    }
+
+    #[test]
+    fn an_upstream_chunk_missing_locally_reads_stale() {
+        let p = Published::new("stale-upstream");
+        p.publish(None, None, NOW).expect("published");
+        p.push_from_other(
+            ".engram/manifest.json",
+            r#"{"version":1,"chunks":[{"id":"a1b2c3d4"},{"id":"deadbeef"}]}"#,
+        );
+        assert_eq!(
+            tokens(&p.status(None, None, NOW + 1)),
+            ("stale", "pending-import")
+        );
+    }
+
+    #[test]
+    fn every_git_failure_maps_to_a_closed_code_without_a_path_or_url() {
+        use omnifrons_app::memory_repo::MemoryRepoError as E;
+        let all = [
+            (E::Unavailable, ShellErrorCode::MemoryRepoUnusable),
+            (E::NotARepository, ShellErrorCode::MemoryRepoUnusable),
+            (E::NoIdentity, ShellErrorCode::MemoryNoIdentity),
+            (E::EngramIgnored, ShellErrorCode::MemoryEngramIgnored),
+            (E::Busy, ShellErrorCode::MemoryRepoBusy),
+            (E::NoUpstream, ShellErrorCode::MemoryNoUpstream),
+            (E::Offline, ShellErrorCode::MemoryOffline),
+            (E::AuthenticationFailed, ShellErrorCode::MemoryAuthFailed),
+            (E::NonFastForward, ShellErrorCode::MemoryReceiveFirst),
+            (E::Rejected, ShellErrorCode::MemoryPushRejected),
+            (E::ManifestTooLarge, ShellErrorCode::MemoryRepoUnusable),
+            (E::Unreadable, ShellErrorCode::MemoryRepoUnusable),
+        ];
+        for (error, code) in all {
+            let shell = super::repo_error(error);
+            assert_eq!(shell.code, code);
+            assert!(
+                !shell.message.contains(['/', '\\']) && !shell.message.contains("://"),
+                "{}",
+                shell.message
+            );
+        }
+        let plain = super::repo_error(E::NonFastForward).message;
+        assert!(plain.contains("receive the memory first"));
+        assert!(
+            super::repo_error(E::NoUpstream)
+                .message
+                .contains("upstream")
+        );
     }
 }

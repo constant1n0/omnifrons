@@ -16977,3 +16977,104 @@ describe('AgentPanel publication actions (issue #269)', () => {
     expect(screen.getByRole('button', { name: 'Retry upload' })).toBeTruthy()
   })
 })
+
+describe('AgentPanel memory publication proposal (RSP-001 D2)', () => {
+  const MEMORY_WIRE = {
+    schema: 'omnifrons.memory/1',
+    state: 'publication-pending',
+    reason: 'export-not-published',
+    posture: 'manual',
+    watermark: null,
+    counts: { localChunks: 1, remoteChunks: 1, pendingImport: 0 },
+    engram: { version: '3.7.2', supported: true },
+    binary: 'approved',
+    repository: '/home/me/memory',
+    project: 'omnifrons',
+    readAt: 1_800_000_000,
+    lastPublishedAt: 1_799_999_000,
+    visibilityUnverified: true,
+  }
+
+  function endRun(channel: { onmessage: (frame: HarnessFrame) => void }) {
+    act(() => {
+      channel.onmessage({
+        stream: 'state',
+        body: { id: 7, seq: 1, droppedBefore: 0, state: 'exited', code: 0 },
+      })
+    })
+  }
+
+  function memoryCommands(
+    wire: unknown,
+    seen: string[],
+    publish: () => unknown = () => ({
+      ...MEMORY_WIRE,
+      state: 'current',
+      reason: 'watermark-published',
+      watermark: 'abcd1234',
+    }),
+  ) {
+    return (cmd: string) => {
+      seen.push(cmd)
+      if (cmd === 'memory_status') return wire
+      if (cmd === 'memory_publish') return publish()
+      return null
+    }
+  }
+
+  it('proposes publishing only after a run ends with the memory publication-pending, and never publishes by itself', async () => {
+    const seen: string[] = []
+    const channel = await startAndCaptureChannel(memoryCommands(MEMORY_WIRE, seen))
+    expect(seen).not.toContain('memory_status')
+    expect(screen.queryByLabelText('Memory publication proposal')).toBeNull()
+
+    endRun(channel)
+
+    const proposal = await screen.findByLabelText('Memory publication proposal')
+    expect(proposal.textContent).toContain('Publish memory now?')
+    expect(seen).toContain('memory_status')
+    expect(seen).not.toContain('memory_publish')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Publish memory now' }))
+    await screen.findByText('Memory published.')
+    expect(seen.filter((cmd) => cmd === 'memory_publish')).toHaveLength(1)
+  })
+
+  it.each([
+    ['current', { ...MEMORY_WIRE, state: 'current', reason: 'watermark-published', watermark: 'abcd1234' }],
+    ['stale', { ...MEMORY_WIRE, state: 'stale', reason: 'pending-import' }],
+    ['not configured', { ...MEMORY_WIRE, state: 'uncertain', reason: 'not-configured', binary: 'not-configured', repository: null, project: null, counts: null, engram: null }],
+  ])('proposes nothing when the memory is %s after the run', async (_name, wire) => {
+    const seen: string[] = []
+    const channel = await startAndCaptureChannel(memoryCommands(wire, seen))
+    endRun(channel)
+    await waitFor(() => expect(seen).toContain('memory_status'))
+    await waitFor(() => expect(screen.getByText('exited (code 0)')).toBeTruthy())
+    expect(screen.queryByLabelText('Memory publication proposal')).toBeNull()
+    expect(seen).not.toContain('memory_publish')
+  })
+
+  it('proposes nothing when the memory status cannot be read', async () => {
+    const channel = await startAndCaptureChannel((cmd) => {
+      if (cmd === 'memory_status') return Promise.reject({ code: 'memory-config-unavailable', message: 'M' })
+      return null
+    })
+    endRun(channel)
+    await waitFor(() => expect(screen.getByText('exited (code 0)')).toBeTruthy())
+    expect(screen.queryByLabelText('Memory publication proposal')).toBeNull()
+  })
+
+  it('says why a refused publish failed, in plain words, and keeps the proposal', async () => {
+    const seen: string[] = []
+    const channel = await startAndCaptureChannel(
+      memoryCommands(MEMORY_WIRE, seen, () => Promise.reject({ code: 'memory-receive-first', message: 'SHELL TEXT' })),
+    )
+    endRun(channel)
+    fireEvent.click(await screen.findByRole('button', { name: 'Publish memory now' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toMatch(/receive the memory first/i)
+    expect(alert.textContent).not.toContain('SHELL TEXT')
+    expect((screen.getByRole('button', { name: 'Publish memory now' }) as HTMLButtonElement).disabled).toBe(false)
+  })
+})
+

@@ -20,12 +20,26 @@ import { invoke } from '@tauri-apps/api/core'
 
 import { isShellError, type CandidateId } from './harness'
 
-/** The memory profile's own error codes: `memory_configure`'s and `memory_approve`'s. Declared once here; `./harness.ts` folds them into its `ShellErrorCode`. */
+/** The memory profile's own error codes: `memory_configure`'s, `memory_approve`'s and `memory_publish`'s. Declared once here; `./harness.ts` folds them into its `ShellErrorCode`. */
 export const MEMORY_SHELL_CODES = [
   'memory-repository-invalid',
   'memory-project-invalid',
   'memory-config-unavailable',
   'memory-not-engram',
+  // `memory_publish`'s refusals and failures.
+  'memory-conflicted',
+  'authority-conflict',
+  'memory-export-failed',
+  'memory-receive-first',
+  'memory-no-upstream',
+  'memory-offline',
+  'memory-auth-failed',
+  'memory-push-rejected',
+  'memory-no-identity',
+  'memory-engram-ignored',
+  'memory-repo-busy',
+  'memory-repo-unusable',
+  'memory-ledger-unavailable',
 ] as const
 export type MemoryShellCode = (typeof MEMORY_SHELL_CODES)[number]
 
@@ -91,6 +105,10 @@ export interface MemoryStatus {
   repository: string | null
   project: string | null
   readAt: number
+  /** When the last recorded publish ended (UTC unix seconds); null when none is recorded or the reading gathered no publication evidence. */
+  lastPublishedAt: number | null
+  /** RSP-001-R10: the memory repository has a remote nobody proved private. A warning, not a refusal. */
+  visibilityUnverified: boolean
 }
 
 /** `memory_pick_and_probe`'s answer: the candidate to approve, and two facts about the file. */
@@ -174,6 +192,8 @@ const STATUS_KEYS = [
   'repository',
   'project',
   'readAt',
+  'lastPublishedAt',
+  'visibilityUnverified',
 ] as const
 
 function readStatus(command: string, answer: unknown): MemoryStatus {
@@ -190,6 +210,9 @@ function readStatus(command: string, answer: unknown): MemoryStatus {
     state === 'current' ? typeof watermark === 'string' && /^[0-9a-f]{8}$/.test(watermark) : watermark === null
   if (!watermarkOk) throw new MemoryPayloadError(command, 'watermark')
   if (!isCount(readAt)) throw new MemoryPayloadError(command, 'readAt')
+  const { lastPublishedAt, visibilityUnverified } = answer
+  if (lastPublishedAt !== null && !isCount(lastPublishedAt)) throw new MemoryPayloadError(command, 'lastPublishedAt')
+  if (typeof visibilityUnverified !== 'boolean') throw new MemoryPayloadError(command, 'visibilityUnverified')
   return {
     schema: 'omnifrons.memory/1',
     state,
@@ -202,6 +225,8 @@ function readStatus(command: string, answer: unknown): MemoryStatus {
     repository: readText(command, 'repository', answer.repository),
     project: readText(command, 'project', answer.project),
     readAt,
+    lastPublishedAt,
+    visibilityUnverified,
   }
 }
 
@@ -269,6 +294,26 @@ export async function memoryApprove(candidateId: CandidateId): Promise<MemorySta
 }
 
 /**
+ * Publish the memory now. Only the user's click may call this: Omnifrons
+ * never publishes on its own (RSP-001 D2). The shell runs `engram sync`,
+ * records the export on this device, commits and pushes the memory
+ * repository, and answers a fresh status. Invokes `memory_publish` with no
+ * arguments.
+ *
+ * # Errors
+ * Rejects with `memory-repository-invalid` (not configured),
+ * `memory-not-engram` (the binary is not approved), `memory-conflicted`,
+ * `authority-conflict`, `memory-export-failed`, `memory-receive-first`,
+ * `memory-no-upstream`, `memory-offline`, `memory-auth-failed`,
+ * `memory-push-rejected`, `memory-no-identity`, `memory-engram-ignored`,
+ * `memory-repo-busy`, `memory-repo-unusable`, `memory-ledger-unavailable` or
+ * `memory-config-unavailable`.
+ */
+export async function memoryPublish(): Promise<MemoryStatus> {
+  return readStatus('memory_publish', await invoke('memory_publish'))
+}
+
+/**
  * One plain sentence per reason: the app's own words. `uncertain` is never
  * softened, and none of them claims the memory is synced.
  */
@@ -297,7 +342,28 @@ export const MEMORY_FAILURE_SENTENCES: Record<MemoryShellCode, string> = {
   'memory-project-invalid': 'That project name is not one Engram accepts.',
   'memory-config-unavailable': 'The memory setting could not be read or saved on this device.',
   'memory-not-engram': 'That file did not answer as Engram does, so it was not approved.',
+  'memory-conflicted': 'The memory manifest has an unresolved merge conflict. Resolve it in Git first; nothing was published.',
+  'authority-conflict':
+    'The memory repository is the workspace’s own repository, so publishing would put your memory in the product. Nothing was published; use a separate private repository.',
+  'memory-export-failed':
+    'Engram’s export failed or could not be confirmed, so nothing was committed or pushed. Check the memory, then publish again.',
+  'memory-receive-first':
+    'The remote has memory this device has not received. Receive the memory first, then publish again. Your export is recorded on this device.',
+  'memory-no-upstream': 'The memory repository needs a branch with an upstream before it can be published.',
+  'memory-offline': 'The memory repository’s remote could not be reached. Nothing was pushed.',
+  'memory-auth-failed': 'The memory repository’s remote refused the credentials Git holds. Nothing was pushed.',
+  'memory-push-rejected': 'The memory repository’s remote refused the push.',
+  'memory-no-identity': 'The memory repository has no Git identity. Set user.name and user.email there.',
+  'memory-engram-ignored': 'The memory repository’s ignore rules ignore the .engram folder, so it cannot be published.',
+  'memory-repo-busy': 'Another Git process is using the memory repository. Try again in a moment.',
+  'memory-repo-unusable':
+    'Git is unavailable, or the memory folder is not the top level of a Git repository that can be read.',
+  'memory-ledger-unavailable': 'This device’s publish record could not be written or read.',
 }
+
+/** The warning of RSP-001-R10: shown whenever the memory repository has a remote nobody proved private. */
+export const MEMORY_VISIBILITY_WARNING =
+  'Omnifrons cannot verify that this memory repository’s remote is private. Make sure only you can read it before you publish.'
 
 /** The sentences the picker and the approval add (`no-candidate` is a quiet cancel). */
 const SETUP_FAILURE_SENTENCES: Record<string, string> = {

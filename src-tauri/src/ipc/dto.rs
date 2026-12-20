@@ -2520,6 +2520,32 @@ pub enum ShellErrorCode {
     /// pending import), so the claim is refused before anything is created
     /// or changed: import the memory first (RSP-001 R9, receiver side).
     MemoryImportPending,
+    /// `memory_publish`: the memory repository's manifest holds a merge conflict (RSP-001 D7); nothing was exported, committed or pushed until a person resolves it.
+    MemoryConflicted,
+    /// `memory_publish`: a remote of the memory repository is also a remote of the active workspace's repository (RSP-001 R10): the memory would travel with the product. Nothing ran.
+    AuthorityConflict,
+    /// `memory_publish`: Engram's export failed or could not be confirmed. Nothing was committed or pushed.
+    MemoryExportFailed,
+    /// `memory_publish`: the remote is ahead of the memory repository, so the push was refused (non-fast-forward): receive the memory first.
+    MemoryReceiveFirst,
+    /// `memory_publish`: the memory repository has no branch with an upstream to publish to.
+    MemoryNoUpstream,
+    /// `memory_publish`: the memory remote could not be reached.
+    MemoryOffline,
+    /// `memory_publish`: the memory remote refused the credentials Git holds.
+    MemoryAuthFailed,
+    /// `memory_publish`: the memory remote refused the push.
+    MemoryPushRejected,
+    /// `memory_publish`: the memory repository has no Git identity (`user.name` and `user.email`).
+    MemoryNoIdentity,
+    /// `memory_publish`: the memory repository's ignore rules ignore `.engram`, so it cannot be committed.
+    MemoryEngramIgnored,
+    /// `memory_publish`: another Git process is using the memory repository.
+    MemoryRepoBusy,
+    /// `memory_publish`: Git is unavailable, or the memory folder is not the top level of a readable Git repository.
+    MemoryRepoUnusable,
+    /// `memory_publish`: the device-local publish ledger could not be written or read.
+    MemoryLedgerUnavailable,
 }
 
 /// Structured detail for a [`ShellError`], carrying values a fixed
@@ -8831,6 +8857,22 @@ mod tests {
             ),
             (ShellErrorCode::MemoryNotEngram, "memory-not-engram"),
             (ShellErrorCode::MemoryImportPending, "memory-import-pending"),
+            (ShellErrorCode::MemoryConflicted, "memory-conflicted"),
+            (ShellErrorCode::AuthorityConflict, "authority-conflict"),
+            (ShellErrorCode::MemoryExportFailed, "memory-export-failed"),
+            (ShellErrorCode::MemoryReceiveFirst, "memory-receive-first"),
+            (ShellErrorCode::MemoryNoUpstream, "memory-no-upstream"),
+            (ShellErrorCode::MemoryOffline, "memory-offline"),
+            (ShellErrorCode::MemoryAuthFailed, "memory-auth-failed"),
+            (ShellErrorCode::MemoryPushRejected, "memory-push-rejected"),
+            (ShellErrorCode::MemoryNoIdentity, "memory-no-identity"),
+            (ShellErrorCode::MemoryEngramIgnored, "memory-engram-ignored"),
+            (ShellErrorCode::MemoryRepoBusy, "memory-repo-busy"),
+            (ShellErrorCode::MemoryRepoUnusable, "memory-repo-unusable"),
+            (
+                ShellErrorCode::MemoryLedgerUnavailable,
+                "memory-ledger-unavailable",
+            ),
         ] {
             assert_eq!(
                 json(&ShellError::new(code, "m")),

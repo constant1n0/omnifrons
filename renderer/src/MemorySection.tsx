@@ -3,10 +3,12 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { isShellError } from './ipc/harness'
 import {
   MEMORY_REASON_SENTENCES,
+  MEMORY_VISIBILITY_WARNING,
   memoryApprove,
   memoryConfigure,
   memoryFailureSentence,
   memoryPickAndProbe,
+  memoryPublish,
   memoryStatus,
   type MemoryBinaryState,
   type MemoryProbe,
@@ -23,7 +25,12 @@ const BINARY_SENTENCES: Record<MemoryBinaryState, string> = {
 }
 
 /** What the last action left to say. */
-type Note = { kind: 'refused'; text: string } | { kind: 'closed' } | null
+type Note = { kind: 'refused'; text: string } | { kind: 'closed' } | { kind: 'published' } | null
+
+/** A UTC unix time as plain text: `2026-12-20 14:05 UTC`. */
+function formatUtc(unixSecs: number): string {
+  return `${new Date(unixSecs * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC`
+}
 
 /**
  * The approval's `no-candidate` is not a closed picker: the shell no longer
@@ -56,6 +63,7 @@ export function MemorySection() {
   // The first status read is in flight when the section mounts.
   const [busy, setBusy] = useState(true)
   const [note, setNote] = useState<Note>(null)
+  const [publishing, setPublishing] = useState(false)
   const mounted = useRef(true)
   const edited = useRef(false)
   // The newest request's number: only its answer is shown, so an older
@@ -177,6 +185,35 @@ export function MemorySection() {
     )
   }
 
+  /** Publish on the click: the shell exports, records, commits and pushes, then answers a fresh status. */
+  const publish = () => {
+    setBusy(true)
+    setPublishing(true)
+    setNote(null)
+    latest.current += 1
+    const request = latest.current
+    memoryPublish().then(
+      (answer) => {
+        if (!mounted.current || request !== latest.current) return
+        setBusy(false)
+        setPublishing(false)
+        adopt(answer)
+        setNote({ kind: 'published' })
+      },
+      (error: unknown) => {
+        if (!mounted.current || request !== latest.current) return
+        // The failure is shown, and the state is read again: an export
+        // that was recorded before a refused push already changed it.
+        setPublishing(false)
+        setNote({ kind: 'refused', text: memoryFailureSentence(error) })
+        latest.current += 1
+        settle(memoryStatus(), latest.current)
+      },
+    )
+  }
+
+  const canPublish = status !== null && !readFailed && status.repository !== null && status.binary === 'approved'
+
   return (
     <section aria-label="Memory">
       <h2>Memory</h2>
@@ -218,7 +255,9 @@ export function MemorySection() {
               </p>
             )}
             <p>{BINARY_SENTENCES[status.binary]}</p>
+            {status.lastPublishedAt !== null && <p>Last published: {formatUtc(status.lastPublishedAt)}.</p>}
           </div>
+          {status.visibilityUnverified && <p aria-label="Memory visibility warning">{MEMORY_VISIBILITY_WARNING}</p>}
         </>
       )}
       <label>
@@ -254,6 +293,9 @@ export function MemorySection() {
       <button type="button" disabled={busy} onClick={refresh}>
         Refresh
       </button>
+      <button type="button" disabled={busy || !canPublish} onClick={publish}>
+        {publishing ? 'Publishing memory…' : 'Publish memory'}
+      </button>
       {probe !== null && (
         <div aria-label="Chosen program">
           <p>
@@ -274,6 +316,7 @@ export function MemorySection() {
         </p>
       )}
       {note?.kind === 'closed' && <p role="status">No file was chosen.</p>}
+      {note?.kind === 'published' && <p role="status">Memory published.</p>}
     </section>
   )
 }

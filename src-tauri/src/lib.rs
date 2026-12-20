@@ -46,7 +46,9 @@ use ipc::handoff::{
     handoff_resume_prepare, handoff_resume_release, handoff_resume_release_preview,
     handoff_resume_start,
 };
-use ipc::memory::{memory_approve, memory_configure, memory_pick_and_probe, memory_status};
+use ipc::memory::{
+    memory_approve, memory_configure, memory_pick_and_probe, memory_publish, memory_status,
+};
 use ipc::provider::{
     artifact_hydrate, artifact_retry_upload, provider_approve, provider_pick_and_probe,
     provider_status,
@@ -56,7 +58,7 @@ use ipc::recovery::{recovery_approve, recovery_list};
 use ipc::switch::{SwitchCheckpoints, switch_cancel, switch_prepare, switch_restart};
 use ipc::vault::{vault_check, vault_pick, vault_status};
 use ipc::wrong_root::{misplaced_list, misplaced_remedy, wrongroot_scan, wrongroot_status};
-use memory_state::MemorySetup;
+use memory_state::{MemorySetup, RunEndClock};
 use omnifrons_supervisor::TokioProcessSupervisor;
 use outbox_state::OutboxState;
 use provider_state::ProviderSetup;
@@ -167,6 +169,8 @@ pub fn run() {
             // beside it (`crate::memory_state`): the memory repository,
             // the Engram project and the approved binary's approval.
             app.manage(MemorySetup::under(&store_dir));
+            // The latest agent run end (RSP-001 S5), in memory only.
+            app.manage(std::sync::Arc::new(RunEndClock::default()));
             app.manage(ExecutableState::open(store_dir)?);
 
             // The closed, built-in adapter catalog and the single active-
@@ -215,6 +219,7 @@ pub fn run() {
             memory_configure,
             memory_pick_and_probe,
             memory_approve,
+            memory_publish,
             guidance_status,
             guidance_preview,
             guidance_apply,

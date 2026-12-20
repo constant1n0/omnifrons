@@ -21,6 +21,7 @@ import {
   memoryConfigure,
   memoryFailureSentence,
   memoryPickAndProbe,
+  memoryPublish,
   memoryStatus,
 } from './memory'
 
@@ -40,6 +41,8 @@ const STATUS_WIRE = {
   repository: '/home/me/memory',
   project: 'omnifrons',
   readAt: 1_800_000_000,
+  lastPublishedAt: null,
+  visibilityUnverified: false,
 }
 
 /** Answer every command with `answer`, recording each call. */
@@ -132,6 +135,10 @@ describe('the status read', () => {
     ['an empty repository', { ...STATUS_WIRE, repository: '' }],
     ['a missing readAt', { ...STATUS_WIRE, readAt: undefined }],
     ['an extra key', { ...STATUS_WIRE, allSynced: true }],
+    ['a last publish time that is negative', { ...STATUS_WIRE, lastPublishedAt: -1 }],
+    ['a last publish time that is text', { ...STATUS_WIRE, lastPublishedAt: 'yesterday' }],
+    ['a missing last publish time', { ...STATUS_WIRE, lastPublishedAt: undefined }],
+    ['a visibility flag that is not a boolean', { ...STATUS_WIRE, visibilityUnverified: 'yes' }],
   ])('refuses %s', async (_name, wire) => {
     answering(wire)
     await expect(memoryStatus()).rejects.toBeInstanceOf(MemoryPayloadError)
@@ -141,6 +148,37 @@ describe('the status read', () => {
     const error = { code: 'memory-config-unavailable', message: 'M' }
     mockIPC(() => Promise.reject(error))
     await expect(memoryStatus()).rejects.toEqual(error)
+  })
+})
+
+describe('publishing', () => {
+  it('invokes memory_publish with no arguments and reads the fresh status', async () => {
+    const answer = {
+      ...STATUS_WIRE,
+      state: 'current',
+      reason: 'watermark-published',
+      watermark: 'abcd1234',
+      counts: { localChunks: 1, remoteChunks: 1, pendingImport: 0 },
+      lastPublishedAt: 1_800_000_100,
+      visibilityUnverified: true,
+    }
+    const calls = answering(answer)
+    expect(await memoryPublish()).toEqual(answer)
+    expect(calls).toEqual([{ cmd: 'memory_publish', args: {} }])
+  })
+
+  it('reads the answer as strictly as the status, and passes a rejection through', async () => {
+    answering({ ...STATUS_WIRE, visibilityUnverified: null })
+    await expect(memoryPublish()).rejects.toBeInstanceOf(MemoryPayloadError)
+    const error = { code: 'memory-receive-first', message: 'M' }
+    mockIPC(() => Promise.reject(error))
+    await expect(memoryPublish()).rejects.toEqual(error)
+  })
+
+  it('says, in plain words, to receive the memory first and that an upstream is needed', () => {
+    expect(memoryFailureSentence({ code: 'memory-receive-first', message: 'M' })).toMatch(/receive the memory first/i)
+    expect(memoryFailureSentence({ code: 'memory-no-upstream', message: 'M' })).toMatch(/upstream/)
+    expect(memoryFailureSentence({ code: 'authority-conflict', message: 'M' })).toMatch(/workspace’s own repository/)
   })
 })
 
@@ -189,12 +227,15 @@ describe('the closed token sets, read against the Rust that emits them', () => {
     expect([...MEMORY_BINARY_STATES].sort()).toEqual(source.sort())
   })
 
-  it('lists every code dto.rs declares from MemoryRepositoryInvalid to MemoryNotEngram, and no other', () => {
+  it('lists every code dto.rs declares for the memory profile (setup, then publish), and no other', () => {
     const codes = rustVariants('ShellErrorCode')
     const from = codes.indexOf('memory-repository-invalid')
     const to = codes.indexOf('memory-not-engram')
+    // `memory-import-pending` is the handoff's: it sits between the two groups.
+    const publish = codes.indexOf('memory-import-pending') + 1
     expect(from).toBeGreaterThan(-1)
-    expect(codes.slice(from, to + 1).sort()).toEqual([...MEMORY_SHELL_CODES].sort())
+    expect(publish).toBeGreaterThan(to)
+    expect([...codes.slice(from, to + 1), ...codes.slice(publish)].sort()).toEqual([...MEMORY_SHELL_CODES].sort())
   })
 })
 

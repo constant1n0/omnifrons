@@ -557,8 +557,9 @@ export type ShellErrorCode =
   | ProviderShellCode
   /**
    * The Engram Git Sync profile's own codes (`memory_configure`'s refusals,
-   * `memory-config-unavailable`, and `memory_approve`'s `memory-not-engram`):
-   * declared once in `./memory.ts`.
+   * `memory-config-unavailable`, `memory_approve`'s `memory-not-engram`, and
+   * `memory_publish`'s `memory-conflicted`, `authority-conflict` and Git
+   * codes): declared once in `./memory.ts`.
    */
   | MemoryShellCode
 

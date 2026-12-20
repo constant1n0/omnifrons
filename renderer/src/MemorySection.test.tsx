@@ -34,6 +34,8 @@ function status(overrides: Record<string, unknown> = {}) {
     repository: null,
     project: null,
     readAt: 1_800_000_000,
+    lastPublishedAt: null,
+    visibilityUnverified: false,
     ...overrides,
   }
 }
@@ -359,5 +361,99 @@ describe('MemorySection', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Choose Engram program' }))
     expect((await screen.findByRole('status')).textContent).toBe('No file was chosen.')
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  describe('publishing', () => {
+    const READY = {
+      state: 'publication-pending',
+      reason: 'export-not-published',
+      binary: 'approved',
+      repository: '/home/me/memory',
+      project: 'omnifrons',
+    }
+
+    function publishButton() {
+      return screen.getByRole('button', { name: /^Publish/ }) as HTMLButtonElement
+    }
+
+    it('keeps the button off until a repository is configured and the binary approved', async () => {
+      mockIPC(() => status())
+      render(<MemorySection />)
+      await waitFor(() => expect(stateLine()).toContain('uncertain'))
+      expect(publishButton().disabled).toBe(true)
+      clearMocks()
+      mockIPC(() => status({ ...READY, binary: 'approval-stale' }))
+      render(<MemorySection />)
+      await waitFor(() => expect(screen.getAllByLabelText('Memory state').length).toBe(2))
+      expect((screen.getAllByRole('button', { name: /^Publish/ })[1] as HTMLButtonElement).disabled).toBe(true)
+    })
+
+    it('publishes on the click only, busy meanwhile, then shows the fresh status and the last publish time', async () => {
+      const calls: string[] = []
+      let finish: (value: unknown) => void = () => {}
+      mockIPC((cmd) => {
+        calls.push(cmd)
+        if (cmd === 'memory_publish') {
+          return new Promise((resolve) => {
+            finish = resolve
+          })
+        }
+        return status(READY)
+      })
+      render(<MemorySection />)
+      await waitFor(() => expect(publishButton().disabled).toBe(false))
+      expect(calls).toEqual(['memory_status'])
+      fireEvent.click(publishButton())
+      await waitFor(() => expect(publishButton().textContent).toBe('Publishing memory…'))
+      expect(publishButton().disabled).toBe(true)
+      finish(
+        status({
+          ...READY,
+          state: 'current',
+          reason: 'watermark-published',
+          watermark: 'abcd1234',
+          lastPublishedAt: 1_800_000_100,
+        }),
+      )
+      await waitFor(() => expect(stateLine()).toContain('current'))
+      expect(screen.getByRole('status').textContent).toBe('Memory published.')
+      expect(screen.getByLabelText('Memory details').textContent).toContain('Last published: 2027-01-15 08:01 UTC.')
+      expect(publishButton().disabled).toBe(false)
+    })
+
+    it('warns when the memory repository’s visibility cannot be verified, and only then', async () => {
+      mockIPC(() => status({ ...READY, visibilityUnverified: true }))
+      render(<MemorySection />)
+      const warning = await screen.findByLabelText('Memory visibility warning')
+      expect(warning.textContent).toContain('cannot verify')
+      clearMocks()
+      mockIPC(() => status({ ...READY }))
+      render(<MemorySection />)
+      await waitFor(() => expect(screen.getAllByLabelText('Memory state').length).toBe(2))
+      expect(screen.getAllByLabelText('Memory visibility warning').length).toBe(1)
+    })
+
+    it.each([
+      ['memory-receive-first', /receive the memory first/i],
+      ['memory-no-upstream', /upstream/],
+      ['memory-conflicted', /merge conflict/],
+      ['authority-conflict', /workspace’s own repository/],
+      ['memory-offline', /could not be reached/],
+    ])('says %s in plain words and reads the state again', async (code, sentence) => {
+      let reads = 0
+      mockIPC((cmd) => {
+        if (cmd === 'memory_publish') return Promise.reject({ code, message: 'SHELL TEXT' })
+        reads += 1
+        return status(READY)
+      })
+      render(<MemorySection />)
+      await waitFor(() => expect(publishButton().disabled).toBe(false))
+      fireEvent.click(publishButton())
+      const alert = await screen.findByRole('alert')
+      expect(alert.textContent).toMatch(sentence)
+      expect(alert.textContent).not.toContain('SHELL TEXT')
+      await waitFor(() => expect(reads).toBe(2))
+      await waitFor(() => expect(publishButton().disabled).toBe(false))
+    })
   })
 })

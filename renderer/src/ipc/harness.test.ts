@@ -1889,6 +1889,19 @@ describe('slice 5b closed sets', () => {
         case 'memory-config-unavailable':
         case 'memory-not-engram':
         case 'memory-import-pending':
+        case 'memory-conflicted':
+        case 'authority-conflict':
+        case 'memory-export-failed':
+        case 'memory-receive-first':
+        case 'memory-no-upstream':
+        case 'memory-offline':
+        case 'memory-auth-failed':
+        case 'memory-push-rejected':
+        case 'memory-no-identity':
+        case 'memory-engram-ignored':
+        case 'memory-repo-busy':
+        case 'memory-repo-unusable':
+        case 'memory-ledger-unavailable':
           return code
         default: {
           const unreachable: never = code
@@ -2027,8 +2040,21 @@ describe('slice 5b closed sets', () => {
       'memory-config-unavailable',
       'memory-not-engram',
       'memory-import-pending',
+      'memory-conflicted',
+      'authority-conflict',
+      'memory-export-failed',
+      'memory-receive-first',
+      'memory-no-upstream',
+      'memory-offline',
+      'memory-auth-failed',
+      'memory-push-rejected',
+      'memory-no-identity',
+      'memory-engram-ignored',
+      'memory-repo-busy',
+      'memory-repo-unusable',
+      'memory-ledger-unavailable',
     ]
-    expect(new Set(codes).size).toBe(129)
+    expect(new Set(codes).size).toBe(142)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -4119,6 +4145,19 @@ const SHELL_ERROR_CODES = [
   'memory-config-unavailable',
   'memory-not-engram',
   'memory-import-pending',
+  'memory-conflicted',
+  'authority-conflict',
+  'memory-export-failed',
+  'memory-receive-first',
+  'memory-no-upstream',
+  'memory-offline',
+  'memory-auth-failed',
+  'memory-push-rejected',
+  'memory-no-identity',
+  'memory-engram-ignored',
+  'memory-repo-busy',
+  'memory-repo-unusable',
+  'memory-ledger-unavailable',
 ] as const
 /** Every token {@link ApprovalStatus} declares. */
 const APPROVAL_STATUSES = ['active', 'revoked'] as const

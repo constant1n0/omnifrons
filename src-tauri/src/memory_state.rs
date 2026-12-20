@@ -37,6 +37,10 @@ use crate::provider_state::{DeviceFileError, parse_approval_id, read_bounded, wr
 /// The configuration's file name under the application-data directory.
 pub const MEMORY_CONFIG_FILE: &str = "memory.json";
 
+/// The device-local publish ledger's file name (RSP-001-R12), beside
+/// [`MEMORY_CONFIG_FILE`].
+pub const MEMORY_LEDGER_FILE: &str = "memory-ledger.jsonl";
+
 /// The configuration's schema token.
 pub const MEMORY_CONFIG_SCHEMA: &str = "omnifrons.memory-config/1";
 
@@ -132,13 +136,50 @@ pub struct StoredReading {
     pub read_at_unix_secs: u64,
 }
 
+/// When the latest agent run ended on this device (RSP-001 S5: the input
+/// `last_agent_run_end_unix_secs` of the publication evidence), in UTC unix
+/// seconds.
+///
+/// It lives in memory only. After an application restart nothing is known,
+/// so a publish made before the restart stays `current` until the next run
+/// end or the 24 hour limit (S5): a run that ended while the application
+/// was closed is invisible to it.
+#[derive(Debug, Default)]
+pub struct RunEndClock(Mutex<Option<u64>>);
+
+impl RunEndClock {
+    /// Record that an agent run ended at `unix_secs`. An earlier time never
+    /// replaces a later one.
+    pub fn record(&self, unix_secs: u64) {
+        let mut last = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last = Some(last.map_or(unix_secs, |previous| previous.max(unix_secs)));
+    }
+
+    /// The latest run end recorded since this application started.
+    #[must_use]
+    pub fn last(&self) -> Option<u64> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// This shell's managed state for the memory configuration and the last
 /// reading.
 #[derive(Debug)]
 pub struct MemorySetup {
     file: PathBuf,
+    /// The R12 ledger of what Publish ran, beside the configuration.
+    ledger: PathBuf,
     /// Serializes a read-modify-write of the file.
     write_lock: Mutex<()>,
+    /// Serializes Publish: export's read-run-read of the manifest must not
+    /// overlap another export (T5a).
+    publish_lock: Mutex<()>,
     last: Mutex<LastReading>,
 }
 
@@ -159,9 +200,24 @@ impl MemorySetup {
     pub fn under(dir: &Path) -> Self {
         Self {
             file: dir.join(MEMORY_CONFIG_FILE),
+            ledger: dir.join(MEMORY_LEDGER_FILE),
             write_lock: Mutex::new(()),
+            publish_lock: Mutex::new(()),
             last: Mutex::new(LastReading::default()),
         }
+    }
+
+    /// Where the R12 ledger is (the file may not exist yet).
+    #[must_use]
+    pub fn ledger_path(&self) -> &Path {
+        &self.ledger
+    }
+
+    /// Take the one Publish slot; a second publish waits here.
+    pub fn publish_slot(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.publish_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn load(&self) -> Result<StoredMemory, DeviceFileError> {
