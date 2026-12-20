@@ -281,6 +281,30 @@ fn a_failed_or_unrecognized_status_is_unreadable() {
     );
 }
 
+/// A project name is at most 256 bytes: one over is refused before anything
+/// runs, one at the bound runs.
+#[test]
+fn an_over_long_project_is_unreadable_and_never_runs() {
+    let harness = Harness::new();
+    let before = harness.calls().len();
+    assert_eq!(
+        harness.cli().status(&harness.repo(), &"p".repeat(257)),
+        Err(MemorySyncError::Unreadable)
+    );
+    assert_eq!(
+        harness.calls().len(),
+        before,
+        "an over-long project never ran"
+    );
+    assert!(
+        harness
+            .cli()
+            .status(&harness.repo(), &"p".repeat(256))
+            .is_ok(),
+        "a project at the bound runs"
+    );
+}
+
 /// A repository that does not exist cannot be the working directory: the
 /// call is unavailable and nothing ran.
 #[test]

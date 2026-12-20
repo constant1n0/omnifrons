@@ -5,6 +5,7 @@
 
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { StrictMode } from 'react'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import {
@@ -145,6 +146,36 @@ describe('MemorySection', () => {
     render(<MemorySection />)
     await waitFor(() => expect(stateLine()).toBe('The memory state could not be read.'))
     expect(screen.getByRole('button', { name: 'Save memory settings' })).toBeTruthy()
+  })
+
+  it('keeps its actions disabled while the first status read is in flight', async () => {
+    let answer: (value: unknown) => void = () => {}
+    mockIPC(() => new Promise((resolve) => (answer = resolve)))
+    render(<MemorySection />)
+    for (const name of ['Save memory settings', 'Choose Engram program', 'Refresh']) {
+      expect((screen.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true)
+    }
+    answer(status())
+    await waitFor(() => expect(stateLine()).toContain('uncertain'))
+    expect((screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('shows only the latest request, whatever order the answers arrive in', async () => {
+    const answers: ((value: unknown) => void)[] = []
+    mockIPC(() => new Promise((resolve) => answers.push(resolve)))
+    // Strict mode runs the mount read twice: two reads overlap.
+    render(
+      <StrictMode>
+        <MemorySection />
+      </StrictMode>,
+    )
+    expect(answers.length).toBe(2)
+    answers[1](status({ state: 'stale', reason: 'pending-import' }))
+    await waitFor(() => expect(stateLine()).toContain('stale'))
+    answers[0](status())
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(stateLine()).toContain('stale')
+    expect((screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement).disabled).toBe(false)
   })
 
   it('refreshes by reading the status again', async () => {

@@ -152,13 +152,19 @@ impl EngramCli {
     }
 }
 
+/// The longest project name accepted, in bytes: far above any real name and
+/// well under the shell's 16 KiB configuration file bound, so a name this
+/// long is refused as an invalid project, never as an unstorable one.
+pub const MAX_PROJECT_BYTES: usize = 256;
+
 /// A project name Engram takes as the value of `--project`: not blank, not
 /// starting with `-` (Engram rejects that, `main.go:224-231`), and one
-/// line. Public so the shell validates a configured project by the very
-/// rule the adapter applies.
+/// line, and at most [`MAX_PROJECT_BYTES`] long. Public so the shell
+/// validates a configured project by the very rule the adapter applies.
 #[must_use]
 pub fn is_valid_project(project: &str) -> bool {
     !project.trim().is_empty()
+        && project.len() <= MAX_PROJECT_BYTES
         && !project.starts_with('-')
         && !project.chars().any(char::is_control)
 }

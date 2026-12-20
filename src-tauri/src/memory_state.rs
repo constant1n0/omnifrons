@@ -139,7 +139,17 @@ pub struct MemorySetup {
     file: PathBuf,
     /// Serializes a read-modify-write of the file.
     write_lock: Mutex<()>,
-    last: Mutex<Option<StoredReading>>,
+    last: Mutex<LastReading>,
+}
+
+/// The last reading and the configuration generation it must belong to.
+/// One lock holds both, so checking the generation and storing happen as
+/// one step.
+#[derive(Debug, Default)]
+struct LastReading {
+    /// Bumped, under the write lock, by every change of the configuration.
+    generation: u64,
+    reading: Option<StoredReading>,
 }
 
 impl MemorySetup {
@@ -150,7 +160,7 @@ impl MemorySetup {
         Self {
             file: dir.join(MEMORY_CONFIG_FILE),
             write_lock: Mutex::new(()),
-            last: Mutex::new(None),
+            last: Mutex::new(LastReading::default()),
         }
     }
 
@@ -278,12 +288,28 @@ impl MemorySetup {
         Ok(())
     }
 
-    /// Keep `reading` as the last one.
-    pub fn store_reading(&self, reading: StoredReading) {
-        *self
-            .last
+    /// The configuration generation now: capture it before an observation
+    /// starts, and hand it to [`Self::store_reading`].
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.lock_last().generation
+    }
+
+    /// Keep `reading` as the last one, only if the configuration it was
+    /// taken under (`generation`, captured when the observation started) is
+    /// still current: a configure or approve that landed meanwhile makes it
+    /// a description of another setup, and it is dropped.
+    pub fn store_reading(&self, generation: u64, reading: StoredReading) {
+        let mut last = self.lock_last();
+        if last.generation == generation {
+            last.reading = Some(reading);
+        }
+    }
+
+    fn lock_last(&self) -> std::sync::MutexGuard<'_, LastReading> {
+        self.last
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reading);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The last reading, if it is still reusable at `now_unix_secs`
@@ -291,18 +317,18 @@ impl MemorySetup {
     #[must_use]
     #[allow(dead_code)] // The handoff wiring (T4b) consumes it.
     pub fn reusable_reading(&self, now_unix_secs: u64) -> Option<StoredReading> {
-        self.last
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.lock_last()
+            .reading
             .clone()
             .filter(|reading| reading_is_reusable(reading.read_at_unix_secs, now_unix_secs))
     }
 
+    /// Drop the reading and start a new generation. Callers hold the write
+    /// lock, so a configuration change and its generation move together.
     fn forget_reading(&self) {
-        *self
-            .last
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        let mut last = self.lock_last();
+        last.generation += 1;
+        last.reading = None;
     }
 }
 

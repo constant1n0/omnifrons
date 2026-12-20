@@ -207,6 +207,7 @@ pub fn observe_memory(
     factory: EngineFactory<'_>,
     now: u64,
 ) -> Result<MemoryStatusDto, ShellError> {
+    let generation = setup.generation();
     let view = setup.resolve(executables).map_err(config_unavailable)?;
     let probe = match &view.target {
         None => MemoryProbe::NotConfigured,
@@ -225,7 +226,7 @@ pub fn observe_memory(
         version,
         read_at_unix_secs: now,
     };
-    setup.store_reading(stored.clone());
+    setup.store_reading(generation, stored.clone());
     let binary = match view.binary {
         BinaryStanding::NotConfigured => BinaryTag::NotConfigured,
         BinaryStanding::ApprovalStale => BinaryTag::ApprovalStale,
@@ -468,9 +469,10 @@ mod tests {
     use crate::executable_state::{CandidateId, ExecutableState};
     use crate::ipc::dto::ShellErrorCode;
     use crate::ipc::provider::probe_candidate;
-    use crate::memory_state::MemorySetup;
+    use crate::memory_state::{MemorySetup, MemoryTarget, StoredReading};
     use omnifrons_adapters::EngramCli;
     use omnifrons_domain::executable::Sha256Digest;
+    use omnifrons_domain::memory_sync::MemoryContinuity;
 
     /// The path of the `fake-engram` binary of the test-fakes package. A
     /// binary of another package has no `CARGO_BIN_EXE_` variable here, so
@@ -631,6 +633,11 @@ mod tests {
             .map_err(|error| error.code)
         }
 
+        fn observe_continuity(&self) -> MemoryContinuity {
+            self.observe();
+            self.setup.reusable_reading(NOW).expect("kept").continuity
+        }
+
         fn observe(&self) -> MemoryStatusDto {
             observe_memory(&self.setup, &self.executables, &self.factory(), NOW).expect("observed")
         }
@@ -711,6 +718,10 @@ mod tests {
         );
         assert_eq!(
             configure(repo, "two\nlines"),
+            ShellErrorCode::MemoryProjectInvalid
+        );
+        assert_eq!(
+            configure(repo, &"p".repeat(5000)),
             ShellErrorCode::MemoryProjectInvalid
         );
         assert!(!device.root().join("memory.json").exists());
@@ -905,6 +916,49 @@ mod tests {
             })
             .expect("configured");
         assert!(device.setup.reusable_reading(NOW).is_none());
+    }
+
+    #[test]
+    fn a_reading_taken_under_an_earlier_configuration_is_not_kept() {
+        let device = Device::ready("stale-reading");
+        device.modes(&["counts=0,2,2"]);
+        let continuity = device.observe_continuity();
+        let reading = |read_at| StoredReading {
+            continuity: continuity.clone(),
+            counts: None,
+            version: None,
+            read_at_unix_secs: read_at,
+        };
+        // An observation starts, then a configuration and an approval land
+        // before it stores its answer: the answer is dropped each time.
+        let started = device.setup.generation();
+        device
+            .setup
+            .configure(&MemoryTarget {
+                repository: device.repo(),
+                project: "other".to_string(),
+            })
+            .expect("configured");
+        device.setup.store_reading(started, reading(NOW));
+        assert!(device.setup.reusable_reading(NOW).is_none());
+
+        let started = device.setup.generation();
+        device.approve().expect("approved");
+        device.setup.store_reading(started, reading(NOW));
+        // `approve` observed on its own under the new generation.
+        let kept = device.setup.reusable_reading(NOW).expect("its own reading");
+        assert_ne!(kept.counts, None);
+
+        // An observation that started under the current generation is kept.
+        let started = device.setup.generation();
+        device.setup.store_reading(started, reading(NOW + 1));
+        assert_eq!(
+            device
+                .setup
+                .reusable_reading(NOW + 1)
+                .map(|r| r.read_at_unix_secs),
+            Some(NOW + 1)
+        );
     }
 
     #[test]

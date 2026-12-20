@@ -53,10 +53,14 @@ export function MemorySection() {
   const [repository, setRepository] = useState('')
   const [project, setProject] = useState('')
   const [probe, setProbe] = useState<MemoryProbe | null>(null)
-  const [busy, setBusy] = useState(false)
+  // The first status read is in flight when the section mounts.
+  const [busy, setBusy] = useState(true)
   const [note, setNote] = useState<Note>(null)
   const mounted = useRef(true)
   const edited = useRef(false)
+  // The newest request's number: only its answer is shown, so an older
+  // answer arriving late never overwrites a fresher one.
+  const latest = useRef(0)
 
   /** Show `answer`; the fields follow the shell's configuration until the user types. */
   const adopt = useCallback((answer: MemoryStatus, force = false) => {
@@ -71,15 +75,15 @@ export function MemorySection() {
 
   /** Show what a status read answered, or that it could not be read. */
   const settle = useCallback(
-    (reading: Promise<MemoryStatus>) => {
+    (reading: Promise<MemoryStatus>, request: number) => {
       reading.then(
         (answer) => {
-          if (!mounted.current) return
+          if (!mounted.current || request !== latest.current) return
           setBusy(false)
           adopt(answer)
         },
         () => {
-          if (!mounted.current) return
+          if (!mounted.current || request !== latest.current) return
           setBusy(false)
           setReadFailed(true)
         },
@@ -90,7 +94,8 @@ export function MemorySection() {
 
   useEffect(() => {
     mounted.current = true
-    settle(memoryStatus())
+    latest.current += 1
+    settle(memoryStatus(), latest.current)
     return () => {
       mounted.current = false
     }
@@ -99,20 +104,23 @@ export function MemorySection() {
   const refresh = () => {
     setBusy(true)
     setNote(null)
-    settle(memoryStatus())
+    latest.current += 1
+    settle(memoryStatus(), latest.current)
   }
 
   const save = () => {
     setBusy(true)
     setNote(null)
+    latest.current += 1
+    const request = latest.current
     memoryConfigure(repository, project).then(
       (answer) => {
-        if (!mounted.current) return
+        if (!mounted.current || request !== latest.current) return
         setBusy(false)
         adopt(answer, true)
       },
       (error: unknown) => {
-        if (!mounted.current) return
+        if (!mounted.current || request !== latest.current) return
         setBusy(false)
         setNote({ kind: 'refused', text: memoryFailureSentence(error) })
       },
@@ -122,14 +130,16 @@ export function MemorySection() {
   const choose = () => {
     setBusy(true)
     setNote(null)
+    latest.current += 1
+    const request = latest.current
     memoryPickAndProbe().then(
       (picked) => {
-        if (!mounted.current) return
+        if (!mounted.current || request !== latest.current) return
         setBusy(false)
         setProbe(picked)
       },
       (error: unknown) => {
-        if (!mounted.current) return
+        if (!mounted.current || request !== latest.current) return
         setBusy(false)
         // A failed (or closed) re-pick leaves no earlier pick behind: the
         // approve button must never approve a file the user is no longer
@@ -144,15 +154,17 @@ export function MemorySection() {
     if (probe === null) return
     setBusy(true)
     setNote(null)
+    latest.current += 1
+    const request = latest.current
     memoryApprove(probe.candidateId).then(
       (answer) => {
-        if (!mounted.current) return
+        if (!mounted.current || request !== latest.current) return
         setBusy(false)
         setProbe(null)
         adopt(answer)
       },
       (error: unknown) => {
-        if (!mounted.current) return
+        if (!mounted.current || request !== latest.current) return
         setBusy(false)
         if (isNoCandidate(error)) {
           // The dead candidate and its approve button go; the user chooses again.
