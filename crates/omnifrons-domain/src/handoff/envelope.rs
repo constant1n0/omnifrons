@@ -341,9 +341,12 @@ impl Envelope {
                 None => extra.push((record.key.to_string(), record.value.to_string())),
             }
         }
-        // A newer minor may add continuity tokens this build does not know
-        // (HTP-001-R13): its observed records are kept as unknown fields and
-        // the plane reads as not observed, as a 1.1 reader reads 1.2. This
+        // A newer minor may change the observed records in ways this build
+        // cannot read: a new continuity token, a new watermark form, or a
+        // record set this build calls partial (HTP-001-R13). Whatever the
+        // reason, its observed records are kept as unknown fields and the
+        // plane reads as not observed, as a 1.1 reader reads 1.2: the
+        // conservative reading, which claims nothing about the memory. This
         // build's own minor 2 is read strictly.
         if minor > Self::OBSERVED_MEMORY_MINOR {
             let unreadable = {
