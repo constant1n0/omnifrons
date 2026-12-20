@@ -111,13 +111,29 @@ pub enum UpstreamManifest {
 pub struct RemoteUrl {
     raw: String,
     redacted: String,
+    /// The directory of the repository that owns the remote, which a
+    /// relative local path resolves against, as Git does.
+    base: Option<PathBuf>,
 }
 
 impl RemoteUrl {
     /// A URL with the text safe to show for it.
     #[must_use]
     pub fn new(raw: String, redacted: String) -> Self {
-        Self { raw, redacted }
+        Self {
+            raw,
+            redacted,
+            base: None,
+        }
+    }
+
+    /// The same URL, owned by the repository at `base`: a relative local
+    /// path names a directory under it, not under the process's working
+    /// directory.
+    #[must_use]
+    pub fn owned_by(mut self, base: &Path) -> Self {
+        self.base = Some(base.to_path_buf());
+        self
     }
 
     /// The URL as Git uses it, credentials included when it has them.
@@ -135,7 +151,7 @@ impl RemoteUrl {
     /// What the URL names, whatever its spelling ([`remote_identity`]).
     #[must_use]
     pub fn identity(&self) -> RemoteIdentity {
-        remote_identity(&self.raw)
+        remote_identity_in(&self.raw, self.base.as_deref())
     }
 }
 
@@ -158,12 +174,19 @@ pub enum RemoteIdentity {
 /// The [`RemoteIdentity`] of a remote URL as Git holds it.
 #[must_use]
 pub fn remote_identity(raw: &str) -> RemoteIdentity {
+    remote_identity_in(raw, None)
+}
+
+/// [`remote_identity`] for a remote owned by the repository at `base`: a
+/// relative local path resolves against it.
+#[must_use]
+pub fn remote_identity_in(raw: &str, base: Option<&Path>) -> RemoteIdentity {
     let raw = raw.trim();
     if let Some((scheme, rest)) = raw.split_once("://") {
         if scheme.eq_ignore_ascii_case("file") {
             // `file://[host]/path`: the host, when there is one, is this one.
             let path = rest.find('/').map_or("", |at| &rest[at..]);
-            return local_identity(path);
+            return local_identity(path, base);
         }
         let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
         return network_identity(host_of(authority), path);
@@ -174,11 +197,14 @@ pub fn remote_identity(raw: &str) -> RemoteIdentity {
     {
         return network_identity(host_of(host), path);
     }
-    local_identity(raw)
+    local_identity(raw, base)
 }
 
-fn local_identity(path: &str) -> RemoteIdentity {
-    let path = PathBuf::from(path);
+fn local_identity(path: &str, base: Option<&Path>) -> RemoteIdentity {
+    let path = match base {
+        Some(base) => base.join(path),
+        None => PathBuf::from(path),
+    };
     RemoteIdentity::Local(std::fs::canonicalize(&path).unwrap_or(path))
 }
 

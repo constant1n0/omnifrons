@@ -416,6 +416,23 @@ fn every_remote_is_listed_with_its_urls_after_insteadof() {
 }
 
 #[test]
+fn a_relative_remote_is_named_by_the_repository_that_owns_it() {
+    let f = Fixture::new("remotes-relative");
+    // `work` and `remote.git` are siblings, so `../remote.git` is the bare
+    // repository from `work`, whatever this process's working directory is.
+    f.sandbox
+        .git(&f.work, &["remote", "set-url", "origin", "../remote.git"]);
+    let remotes = f.cli().remotes(&f.work).expect("remotes");
+    let [origin] = remotes.as_slice() else {
+        panic!("one remote");
+    };
+    assert_eq!(origin.fetch[0].as_str(), "../remote.git");
+    let absolute = omnifrons_app::memory_repo::remote_identity(path_str(&f.bare));
+    assert_eq!(origin.fetch[0].identity(), absolute);
+    assert_eq!(origin.push[0].identity(), absolute);
+}
+
+#[test]
 fn a_repository_without_remotes_lists_none() {
     let sandbox = Sandbox::new("remotes-none");
     let repo = sandbox.init_repo("work", &[("README.md", b"memory\n")]);

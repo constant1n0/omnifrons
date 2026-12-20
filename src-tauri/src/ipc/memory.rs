@@ -19,7 +19,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use omnifrons_adapters::engram_cli::is_valid_project;
 use omnifrons_adapters::git_cli::GitCliOptions;
@@ -47,8 +47,8 @@ use crate::ipc::commands::{run_blocking, task_panicked};
 use crate::ipc::dto::{CandidateIdDto, ProviderProbeDto, ShellError, ShellErrorCode};
 use crate::ipc::provider::probe_candidate;
 use crate::memory_state::{
-    ApproveError, BinaryStanding, MemorySetup, MemoryTarget, RunEndClock, StoredReading,
-    candidate_identity,
+    ApproveError, BinaryStanding, MemorySetup, MemoryTarget, RunEndClock, StatusSlot,
+    StoredReading, candidate_identity,
 };
 use crate::provider_state::DeviceFileError;
 
@@ -137,6 +137,10 @@ struct PublicationFacts {
 /// derivation reads on every status, not through the fetch.
 pub const FETCH_REUSE_SECS: u64 = 30;
 
+/// The longest a status read waits for another status fetch to finish
+/// (Git's own deadlines bound that fetch).
+const FETCH_WAIT_SECS: u64 = 120;
+
 /// Whether a status read fetches the memory repository's upstream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FetchPlan {
@@ -154,6 +158,9 @@ enum FetchPlan {
 #[derive(Debug, Clone, Copy)]
 struct FetchRead {
     generation: u64,
+    /// The publish epoch when the observation started
+    /// ([`MemorySetup::epoch`]).
+    epoch: u64,
     plan: FetchPlan,
 }
 
@@ -413,11 +420,14 @@ pub fn read_memory_status(
     reuse_recent: bool,
     now: u64,
 ) -> Result<MemoryStatusDto, ShellError> {
-    let slot = setup.try_publish_slot();
+    let slot = setup.status_slot(Duration::from_secs(FETCH_WAIT_SECS));
     let plan = match (&slot, reuse_recent) {
-        (None, _) => FetchPlan::Skip,
-        (Some(_), true) => FetchPlan::ReuseWithin(FETCH_REUSE_SECS),
-        (Some(_), false) => FetchPlan::Always,
+        (StatusSlot::Publishing | StatusSlot::TimedOut, _) => FetchPlan::Skip,
+        // Another status fetch just ran: its result is this read's.
+        (StatusSlot::Held { waited: true, .. }, _) | (StatusSlot::Held { .. }, true) => {
+            FetchPlan::ReuseWithin(FETCH_REUSE_SECS)
+        }
+        (StatusSlot::Held { .. }, false) => FetchPlan::Always,
     };
     observe_inner(setup, executables, factory, Some(env), plan, now).map(|(status, _)| status)
 }
@@ -431,6 +441,7 @@ fn observe_inner(
     now: u64,
 ) -> Result<(MemoryStatusDto, MemoryContinuity), ShellError> {
     let generation = setup.generation();
+    let epoch = setup.epoch();
     let view = setup.resolve(executables).map_err(config_unavailable)?;
     let probe = match &view.target {
         None => MemoryProbe::NotConfigured,
@@ -448,7 +459,11 @@ fn observe_inner(
             },
         ) if manifest != ManifestState::Conflicted => Some(gather_evidence(
             setup,
-            FetchRead { generation, plan },
+            FetchRead {
+                generation,
+                epoch,
+                plan,
+            },
             target,
             &factory(path.clone(), *digest),
             env,
@@ -574,14 +589,14 @@ fn fetch_error_outcome(error: MemoryRepoError) -> FetchOutcome {
 /// Fetch the upstream now and keep the outcome for a run-end read.
 fn fresh_fetch(
     setup: &MemorySetup,
-    generation: u64,
+    (generation, epoch): (u64, u64),
     cli: &EngramCli,
     env: &PublicationEnv<'_>,
     repository: &Path,
     now: u64,
 ) -> FetchOutcome {
     let outcome = fetch_outcome(env, cli, repository);
-    setup.store_fetch(generation, now, outcome.clone());
+    setup.store_fetch(generation, epoch, now, outcome.clone());
     outcome
 }
 
@@ -606,15 +621,27 @@ fn gather_evidence(
     let fetch = if equal || pending_import > 0 {
         FetchOutcome::NoUpstream
     } else {
-        let FetchRead { generation, plan } = read;
+        let FetchRead {
+            generation,
+            epoch,
+            plan,
+        } = read;
+        let fetched = || {
+            fresh_fetch(
+                setup,
+                (generation, epoch),
+                cli,
+                env,
+                &target.repository,
+                now,
+            )
+        };
         match plan {
             FetchPlan::Skip => FetchOutcome::NoUpstream,
             FetchPlan::ReuseWithin(max_age) => setup
                 .recent_fetch(generation, now, max_age)
-                .unwrap_or_else(|| {
-                    fresh_fetch(setup, generation, cli, env, &target.repository, now)
-                }),
-            FetchPlan::Always => fresh_fetch(setup, generation, cli, env, &target.repository, now),
+                .unwrap_or_else(fetched),
+            FetchPlan::Always => fetched(),
         }
     };
     let facts = PublicationFacts {
@@ -1819,6 +1846,9 @@ mod tests {
         setup: &'a MemorySetup,
         fetches: std::cell::Cell<u32>,
         slot_held_while_fetching: std::cell::Cell<bool>,
+        /// How long the manifest read takes to return after Git answered, so
+        /// the fetch outcome describes the repository as it was.
+        delay: Duration,
     }
 
     impl MemoryRepoPort for CountingRepo<'_> {
@@ -1832,7 +1862,7 @@ mod tests {
 
         fn fetch_upstream(&self, repository: &Path) -> Result<RepoFetch, MemoryRepoError> {
             self.fetches.set(self.fetches.get() + 1);
-            if self.setup.try_publish_slot().is_some() {
+            if self.setup.try_fetch_slot().is_some() {
                 self.slot_held_while_fetching.set(false);
             }
             self.git.fetch_upstream(repository)
@@ -1842,7 +1872,9 @@ mod tests {
             &self,
             repository: &Path,
         ) -> Result<UpstreamManifest, MemoryRepoError> {
-            self.git.manifest_at_upstream(repository)
+            let manifest = self.git.manifest_at_upstream(repository);
+            std::thread::sleep(self.delay);
+            manifest
         }
 
         fn remotes(&self, repository: &Path) -> Result<Vec<RepoRemote>, MemoryRepoError> {
@@ -2015,12 +2047,24 @@ mod tests {
         /// Git port that counts its fetches and notes whether the Publish
         /// slot was held while it fetched.
         fn read(&self, reuse_recent: bool, last_run_end: Option<u64>, now: u64) -> Read {
+            self.read_slowly(reuse_recent, last_run_end, now, Duration::ZERO)
+        }
+
+        /// [`Self::read`] whose upstream read returns `delay` after Git answered.
+        fn read_slowly(
+            &self,
+            reuse_recent: bool,
+            last_run_end: Option<u64>,
+            now: u64,
+            delay: Duration,
+        ) -> Read {
             let git = self.git_cli();
             let counting = CountingRepo {
                 git: &git,
                 setup: &self.device.setup,
                 fetches: std::cell::Cell::new(0),
                 slot_held_while_fetching: std::cell::Cell::new(true),
+                delay,
             };
             let env = PublicationEnv {
                 git: &counting,
@@ -2275,8 +2319,8 @@ mod tests {
         );
     }
 
-    /// RSP-001 S4f: the status fetch takes the Publish slot, so it never
-    /// overlaps an export or a push.
+    /// RSP-001 S4f: the status fetch takes the fetch slot a publish also
+    /// holds, so it never overlaps an export or a push.
     #[test]
     fn a_status_fetch_holds_the_publish_slot_while_it_runs() {
         let p = Published::new("fetch-slot");
@@ -2287,7 +2331,7 @@ mod tests {
             "the fetch ran under the slot"
         );
         assert!(
-            p.device.setup.try_publish_slot().is_some(),
+            p.device.setup.try_fetch_slot().is_some(),
             "the slot is free again"
         );
     }
@@ -2318,6 +2362,70 @@ mod tests {
         // Once the publish is over, the read fetches and proves again.
         let after = p.read(false, None, NOW + 3);
         assert_eq!((after.fetches, after.status.state), (1, "current"));
+    }
+
+    /// Two status reads that overlap, with no publish anywhere, are both
+    /// ordinary reads (R4-001): the second waits for the first and reports
+    /// the fetched continuity, never `export-unproven`.
+    #[test]
+    fn two_overlapping_status_reads_both_report_the_fetched_continuity() {
+        let p = Published::new("overlap");
+        p.publish(None, None, NOW).expect("published");
+        std::thread::scope(|scope| {
+            let first =
+                scope.spawn(|| p.read_slowly(false, None, NOW + 1, Duration::from_millis(800)));
+            std::thread::sleep(Duration::from_millis(300));
+            let second = p.read(false, None, NOW + 1);
+            let first = first.join().expect("the first read");
+            assert_eq!(first.status.state, "current", "{:?}", first.status);
+            assert_eq!(second.status.state, "current", "{:?}", second.status);
+            assert_eq!(second.fetches, 0, "it reused the fetch it waited for");
+        });
+    }
+
+    /// A fetch that started before a publish and ends after it describes
+    /// the repository from before the push, and is not kept (R3-004).
+    #[test]
+    fn a_fetch_in_flight_across_a_publish_is_not_kept() {
+        let p = Published::new("fetch-across-publish");
+        std::thread::scope(|scope| {
+            let slow = scope.spawn(|| {
+                let git = p.git_cli();
+                let counting = CountingRepo {
+                    git: &git,
+                    setup: &p.device.setup,
+                    fetches: std::cell::Cell::new(0),
+                    slot_held_while_fetching: std::cell::Cell::new(true),
+                    delay: Duration::from_millis(1500),
+                };
+                let env = PublicationEnv {
+                    git: &counting,
+                    workspace: None,
+                    last_run_end: None,
+                };
+                observe_publication(
+                    &p.device.setup,
+                    &p.device.executables,
+                    &p.device.factory(),
+                    &env,
+                    NOW,
+                )
+                .expect("observed")
+            });
+            std::thread::sleep(Duration::from_millis(500));
+            p.publish(None, None, NOW + 1).expect("published");
+            let kept = || {
+                let generation = p.device.setup.generation();
+                p.device
+                    .setup
+                    .recent_fetch(generation, NOW + 2, 1000)
+                    .map(|outcome| format!("{outcome:?}"))
+            };
+            let after_publish = kept();
+            assert!(after_publish.is_some(), "the publish's own read is kept");
+            slow.join().expect("the slow observation");
+            assert_eq!(kept(), after_publish, "the late fetch did not replace it");
+        });
     }
 
     /// The run-end read reuses a fetch made inside the window; the
@@ -2523,6 +2631,24 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    /// Git resolves a relative remote against the repository that owns it,
+    /// not against this process's working directory (R3-006).
+    #[test]
+    fn a_relative_workspace_remote_is_resolved_against_its_repository() {
+        let p = Published::new("r10-relative");
+        // `workspace/` and `bare.git` are siblings under the root.
+        let workspace = p.workspace("../bare.git");
+        assert_eq!(
+            p.publish(Some(&workspace), None, NOW).expect_err("refused"),
+            ShellErrorCode::AuthorityConflict
+        );
+        assert_eq!(p.device.exports(), 0);
+        assert_eq!(
+            p.status(Some(&workspace), None, NOW).state,
+            "authority-conflict"
+        );
     }
 
     #[cfg(unix)]

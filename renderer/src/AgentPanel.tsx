@@ -2464,6 +2464,12 @@ export function AgentPanel() {
    * of an export that already ran is the user's to see.
    */
   const memoryPublishing = useRef(false)
+  /**
+   * A run ended while that publish was running. The publish may predate the
+   * run's memory, so once it settles the status is read again and the
+   * proposal is made if the memory is `publication-pending`.
+   */
+  const runEndedDuringPublish = useRef(false)
   useEffect(
     () => () => {
       memoryProposalRequest.current += 1
@@ -2471,7 +2477,10 @@ export function AgentPanel() {
     [],
   )
   const proposeMemoryPublish = useCallback(() => {
-    if (memoryPublishing.current) return
+    if (memoryPublishing.current) {
+      runEndedDuringPublish.current = true
+      return
+    }
     memoryProposalRequest.current += 1
     const request = memoryProposalRequest.current
     setMemoryProposal(null)
@@ -2492,14 +2501,33 @@ export function AgentPanel() {
     memoryProposalRequest.current += 1
     const request = memoryProposalRequest.current
     memoryPublishing.current = true
+    runEndedDuringPublish.current = false
     setMemoryProposal({ kind: 'publishing' })
     memoryPublish().then(
       () => {
         memoryPublishing.current = false
-        if (request === memoryProposalRequest.current) setMemoryProposal({ kind: 'published' })
+        const deferred = runEndedDuringPublish.current
+        runEndedDuringPublish.current = false
+        if (request !== memoryProposalRequest.current) return
+        setMemoryProposal({ kind: 'published' })
+        if (!deferred) return
+        // A run ended during the publish: read again, and propose if that
+        // run left memory unpublished.
+        memoryStatus({ reuseRecent: true }).then(
+          (status) => {
+            if (request !== memoryProposalRequest.current) return
+            if (status.binary === 'approved' && status.state === 'publication-pending') {
+              setMemoryProposal({ kind: 'proposed' })
+            }
+          },
+          () => undefined,
+        )
       },
       (error: unknown) => {
         memoryPublishing.current = false
+        // The failure stays shown with its Publish button, which is the
+        // proposal the run end would have made.
+        runEndedDuringPublish.current = false
         if (request === memoryProposalRequest.current) {
           setMemoryProposal({ kind: 'failed', text: memoryFailureSentence(error) })
         }

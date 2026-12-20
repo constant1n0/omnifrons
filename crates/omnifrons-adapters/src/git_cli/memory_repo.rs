@@ -471,7 +471,10 @@ impl MemoryRepoPort for GitCli {
             })?;
         let to_port = |urls: Vec<super::types::RemoteUrl>| -> Vec<port::RemoteUrl> {
             urls.iter()
-                .map(|url| port::RemoteUrl::new(url.as_str().to_owned(), url.redacted()))
+                .map(|url| {
+                    port::RemoteUrl::new(url.as_str().to_owned(), url.redacted())
+                        .owned_by(repository)
+                })
                 .collect()
         };
         String::from_utf8_lossy(&names)

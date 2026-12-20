@@ -1125,7 +1125,7 @@ fn require_memory_imported(
     let sender = if stale {
         None
     } else {
-        match recorded_sender_watermark(ports, handoff) {
+        match recorded_sender_watermark(ports, handoff)? {
             Some(SenderWatermark::Absent) | None => return Ok(()),
             recorded => recorded,
         }
@@ -1163,16 +1163,24 @@ fn require_memory_imported(
 }
 
 /// The sender's watermark this device's preview recorded for `handoff`.
-/// `None` when the record cannot be read (never previewed, a store failure
-/// or a damaged record): the claim itself reports that.
+/// `None` when no record exists (never previewed): the claim itself reports
+/// that.
+///
+/// A record that cannot be read or decoded is an error, never a pass: the
+/// gate cannot tell whether a watermark was recorded, so a transient store
+/// failure must not let a configured receiver claim past R9.
 fn recorded_sender_watermark(
     ports: &HandoffPorts<'_>,
     handoff: &HandoffId,
-) -> Option<SenderWatermark> {
-    let text = ports.store.load(Role::Receiver, handoff).ok()?;
+) -> Result<Option<SenderWatermark>, ShellError> {
+    let text = match ports.store.load(Role::Receiver, handoff) {
+        Ok(text) => text,
+        Err(HandoffStoreError::NotFound) => return Ok(None),
+        Err(error) => return Err(handoff_error(HandoffError::Store(error))),
+    };
     ReceivedRecord::decode(&text)
-        .ok()
-        .map(|record| record.sender_watermark)
+        .map(|record| Some(record.sender_watermark))
+        .map_err(|_| handoff_error(HandoffError::Store(HandoffStoreError::Malformed)))
 }
 
 /// Claim the previewed `managed_ref` into a new worktree, unless this
@@ -5617,6 +5625,9 @@ mod tests {
         struct CountingStore<'a> {
             inner: &'a FsHandoffStore,
             terminals: std::cell::Cell<u32>,
+            /// The next this many record reads fail, as a transiently
+            /// unavailable store.
+            fail_loads: std::cell::Cell<u32>,
         }
 
         impl HandoffStore for CountingStore<'_> {
@@ -5630,6 +5641,10 @@ mod tests {
             }
 
             fn load(&self, role: Role, id: &HandoffId) -> Result<String, HandoffStoreError> {
+                if self.fail_loads.get() > 0 {
+                    self.fail_loads.set(self.fail_loads.get() - 1);
+                    return Err(HandoffStoreError::Unavailable);
+                }
                 self.inner.load(role, id)
             }
 
@@ -5870,6 +5885,7 @@ mod tests {
             let counted = CountingStore {
                 inner: &real.store,
                 terminals: std::cell::Cell::new(0),
+                fail_loads: std::cell::Cell::new(0),
             };
             let ports = HandoffPorts {
                 store: &counted,
@@ -5907,6 +5923,42 @@ mod tests {
                 (1, Err(ShellErrorCode::MemoryImportPending)),
                 "the gate's read, then the refusal"
             );
+        }
+
+        /// The gate's own read of the received record failing is a refusal
+        /// with the store code, never a pass (R3-001): the coordinator's own
+        /// read would succeed, so only the gate's failure refuses.
+        #[test]
+        fn a_configured_receiver_whose_record_read_fails_is_refused() {
+            let device = receiver("w-load", "counts=3,3,0", &[WATERMARK]);
+            let scratch = Scratch::new("w-load-scratch");
+            scratch.init(&[("a.txt", "a\n")]);
+            save_previewed_with(&scratch, SenderWatermark::Published(watermark()));
+            let memory = receiver_memory(
+                &device.setup,
+                &device.executables,
+                &device.factory(),
+                None,
+                NOW,
+            );
+            let real = scratch.ports();
+            let managed = ManagedRef::new(
+                LogicalAgentId::new("claude-code").expect("agent"),
+                handoff_id(),
+            );
+            let failing = CountingStore {
+                inner: &real.store,
+                terminals: std::cell::Cell::new(0),
+                fail_loads: std::cell::Cell::new(1),
+            };
+            let ports = HandoffPorts {
+                store: &failing,
+                ..real.ports()
+            };
+            let refused = claim_for(&ports, &scratch.workspace(), managed, None, &memory)
+                .expect_err("refused");
+            assert_eq!(refused.code, ShellErrorCode::HandoffStoreUnavailable);
+            assert_eq!(failing.terminals.get(), 0, "the claim went no further");
         }
 
         /// A watermark makes the gate read the terminal, and a store that

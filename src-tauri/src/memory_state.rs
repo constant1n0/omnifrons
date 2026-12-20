@@ -180,7 +180,37 @@ pub struct MemorySetup {
     /// Serializes Publish: export's read-run-read of the manifest must not
     /// overlap another export (T5a).
     publish_lock: Mutex<()>,
+    /// Serializes every fetch of the memory repository against Publish
+    /// (Git's ref locks): a status fetch holds it while it runs, and a
+    /// publish holds it for its whole run, after `publish_lock`. A status
+    /// read tells a running publish from another status fetch by
+    /// `publish_lock` alone.
+    fetch_lock: Mutex<()>,
     last: Mutex<LastReading>,
+}
+
+/// The slot a publish holds: no other publish and no status fetch runs.
+/// Both locks are released when it drops.
+#[derive(Debug)]
+pub struct PublishSlot<'a> {
+    _publish: std::sync::MutexGuard<'a, ()>,
+    _fetch: std::sync::MutexGuard<'a, ()>,
+}
+
+/// What a status read found when it asked to fetch.
+#[derive(Debug)]
+pub enum StatusSlot<'a> {
+    /// A publish is running: do not fetch and do not wait.
+    Publishing,
+    /// Another status fetch held the slot for too long; read without a
+    /// fetch.
+    TimedOut,
+    /// This read may fetch. `waited` says another status fetch was running
+    /// first, whose fresh result this read may reuse.
+    Held {
+        _guard: std::sync::MutexGuard<'a, ()>,
+        waited: bool,
+    },
 }
 
 /// The last reading and the configuration generation it must belong to.
@@ -194,6 +224,10 @@ struct LastReading {
     /// The latest fetch of the memory repository, for a status read that
     /// may reuse a recent one. Dropped with the reading.
     fetch: Option<CachedFetch>,
+    /// Bumped by every publish and every reconfiguration: a fetch that
+    /// started under an earlier one describes a repository that has since
+    /// changed, and is not kept.
+    epoch: u64,
 }
 
 /// A fetch outcome and when it was made.
@@ -213,6 +247,7 @@ impl MemorySetup {
             ledger: dir.join(MEMORY_LEDGER_FILE),
             write_lock: Mutex::new(()),
             publish_lock: Mutex::new(()),
+            fetch_lock: Mutex::new(()),
             last: Mutex::new(LastReading::default()),
         }
     }
@@ -223,11 +258,58 @@ impl MemorySetup {
         &self.ledger
     }
 
-    /// Take the one Publish slot; a second publish waits here.
-    pub fn publish_slot(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.publish_lock
+    /// Take the one Publish slot; a second publish waits here, and so does
+    /// a publish behind a status fetch that is running.
+    pub fn publish_slot(&self) -> PublishSlot<'_> {
+        let publish = self
+            .publish_lock
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fetch = self
+            .fetch_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        PublishSlot {
+            _publish: publish,
+            _fetch: fetch,
+        }
+    }
+
+    /// The slot a status read fetches under. It never waits behind a
+    /// publish: a running publish is [`StatusSlot::Publishing`] at once. It
+    /// waits, up to `wait`, for another status fetch, and gives up the wait
+    /// as soon as a publish starts.
+    pub fn status_slot(&self, wait: std::time::Duration) -> StatusSlot<'_> {
+        let deadline = std::time::Instant::now() + wait;
+        let mut waited = false;
+        loop {
+            if matches!(
+                self.publish_lock.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ) {
+                return StatusSlot::Publishing;
+            }
+            if let Some(guard) = self.try_fetch_slot() {
+                return StatusSlot::Held {
+                    _guard: guard,
+                    waited,
+                };
+            }
+            if std::time::Instant::now() >= deadline {
+                return StatusSlot::TimedOut;
+            }
+            waited = true;
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// The fetch slot if it is free right now.
+    pub fn try_fetch_slot(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.fetch_lock.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     fn load(&self) -> Result<StoredMemory, DeviceFileError> {
@@ -372,12 +454,27 @@ impl MemorySetup {
         }
     }
 
+    /// The publish epoch now: capture it before a fetch starts, and hand it
+    /// to [`Self::store_fetch`].
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.lock_last().epoch
+    }
+
     /// Keep `outcome`, a fetch made at `at_unix_secs`, for
-    /// [`Self::recent_fetch`], only under the configuration it was made
-    /// for.
-    pub fn store_fetch(&self, generation: u64, at_unix_secs: u64, outcome: FetchOutcome) {
+    /// [`Self::recent_fetch`], only under the configuration it was made for
+    /// and only if no publish completed since the fetch started (`epoch`,
+    /// captured then): such a fetch may describe the repository from before
+    /// the push.
+    pub fn store_fetch(
+        &self,
+        generation: u64,
+        epoch: u64,
+        at_unix_secs: u64,
+        outcome: FetchOutcome,
+    ) {
         let mut last = self.lock_last();
-        if last.generation == generation {
+        if last.generation == generation && last.epoch == epoch {
             last.fetch = Some(CachedFetch {
                 at_unix_secs,
                 outcome,
@@ -404,18 +501,12 @@ impl MemorySetup {
     }
 
     /// Forget the kept fetch: the repository changed under it (a publish).
+    /// A publish completed, so a fetch still in flight is not kept either
+    /// ([`Self::store_fetch`]).
     pub fn forget_fetch(&self) {
-        self.lock_last().fetch = None;
-    }
-
-    /// Take the Publish slot only if it is free: a status read that finds a
-    /// publish running does not wait for it.
-    pub fn try_publish_slot(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
-        match self.publish_lock.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        }
+        let mut last = self.lock_last();
+        last.fetch = None;
+        last.epoch += 1;
     }
 
     fn lock_last(&self) -> std::sync::MutexGuard<'_, LastReading> {
@@ -442,6 +533,7 @@ impl MemorySetup {
         last.generation += 1;
         last.reading = None;
         last.fetch = None;
+        last.epoch += 1;
     }
 }
 

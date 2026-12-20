@@ -17078,13 +17078,31 @@ describe('AgentPanel memory publication proposal (RSP-001 D2)', () => {
     expect(statusArgs).toEqual([{ reuseRecent: true }])
   })
 
+  const MEMORY_CURRENT = { ...MEMORY_WIRE, state: 'current', reason: 'watermark-published', watermark: 'abcd1234' }
+
+  /** A status that is `publication-pending` until `afterPublish` is called. */
+  function pendingUntilPublished(seen: string[], publishing: Promise<unknown>) {
+    let published = false
+    return (cmd: string) => {
+      seen.push(cmd)
+      if (cmd === 'memory_status') return published ? MEMORY_CURRENT : MEMORY_WIRE
+      if (cmd === 'memory_publish') {
+        return publishing.then((wire) => {
+          published = true
+          return wire
+        })
+      }
+      return null
+    }
+  }
+
   it('keeps a publish in flight when another run ends, and shows its result', async () => {
     const seen: string[] = []
     let finish: (wire: unknown) => void = () => undefined
     const publishing = new Promise((resolve) => {
       finish = resolve
     })
-    const channel = await startAndCaptureChannel(memoryCommands(MEMORY_WIRE, seen, () => publishing))
+    const channel = await startAndCaptureChannel(pendingUntilPublished(seen, publishing))
     endRun(channel)
     fireEvent.click(await screen.findByRole('button', { name: 'Publish memory now' }))
     await screen.findByRole('button', { name: 'Publishing memory…' })
@@ -17095,11 +17113,63 @@ describe('AgentPanel memory publication proposal (RSP-001 D2)', () => {
     expect(screen.getByRole('button', { name: 'Publishing memory…' })).toBeTruthy()
     expect(seen.filter((cmd) => cmd === 'memory_status')).toHaveLength(1)
     await act(async () => {
-      finish({ ...MEMORY_WIRE, state: 'current', reason: 'watermark-published', watermark: 'abcd1234' })
+      finish(MEMORY_CURRENT)
       await publishing
     })
     await screen.findByText('Memory published.')
     expect(seen.filter((cmd) => cmd === 'memory_publish')).toHaveLength(1)
+    // Once it settled, the deferred run end reads the status again; the
+    // memory is current, so nothing is proposed.
+    await waitFor(() => expect(seen.filter((cmd) => cmd === 'memory_status')).toHaveLength(2))
+    expect(screen.getByText('Memory published.')).toBeTruthy()
+  })
+
+  it('proposes again when a run ended during a publish and the memory is publication-pending after it', async () => {
+    const seen: string[] = []
+    const statusArgs: unknown[] = []
+    let finish: (wire: unknown) => void = () => undefined
+    const publishing = new Promise((resolve) => {
+      finish = resolve
+    })
+    const channel = await startAndCaptureChannel((cmd, args) => {
+      seen.push(cmd)
+      if (cmd === 'memory_status') {
+        statusArgs.push(args)
+        return MEMORY_WIRE
+      }
+      if (cmd === 'memory_publish') return publishing
+      return null
+    })
+    endRun(channel)
+    fireEvent.click(await screen.findByRole('button', { name: 'Publish memory now' }))
+    await screen.findByRole('button', { name: 'Publishing memory…' })
+    endRun(channel, 2)
+    await act(async () => {
+      finish(MEMORY_CURRENT)
+      await publishing
+    })
+    // The status read after the publish says the run's memory is still
+    // unpublished: the proposal comes back, for that run.
+    await screen.findByRole('button', { name: 'Publish memory now' })
+    expect(statusArgs).toEqual([{ reuseRecent: true }, { reuseRecent: true }])
+    expect(seen.filter((cmd) => cmd === 'memory_publish')).toHaveLength(1)
+  })
+
+  it('reads nothing more after a publish when no run ended during it', async () => {
+    const seen: string[] = []
+    let finish: (wire: unknown) => void = () => undefined
+    const publishing = new Promise((resolve) => {
+      finish = resolve
+    })
+    const channel = await startAndCaptureChannel(pendingUntilPublished(seen, publishing))
+    endRun(channel)
+    fireEvent.click(await screen.findByRole('button', { name: 'Publish memory now' }))
+    await act(async () => {
+      finish(MEMORY_CURRENT)
+      await publishing
+    })
+    await screen.findByText('Memory published.')
+    expect(seen.filter((cmd) => cmd === 'memory_status')).toHaveLength(1)
   })
 
   it('shows the failure of a publish that was in flight when another run ended', async () => {
