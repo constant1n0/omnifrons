@@ -683,6 +683,11 @@ fn unreadable_plane() -> MemoryPlane {
 }
 
 /// Run `reader`, a panic in it becoming [`unreadable_plane`].
+///
+/// The guard is `catch_unwind`, so the contract "a panic is an observed
+/// `uncertain` plane" holds only with `panic = "unwind"`, the default (the
+/// workspace sets no release profile). Under `panic = "abort"` a panic
+/// aborts the whole app, so no wrong plane is ever recorded silently.
 fn read_guarded(reader: MemoryReader) -> MemoryPlane {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(reader))
         .unwrap_or_else(|_| unreadable_plane())
@@ -691,16 +696,30 @@ fn read_guarded(reader: MemoryReader) -> MemoryPlane {
 /// [`observe_now`] on the blocking pool. A panicked observation or task
 /// is an observed `uncertain` plane.
 async fn observe_for_handoff(app: &AppHandle) -> MemoryPlane {
-    let app = app.clone();
+    let observer = app.clone();
     run_blocking(
         task_panicked(
             ShellErrorCode::HandoffStoreUnavailable,
             "the memory could not be observed",
         ),
-        move || read_guarded(Box::new(move || observe_now(&app))),
+        move || read_guarded(Box::new(move || observe_now(&observer))),
     )
     .await
-    .unwrap_or_else(|_| unreadable_plane())
+    .unwrap_or_else(|_| {
+        plane_after_task_failure(&app.state::<MemorySetup>(), &app.state::<ExecutableState>())
+    })
+}
+
+/// The plane of an observation whose blocking task failed to report (the
+/// join error, not a panic caught inside it): decided without running
+/// Engram, by the rule [`handoff_memory_plane`] applies. A device with no
+/// memory configuration observed nothing; any other device, an unreadable
+/// configuration included, observed an `uncertain` `status-unreadable`.
+fn plane_after_task_failure(setup: &MemorySetup, executables: &ExecutableState) -> MemoryPlane {
+    match setup.resolve(executables) {
+        Ok(view) if view.target.is_none() => MemoryPlane::NotObserved,
+        _ => unreadable_plane(),
+    }
 }
 
 /// What `handoff_prepare` asks for, once validated.
@@ -756,12 +775,46 @@ pub(crate) fn read_memory_for_prepare(
     tracker: &RunTracker,
     workspace: &WorkspaceRoot,
     reader: MemoryReader,
-) -> Result<MemoryPlane, ShellError> {
-    {
+) -> Result<(MemoryPlane, HarnessRun), ShellError> {
+    let marker = {
         let _slot = begin_step(tracker)?;
-        prepare_refusals(activity, tracker, workspace)?;
+        prepare_refusals(activity, tracker, workspace)?
+    };
+    Ok((read_guarded(reader), marker))
+}
+
+/// Read the memory for a prepare, then take the launch slot for it.
+///
+/// The reading runs with the slot released, so a run can start and end in
+/// that window and change the memory the plane describes. The harness run
+/// the cheap refusals saw is kept as a marker: when the slot is taken again
+/// and the tracker's harness run is no longer that one, the reading is
+/// stale and is taken once more. A second change refuses with `run-active`,
+/// the code a busy slot gets; there is no loop.
+///
+/// # Errors
+///
+/// The refusals of [`read_memory_for_prepare`]; `run-active` when a run
+/// started or ended again during the second reading, or the slot is taken.
+pub(crate) fn read_memory_and_take_slot(
+    activity: &(impl RunActivity + ?Sized),
+    tracker: &RunTracker,
+    workspace: &WorkspaceRoot,
+    mut reader: impl FnMut() -> MemoryReader,
+) -> Result<(SwitchTicket, MemoryPlane), ShellError> {
+    let (mut memory, mut marker) = read_memory_for_prepare(activity, tracker, workspace, reader())?;
+    for reread in [true, false] {
+        let slot = begin_step(tracker)?;
+        if harness_run(tracker, workspace) == marker {
+            return Ok((slot, memory));
+        }
+        drop(slot);
+        if !reread {
+            break;
+        }
+        (memory, marker) = read_memory_for_prepare(activity, tracker, workspace, reader())?;
     }
-    Ok(read_guarded(reader))
+    Err(process_running())
 }
 
 /// Prepare a handoff of `input.workspace` within the launch slot `_slot`
@@ -1423,8 +1476,10 @@ pub async fn handoff_prepare(
     let outbox = policy.outbox().clone();
     let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
     // The reading may run Engram: it is taken outside the launch slot and
-    // the ports, after the cheap refusals, on the blocking pool.
-    let memory = {
+    // the ports, after the cheap refusals, on the blocking pool. The slot is
+    // taken again afterwards, and the reading is repeated once if a run came
+    // and went meanwhile.
+    let (slot, memory) = {
         let (observer, tracker, supervisor, workspace) = (
             app.clone(),
             tracker.clone(),
@@ -1437,17 +1492,14 @@ pub async fn handoff_prepare(
                 "the handoff could not be prepared",
             ),
             move || {
-                read_memory_for_prepare(
-                    &supervisor,
-                    &tracker,
-                    &workspace,
-                    Box::new(move || observe_now(&observer)),
-                )
+                read_memory_and_take_slot(&supervisor, &tracker, &workspace, || {
+                    let observer = observer.clone();
+                    Box::new(move || observe_now(&observer))
+                })
             },
         )
         .await??
     };
-    let slot = begin_step(&tracker)?;
     with_ports(app, "the handoff could not be prepared", move |ports| {
         let input = PrepareInput {
             workspace,
@@ -4459,15 +4511,15 @@ mod tests {
         };
 
         use super::{
-            Busy, Idle, Scratch, begin_step, digest, handoff_id, input, json_of, oid,
-            parse_handoff_id, tracked,
+            Busy, Idle, ProcessTerminalState, Scratch, begin_step, digest, handoff_id, input,
+            json_of, oid, parse_handoff_id, tracked,
         };
         use crate::adapter_state::RunTracker;
         use crate::executable_state::{CandidateId, ExecutableState};
         use crate::ipc::dto::{HandoffVectorDto, ShellErrorCode};
         use crate::ipc::handoff::{
-            MemoryReader, claim_for, handoff_memory_plane, prepare_for, read_guarded,
-            read_memory_for_prepare, unreadable_plane,
+            MemoryReader, claim_for, handoff_memory_plane, plane_after_task_failure, prepare_for,
+            read_guarded, read_memory_and_take_slot, read_memory_for_prepare, unreadable_plane,
         };
         use crate::ipc::memory::{approve_memory, configure_memory, observe_reading};
         use crate::ipc::provider::probe_candidate;
@@ -4944,8 +4996,9 @@ mod tests {
             assert_eq!(device.runs(), before, "no Engram call was made");
             // An accepted prepare does read.
             let free = RunTracker::default();
-            let plane =
-                read_memory_for_prepare(&Idle, &free, &workspace, observing()).expect("accepted");
+            let plane = read_memory_for_prepare(&Idle, &free, &workspace, observing())
+                .expect("accepted")
+                .0;
             assert!(matches!(plane, MemoryPlane::Observed(_)), "{plane:?}");
             assert!(device.runs() > before, "the accepted prepare ran Engram");
         }
@@ -4973,6 +5026,147 @@ mod tests {
             assert!(begin_step(&tracker).is_ok(), "released after the reading");
         }
 
+        /// A reader for `read_memory_and_take_slot`: it returns the plane
+        /// `planes[n]` on its n-th call, and a run starts and ends inside
+        /// the first `racing` readings, as another launch could while the
+        /// slot is free.
+        fn racing_readers(
+            tracker: &RunTracker,
+            workspace: &omnifrons_app::WorkspaceRoot,
+            racing: usize,
+        ) -> (
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            impl FnMut() -> MemoryReader,
+        ) {
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = std::sync::Arc::clone(&calls);
+            let (tracker, workspace) = (tracker.clone(), workspace.clone());
+            let make = move || -> MemoryReader {
+                let n = counted.fetch_add(1, Ordering::SeqCst);
+                let (tracker, workspace) = (tracker.clone(), workspace.clone());
+                Box::new(move || {
+                    if n < racing {
+                        let run = tracked(&workspace, &format!("run-1790000000-0-{}", n + 10));
+                        tracker.record_live(run.clone());
+                        tracker.record_finished(
+                            &run.run_id,
+                            Some(ProcessTerminalState::Exited { code: Some(0) }),
+                        );
+                    }
+                    // Reading n describes the memory as of the n-th state.
+                    observed(
+                        if n == 0 {
+                            ContinuityState::Stale
+                        } else {
+                            ContinuityState::Uncertain
+                        },
+                        if n == 0 {
+                            ContinuityReason::PendingImport
+                        } else {
+                            ContinuityReason::StatusUnreadable
+                        },
+                    )
+                })
+            };
+            (calls, make)
+        }
+
+        /// A run that starts and ends while the memory is read (the slot is
+        /// free) makes the prepare read again: the plane it records is
+        /// never the one taken before that run.
+        #[test]
+        fn a_run_inside_the_reading_window_makes_the_prepare_read_again() {
+            let scratch = Scratch::new("window-reread");
+            scratch.init(&[("a.txt", "a\n")]);
+            let tracker = RunTracker::default();
+            let workspace = scratch.workspace();
+            let (calls, make) = racing_readers(&tracker, &workspace, 1);
+            let (_slot, plane) = read_memory_and_take_slot(&Idle, &tracker, &workspace, make)
+                .expect("the second reading is undisturbed");
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "read again, once");
+            assert_eq!(
+                plane,
+                observed(
+                    ContinuityState::Uncertain,
+                    ContinuityReason::StatusUnreadable
+                ),
+                "the pre-run plane is not the one kept"
+            );
+        }
+
+        /// Without a run in the window there is one reading, and the slot is
+        /// the caller's.
+        #[test]
+        fn no_run_in_the_window_reads_once() {
+            let scratch = Scratch::new("window-quiet");
+            scratch.init(&[("a.txt", "a\n")]);
+            let tracker = RunTracker::default();
+            let workspace = scratch.workspace();
+            let (calls, make) = racing_readers(&tracker, &workspace, 0);
+            let (_slot, plane) =
+                read_memory_and_take_slot(&Idle, &tracker, &workspace, make).expect("quiet");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                plane,
+                observed(ContinuityState::Stale, ContinuityReason::PendingImport)
+            );
+            assert!(begin_step(&tracker).is_err(), "the slot is held");
+        }
+
+        /// A run in the second window as well refuses with the code a busy
+        /// slot gets, after exactly two readings (no loop).
+        #[test]
+        fn a_second_run_in_the_window_refuses_after_one_reread() {
+            let scratch = Scratch::new("window-twice");
+            scratch.init(&[("a.txt", "a\n")]);
+            let tracker = RunTracker::default();
+            let workspace = scratch.workspace();
+            let (calls, make) = racing_readers(&tracker, &workspace, 2);
+            let refused = read_memory_and_take_slot(&Idle, &tracker, &workspace, make)
+                .map(|_| ())
+                .expect_err("the memory changed again");
+            assert_eq!(refused.code, ShellErrorCode::RunActive);
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "never a third reading");
+            assert!(begin_step(&tracker).is_ok(), "no slot was kept");
+        }
+
+        /// A blocking task that fails to report (the join error) maps to an
+        /// observed `uncertain` plane for a configured device, and to
+        /// nothing observed for an unconfigured one, without running
+        /// Engram.
+        #[test]
+        fn a_failed_observation_task_follows_the_configuredness() {
+            let device = Device::new("task-failure");
+            assert_eq!(
+                plane_after_task_failure(&device.setup, &device.executables),
+                MemoryPlane::NotObserved
+            );
+            device.configure();
+            let runs = device.runs();
+            assert_eq!(
+                plane_after_task_failure(&device.setup, &device.executables),
+                observed(
+                    ContinuityState::Uncertain,
+                    ContinuityReason::StatusUnreadable
+                )
+            );
+            assert_eq!(device.runs(), runs, "Engram was not run");
+            // An unreadable configuration file is a configured device too.
+            let broken = Device::new("task-failure-broken");
+            std::fs::write(
+                broken.root.join(crate::memory_state::MEMORY_CONFIG_FILE),
+                "{ not json",
+            )
+            .expect("corrupt file");
+            assert_eq!(
+                plane_after_task_failure(&broken.setup, &broken.executables),
+                observed(
+                    ContinuityState::Uncertain,
+                    ContinuityReason::StatusUnreadable
+                )
+            );
+        }
+
         /// A panic in the observation of a configured device is an observed
         /// `uncertain` plane and the prepare still proceeds with it; never
         /// "not observed" and never a failed prepare.
@@ -4983,7 +5177,7 @@ mod tests {
             scratch.write("a.txt", "changed\n");
             let tracker = RunTracker::default();
             let reader: MemoryReader = Box::new(|| panic!("the observer panicked"));
-            let plane = read_memory_for_prepare(&Idle, &tracker, &scratch.workspace(), reader)
+            let (plane, _) = read_memory_for_prepare(&Idle, &tracker, &scratch.workspace(), reader)
                 .expect("the reading never fails the prepare");
             assert_eq!(
                 plane,
