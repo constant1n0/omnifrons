@@ -2546,6 +2546,8 @@ pub enum ShellErrorCode {
     MemoryRepoUnusable,
     /// `memory_publish`: the device-local publish ledger could not be written or read.
     MemoryLedgerUnavailable,
+    /// `memory_publish`: the approved Engram's version is not in the supported range, or could not be read. Nothing ran beyond the version read: no export, commit or push.
+    MemoryEngramUnsupported,
 }
 
 /// Structured detail for a [`ShellError`], carrying values a fixed
@@ -8888,6 +8890,10 @@ mod tests {
             (
                 ShellErrorCode::MemoryLedgerUnavailable,
                 "memory-ledger-unavailable",
+            ),
+            (
+                ShellErrorCode::MemoryEngramUnsupported,
+                "memory-engram-unsupported",
             ),
         ] {
             assert_eq!(

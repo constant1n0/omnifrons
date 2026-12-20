@@ -1125,6 +1125,13 @@ fn require_memory_imported(
             "import memory first",
         ));
     }
+    // The sender's watermark is only known from the vector on the remote
+    // ref: the receiver's record does not store the vector, so the lookup
+    // is a fetch of that ref (a `receive_preview`). It cannot be skipped
+    // for a configured receiver without weakening the gate, because the
+    // vector is what says whether a watermark exists; it is lazy, so it
+    // runs only after the `stale` gate and only for a claim still to be
+    // made on a device that observes its memory.
     let Some(watermark) = sender() else {
         return Ok(());
     };

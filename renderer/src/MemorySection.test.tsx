@@ -439,6 +439,7 @@ describe('MemorySection', () => {
       ['memory-conflicted', /merge conflict/],
       ['authority-conflict', /workspace’s own repository/],
       ['memory-offline', /could not be reached/],
+      ['memory-engram-unsupported', /not been validated/],
     ])('says %s in plain words and reads the state again', async (code, sentence) => {
       let reads = 0
       mockIPC((cmd) => {

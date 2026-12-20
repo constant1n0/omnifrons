@@ -422,6 +422,25 @@ fn a_repository_without_remotes_lists_none() {
     assert_eq!(sandbox.cli.remotes(&repo), Ok(Vec::new()));
 }
 
+#[test]
+fn a_folder_that_is_not_a_repository_has_no_remotes_to_read() {
+    let sandbox = Sandbox::new("remotes-not-a-repository");
+    let folder = sandbox.path("plain");
+    std::fs::create_dir_all(&folder).expect("folder");
+    assert_eq!(
+        sandbox.cli.remotes(&folder),
+        Err(MemoryRepoError::NotARepository)
+    );
+}
+
+#[test]
+fn a_repository_whose_config_cannot_be_read_is_not_mistaken_for_a_plain_folder() {
+    let sandbox = Sandbox::new("remotes-bad-config");
+    let repo = sandbox.init_repo("work", &[("README.md", b"memory\n")]);
+    std::fs::write(repo.join(".git").join("config"), "[remote \"origin\"\n").expect("config");
+    assert_eq!(sandbox.cli.remotes(&repo), Err(MemoryRepoError::Unreadable));
+}
+
 /// The names of `repo`'s staged changes under `.engram`.
 fn staged_engram(sandbox: &Sandbox, repo: &Path) -> String {
     sandbox.git(repo, &["diff", "--cached", "--name-only", "--", ".engram"])

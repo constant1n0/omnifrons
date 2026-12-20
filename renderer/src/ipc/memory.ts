@@ -40,6 +40,7 @@ export const MEMORY_SHELL_CODES = [
   'memory-repo-busy',
   'memory-repo-unusable',
   'memory-ledger-unavailable',
+  'memory-engram-unsupported',
 ] as const
 export type MemoryShellCode = (typeof MEMORY_SHELL_CODES)[number]
 
@@ -306,8 +307,9 @@ export async function memoryApprove(candidateId: CandidateId): Promise<MemorySta
  * `authority-conflict`, `memory-export-failed`, `memory-receive-first`,
  * `memory-no-upstream`, `memory-offline`, `memory-auth-failed`,
  * `memory-push-rejected`, `memory-no-identity`, `memory-engram-ignored`,
- * `memory-repo-busy`, `memory-repo-unusable`, `memory-ledger-unavailable` or
- * `memory-config-unavailable`.
+ * `memory-repo-busy`, `memory-repo-unusable`, `memory-ledger-unavailable`,
+ * `memory-engram-unsupported` (the approved Engram is outside the supported
+ * range, or its version cannot be read) or `memory-config-unavailable`.
  */
 export async function memoryPublish(): Promise<MemoryStatus> {
   return readStatus('memory_publish', await invoke('memory_publish'))
@@ -359,6 +361,8 @@ export const MEMORY_FAILURE_SENTENCES: Record<MemoryShellCode, string> = {
   'memory-repo-unusable':
     'Git is unavailable, or the memory folder is not the top level of a Git repository that can be read.',
   'memory-ledger-unavailable': 'This device’s publish record could not be written or read.',
+  'memory-engram-unsupported':
+    'This Engram version has not been validated by Omnifrons, or its version could not be read, so nothing was exported or published.',
 }
 
 /** The warning of RSP-001-R10: shown whenever the memory repository has a remote nobody proved private. */

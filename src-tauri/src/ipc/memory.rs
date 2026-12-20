@@ -25,8 +25,8 @@ use omnifrons_adapters::engram_cli::is_valid_project;
 use omnifrons_adapters::git_cli::GitCliOptions;
 use omnifrons_adapters::{EngramCli, GitCli, JsonlMemoryLedger};
 use omnifrons_app::memory_repo::{
-    FetchOutcome as RepoFetch, MemoryRepoError, MemoryRepoPort, PushOutcome, RepoRemote,
-    UpstreamManifest,
+    FetchOutcome as RepoFetch, MemoryRepoError, MemoryRepoPort, PushOutcome, RemoteIdentity,
+    RemoteUrl, RepoRemote, UpstreamManifest,
 };
 use omnifrons_app::memory_sync::{
     ExportOutcome, LedgerEntry, LedgerOutcome, MemoryLedger as _, MemorySyncError,
@@ -406,31 +406,40 @@ fn observe_inner(
     Ok((status, continuity))
 }
 
-/// Whether any remote of the memory repository shares a raw fetch or push
-/// URL with a remote of the workspace's repository (RSP-001-R10). A
-/// workspace that is not a repository, or none picked, shares none.
+/// Whether any remote of the memory repository names the same repository as
+/// a remote of the workspace's (RSP-001-R10), compared by
+/// [`RemoteUrl::identity`], never by spelling. A workspace that is not a
+/// repository, or none picked, shares none.
 fn shares_a_remote(memory: &[RepoRemote], workspace: &[RepoRemote]) -> bool {
-    let urls = |remotes: &[RepoRemote]| -> HashSet<String> {
+    let identities = |remotes: &[RepoRemote]| -> HashSet<RemoteIdentity> {
         remotes
             .iter()
             .flat_map(|remote| remote.fetch.iter().chain(&remote.push))
-            .map(|url| url.as_str().to_string())
+            .map(RemoteUrl::identity)
             .collect()
     };
-    let workspace = urls(workspace);
-    urls(memory).iter().any(|url| workspace.contains(url))
+    let workspace = identities(workspace);
+    identities(memory)
+        .iter()
+        .any(|identity| workspace.contains(identity))
 }
 
 /// The remotes of the memory repository and whether one is the workspace's.
+///
+/// # Errors
+///
+/// A remote list that cannot be read, the workspace's included, is an
+/// error: R10 is never skipped on an unreadable answer. A workspace that is
+/// not a repository has no remotes to share.
 fn remote_facts(
     env: &PublicationEnv<'_>,
     repository: &Path,
 ) -> Result<(Vec<RepoRemote>, bool), MemoryRepoError> {
     let memory = env.git.remotes(repository)?;
-    let workspace = env
-        .workspace
-        .and_then(|root| env.git.remotes(root).ok())
-        .unwrap_or_default();
+    let workspace = match env.workspace.map(|root| env.git.remotes(root)) {
+        None | Some(Err(MemoryRepoError::NotARepository)) => Vec::new(),
+        Some(remotes) => remotes?,
+    };
     let equal = shares_a_remote(&memory, &workspace);
     Ok((memory, equal))
 }
@@ -450,15 +459,15 @@ fn last_publish(setup: &MemorySetup) -> Option<PublishRecord> {
     })
 }
 
-/// The fetch, mapped for the domain (S4h): an unreachable remote is
-/// `Unreachable`, no upstream is `NoUpstream`. Anything else that keeps the
-/// upstream's manifest from being read proves nothing, which the domain
-/// reads as `uncertain`, the same as no upstream.
+/// The fetch, mapped for the domain (S4h): a failed fetch maps through
+/// [`fetch_error_outcome`], and no upstream is `NoUpstream`. A manifest that
+/// cannot be read after a good fetch proves nothing, which the domain reads
+/// as `uncertain`, the same as no upstream.
 fn fetch_outcome(env: &PublicationEnv<'_>, cli: &EngramCli, repository: &Path) -> FetchOutcome {
     match env.git.fetch_upstream(repository) {
         Ok(RepoFetch::Fetched(_)) => {}
-        Err(MemoryRepoError::Offline) => return FetchOutcome::Unreachable,
-        Ok(RepoFetch::NoUpstream) | Err(_) => return FetchOutcome::NoUpstream,
+        Ok(RepoFetch::NoUpstream) => return FetchOutcome::NoUpstream,
+        Err(error) => return fetch_error_outcome(error),
     }
     let upstream = match env.git.manifest_at_upstream(repository) {
         Ok(UpstreamManifest::Present(bytes)) => cli.chunk_ids_in(&bytes),
@@ -474,6 +483,18 @@ fn fetch_outcome(env: &PublicationEnv<'_>, cli: &EngramCli, repository: &Path) -
     }
 }
 
+/// A failed fetch, for the domain. Only a genuine missing upstream is
+/// `NoUpstream`. Everything else, authentication or an unknown failure
+/// included, is `Unreachable`: unknown must never read as "no upstream",
+/// which would downgrade a refused fetch to `export-unproven`. Neither
+/// reading ever proves `current`.
+fn fetch_error_outcome(error: MemoryRepoError) -> FetchOutcome {
+    match error {
+        MemoryRepoError::NoUpstream => FetchOutcome::NoUpstream,
+        _ => FetchOutcome::Unreachable,
+    }
+}
+
 /// The publication evidence of a configured, approved, readable device.
 /// Nothing is fetched when the answer cannot depend on it: a remote shared
 /// with the workspace (`authority-conflict` comes first) or chunks pending
@@ -486,9 +507,10 @@ fn gather_evidence(
     pending_import: u64,
     now: u64,
 ) -> (PublicationEvidence, PublicationFacts) {
+    // Remotes that cannot be read claim no conflict, and leave the
+    // visibility unverified (Publish refuses on the same read).
     let (has_remote, equal) = remote_facts(env, &target.repository)
-        .map(|(memory, equal)| (!memory.is_empty(), equal))
-        .unwrap_or_default();
+        .map_or((true, false), |(memory, equal)| (!memory.is_empty(), equal));
     let last_publish = last_publish(setup);
     let fetch = if equal || pending_import > 0 {
         FetchOutcome::NoUpstream
@@ -666,6 +688,13 @@ fn publish_steps(
         return Err(not_approved());
     };
     let cli = factory(path, digest);
+    // S3d: an Engram outside the supported range may migrate its store, so
+    // nothing but its version is ever asked of it.
+    match cli.version() {
+        Ok(version) if is_supported_engram_version(version) => {}
+        Err(MemorySyncError::Unapproved) => return Err(not_approved()),
+        Ok(_) | Err(_) => return Err(publish_refusal_for_version()),
+    }
     // RSP-001 D7: a conflicted manifest blocks until a person resolves it.
     match cli.manifest(&target.repository) {
         Ok(ManifestState::Conflicted) => {
@@ -730,6 +759,14 @@ fn publish_steps(
     recorded.map_err(|_| ledger_unavailable())
 }
 
+fn publish_refusal_for_version() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::MemoryEngramUnsupported,
+        "this Engram version is not validated by Omnifrons, or its version could not be read; \
+         nothing was exported, committed or pushed",
+    )
+}
+
 fn export_failed() -> ShellError {
     ShellError::new(
         ShellErrorCode::MemoryExportFailed,
@@ -758,8 +795,9 @@ fn ledger_unavailable() -> ShellError {
 ///
 /// The existing configuration codes (`memory-repository-invalid` when
 /// unconfigured, `memory-not-engram` when the binary is not approved,
-/// `memory-config-unavailable`), then `memory-conflicted`,
-/// `authority-conflict`, `memory-ledger-unavailable`,
+/// `memory-config-unavailable`), then `memory-engram-unsupported`
+/// (the version is outside the supported range, or unreadable),
+/// `memory-conflicted`, `authority-conflict`, `memory-ledger-unavailable`,
 /// `memory-export-failed`, and the Git codes of [`repo_error`].
 pub fn publish_memory(
     setup: &MemorySetup,
@@ -1095,6 +1133,18 @@ mod tests {
         fn runs(&self) -> usize {
             std::fs::read_to_string(self.root().join("data").join("fake").join("calls.jsonl"))
                 .map_or(0, |log| log.lines().count())
+        }
+
+        /// How many times the fake ran `engram sync --project <p>` (an
+        /// export); `sync --status` and `version` are not exports.
+        fn exports(&self) -> usize {
+            std::fs::read_to_string(self.root().join("data").join("fake").join("calls.jsonl"))
+                .map_or(0, |log| {
+                    log.lines()
+                        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                        .filter(|call| call["argv"][0] == "sync" && call["argv"][1] == "--project")
+                        .count()
+                })
         }
 
         fn factory(&self) -> impl Fn(PathBuf, Sha256Digest) -> EngramCli {
@@ -1885,12 +1935,12 @@ mod tests {
         )
         .expect("manifest");
         let before = p.git(&repo, &["rev-parse", "HEAD"]);
-        let runs = p.device.runs();
+        let runs = p.device.exports();
         assert_eq!(
             p.publish(None, None, NOW).expect_err("refused"),
             ShellErrorCode::MemoryConflicted
         );
-        assert_eq!(p.device.runs(), runs, "Engram did not run");
+        assert_eq!(p.device.exports(), runs, "nothing was exported");
         assert_eq!(
             p.git(&repo, &["rev-parse", "HEAD"]),
             before,
@@ -1906,12 +1956,12 @@ mod tests {
         // R10: the memory repository's remote is the workspace's.
         let p = Published::new("refuse-r10");
         let workspace = p.workspace(&p.bare());
-        let runs = p.device.runs();
+        let runs = p.device.exports();
         assert_eq!(
             p.publish(Some(&workspace), None, NOW).expect_err("refused"),
             ShellErrorCode::AuthorityConflict
         );
-        assert_eq!(p.device.runs(), runs);
+        assert_eq!(p.device.exports(), runs);
         assert_eq!(p.upstream_file(".engram/manifest.json"), None);
         assert!(p.ledger_lines().is_empty());
         let status = p.status(Some(&workspace), None, NOW);
@@ -1931,6 +1981,8 @@ mod tests {
     fn a_refused_push_still_records_the_export_and_reads_publication_pending() {
         let p = Published::new("non-fast-forward");
         p.push_from_other("NOTES.md", "another device\n");
+        let bare = p.root().join("bare.git");
+        let remote_head = p.git(&bare, &["rev-parse", "main"]);
         assert_eq!(
             p.publish(None, None, NOW).expect_err("refused"),
             ShellErrorCode::MemoryReceiveFirst
@@ -1939,6 +1991,11 @@ mod tests {
         assert_eq!(ledger.len(), 1, "the export is recorded");
         assert!(ledger[0].contains("created"));
         assert_eq!(p.upstream_file(".engram/manifest.json"), None);
+        assert_eq!(
+            p.git(&bare, &["rev-parse", "main"]),
+            remote_head,
+            "the remote is untouched"
+        );
         let status = p.status(None, None, NOW + 1);
         assert_eq!(
             tokens(&status),
@@ -2062,6 +2119,225 @@ mod tests {
             super::repo_error(E::NoUpstream)
                 .message
                 .contains("upstream")
+        );
+    }
+
+    // ---- Corrections after the independent verifier (A1, A2, A7) ----------
+
+    #[test]
+    fn publishing_refuses_an_unsupported_or_unreadable_engram_before_anything_runs() {
+        for mode in ["version=3.8.0", "version-garbage"] {
+            let p = Published::new("refuse-version");
+            let repo = p.device.repo();
+            let head = p.git(&repo, &["rev-parse", "HEAD"]);
+            p.device.modes(&[mode]);
+            let refused = p.publish(None, None, NOW).expect_err("refused");
+            assert_eq!(refused, ShellErrorCode::MemoryEngramUnsupported, "{mode}");
+            assert_eq!(p.device.exports(), 0, "{mode}: nothing exported");
+            assert_eq!(p.git(&repo, &["rev-parse", "HEAD"]), head, "{mode}");
+            assert!(!repo.join(".engram").exists(), "{mode}: nothing written");
+            assert_eq!(p.upstream_file(".engram/manifest.json"), None, "{mode}");
+            assert!(p.ledger_lines().is_empty(), "{mode}: no ledger entry");
+        }
+        let message = super::publish_refusal_for_version().message;
+        assert!(!message.contains(['/', '\\']), "{message}");
+    }
+
+    /// Every way to spell the workspace's own repository is refused (R10),
+    /// and nothing runs.
+    #[test]
+    fn a_workspace_remote_spelled_differently_is_still_the_memory_repository() {
+        type Spell = fn(&str) -> String;
+        let spellings: [(&str, Spell); 3] = [
+            ("slash", |bare| format!("{bare}/")),
+            ("file-url", |bare| format!("file://{bare}")),
+            ("dotdot", |bare| format!("{bare}/../bare.git")),
+        ];
+        for (label, spell) in spellings {
+            let p = Published::new(label);
+            let workspace = p.workspace(&spell(&p.bare()));
+            assert_eq!(
+                p.publish(Some(&workspace), None, NOW).expect_err("refused"),
+                ShellErrorCode::AuthorityConflict,
+                "{label}"
+            );
+            assert_eq!(p.device.exports(), 0, "{label}");
+            assert_eq!(p.upstream_file(".engram/manifest.json"), None, "{label}");
+            assert!(p.ledger_lines().is_empty(), "{label}");
+            assert_eq!(
+                p.status(Some(&workspace), None, NOW).state,
+                "authority-conflict",
+                "{label}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_path_to_the_memory_remote_is_the_same_repository() {
+        let p = Published::new("r10-symlink");
+        let link = p.root().join("link.git");
+        std::os::unix::fs::symlink(p.root().join("bare.git"), &link).expect("symlink");
+        let workspace = p.workspace(link.to_str().expect("utf-8"));
+        assert_eq!(
+            p.publish(Some(&workspace), None, NOW).expect_err("refused"),
+            ShellErrorCode::AuthorityConflict
+        );
+        assert_eq!(p.device.exports(), 0);
+    }
+
+    #[test]
+    fn network_spellings_of_one_repository_are_the_same_repository() {
+        let p = Published::new("r10-network");
+        p.git(
+            &p.device.repo(),
+            &["remote", "set-url", "origin", "git@example.invalid:o/r.git"],
+        );
+        for url in [
+            "https://example.invalid/o/r",
+            "https://EXAMPLE.invalid/o/r.git/",
+            "ssh://git@example.invalid/o/r",
+        ] {
+            let workspace = p.root().join("workspace");
+            let _ = std::fs::remove_dir_all(&workspace);
+            let workspace = p.workspace(url);
+            assert_eq!(
+                p.publish(Some(&workspace), None, NOW).expect_err("refused"),
+                ShellErrorCode::AuthorityConflict,
+                "{url}"
+            );
+            assert_eq!(p.device.exports(), 0, "{url}");
+        }
+    }
+
+    /// Remotes that cannot be read never skip R10: Publish refuses, and the
+    /// status claims no conflict it did not read.
+    #[test]
+    fn unreadable_workspace_remotes_refuse_publish_and_claim_no_conflict() {
+        let p = Published::new("r10-unreadable");
+        let workspace = p.workspace("https://example.invalid/product.git");
+        std::fs::write(
+            workspace.join(".git").join("config"),
+            "[remote \"origin\"\n",
+        )
+        .expect("broken config");
+        assert_eq!(
+            p.publish(Some(&workspace), None, NOW).expect_err("refused"),
+            ShellErrorCode::MemoryRepoUnusable
+        );
+        assert_eq!(p.device.exports(), 0);
+        assert_eq!(p.upstream_file(".engram/manifest.json"), None);
+        assert!(p.ledger_lines().is_empty());
+        let status = p.status(Some(&workspace), None, NOW);
+        assert_ne!(status.state, "authority-conflict");
+        assert!(status.visibility_unverified, "it could not be verified");
+    }
+
+    /// A workspace that is not a repository shares no remote: Publish runs.
+    #[test]
+    fn a_workspace_that_is_not_a_repository_does_not_block_publish() {
+        let p = Published::new("r10-plain-folder");
+        let folder = p.root().join("plain");
+        std::fs::create_dir_all(&folder).expect("folder");
+        assert!(p.publish(Some(&folder), None, NOW).is_ok());
+    }
+
+    /// An unknown fetch failure is never read as "no upstream", which would
+    /// quietly downgrade a refused fetch to `export-unproven`.
+    #[test]
+    fn only_a_genuine_missing_upstream_reads_as_no_upstream() {
+        use omnifrons_app::memory_repo::MemoryRepoError as E;
+        use omnifrons_domain::memory_sync::FetchOutcome;
+        for error in [
+            E::Offline,
+            E::AuthenticationFailed,
+            E::Unavailable,
+            E::NotARepository,
+            E::Unreadable,
+            E::Busy,
+            E::NonFastForward,
+            E::Rejected,
+            E::ManifestTooLarge,
+            E::NoIdentity,
+            E::EngramIgnored,
+        ] {
+            assert_eq!(
+                super::fetch_error_outcome(error),
+                FetchOutcome::Unreachable,
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            super::fetch_error_outcome(E::NoUpstream),
+            FetchOutcome::NoUpstream
+        );
+    }
+
+    /// S5's two limits at their edges: a run that ended at the publish
+    /// does not outdate it, one second later does; 24 hours still prove it,
+    /// 24 hours and a second do not.
+    #[test]
+    fn the_publication_limits_hold_at_their_edges() {
+        let p = Published::new("s5-edges");
+        p.publish(None, None, NOW).expect("published");
+        assert_eq!(p.status(None, Some(NOW), NOW).state, "current");
+        assert_eq!(
+            p.status(None, Some(NOW + 1), NOW + 1).state,
+            "publication-pending"
+        );
+        assert_eq!(p.status(None, None, NOW + 24 * 3600).state, "current");
+        assert_eq!(
+            p.status(None, None, NOW + 24 * 3600 + 1).state,
+            "publication-pending"
+        );
+    }
+
+    /// Reading the status or the handoff plane never publishes: no export,
+    /// no commit, no push, no ledger entry, however often it is read.
+    #[test]
+    fn reading_the_status_or_the_plane_never_publishes() {
+        let p = Published::new("read-only");
+        let repo = p.device.repo();
+        let head = p.git(&repo, &["rev-parse", "HEAD"]);
+        let remote = p.git(&p.root().join("bare.git"), &["rev-parse", "main"]);
+        for at in [NOW, NOW + 1] {
+            let _ = p.status(None, None, at);
+            let _ = p.plane(None, at);
+        }
+        assert_eq!(p.device.exports(), 0);
+        assert_eq!(p.git(&repo, &["rev-parse", "HEAD"]), head);
+        assert_eq!(
+            p.git(&p.root().join("bare.git"), &["rev-parse", "main"]),
+            remote
+        );
+        assert!(!repo.join(".engram").exists());
+        assert!(p.ledger_lines().is_empty());
+    }
+
+    /// An unreachable remote refuses the push after the export: the export
+    /// is recorded once, and the status then reads `offline`.
+    #[test]
+    fn publishing_to_an_unreachable_remote_records_the_export_and_reads_offline() {
+        let p = Published::new("publish-offline");
+        p.git(
+            &p.device.repo(),
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "/nonexistent/omnifrons/remote.git",
+            ],
+        );
+        assert_eq!(
+            p.publish(None, None, NOW).expect_err("refused"),
+            ShellErrorCode::MemoryOffline
+        );
+        let ledger = p.ledger_lines();
+        assert_eq!(ledger.len(), 1, "the export is recorded once");
+        assert!(ledger[0].contains("created"));
+        assert_eq!(
+            tokens(&p.status(None, None, NOW + 1)),
+            ("offline", "remote-unreachable")
         );
     }
 

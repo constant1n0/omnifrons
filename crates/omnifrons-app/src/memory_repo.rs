@@ -3,7 +3,7 @@
 //! fetching the upstream, and reading the manifest at the upstream head.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The largest `.engram/manifest.json` this port returns (4 MiB, like the
 /// Engram adapter's own manifest bound).
@@ -131,6 +131,75 @@ impl RemoteUrl {
     pub fn redacted(&self) -> &str {
         &self.redacted
     }
+
+    /// What the URL names, whatever its spelling ([`remote_identity`]).
+    #[must_use]
+    pub fn identity(&self) -> RemoteIdentity {
+        remote_identity(&self.raw)
+    }
+}
+
+/// The repository a remote URL names, with the spelling and the credentials
+/// removed, for comparing two remotes (RSP-001-R10). It never carries a
+/// user, a password or a query, so it is safe to hold and hash.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RemoteIdentity {
+    /// A local path or a `file://` URL: the canonical filesystem path (the
+    /// lexical path when it does not exist).
+    Local(PathBuf),
+    /// A network URL or an `scp`-like address: the lowercase host and the
+    /// path without its slashes and `.git` suffix. The scheme, the user and
+    /// the port are ignored, so `https://h/o/r`, `ssh://git@h/o/r.git` and
+    /// `git@h:o/r` are one repository. Over-matching is the safe direction:
+    /// the result is a refusal, never a leak.
+    Network { host: String, path: String },
+}
+
+/// The [`RemoteIdentity`] of a remote URL as Git holds it.
+#[must_use]
+pub fn remote_identity(raw: &str) -> RemoteIdentity {
+    let raw = raw.trim();
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        if scheme.eq_ignore_ascii_case("file") {
+            // `file://[host]/path`: the host, when there is one, is this one.
+            let path = rest.find('/').map_or("", |at| &rest[at..]);
+            return local_identity(path);
+        }
+        let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        return network_identity(host_of(authority), path);
+    }
+    if let Some((host, path)) = raw.split_once(':')
+        && !host.contains('/')
+        && host.len() > 1
+    {
+        return network_identity(host_of(host), path);
+    }
+    local_identity(raw)
+}
+
+fn local_identity(path: &str) -> RemoteIdentity {
+    let path = PathBuf::from(path);
+    RemoteIdentity::Local(std::fs::canonicalize(&path).unwrap_or(path))
+}
+
+/// The host of an authority (`[user[:password]@]host[:port]`), lowercase.
+fn host_of(authority: &str) -> &str {
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, rest)| rest);
+    if host.starts_with('[') {
+        return host.find(']').map_or(host, |end| &host[..=end]);
+    }
+    host.split(':').next().unwrap_or(host)
+}
+
+fn network_identity(host: &str, path: &str) -> RemoteIdentity {
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    RemoteIdentity::Network {
+        host: host.to_ascii_lowercase(),
+        path: path.trim_matches('/').to_string(),
+    }
 }
 
 impl fmt::Debug for RemoteUrl {
@@ -202,6 +271,92 @@ pub trait MemoryRepoPort {
     ///
     /// # Errors
     ///
-    /// A [`MemoryRepoError`] when Git cannot list or read them.
+    /// [`MemoryRepoError::NotARepository`] when `repository` is not inside a
+    /// Git repository (it has no remotes to share), or another
+    /// [`MemoryRepoError`] when Git cannot list or read them.
     fn remotes(&self, repository: &Path) -> Result<Vec<RepoRemote>, MemoryRepoError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn network(host: &str, path: &str) -> RemoteIdentity {
+        RemoteIdentity::Network {
+            host: host.to_string(),
+            path: path.to_string(),
+        }
+    }
+
+    #[test]
+    fn every_spelling_of_one_network_repository_has_one_identity() {
+        let one = network("h.example", "o/r");
+        for url in [
+            "https://h.example/o/r",
+            "https://h.example/o/r.git",
+            "https://h.example/o/r/",
+            "https://h.example/o/r.git/",
+            "HTTPS://H.Example/o/r",
+            "https://user:secret@h.example/o/r",
+            "https://h.example:8443/o/r",
+            "ssh://git@h.example/o/r",
+            "ssh://git@h.example:2222/o/r.git",
+            "git@h.example:o/r",
+            "git@h.example:o/r.git",
+            "h.example:o/r",
+            "git@h.example:/o/r",
+        ] {
+            assert_eq!(remote_identity(url), one, "{url}");
+        }
+    }
+
+    #[test]
+    fn different_repositories_have_different_identities() {
+        let base = remote_identity("https://h.example/o/r");
+        for url in [
+            "https://h.example/o/other",
+            "https://h.example/p/r",
+            "https://other.example/o/r",
+            "git@h.example:o/r2.git",
+        ] {
+            assert_ne!(remote_identity(url), base, "{url}");
+        }
+    }
+
+    #[test]
+    fn local_spellings_share_the_canonical_path() {
+        let dir =
+            std::env::temp_dir().join(format!("omnifrons-remote-identity-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("repo.git")).expect("dir");
+        let plain = dir.join("repo.git");
+        let plain = plain.to_str().expect("utf-8");
+        let one = remote_identity(plain);
+        assert!(matches!(one, RemoteIdentity::Local(_)));
+        assert_eq!(remote_identity(&format!("{plain}/")), one);
+        assert_eq!(remote_identity(&format!("file://{plain}")), one);
+        assert_eq!(remote_identity(&format!("file://localhost{plain}")), one);
+        assert_eq!(remote_identity(&format!("{plain}/../repo.git")), one);
+        assert_ne!(remote_identity(&format!("{plain}.other")), one);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_windows_drive_path_is_a_local_path() {
+        assert!(matches!(
+            remote_identity(r"C:\work\repo.git"),
+            RemoteIdentity::Local(_)
+        ));
+    }
+
+    #[test]
+    fn an_identity_never_carries_credentials() {
+        let shown = format!(
+            "{:?}",
+            remote_identity("https://user:hunter2@h.example/o/r")
+        );
+        assert!(
+            !shown.contains("hunter2") && !shown.contains("user"),
+            "{shown}"
+        );
+    }
 }

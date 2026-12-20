@@ -462,7 +462,13 @@ impl MemoryRepoPort for GitCli {
         let names = self
             .exec
             .run_ok(self.local("memory remotes", repository).arg("remote"))
-            .map_err(|error| local_error(&error))?;
+            .map_err(|error| match &error {
+                // `Exec` pins the C locale, so Git's words are stable.
+                GitError::Failed { stderr, .. } if stderr.contains("not a git repository") => {
+                    MemoryRepoError::NotARepository
+                }
+                other => local_error(other),
+            })?;
         let to_port = |urls: Vec<super::types::RemoteUrl>| -> Vec<port::RemoteUrl> {
             urls.iter()
                 .map(|url| port::RemoteUrl::new(url.as_str().to_owned(), url.redacted()))
