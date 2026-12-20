@@ -557,6 +557,20 @@ fn unknown_or_partial_observed_records_are_refused() {
 }
 
 #[test]
+fn a_current_plane_with_any_other_reason_is_refused() {
+    let text = head("omnifrons.handoff-envelope/1.2")
+        + &observed_records(&[
+            ("memory.observed.state", "current"),
+            ("memory.observed.reason", "export-unproven"),
+            ("memory.observed.watermark", "0a1b2c3d"),
+        ]);
+    assert_eq!(
+        Envelope::parse(&text),
+        Err(EnvelopeError::InvalidValue("memory.observed.reason"))
+    );
+}
+
+#[test]
 fn a_minor_1_envelope_holding_observed_records_is_refused() {
     let text = head("omnifrons.handoff-envelope/1.1")
         + &observed_records(&[
@@ -571,6 +585,37 @@ fn a_minor_1_envelope_holding_observed_records_is_refused() {
     assert_eq!(
         Envelope::parse(&minor_0),
         Err(EnvelopeError::InvalidValue("memory.observed.state"))
+    );
+}
+
+#[test]
+fn a_higher_minor_observed_plane_this_build_cannot_read_is_not_observed_and_kept() {
+    // A newer minor may add continuity tokens (HTP-001-R13): this build
+    // reads such a plane as not observed, as a 1.1 reader reads 1.2, and
+    // keeps its records instead of refusing the whole handoff.
+    let unknown = observed_records(&[
+        ("memory.observed.state", "drifting"),
+        ("memory.observed.reason", "a-later-reason"),
+    ]);
+    let text = head("omnifrons.handoff-envelope/1.3") + &unknown;
+    let parsed = Envelope::parse(&text).expect("a newer minor still parses");
+    let vector = parsed.fields().vector.as_ref().expect("a vector");
+    assert_eq!(vector.memory, MemoryPlane::NotObserved);
+    assert_eq!(
+        parsed.extra_fields(),
+        [
+            ("memory.observed.state".to_string(), "drifting".to_string()),
+            (
+                "memory.observed.reason".to_string(),
+                "a-later-reason".to_string()
+            ),
+        ]
+    );
+    let at_minor_2 = head("omnifrons.handoff-envelope/1.2") + &unknown;
+    assert_eq!(
+        Envelope::parse(&at_minor_2),
+        Err(EnvelopeError::InvalidValue("memory.observed.state")),
+        "minor 2 is this build's own minor: its records are read strictly"
     );
 }
 

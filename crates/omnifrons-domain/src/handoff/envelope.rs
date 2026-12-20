@@ -341,6 +341,29 @@ impl Envelope {
                 None => extra.push((record.key.to_string(), record.value.to_string())),
             }
         }
+        // A newer minor may add continuity tokens this build does not know
+        // (HTP-001-R13): its observed records are kept as unknown fields and
+        // the plane reads as not observed, as a 1.1 reader reads 1.2. This
+        // build's own minor 2 is read strictly.
+        if minor > Self::OBSERVED_MEMORY_MINOR {
+            let unreadable = {
+                let lookup = |name: &'static str| -> Option<&str> {
+                    KEYS.iter()
+                        .position(|key| *key == name)
+                        .and_then(|index| known[index])
+                };
+                parse_observed_memory(&lookup).is_err()
+            };
+            if unreadable {
+                for (index, key) in KEYS.iter().enumerate() {
+                    if OBSERVED_MEMORY_KEYS.contains(key)
+                        && let Some(value) = known[index].take()
+                    {
+                        extra.push(((*key).to_string(), value.to_string()));
+                    }
+                }
+            }
+        }
         let optional = |name: &'static str| -> Option<&str> {
             KEYS.iter()
                 .position(|key| *key == name)
