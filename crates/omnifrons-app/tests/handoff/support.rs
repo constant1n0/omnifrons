@@ -978,6 +978,7 @@ pub fn request(device: &Device, selected: &[&str]) -> PrepareRequest {
         harness: stopped(),
         outbox: OutboxPath::default_path(),
         selected: selected.iter().map(|s| path(s)).collect(),
+        memory: omnifrons_domain::handoff::vector::MemoryPlane::NotObserved,
     }
 }
 

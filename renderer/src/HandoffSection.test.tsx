@@ -928,6 +928,70 @@ describe('HandoffSection received state vector (S4, S5)', () => {
     expect(within(preview).queryByLabelText('Received memory')).toBeNull()
     expect(items('Tracked changes', preview)).toEqual(['src/lib.rs — modified, 120 bytes'])
   })
+
+  /** The vector as the shell sends it when the source observed its memory. */
+  const observedWire = (seen: { state: string; reason: string; watermark?: string }) => ({
+    ...VECTOR,
+    memoryObservedState: seen.state,
+    memoryObservedReason: seen.reason,
+    ...(seen.watermark === undefined ? {} : { memoryWatermark: seen.watermark }),
+  })
+
+  it.each([
+    [
+      { state: 'stale', reason: 'pending-import' },
+      'The source device observed its memory as stale (pending-import). The memory does not travel with the handoff.',
+    ],
+    [
+      { state: 'uncertain', reason: 'status-unreadable' },
+      'The source device observed its memory as uncertain (status-unreadable). The memory does not travel with the handoff.',
+    ],
+    [
+      { state: 'conflicted', reason: 'manifest-conflict' },
+      'The source device observed its memory as conflicted (manifest-conflict). The memory does not travel with the handoff.',
+    ],
+    [
+      { state: 'current', reason: 'watermark-published', watermark: '0a1b2c3d' },
+      'The source device observed its memory as current (watermark-published, watermark 0a1b2c3d). The memory does not travel with the handoff.',
+    ],
+  ] as const)('shows what the source observed of its memory, verbatim: %j', async (memoryObserved, sentence) => {
+    const preview = await previewReceived({ ...RECEIVED, vector: observedWire(memoryObserved) })
+
+    const line = within(preview).getByLabelText('Received memory')
+    expect(line.textContent).toBe(sentence)
+    expect(line.querySelector('[class], [style]')).toBeNull()
+    expect(line.getAttribute('class')).toBeNull()
+    expect(line.getAttribute('style')).toBeNull()
+  })
+
+  it('never shows an observed uncertain state as anything softer', async () => {
+    const memoryObserved = { state: 'uncertain', reason: 'binary-unapproved' } as const
+    const preview = await previewReceived({ ...RECEIVED, vector: observedWire(memoryObserved) })
+
+    const text = within(preview).getByLabelText('Received memory').textContent ?? ''
+    expect(text).toContain('uncertain (binary-unapproved)')
+    expect(text).not.toMatch(/\b(current|ok|fine|synced|up to date|safe)\b/i)
+  })
+
+  it('refuses a claim while the memory is stale with the fixed sentence, and offers nothing claimed', async () => {
+    mount(
+      answers({
+        handoff_list_remote: REMOTE_LIST,
+        handoff_receive_preview: { ...RECEIVED, vector: VECTOR },
+        handoff_claim: () => Promise.reject({ code: 'memory-import-pending', message: 'import memory first' }),
+      }),
+    )
+    fireEvent.click(button('List remote handoffs'))
+    fireEvent.click(await screen.findByRole('button', { name: `Preview ${HID}` }))
+    await screen.findByRole('region', { name: 'Received handoff' })
+
+    fireEvent.click(button('Claim handoff'))
+
+    expect(await alertText()).toBe(
+      "memory-import-pending: This device's memory has chunks waiting to be imported. Import memory first; nothing was claimed.",
+    )
+    expect(screen.queryByLabelText('Claimed')).toBeNull()
+  })
 })
 
 /** The fixed sentence each handoff code shows; the shell's own message is never shown for these. */
@@ -987,6 +1051,10 @@ const SENTENCES: [string, string][] = [
   ['handoff-store-unavailable', 'The handoff store could not be read or written. Try again: completed steps are resumed.'],
   ['git-failed', 'A Git call failed.'],
   ['filter-driver-unsupported', 'The handoff is blocked by a Git filter driver that cannot be turned off.'],
+  [
+    'memory-import-pending',
+    "This device's memory has chunks waiting to be imported. Import memory first; nothing was claimed.",
+  ],
 ]
 
 /** Mounts with `handoff_prepare` refusing `refusal`, clicks Prepare and returns the error line. */
@@ -1146,6 +1214,21 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
   function promptBox(): HTMLTextAreaElement {
     return screen.getByRole('textbox', { name: 'Prompt to resume with' }) as HTMLTextAreaElement
   }
+
+  it('shows the observed memory of the source in the resume preview, verbatim, and keeps it after the resume starts', async () => {
+    const wire = { ...PREPARED_WIRE, vector: { ...VECTOR, memoryObservedState: 'stale', memoryObservedReason: 'pending-import' } }
+    await claimed(undefined, {}, { handoff_resume_prepare: wire })
+
+    const preview = await openPreview()
+
+    const expected =
+      'The source device observed its memory as stale (pending-import). The memory did not travel with the handoff.'
+    expect(within(preview).getByLabelText('Resume memory').textContent).toBe(expected)
+    fireEvent.change(promptBox(), { target: { value: 'keep going' } })
+    fireEvent.click(button('Approve and start'))
+    const outcome = await screen.findByRole('region', { name: 'Resume outcome' })
+    expect(within(outcome).getByLabelText('Resume memory').textContent).toBe(expected)
+  })
 
   it('offers no resume before a claim, and a claim starts nothing', async () => {
     const calls = mount(

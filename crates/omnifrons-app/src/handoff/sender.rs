@@ -112,6 +112,12 @@ pub struct PrepareRequest {
     pub outbox: OutboxPath,
     /// The untracked and binary paths the user opted in (S3).
     pub selected: Vec<RepoPath>,
+    /// The memory plane the source device observed at preparation
+    /// (RSP-001 S4f): [`MemoryPlane::NotObserved`] on a device with no
+    /// memory sync configured, which keeps the envelope at 1.1. It travels
+    /// with the handoff as recorded here, so a publish that resumes later
+    /// writes the same plane.
+    pub memory: MemoryPlane,
 }
 
 /// A prepared handoff.
@@ -226,6 +232,7 @@ pub fn prepare(
         manifest,
         runtime,
         task: None,
+        memory: request.memory,
     };
     save(ports, &record)?;
     Ok(Prepared {
@@ -437,7 +444,7 @@ pub fn publish(
             vector: record.runtime.clone().map(|runtime| StateVector {
                 task: record.task.clone(),
                 runtime,
-                memory: MemoryPlane::NotObserved,
+                memory: record.memory.clone(),
             }),
         };
         let text =

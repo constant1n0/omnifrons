@@ -1888,6 +1888,7 @@ describe('slice 5b closed sets', () => {
         case 'memory-project-invalid':
         case 'memory-config-unavailable':
         case 'memory-not-engram':
+        case 'memory-import-pending':
           return code
         default: {
           const unreachable: never = code
@@ -2025,8 +2026,9 @@ describe('slice 5b closed sets', () => {
       'memory-project-invalid',
       'memory-config-unavailable',
       'memory-not-engram',
+      'memory-import-pending',
     ]
-    expect(new Set(codes).size).toBe(128)
+    expect(new Set(codes).size).toBe(129)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -4116,6 +4118,7 @@ const SHELL_ERROR_CODES = [
   'memory-project-invalid',
   'memory-config-unavailable',
   'memory-not-engram',
+  'memory-import-pending',
 ] as const
 /** Every token {@link ApprovalStatus} declares. */
 const APPROVAL_STATUSES = ['active', 'revoked'] as const

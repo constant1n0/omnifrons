@@ -139,6 +139,7 @@ fn a_crlf_file_travels_as_line_feeds_and_the_receiver_validates_it() {
             },
             outbox: OutboxPath::default_path(),
             selected: Vec::new(),
+            memory: omnifrons_domain::handoff::vector::MemoryPlane::NotObserved,
         },
     )
     .expect("prepare");
@@ -265,6 +266,7 @@ fn send(sandbox: &Sandbox, fixture: &Fixture) -> Published {
             },
             outbox: OutboxPath::default_path(),
             selected: vec![RepoPath::new("new.txt").expect("path")],
+            memory: omnifrons_domain::handoff::vector::MemoryPlane::NotObserved,
         },
     )
     .expect("prepare");
@@ -473,6 +475,7 @@ fn prepare_from_the_claim(sandbox: &Sandbox, fixture: &Fixture, claimed: &Claim)
             },
             outbox: OutboxPath::default_path(),
             selected: Vec::new(),
+            memory: omnifrons_domain::handoff::vector::MemoryPlane::NotObserved,
         },
     )
     .expect("prepare from the claimed worktree");
@@ -649,6 +652,7 @@ fn send_and_claim_with_a_vector(sandbox: &Sandbox) -> Claimed {
             harness: harness.clone(),
             outbox: OutboxPath::default_path(),
             selected: Vec::new(),
+            memory: omnifrons_domain::handoff::vector::MemoryPlane::NotObserved,
         },
     )
     .expect("prepare");

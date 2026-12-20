@@ -17,6 +17,7 @@ use omnifrons_domain::handoff::state::HandoffState;
 use omnifrons_domain::handoff::vector::{
     AdapterToken, HandoffTask, MemoryPlane, RunOutcome, RuntimePlane, StateVector, TaskError,
 };
+use omnifrons_domain::memory_sync::{ChunkId, ContinuityReason, ContinuityState, MemoryContinuity};
 use omnifrons_domain::outbox::RunId;
 use omnifrons_domain::scope::ProcessTerminalState;
 
@@ -587,4 +588,124 @@ fn approve_records_the_run_it_sees_and_refuses_an_unproven_one() {
     };
     approve_with_task(&device.ports(), device.repo(), &id, None, &killed).expect("approve");
     assert_eq!(sent(&device, &id).runtime, Some(plane(RunOutcome::Killed)));
+}
+
+fn observed(state: ContinuityState, reason: ContinuityReason) -> MemoryPlane {
+    MemoryPlane::Observed(MemoryContinuity::without_watermark(state, reason).expect("not current"))
+}
+
+/// Prepare with `memory`, approve with no task, consent and confirm.
+fn ready_observing(device: &Device, memory: MemoryPlane) -> HandoffId {
+    let mut prepared = request(device, &[]);
+    prepared.harness = exited(Some(0));
+    prepared.memory = memory;
+    let id = prepare(&device.ports(), prepared)
+        .expect("prepare")
+        .preview
+        .handoff()
+        .clone();
+    approve_with_task(&device.ports(), device.repo(), &id, None, &exited(Some(0)))
+        .expect("approve");
+    consent(device);
+    confirm_public_remote(&device.ports(), &id).expect("confirm");
+    id
+}
+
+/// RSP-001 S4f, S4d: a device with memory sync configured observes at
+/// preparation, and its handoff carries the observed plane at envelope 1.2.
+#[test]
+fn a_configured_sender_publishes_the_observed_plane_at_envelope_1_2() {
+    let device = device();
+    let plane = observed(ContinuityState::Stale, ContinuityReason::PendingImport);
+    let id = ready_observing(&device, plane.clone());
+    assert_eq!(sent(&device, &id).memory, plane, "the record keeps it");
+    let published = publish(&device.ports(), device.repo(), &id).expect("publish");
+    let text = message_of(&device, &published.commit);
+    assert!(text.contains("omnifrons.handoff-envelope/1.2"), "{text}");
+    let decoded = message::decode(&text, &published.commit).expect("decode");
+    let vector = decoded.envelope.fields().vector.clone().expect("vector");
+    assert_eq!(vector.memory, plane);
+    assert_eq!(
+        vector.memory.state(),
+        "uncertain",
+        "the legacy record stays"
+    );
+    assert_eq!(vector.memory.reason(), "no-sync-profile");
+}
+
+/// A configured device whose reading failed still sends an observed
+/// `uncertain` plane with its reason: that is an observation.
+#[test]
+fn a_configured_sender_whose_reading_failed_publishes_observed_uncertain() {
+    let device = device();
+    let plane = observed(
+        ContinuityState::Uncertain,
+        ContinuityReason::StatusUnreadable,
+    );
+    let id = ready_observing(&device, plane.clone());
+    let published = publish(&device.ports(), device.repo(), &id).expect("publish");
+    let text = message_of(&device, &published.commit);
+    assert!(text.contains("omnifrons.handoff-envelope/1.2"), "{text}");
+    let decoded = message::decode(&text, &published.commit).expect("decode");
+    assert_eq!(
+        decoded
+            .envelope
+            .fields()
+            .vector
+            .clone()
+            .expect("vector")
+            .memory,
+        plane
+    );
+}
+
+/// An unconfigured device keeps today's behavior: not observed, 1.1, and
+/// no observed record anywhere in the envelope or the stored record.
+#[test]
+fn an_unconfigured_sender_publishes_not_observed_at_envelope_1_1() {
+    let device = device();
+    let id = ready_observing(&device, MemoryPlane::NotObserved);
+    let record = device.store.load(Role::Sender, &id).expect("record");
+    assert!(!record.contains("memory"), "no memory key is journaled");
+    let published = publish(&device.ports(), device.repo(), &id).expect("publish");
+    let text = message_of(&device, &published.commit);
+    assert!(text.contains("omnifrons.handoff-envelope/1.1"), "{text}");
+    assert!(!text.contains("memory.observed"), "{text}");
+    let decoded = message::decode(&text, &published.commit).expect("decode");
+    assert_eq!(
+        decoded
+            .envelope
+            .fields()
+            .vector
+            .clone()
+            .expect("vector")
+            .memory,
+        MemoryPlane::NotObserved
+    );
+}
+
+/// A `current` plane keeps its watermark through the journal.
+#[test]
+fn a_current_plane_round_trips_through_the_sender_record() {
+    let device = device();
+    let watermark = ChunkId::parse("0a1b2c3d").expect("chunk id");
+    let plane = MemoryPlane::Observed(MemoryContinuity::current(watermark));
+    let id = ready_observing(&device, plane.clone());
+    assert_eq!(sent(&device, &id).memory, plane);
+}
+
+/// A journal that names half a plane is corrupt, never read as not observed.
+#[test]
+fn a_record_naming_half_a_memory_plane_is_corrupt() {
+    let device = device();
+    let id = ready_observing(
+        &device,
+        observed(ContinuityState::Stale, ContinuityReason::PendingImport),
+    );
+    let text = device.store.load(Role::Sender, &id).expect("record");
+    assert!(text.contains("memory-state=5:stale\n"), "{text}");
+    let without_reason = text.replace("memory-reason=14:pending-import\n", "");
+    assert_ne!(without_reason, text, "the reason record was there");
+    assert!(SentRecord::decode(&text).is_ok());
+    assert!(SentRecord::decode(&without_reason).is_err());
 }

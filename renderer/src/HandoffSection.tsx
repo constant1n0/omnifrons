@@ -114,6 +114,8 @@ const ERROR_SENTENCES: Record<HandoffErrorCode, string> = {
   'handoff-store-unavailable': 'The handoff store could not be read or written. Try again: completed steps are resumed.',
   'git-failed': 'A Git call failed.',
   'filter-driver-unsupported': 'The handoff is blocked by a Git filter driver that cannot be turned off.',
+  'memory-import-pending':
+    "This device's memory has chunks waiting to be imported. Import memory first; nothing was claimed.",
 }
 
 /** After these, the open preview no longer stands for the worktree: Approve needs a new preparation. */
@@ -562,7 +564,24 @@ function TaskText({ text }: { text: string }) {
   )
 }
 
-/** What the handoff carries beyond the files (S4, S5): the task, the source runtime, and that the memory does not travel. */
+/**
+ * The memory line of a vector (envelope 1.1 and 1.2): what the source
+ * device observed of its memory, in the vocabulary it reported it, or, for a
+ * plane that was not observed, that no sync profile covers it. The observed
+ * state is shown as it was sent: `uncertain` is never softened and no state
+ * is coloured as a success. The watermark shows for `current` only, which
+ * it proves. The memory itself never travels with the handoff.
+ */
+function memorySentence(vector: HandoffVector, tense: 'does' | 'did'): string {
+  const seen = vector.memoryObserved
+  if (seen === undefined) {
+    return `The memory ${tense} not travel: there is no sync profile, so it stays uncertain.`
+  }
+  const proof = seen.watermark === undefined ? '' : `, watermark ${seen.watermark}`
+  return `The source device observed its memory as ${seen.state} (${seen.reason}${proof}). The memory ${tense} not travel with the handoff.`
+}
+
+/** What the handoff carries beyond the files (S4, S5): the task, the source runtime, and what the source observed of its memory. */
 function ReceivedVector({ vector }: { vector: HandoffVector | null }) {
   if (vector === null) {
     return (
@@ -588,7 +607,7 @@ function ReceivedVector({ vector }: { vector: HandoffVector | null }) {
         <PlainTextLine text={vector.adapter} />
         {`; ${runOutcomeSentence(vector.run)}`}
       </p>
-      <p aria-label="Received memory">The memory does not travel: there is no sync profile, so it stays uncertain.</p>
+      <p aria-label="Received memory">{memorySentence(vector, 'does')}</p>
     </>
   )
 }
@@ -703,7 +722,9 @@ interface OpenRelease {
 }
 
 /** How the last resume ended. */
-type ResumeOutcome = { kind: 'started'; start: HandoffResumeStart } | { kind: 'cancelled'; cancel: HandoffResumeCancel }
+type ResumeOutcome =
+  | { kind: 'started'; start: HandoffResumeStart; vector: HandoffVector }
+  | { kind: 'cancelled'; cancel: HandoffResumeCancel }
 
 /**
  * The portable-work handoff (S2-S9): the sender prepares a candidate from
@@ -1035,7 +1056,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
           setNotStarted(answer.value.workspace?.displayPath ?? current.preview.worktreeDisplayPath)
         } else {
           setResume(null)
-          setResumeOutcome({ kind: 'started', start: answer.value })
+          setResumeOutcome({ kind: 'started', start: answer.value, vector: current.preview.vector })
           refreshClaimed()
         }
       },
@@ -1618,7 +1639,7 @@ function ResumeBlock({
             <PlainTextLine text={resume.preview.worktreeDisplayPath} />
             {'. The current workspace stops being active.'}
           </p>
-          <p aria-label="Resume memory">The memory did not travel: there is no sync profile, so it stays uncertain.</p>
+          <p aria-label="Resume memory">{memorySentence(resume.preview.vector, 'did')}</p>
           <p aria-label="Resume target check">
             {'Target check: '}
             <PlainTextLine text={resume.preview.switchCheck.line} />
@@ -1704,7 +1725,7 @@ function ResumeOutcomeBlock({ outcome }: { outcome: ResumeOutcome }) {
           <PlainTextLine text={start.workspace.displayPath} />
         </p>
       )}
-      <p aria-label="Resume memory">The memory did not travel: there is no sync profile, so it stays uncertain.</p>
+      <p aria-label="Resume memory">{memorySentence(outcome.vector, 'did')}</p>
       <BriefLines brief={start.brief} />
     </section>
   )

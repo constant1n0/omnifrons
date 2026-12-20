@@ -29,6 +29,7 @@ import {
   type SwitchOutcome,
   type Workspace,
 } from './harness'
+import { MEMORY_REASONS, MEMORY_STATES, type MemoryReason, type MemoryState } from './memory'
 import { requestVaultRefresh } from './vault'
 
 /** HTP-001-R1's handoff states. */
@@ -390,8 +391,22 @@ export interface HandoffVector {
   task: string | null
   adapter: string
   run: string
+  /** The legacy memory records, frozen: they never say more than `uncertain`. */
   memoryState: 'uncertain'
   memoryReason: 'no-sync-profile'
+  /** What the source device observed of its memory (envelope 1.2); absent when it observed none (1.0, 1.1, or no memory sync configured). */
+  memoryObserved?: HandoffMemoryObserved
+}
+
+/**
+ * The source device's own reading of its memory continuity (RSP-001), as
+ * the envelope carried it: shown as the source reported it, `uncertain`
+ * included. `watermark` is present only for `current`, which it proves.
+ */
+export interface HandoffMemoryObserved {
+  state: MemoryState
+  reason: MemoryReason
+  watermark?: string
 }
 
 /** What a resume's worktree shows (`dto.rs` `resume_condition`). */
@@ -566,6 +581,10 @@ export const HANDOFF_SHELL_CODES = [
   'handoff-store-unavailable',
   'git-failed',
   'filter-driver-unsupported',
+  // `handoff_claim` while this device's own memory is `stale` (RSP-001 R9,
+  // receiver side): nothing was claimed or changed; import the memory first.
+  // dto.rs declares it beside the memory codes, after `memory-not-engram`.
+  'memory-import-pending',
 ] as const
 export type HandoffShellCode = (typeof HANDOFF_SHELL_CODES)[number]
 
@@ -896,16 +915,43 @@ async function call<T>(
 
 const RUN_OUTCOME = /^(?:none|exited|killed|exited:(?:0|-?[1-9][0-9]{0,9}))$/
 
-/** A received state vector, read strictly: the run outcome in the checkpoint's spelling, the memory plane as this slice knows it. */
+const CHUNK_ID = /^[0-9a-f]{8}$/
+
+/**
+ * The observed memory plane of a vector, read strictly as the domain parses
+ * it: absent as a whole (all three fields absent), else a known state and
+ * reason together, and a watermark exactly for `current` (which then has
+ * the reason `watermark-published`). `null` is not absent.
+ */
+function readMemoryObserved(r: Reader, body: Json, field: string): HandoffMemoryObserved | undefined {
+  if (
+    body.memoryObservedState === undefined &&
+    body.memoryObservedReason === undefined &&
+    body.memoryWatermark === undefined
+  ) {
+    return undefined
+  }
+  const state = r.token(body.memoryObservedState, `${field}.memoryObservedState`, MEMORY_STATES)
+  const reason = r.token(body.memoryObservedReason, `${field}.memoryObservedReason`, MEMORY_REASONS)
+  if (state !== 'current') {
+    if (body.memoryWatermark !== undefined) r.fail(`${field}.memoryWatermark`)
+    return { state, reason }
+  }
+  if (reason !== 'watermark-published') r.fail(`${field}.memoryObservedReason`)
+  return { state, reason, watermark: r.text(body.memoryWatermark, `${field}.memoryWatermark`, (id) => CHUNK_ID.test(id)) }
+}
+
+/** A received state vector, read strictly: the run outcome in the checkpoint's spelling, the legacy memory records as they are frozen, and the observed plane when the envelope carried one. */
 function readVector(r: Reader, value: unknown, field: string): HandoffVector {
   const body = r.object(value, field)
-  return {
+  return compact({
     task: body.task === null ? null : r.text(body.task, `${field}.task`),
     adapter: r.text(body.adapter, `${field}.adapter`, (token) => AGENT.test(token)),
     run: r.text(body.run, `${field}.run`, (token) => RUN_OUTCOME.test(token)),
     memoryState: r.token(body.memoryState, `${field}.memoryState`, ['uncertain'] as const),
     memoryReason: r.token(body.memoryReason, `${field}.memoryReason`, ['no-sync-profile'] as const),
-  }
+    memoryObserved: readMemoryObserved(r, body, field),
+  })
 }
 
 /**

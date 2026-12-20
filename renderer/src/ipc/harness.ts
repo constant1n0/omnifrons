@@ -536,8 +536,9 @@ export type ShellErrorCode =
   | 'checkpoint-concluded'
   /**
    * The portable-work handoff's own codes, from `git-unavailable` to
-   * `filter-driver-unsupported`: declared once in `./handoff.ts`, whose
-   * wrappers answer them, with their details there too.
+   * `filter-driver-unsupported`, and `memory-import-pending` (the claim's
+   * receiver gate while this device's memory is stale): declared once in
+   * `./handoff.ts`, whose wrappers answer them, with their details there too.
    */
   | HandoffShellCode
   /**

@@ -57,6 +57,19 @@
 //! - A claim's worktree path must be absolute with no `.` or `..`
 //!   component; the coordinator then refuses one inside the repository.
 //!
+//! # Memory (RSP-001, delivery 1)
+//!
+//! Memory sync is observed, never run. `handoff_prepare` takes a fresh
+//! reading of the memory repository ([`observe_memory`]) when this device
+//! has one configured, and the handoff carries it as an observed plane
+//! (envelope 1.2); a configured device whose reading failed still sends an
+//! observed `uncertain` plane with its reason. A device with no memory
+//! repository configured sends no plane, exactly as before (envelope 1.1).
+//! The sender is never blocked. `handoff_claim` takes a fresh reading too,
+//! and refuses `memory-import-pending` while this device's own memory is
+//! `stale`; any other reading, or none, claims as before. Comparing the
+//! sender's watermark with the receiver's manifest arrives with delivery 2.
+//!
 //! # Paths and secrets
 //!
 //! The only paths that cross the wire are repository-relative ones
@@ -65,7 +78,9 @@
 //! adapter scrubbed it of secret-shaped values. Messages are fixed text.
 
 use std::path::{Component, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use omnifrons_adapters::EngramCli;
 use omnifrons_app::WorkspaceRoot;
 use omnifrons_app::definition::DefinitionPorts;
 use omnifrons_app::handoff::git_port::GitFailure;
@@ -78,7 +93,7 @@ use omnifrons_app::handoff::{
     list_claimed, list_remote, list_sent, plan_resume, prepare, prepare_resume, publish,
     receive_preview, record_resume, release_resume,
 };
-use omnifrons_app::handoff::{abandon_resume, begin_resume};
+use omnifrons_app::handoff::{Role, abandon_resume, begin_resume};
 use omnifrons_app::launch_gate::GateDecision;
 use omnifrons_app::switch::SwitchOutcome;
 use omnifrons_domain::adapter::{AdapterId, AgentPrompt};
@@ -87,12 +102,14 @@ use omnifrons_domain::handoff::candidate::{BindingPart, NotApprovable};
 use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, LogicalAgentId, ManagedRef};
 use omnifrons_domain::handoff::manifest::{Manifest, RepoPath};
 use omnifrons_domain::handoff::remote::RemoteUrlError;
-use omnifrons_domain::handoff::vector::TaskError;
+use omnifrons_domain::handoff::vector::{MemoryPlane, TaskError};
+use omnifrons_domain::memory_sync::{ChunkId, ContinuityReason, ContinuityState, MemoryContinuity};
 use omnifrons_domain::outbox::OutboxPath;
 use omnifrons_supervisor::TokioProcessSupervisor;
 use tauri::{AppHandle, Manager as _};
 
 use crate::adapter_state::{AdapterState, LaunchOrigin, RunTracker, SlotRefusal, SwitchTicket};
+use crate::executable_state::ExecutableState;
 use crate::handoff_state::HandoffShellState;
 use crate::ipc::commands::{run_blocking, task_panicked, with_gate};
 use crate::ipc::dto::{
@@ -105,7 +122,9 @@ use crate::ipc::dto::{
     HandoffSentListDto, HarnessFrame, HarnessKindDto, ProcessIdDto, ShellError, ShellErrorCode,
     ShellErrorDetail, SwitchOutcomeTag, WorkspaceDto,
 };
+use crate::ipc::memory::{EngineFactory, observe_memory};
 use crate::ipc::publication::RunActivity;
+use crate::memory_state::MemorySetup;
 use crate::outbox_state::OutboxState;
 
 /// The most characters a remote name from the wire may hold.
@@ -595,6 +614,77 @@ fn resume_refusal(refusal: ResumeRefusal) -> ShellError {
     }
 }
 
+/// The current UTC unix time in seconds (0 before the epoch).
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// What this device observed of its memory, as the handoff carries it
+/// (RSP-001 S4f): a fresh reading, taken now, never a stored one.
+///
+/// A device with no memory repository configured observed nothing
+/// ([`MemoryPlane::NotObserved`], envelope 1.1, as before). Any other
+/// reading is an observation, an `uncertain` one included (the binary is
+/// not approved, the status is unreadable, the version is unsupported): the
+/// handoff says so rather than saying nothing. A configuration that cannot
+/// be read at all is no observation either: nothing was seen.
+///
+/// Blocking: it may hash and run the approved Engram binary.
+pub(crate) fn handoff_memory_plane(
+    setup: &MemorySetup,
+    executables: &ExecutableState,
+    factory: EngineFactory<'_>,
+    now: u64,
+) -> MemoryPlane {
+    let Ok(status) = observe_memory(setup, executables, factory, now) else {
+        return MemoryPlane::NotObserved;
+    };
+    let (Some(state), Some(reason)) = (
+        ContinuityState::parse(status.state),
+        ContinuityReason::parse(status.reason),
+    ) else {
+        return MemoryPlane::NotObserved;
+    };
+    if reason == ContinuityReason::NotConfigured {
+        return MemoryPlane::NotObserved;
+    }
+    let continuity = match status.watermark.as_deref().map(ChunkId::parse) {
+        Some(Ok(watermark)) if state == ContinuityState::Current => {
+            MemoryContinuity::current(watermark)
+        }
+        None => match MemoryContinuity::without_watermark(state, reason) {
+            Ok(continuity) => continuity,
+            Err(_) => return MemoryPlane::NotObserved,
+        },
+        Some(_) => return MemoryPlane::NotObserved,
+    };
+    MemoryPlane::Observed(continuity)
+}
+
+/// [`handoff_memory_plane`] on the blocking pool with the shell's own state
+/// and the real Engram adapter. A panicked task is no observation.
+async fn observe_for_handoff(app: &AppHandle) -> MemoryPlane {
+    let app = app.clone();
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::HandoffStoreUnavailable,
+            "the memory could not be observed",
+        ),
+        move || {
+            handoff_memory_plane(
+                &app.state::<MemorySetup>(),
+                &app.state::<ExecutableState>(),
+                &EngramCli::new,
+                unix_now(),
+            )
+        },
+    )
+    .await
+    .unwrap_or(MemoryPlane::NotObserved)
+}
+
 /// What `handoff_prepare` asks for, once validated.
 #[derive(Debug, Clone)]
 pub(crate) struct PrepareInput {
@@ -602,6 +692,8 @@ pub(crate) struct PrepareInput {
     pub outbox: OutboxPath,
     pub agent: LogicalAgentId,
     pub selected: Vec<RepoPath>,
+    /// What this device observed of its memory: see [`handoff_memory_plane`].
+    pub memory: MemoryPlane,
 }
 
 /// Prepare a handoff of `input.workspace` within the launch slot `_slot`
@@ -630,6 +722,7 @@ pub(crate) fn prepare_for(
         harness,
         outbox: input.outbox,
         selected: input.selected,
+        memory: input.memory,
     };
     let prepared = prepare(ports, request).map_err(handoff_error)?;
     Ok(HandoffPrepareDto::from_prepared(&prepared)
@@ -790,13 +883,44 @@ pub(crate) fn receive_preview_for(
         .map_err(handoff_error)
 }
 
-/// Claim the previewed `managed_ref` into a new worktree.
+/// The receiver gate (RSP-001 R9, S4e): while this device's own memory is
+/// `stale`, a handoff is not claimed, so the agent never starts on a
+/// workspace whose memory is behind. `memory` is the device's own fresh
+/// observation, taken when the user claims.
+///
+/// Only `stale` blocks, and only a claim still to be made: a handoff that
+/// already ended on this device (claimed: acknowledged as before; aborted:
+/// reported as before) is left to the coordinator, as is one this device
+/// never previewed. A device with no observation (none configured, or its
+/// reading failed) is not blocked. Watermark comparison against the
+/// sender arrives with delivery 2.
+fn require_memory_imported(
+    ports: &HandoffPorts<'_>,
+    handoff: &HandoffId,
+    memory: &MemoryPlane,
+) -> Result<(), ShellError> {
+    let stale = memory
+        .observed()
+        .is_some_and(|seen| seen.state() == ContinuityState::Stale);
+    if stale && !matches!(ports.store.terminal(Role::Receiver, handoff), Ok(Some(_))) {
+        return Err(ShellError::new(
+            ShellErrorCode::MemoryImportPending,
+            "import memory first",
+        ));
+    }
+    Ok(())
+}
+
+/// Claim the previewed `managed_ref` into a new worktree, unless this
+/// device's own `memory` says an import is pending ([`require_memory_imported`]).
 pub(crate) fn claim_for(
     ports: &HandoffPorts<'_>,
     workspace: &WorkspaceRoot,
     managed_ref: ManagedRef,
     worktree: Option<PathBuf>,
+    memory: &MemoryPlane,
 ) -> Result<HandoffClaimDto, ShellError> {
+    require_memory_imported(ports, managed_ref.handoff(), memory)?;
     let handoff_id = managed_ref.handoff().as_str().to_string();
     let request = ClaimRequest {
         repo: workspace.path().to_path_buf(),
@@ -1228,12 +1352,14 @@ pub async fn handoff_prepare(
     let policy = app.state::<OutboxState>().policy_store.load(&workspace)?;
     let outbox = policy.outbox().clone();
     let supervisor = app.state::<TokioProcessSupervisor>().inner().clone();
+    let memory = observe_for_handoff(&app).await;
     with_ports(app, "the handoff could not be prepared", move |ports| {
         let input = PrepareInput {
             workspace,
             outbox,
             agent,
             selected,
+            memory,
         };
         prepare_for(&supervisor, &tracker, &slot, ports, input)
     })
@@ -1471,7 +1597,8 @@ pub async fn handoff_receive_preview(
 /// `invalid-request`, `workspace-unavailable`, `git-unavailable`,
 /// [`handoff_error`]'s codes (`handoff-not-previewed`,
 /// `worktree-path-refused`, `worktree-path-taken`, `handoff-uncertain`...),
-/// `handoff-store-unavailable`.
+/// `memory-import-pending` (this device's own memory is `stale`; nothing
+/// was created or changed), `handoff-store-unavailable`.
 #[tauri::command]
 pub async fn handoff_claim(
     app: AppHandle,
@@ -1482,8 +1609,9 @@ pub async fn handoff_claim(
     let managed_ref = parse_managed_ref(&managed_ref)?;
     let worktree = parse_worktree(worktree)?;
     let workspace = workspace(&app)?;
+    let memory = observe_for_handoff(&app).await;
     with_ports(app, "the handoff could not be claimed", move |ports| {
-        claim_for(ports, &workspace, managed_ref, worktree)
+        claim_for(ports, &workspace, managed_ref, worktree, &memory)
     })
     .await
 }
@@ -2473,6 +2601,7 @@ mod tests {
             agent: parse_agent("claude-code").expect("agent"),
             selected: parse_selection(selected.iter().map(|path| (*path).to_string()).collect())
                 .expect("selection"),
+            memory: MemoryPlane::NotObserved,
         }
     }
 
@@ -4156,6 +4285,420 @@ mod tests {
             let wire = json_of(&concluded);
             assert_eq!(wire["code"], "handoff-resume-concluded");
             assert_eq!(wire["detail"], serde_json::json!({ "outcome": "claimed" }));
+        }
+    }
+
+    /// RSP-001 delivery 1 (S4e, S4f): the handoff carries what this device
+    /// observed of its memory, and a claim waits while that memory is stale.
+    mod memory_wiring {
+        use std::ffi::OsString;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        use omnifrons_adapters::EngramCli;
+        use omnifrons_app::handoff::record::{ReceivedRecord, SentRecord};
+        use omnifrons_app::handoff::{HandoffStore as _, Role, Terminal};
+        use omnifrons_domain::executable::Sha256Digest;
+        use omnifrons_domain::handoff::ids::{
+            LogicalAgentId, ManagedRef, ManifestDigest, ProjectIdentity,
+        };
+        use omnifrons_domain::handoff::state::HandoffState;
+        use omnifrons_domain::handoff::vector::MemoryPlane;
+        use omnifrons_domain::memory_sync::{
+            ChunkId, ContinuityReason, ContinuityState, MemoryContinuity,
+        };
+
+        use super::{
+            Idle, Scratch, begin_step, digest, handoff_id, input, json_of, oid, parse_handoff_id,
+        };
+        use crate::adapter_state::RunTracker;
+        use crate::executable_state::{CandidateId, ExecutableState};
+        use crate::ipc::dto::{HandoffVectorDto, ShellErrorCode};
+        use crate::ipc::handoff::{claim_for, handoff_memory_plane, prepare_for};
+        use crate::ipc::memory::{approve_memory, configure_memory};
+        use crate::ipc::provider::probe_candidate;
+        use crate::memory_state::MemorySetup;
+        use serde_json::Value;
+
+        const NOW: u64 = 1_800_000_000;
+
+        /// The path of the `fake-engram` binary of the test-fakes package.
+        /// A binary of another package has no `CARGO_BIN_EXE_` variable
+        /// here, so the build is asked for it once and its artifact path is
+        /// read from the build's own JSON messages (the shell does not
+        /// depend on the test-fakes package).
+        fn fake_engram() -> PathBuf {
+            static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+            BUILT
+                .get_or_init(|| {
+                    let output = std::process::Command::new(env!("CARGO"))
+                        .args([
+                            "build",
+                            "-p",
+                            "omnifrons-test-fakes",
+                            "--bin",
+                            "fake-engram",
+                            "--message-format=json",
+                            "--quiet",
+                        ])
+                        .output()
+                        .expect("cargo runs");
+                    assert!(
+                        output.status.success(),
+                        "the fake engram builds: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .filter(|message| {
+                            message["reason"] == "compiler-artifact"
+                                && message["target"]["name"] == "fake-engram"
+                        })
+                        .filter_map(|message| message["executable"].as_str().map(PathBuf::from))
+                        .next_back()
+                        .expect("the build reports the fake's executable")
+                })
+                .clone()
+        }
+
+        fn observed(state: ContinuityState, reason: ContinuityReason) -> MemoryPlane {
+            MemoryPlane::Observed(
+                MemoryContinuity::without_watermark(state, reason).expect("not current"),
+            )
+        }
+
+        /// One scratch device with memory sync: its setup, its approval
+        /// store, a copy of the fake as `engram` and Engram's isolated data
+        /// directory, where the fake keeps its mode and its call log.
+        struct Device {
+            root: PathBuf,
+            setup: MemorySetup,
+            executables: ExecutableState,
+        }
+
+        impl Device {
+            fn new(label: &str) -> Self {
+                static COUNTER: AtomicU64 = AtomicU64::new(0);
+                let root = std::env::temp_dir().join(format!(
+                    "omnifrons-handoff-memory-{}-{label}-{}",
+                    std::process::id(),
+                    COUNTER.fetch_add(1, Ordering::Relaxed)
+                ));
+                for sub in ["home", "data", "repo"] {
+                    std::fs::create_dir_all(root.join(sub)).expect("fixture dir");
+                }
+                std::fs::copy(
+                    fake_engram(),
+                    root.join(format!("engram{}", std::env::consts::EXE_SUFFIX)),
+                )
+                .expect("copy of the fake");
+                Self {
+                    setup: MemorySetup::under(&root),
+                    executables: ExecutableState::open(root.join("approvals"))
+                        .expect("approval store"),
+                    root,
+                }
+            }
+
+            fn modes(&self, modes: &[&str]) {
+                let fake = self.root.join("data").join("fake");
+                std::fs::create_dir_all(&fake).expect("fake dir");
+                std::fs::write(fake.join("mode"), modes.join("\n")).expect("modes");
+            }
+
+            /// How many times the fake ran.
+            fn runs(&self) -> usize {
+                std::fs::read_to_string(self.root.join("data/fake/calls.jsonl"))
+                    .map_or(0, |log| log.lines().count())
+            }
+
+            fn factory(&self) -> impl Fn(PathBuf, Sha256Digest) -> EngramCli {
+                let root = self.root.clone();
+                move |binary, approved| {
+                    let env = [
+                        ("HOME", root.join("home").into_os_string()),
+                        ("ENGRAM_DATA_DIR", root.join("data").into_os_string()),
+                        ("PATH", OsString::from("/usr/bin")),
+                    ];
+                    EngramCli::with_environment_and_deadline(
+                        binary,
+                        approved,
+                        Duration::from_secs(10),
+                        env.into_iter().map(|(k, v)| (OsString::from(k), v)),
+                    )
+                }
+            }
+
+            fn configure(&self) {
+                let repo = self.root.join("repo");
+                configure_memory(
+                    &self.setup,
+                    &self.executables,
+                    &self.factory(),
+                    repo.to_str().expect("utf-8"),
+                    "omnifrons",
+                    NOW,
+                )
+                .expect("configured");
+            }
+
+            fn approve(&self) {
+                let binary: &Path = &self
+                    .root
+                    .join(format!("engram{}", std::env::consts::EXE_SUFFIX));
+                let probed = probe_candidate(&self.executables, binary).expect("probed");
+                approve_memory(
+                    &self.setup,
+                    &self.executables,
+                    &self.factory(),
+                    CandidateId::from_raw(probed.candidate_id.0),
+                    NOW,
+                )
+                .expect("approved");
+            }
+
+            /// What a handoff of this device would carry now.
+            fn plane(&self) -> MemoryPlane {
+                handoff_memory_plane(&self.setup, &self.executables, &self.factory(), NOW)
+            }
+        }
+
+        impl Drop for Device {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        #[test]
+        fn an_unconfigured_device_observes_nothing_and_runs_nothing() {
+            let device = Device::new("unconfigured");
+            assert_eq!(device.plane(), MemoryPlane::NotObserved);
+            assert_eq!(device.runs(), 0);
+        }
+
+        #[test]
+        fn a_configured_device_carries_its_fresh_reading() {
+            let device = Device::new("stale");
+            device.configure();
+            device.approve();
+            device.modes(&["counts=4,6,2"]);
+            assert_eq!(
+                device.plane(),
+                observed(ContinuityState::Stale, ContinuityReason::PendingImport)
+            );
+            // Fresh every time: a later change is seen, never a stored one.
+            device.modes(&["counts=3,3,0"]);
+            assert_eq!(
+                device.plane(),
+                observed(ContinuityState::Uncertain, ContinuityReason::ExportUnproven)
+            );
+        }
+
+        #[test]
+        fn a_configured_device_whose_reading_failed_carries_observed_uncertain() {
+            let device = Device::new("failed");
+            device.configure();
+            device.approve();
+            device.modes(&["status-garbage"]);
+            assert_eq!(
+                device.plane(),
+                observed(
+                    ContinuityState::Uncertain,
+                    ContinuityReason::StatusUnreadable
+                )
+            );
+        }
+
+        #[test]
+        fn a_configured_device_without_an_approved_binary_carries_observed_uncertain() {
+            let device = Device::new("unapproved");
+            device.configure();
+            assert_eq!(
+                device.plane(),
+                observed(
+                    ContinuityState::Uncertain,
+                    ContinuityReason::BinaryUnapproved
+                )
+            );
+            assert_eq!(device.runs(), 0, "nothing ran");
+        }
+
+        #[test]
+        fn prepare_records_the_plane_it_is_given_and_an_unconfigured_one_stays_unrecorded() {
+            let scratch = Scratch::new("memory-plane");
+            scratch.init(&[("a.txt", "a\n")]);
+            scratch.write("a.txt", "changed\n");
+            let real = scratch.ports();
+            let tracker = RunTracker::default();
+            let slot = begin_step(&tracker).expect("slot");
+            for plane in [
+                observed(ContinuityState::Stale, ContinuityReason::PendingImport),
+                MemoryPlane::NotObserved,
+            ] {
+                let mut request = input(&scratch, &[]);
+                request.memory = plane.clone();
+                let wire = json_of(
+                    &prepare_for(&Idle, &tracker, &slot, &real.ports(), request).expect("prepared"),
+                );
+                let id = parse_handoff_id(wire["preview"]["handoffId"].as_str().expect("id"))
+                    .expect("id");
+                let text = real.store.load(Role::Sender, &id).expect("record");
+                assert_eq!(SentRecord::decode(&text).expect("decode").memory, plane);
+            }
+        }
+
+        fn claim_with(scratch: &Scratch, memory: &MemoryPlane) -> Result<(), ShellErrorCode> {
+            let real = scratch.ports();
+            let managed = ManagedRef::new(
+                LogicalAgentId::new("claude-code").expect("agent"),
+                handoff_id(),
+            );
+            claim_for(&real.ports(), &scratch.workspace(), managed, None, memory)
+                .map(|_| ())
+                .map_err(|error| error.code)
+        }
+
+        #[test]
+        fn a_stale_receiver_is_refused_before_anything_is_claimed_or_changed() {
+            let scratch = Scratch::new("claim-stale");
+            scratch.init(&[("a.txt", "a\n")]);
+            let stale = observed(ContinuityState::Stale, ContinuityReason::PendingImport);
+            assert_eq!(
+                claim_with(&scratch, &stale),
+                Err(ShellErrorCode::MemoryImportPending)
+            );
+            assert!(!scratch.store_dir().exists(), "the store was never touched");
+            assert!(
+                !scratch.root.join("repo-handoffs").exists(),
+                "no worktree was created"
+            );
+        }
+
+        #[test]
+        fn an_unconfigured_receiver_claims_as_before() {
+            let scratch = Scratch::new("claim-unconfigured");
+            scratch.init(&[("a.txt", "a\n")]);
+            assert_eq!(
+                claim_with(&scratch, &MemoryPlane::NotObserved),
+                Err(ShellErrorCode::HandoffNotPreviewed)
+            );
+        }
+
+        #[test]
+        fn a_configured_receiver_that_is_not_stale_claims() {
+            let scratch = Scratch::new("claim-not-stale");
+            scratch.init(&[("a.txt", "a\n")]);
+            let watermark = ChunkId::parse("0a1b2c3d").expect("chunk id");
+            for plane in [
+                observed(
+                    ContinuityState::Uncertain,
+                    ContinuityReason::StatusUnreadable,
+                ),
+                observed(ContinuityState::Uncertain, ContinuityReason::ExportUnproven),
+                observed(
+                    ContinuityState::Conflicted,
+                    ContinuityReason::ManifestConflict,
+                ),
+                MemoryPlane::Observed(MemoryContinuity::current(watermark)),
+            ] {
+                assert_eq!(
+                    claim_with(&scratch, &plane),
+                    Err(ShellErrorCode::HandoffNotPreviewed),
+                    "{plane:?} is past the gate"
+                );
+            }
+        }
+
+        #[test]
+        fn a_handoff_already_claimed_is_acknowledged_even_while_stale() {
+            let scratch = Scratch::new("claim-again");
+            scratch.init(&[("a.txt", "a\n")]);
+            let real = scratch.ports();
+            let worktree = scratch.root.join("claimed-worktree");
+            let record = ReceivedRecord {
+                handoff: handoff_id(),
+                agent: LogicalAgentId::new("claude-code").expect("agent"),
+                project: ProjectIdentity::from_roots([oid('9')]).expect("project"),
+                state: HandoffState::PublishedUnverified,
+                reason: None,
+                remote: "origin".to_string(),
+                base: oid('a'),
+                commit: oid('c'),
+                manifest: ManifestDigest::from_sha256(digest(0xcd)),
+                worktree: Some(worktree.clone()),
+                remote_deleted: true,
+                resume: None,
+                released: None,
+            };
+            real.store
+                .save(Role::Receiver, &handoff_id(), &record.encode())
+                .expect("record");
+            real.store
+                .record_terminal(Role::Receiver, &handoff_id(), Terminal::Claimed)
+                .expect("terminal");
+            let stale = observed(ContinuityState::Stale, ContinuityReason::PendingImport);
+            let managed = ManagedRef::new(record.agent.clone(), handoff_id());
+            let claimed = claim_for(&real.ports(), &scratch.workspace(), managed, None, &stale)
+                .expect("an earlier claim is acknowledged, not gated");
+            assert_eq!(claimed.state, "claimed");
+            assert_eq!(claimed.worktree_display_path, worktree.to_string_lossy());
+        }
+
+        #[test]
+        fn the_vector_carries_the_observed_plane_beside_the_legacy_records() {
+            use omnifrons_domain::handoff::vector::{
+                AdapterToken, RunOutcome, RuntimePlane, StateVector,
+            };
+            let vector = |memory| StateVector {
+                task: None,
+                runtime: RuntimePlane {
+                    adapter: AdapterToken::new("claude-code").expect("adapter"),
+                    run: RunOutcome::NoRun,
+                },
+                memory,
+            };
+            let legacy = |wire: &serde_json::Value| {
+                (wire["memoryState"].clone(), wire["memoryReason"].clone())
+            };
+            let stale = json_of(&HandoffVectorDto::from_vector(&vector(observed(
+                ContinuityState::Stale,
+                ContinuityReason::PendingImport,
+            ))));
+            assert_eq!(stale["memoryObservedState"], "stale");
+            assert_eq!(stale["memoryObservedReason"], "pending-import");
+            assert!(stale.get("memoryWatermark").is_none(), "{stale}");
+            assert_eq!(
+                legacy(&stale),
+                (
+                    serde_json::json!("uncertain"),
+                    serde_json::json!("no-sync-profile")
+                ),
+                "the legacy records stay"
+            );
+            let current = json_of(&HandoffVectorDto::from_vector(&vector(
+                MemoryPlane::Observed(MemoryContinuity::current(
+                    ChunkId::parse("0a1b2c3d").expect("chunk id"),
+                )),
+            )));
+            assert_eq!(current["memoryObservedState"], "current");
+            assert_eq!(current["memoryObservedReason"], "watermark-published");
+            assert_eq!(current["memoryWatermark"], "0a1b2c3d");
+            // Not observed: the wire form is exactly today's.
+            let plain = json_of(&HandoffVectorDto::from_vector(&vector(
+                MemoryPlane::NotObserved,
+            )));
+            assert_eq!(
+                plain,
+                serde_json::json!({
+                    "task": null,
+                    "adapter": "claude-code",
+                    "run": "none",
+                    "memoryState": "uncertain",
+                    "memoryReason": "no-sync-profile",
+                })
+            );
         }
     }
 }

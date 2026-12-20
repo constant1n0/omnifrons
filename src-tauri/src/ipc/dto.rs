@@ -2516,6 +2516,10 @@ pub enum ShellErrorCode {
     /// `memory_approve`: the probed file did not answer `engram version`
     /// as Engram does, so it was not approved.
     MemoryNotEngram,
+    /// `handoff_claim`: this device's memory is `stale` (Engram has chunks
+    /// pending import), so the claim is refused before anything is created
+    /// or changed: import the memory first (RSP-001 R9, receiver side).
+    MemoryImportPending,
 }
 
 /// Structured detail for a [`ShellError`], carrying values a fixed
@@ -4901,10 +4905,17 @@ pub struct HandoffReceivePreviewDto {
     pub state: &'static str,
 }
 
-/// A received handoff's state vector (envelope 1.1; S4, S5): the task the
-/// sender approved (checked again here), the source adapter with how its
-/// last run ended (`none`, `exited`, `exited:<code>` or `killed`), and the
-/// memory plane, always `uncertain` with `no-sync-profile` in this slice.
+/// A received handoff's state vector (envelope 1.1 and 1.2; S4, S5): the
+/// task the sender approved (checked again here), the source adapter with
+/// how its last run ended (`none`, `exited`, `exited:<code>` or `killed`),
+/// and the memory plane.
+///
+/// `memoryState` and `memoryReason` are the legacy records, always
+/// `uncertain` with `no-sync-profile`. From envelope 1.2 the source device
+/// may also have observed its memory: the optional `memoryObservedState`,
+/// `memoryObservedReason` and, only for `current`, `memoryWatermark` carry
+/// that observation. All three are absent for a plane that was not observed
+/// (envelope 1.0 and 1.1), so that wire form is unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandoffVectorDto {
@@ -4913,6 +4924,12 @@ pub struct HandoffVectorDto {
     pub run: String,
     pub memory_state: &'static str,
     pub memory_reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_observed_state: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_observed_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_watermark: Option<String>,
 }
 
 impl HandoffVectorDto {
@@ -4925,6 +4942,13 @@ impl HandoffVectorDto {
             run: vector.runtime.run.as_token(),
             memory_state: vector.memory.state(),
             memory_reason: vector.memory.reason(),
+            memory_observed_state: vector.memory.observed().map(|seen| seen.state().as_str()),
+            memory_observed_reason: vector.memory.observed().map(|seen| seen.reason().as_str()),
+            memory_watermark: vector
+                .memory
+                .observed()
+                .and_then(|seen| seen.watermark())
+                .map(|chunk| chunk.as_str().to_string()),
         }
     }
 }
@@ -8806,6 +8830,7 @@ mod tests {
                 "memory-config-unavailable",
             ),
             (ShellErrorCode::MemoryNotEngram, "memory-not-engram"),
+            (ShellErrorCode::MemoryImportPending, "memory-import-pending"),
         ] {
             assert_eq!(
                 json(&ShellError::new(code, "m")),

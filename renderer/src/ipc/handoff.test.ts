@@ -49,6 +49,7 @@ import {
   type HandoffResumeStart,
   type HandoffSentList,
 } from './handoff'
+import { MEMORY_REASONS, MEMORY_STATES } from './memory'
 import { onVaultRefresh } from './vault'
 
 const HID = '20261201T120000Z-0123456789abcdef'
@@ -722,6 +723,66 @@ describe('handoffReceivePreview', () => {
     expect(await malformedField(handoffReceivePreview(REF))).toBe(field)
   })
 
+  it('reads the observed memory plane of a 1.2 handoff beside the legacy records', async () => {
+    const observed = { memoryObservedState: 'stale', memoryObservedReason: 'pending-import' }
+    answer('handoff_receive_preview', { ...RECEIVED, vector: { ...VECTOR, ...observed } })
+
+    const preview = await handoffReceivePreview(REF)
+
+    expect(preview.vector).toEqual({
+      ...VECTOR,
+      memoryObserved: { state: 'stale', reason: 'pending-import' },
+    })
+    expect(preview.vector?.memoryState).toBe('uncertain')
+    expect(preview.vector?.memoryReason).toBe('no-sync-profile')
+  })
+
+  it('reads a current plane with its watermark', async () => {
+    const observed = {
+      memoryObservedState: 'current',
+      memoryObservedReason: 'watermark-published',
+      memoryWatermark: '0a1b2c3d',
+    }
+    answer('handoff_receive_preview', { ...RECEIVED, vector: { ...VECTOR, ...observed } })
+
+    expect((await handoffReceivePreview(REF)).vector?.memoryObserved).toEqual({
+      state: 'current',
+      reason: 'watermark-published',
+      watermark: '0a1b2c3d',
+    })
+  })
+
+  it('reads every state and reason of the shared vocabulary, and a plane not observed as absent', async () => {
+    for (const state of MEMORY_STATES) {
+      const reason = state === 'current' ? 'watermark-published' : 'export-unproven'
+      const watermark = state === 'current' ? { memoryWatermark: '0a1b2c3d' } : {}
+      const vector = { ...VECTOR, memoryObservedState: state, memoryObservedReason: reason, ...watermark }
+      answer('handoff_receive_preview', { ...RECEIVED, vector })
+
+      expect((await handoffReceivePreview(REF)).vector?.memoryObserved?.state).toBe(state)
+    }
+    answer('handoff_receive_preview', { ...RECEIVED, vector: VECTOR })
+
+    expect((await handoffReceivePreview(REF)).vector).not.toHaveProperty('memoryObserved')
+  })
+
+  it.each([
+    ['vector.memoryObservedState', { memoryObservedState: 'in-sync', memoryObservedReason: 'pending-import' }],
+    ['vector.memoryObservedState', { memoryObservedState: null, memoryObservedReason: 'pending-import' }],
+    ['vector.memoryObservedState', { memoryObservedReason: 'pending-import' }],
+    ['vector.memoryObservedReason', { memoryObservedState: 'stale', memoryObservedReason: 'watermark-behind' }],
+    ['vector.memoryObservedReason', { memoryObservedState: 'stale' }],
+    ['vector.memoryObservedReason', { memoryObservedState: 'current', memoryObservedReason: 'pending-import', memoryWatermark: '0a1b2c3d' }],
+    ['vector.memoryWatermark', { memoryObservedState: 'current', memoryObservedReason: 'watermark-published' }],
+    ['vector.memoryWatermark', { memoryObservedState: 'current', memoryObservedReason: 'watermark-published', memoryWatermark: '0A1B2C3D' }],
+    ['vector.memoryWatermark', { memoryObservedState: 'stale', memoryObservedReason: 'pending-import', memoryWatermark: '0a1b2c3d' }],
+    ['vector.memoryObservedState', { memoryWatermark: '0a1b2c3d' }],
+  ])('refuses an observed plane malformed at %s', async (field, observed) => {
+    answer('handoff_receive_preview', { ...RECEIVED, vector: { ...VECTOR, ...observed } })
+
+    expect(await malformedField(handoffReceivePreview(REF))).toBe(field)
+  })
+
   it.each([
     ['project', { ...RECEIVED, project: 'not-a-root' }],
     ['remoteUrl', { ...RECEIVED, remoteUrl: 7 }],
@@ -1138,6 +1199,26 @@ describe('HANDOFF_ERROR_CODES, read against the shell', () => {
 
     expect(codes.length).toBe(42)
     expect(codes.filter((code) => !(HANDOFF_ERROR_CODES as readonly string[]).includes(code))).toEqual([])
+  })
+})
+
+describe('the observed memory plane, read against the shell', () => {
+  it('names the wire fields dto.rs serializes, and the tokens the domain defines', async () => {
+    const { default: dto } = await import('../../../src-tauri/src/ipc/dto.rs?raw')
+    const { default: domain } = await import('../../../crates/omnifrons-domain/src/memory_sync.rs?raw')
+    const vector = dto.slice(dto.indexOf('pub struct HandoffVectorDto {'), dto.indexOf('impl HandoffVectorDto'))
+    for (const field of ['memory_observed_state', 'memory_observed_reason', 'memory_watermark']) {
+      expect(vector).toContain(`pub ${field}:`)
+    }
+    expect(dto).toContain('#[serde(rename_all = "camelCase")]\npub struct HandoffVectorDto {')
+    expect(vector.match(/skip_serializing_if = "Option::is_none"/g)).toHaveLength(3)
+    // The closed lists this module reads are the ones the domain emits.
+    const tokens = (name: string) => {
+      const body = domain.slice(domain.indexOf(`pub const fn as_str(self) -> &'static str {`, domain.indexOf(`impl ${name} {`)))
+      return [...body.slice(0, body.indexOf('\n    }\n')).matchAll(/=> "([a-z-]+)"/g)].map((m) => m[1])
+    }
+    expect([...MEMORY_STATES]).toEqual(tokens('ContinuityState'))
+    expect([...MEMORY_REASONS]).toEqual(tokens('ContinuityReason'))
   })
 })
 

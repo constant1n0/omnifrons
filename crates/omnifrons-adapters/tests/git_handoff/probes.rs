@@ -79,6 +79,7 @@ impl Device<'_> {
                     .iter()
                     .map(|p| RepoPath::new(*p).expect("path"))
                     .collect(),
+                memory: omnifrons_domain::handoff::vector::MemoryPlane::NotObserved,
             },
         )
         .expect("prepare")
@@ -1148,6 +1149,7 @@ fn probe_preconditions_and_repository_blocks() {
             },
             outbox: OutboxPath::default_path(),
             selected: Vec::new(),
+            memory: omnifrons_domain::handoff::vector::MemoryPlane::NotObserved,
         },
     );
     assert!(

@@ -22,7 +22,10 @@ use omnifrons_domain::handoff::ids::{
 };
 use omnifrons_domain::handoff::manifest::{Manifest, RepoPath};
 use omnifrons_domain::handoff::state::HandoffState;
-use omnifrons_domain::handoff::vector::{AdapterToken, HandoffTask, RunOutcome, RuntimePlane};
+use omnifrons_domain::handoff::vector::{
+    AdapterToken, HandoffTask, MemoryPlane, RunOutcome, RuntimePlane,
+};
+use omnifrons_domain::memory_sync::{ChunkId, ContinuityReason, ContinuityState, MemoryContinuity};
 use omnifrons_domain::outbox::OutboxPath;
 
 use crate::switch::SwitchOutcome;
@@ -220,6 +223,10 @@ pub struct SentRecord {
     pub runtime: Option<RuntimePlane>,
     /// The task the user approved (S4); `None` when there is none.
     pub task: Option<HandoffTask>,
+    /// The memory plane observed at prepare. [`MemoryPlane::NotObserved`]
+    /// for a device with no memory sync configured and for a record
+    /// written before the plane existed: both publish at envelope 1.1.
+    pub memory: MemoryPlane,
 }
 
 /// A handoff this device fetched and previewed, and its claim journal.
@@ -305,6 +312,13 @@ impl SentRecord {
         if let Some(task) = &self.task {
             push(&mut out, "task", task.as_str());
         }
+        if let Some(observed) = self.memory.observed() {
+            push(&mut out, "memory-state", observed.state().as_str());
+            push(&mut out, "memory-reason", observed.reason().as_str());
+            if let Some(watermark) = observed.watermark() {
+                push(&mut out, "memory-watermark", watermark.as_str());
+            }
+        }
         out
     }
 
@@ -369,8 +383,42 @@ impl SentRecord {
                 .map_err(|_| RecordError)?,
             runtime,
             task,
+            memory: memory_plane(&fields)?,
         })
     }
+}
+
+/// The memory plane a sent record's text holds: no `memory-*` key is
+/// [`MemoryPlane::NotObserved`], which is also what a record written before
+/// the plane existed reads as. The three keys travel as the envelope's
+/// observed records do (state and reason together; the watermark only for
+/// `current`), so a damaged combination is a corrupt record, never a guess.
+fn memory_plane(fields: &Fields<'_>) -> Result<MemoryPlane, RecordError> {
+    let (state, reason, watermark) = (
+        fields.optional("memory-state"),
+        fields.optional("memory-reason"),
+        fields.optional("memory-watermark"),
+    );
+    let (Some(state), Some(reason)) = (state, reason) else {
+        return match (state, reason, watermark) {
+            (None, None, None) => Ok(MemoryPlane::NotObserved),
+            _ => Err(RecordError),
+        };
+    };
+    let state = ContinuityState::parse(state).ok_or(RecordError)?;
+    let reason = ContinuityReason::parse(reason).ok_or(RecordError)?;
+    let continuity = match (state, watermark) {
+        (ContinuityState::Current, Some(watermark))
+            if reason == ContinuityReason::WatermarkPublished =>
+        {
+            MemoryContinuity::current(ChunkId::parse(watermark).map_err(|_| RecordError)?)
+        }
+        (ContinuityState::Current, _) | (_, Some(_)) => return Err(RecordError),
+        (state, None) => {
+            MemoryContinuity::without_watermark(state, reason).map_err(|_| RecordError)?
+        }
+    };
+    Ok(MemoryPlane::Observed(continuity))
 }
 
 impl ReceivedRecord {
