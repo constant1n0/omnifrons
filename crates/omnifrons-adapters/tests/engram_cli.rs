@@ -692,6 +692,67 @@ fn a_hung_export_is_unavailable_unless_the_manifest_changed() {
     );
 }
 
+/// The manifest's chunk ids come out of the Engram adapter, from the local
+/// file and from bytes read elsewhere (the upstream head), and a conflicted
+/// or malformed manifest is unreadable, never an empty list.
+#[test]
+fn the_manifest_chunk_ids_come_from_the_adapter() {
+    let harness = Harness::new();
+    let cli = harness.cli();
+    assert_eq!(cli.chunk_ids(&harness.repo()), Ok(Vec::new()), "absent");
+    let manifest = |ids: &[&str]| {
+        let chunks: Vec<Value> = ids
+            .iter()
+            .map(|id| serde_json::json!({ "id": id }))
+            .collect();
+        serde_json::to_vec(&serde_json::json!({ "version": 1, "chunks": chunks })).expect("json")
+    };
+    std::fs::create_dir_all(harness.repo().join(".engram")).expect(".engram");
+    let path = harness.repo().join(".engram").join("manifest.json");
+    std::fs::write(&path, manifest(&["a1b2c3d4", "0badcafe"])).expect("manifest");
+    assert_eq!(
+        cli.chunk_ids(&harness.repo()),
+        Ok(vec![chunk("a1b2c3d4"), chunk("0badcafe")])
+    );
+    assert_eq!(
+        cli.chunk_ids_in(&manifest(&["0badcafe"])),
+        Ok(vec![chunk("0badcafe")])
+    );
+    assert_eq!(cli.chunk_ids_in(b""), Ok(Vec::new()));
+    assert_eq!(
+        cli.chunk_ids_in(b"<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> o\n"),
+        Err(MemorySyncError::Unreadable)
+    );
+    assert_eq!(
+        cli.chunk_ids_in(b"{\"chunks\": [{\"id\": \"NOPE\"}]}"),
+        Err(MemorySyncError::Unreadable)
+    );
+    std::fs::write(&path, b"<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> o\n").expect("manifest");
+    assert_eq!(
+        cli.chunk_ids(&harness.repo()),
+        Err(MemorySyncError::Unreadable)
+    );
+    assert_eq!(
+        cli.chunk_ids(&harness.tmp.0.join("missing")),
+        Err(MemorySyncError::Unavailable)
+    );
+}
+
+/// A call killed at its deadline after it changed the manifest is
+/// unconfirmed, carrying the chunk the manifest now ends with.
+#[test]
+fn an_export_killed_after_writing_is_unconfirmed() {
+    let harness = Harness::new();
+    harness.set_modes(&["export-write-hang", "export-id=0badcafe"]);
+    let cli = harness.cli_with(harness.approved, Duration::from_millis(500));
+    assert_eq!(
+        cli.export(&harness.repo(), "omnifrons"),
+        Ok(ExportOutcome::Unconfirmed {
+            latest: Some(ChunkId::parse("0badcafe").expect("id")),
+        })
+    );
+}
+
 /// The real Engram, isolated: `HOME` and `ENGRAM_DATA_DIR` point into a
 /// scratch directory and the memory repository is a scratch directory too,
 /// so neither the user's store nor any real repository is touched. It needs

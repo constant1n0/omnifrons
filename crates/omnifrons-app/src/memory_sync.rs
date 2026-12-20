@@ -68,6 +68,27 @@ pub trait MemorySyncPort {
     /// A failure after Engram may have written is not an error but
     /// [`ExportOutcome::Unconfirmed`].
     fn export(&self, repository: &Path, project: &str) -> Result<ExportOutcome, MemorySyncError>;
+
+    /// The chunk ids of the local manifest at `repository`, in file order;
+    /// none for an absent manifest. Engram does not run. Product code
+    /// reads no Engram format itself, so a manifest's chunk ids always come
+    /// through here or through [`Self::chunk_ids_in`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemorySyncError::Unavailable`] for a `repository` that is
+    /// not a directory, or [`MemorySyncError::Unreadable`] for a manifest
+    /// that is conflicted, too large or not the documented shape.
+    fn chunk_ids(&self, repository: &Path) -> Result<Vec<ChunkId>, MemorySyncError>;
+
+    /// The chunk ids of manifest `bytes` (for example the manifest read at
+    /// the upstream head), in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemorySyncError::Unreadable`] for bytes that are
+    /// conflicted or not the documented shape.
+    fn chunk_ids_in(&self, bytes: &[u8]) -> Result<Vec<ChunkId>, MemorySyncError>;
 }
 
 /// What one export did to the memory repository's manifest.

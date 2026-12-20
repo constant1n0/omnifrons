@@ -156,6 +156,7 @@ pub use json_outbox_policy_store::JsonOutboxPolicyStore;
 pub use jsonl_approval_store::JsonlApprovalStore;
 pub use jsonl_catalog_store::JsonlCatalogStore;
 pub use jsonl_ignore_ledger::JsonlIgnoreLedger;
+pub use jsonl_memory_ledger::JsonlMemoryLedger;
 pub use jsonl_publication_journal::JsonlPublicationJournal;
 pub use line_agent::LineAgent;
 pub use local_dir_blob_store::LocalDirBlobStore;

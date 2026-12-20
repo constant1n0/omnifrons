@@ -253,6 +253,14 @@ impl MemorySyncPort for EngramCli {
             Err(MemorySyncError::Unreadable)
         }
     }
+
+    fn chunk_ids(&self, repository: &Path) -> Result<Vec<ChunkId>, MemorySyncError> {
+        manifest_ids(repository)
+    }
+
+    fn chunk_ids_in(&self, bytes: &[u8]) -> Result<Vec<ChunkId>, MemorySyncError> {
+        ids_of(bytes)
+    }
 }
 
 /// The outcome the answer and the manifest agree on, if they agree.
@@ -310,10 +318,16 @@ fn manifest_ids(repository: &Path) -> Result<Vec<ChunkId>, MemorySyncError> {
     let Some(bytes) = read_manifest(repository)? else {
         return Ok(Vec::new());
     };
-    if wire::manifest_state(&bytes) == ManifestState::Conflicted {
+    ids_of(&bytes)
+}
+
+/// The chunk ids of manifest `bytes`; a conflicted or unparseable manifest
+/// is `Unreadable`.
+fn ids_of(bytes: &[u8]) -> Result<Vec<ChunkId>, MemorySyncError> {
+    if wire::manifest_state(bytes) == ManifestState::Conflicted {
         return Err(MemorySyncError::Unreadable);
     }
-    wire::manifest_chunk_ids(&bytes).ok_or(MemorySyncError::Unreadable)
+    wire::manifest_chunk_ids(bytes).ok_or(MemorySyncError::Unreadable)
 }
 
 /// Open `path` for reading if it is a regular file. On Unix the open never

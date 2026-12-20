@@ -27,6 +27,8 @@
 //! `export-garbage` (an export prints something no parser accepts, exit 0),
 //! `export-write-garbage` (an export writes its chunk and manifest entry,
 //! then prints something no parser accepts, exit 0),
+//! `export-write-hang` (an export writes its chunk and manifest entry, then
+//! sleeps for a minute, so a deadline kills it after it wrote),
 //! `fail` (stderr `engram: parse manifest: invalid character`, exit 1),
 //! `fail-late` (the normal answer on stdout, then exit 1) and `hang` (sleeps
 //! for a minute, so a deadline has to end the call).
@@ -161,6 +163,15 @@ impl Fake {
     fn export(&self, name: &str) -> ExitCode {
         if self.has("export-garbage") {
             println!("exported, probably");
+            return ExitCode::SUCCESS;
+        }
+        if self.has("export-write-hang") {
+            let id = self.value("export-id").unwrap_or("a1b2c3d4");
+            if let Err(error) = write_chunk(id) {
+                eprintln!("fake-engram: {error}");
+                return ExitCode::from(1);
+            }
+            std::thread::sleep(Duration::from_mins(1));
             return ExitCode::SUCCESS;
         }
         if self.has("export-write-garbage") {
