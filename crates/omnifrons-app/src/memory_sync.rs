@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use omnifrons_domain::memory_sync::{EngramVersion, ManifestState, SyncStatusCounts};
+use omnifrons_domain::memory_sync::{ChunkId, EngramVersion, ManifestState, SyncStatusCounts};
 
 /// Why an Engram reading failed. Closed: never a raw `io::Error` whose text
 /// can carry a path.
@@ -53,4 +53,118 @@ pub trait MemorySyncPort {
     /// Returns [`MemorySyncError::Unreadable`] when the manifest exists but
     /// cannot be read.
     fn manifest(&self, repository: &Path) -> Result<ManifestState, MemorySyncError>;
+
+    /// Export the new memories of `project` into the memory repository at
+    /// `repository` (`engram sync --project <project>`), the one write
+    /// Publish makes through Engram. Nothing runs, and the error is
+    /// [`MemorySyncError::Unavailable`] for a `repository` that is not a
+    /// directory, or [`MemorySyncError::Unreadable`] for a conflicted
+    /// manifest (RSP-001 D7) or an invalid `project`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemorySyncError`] when the call is refused up front, the
+    /// binary cannot run, exits non-zero, or its answer cannot be read.
+    fn export(&self, repository: &Path, project: &str) -> Result<ExportOutcome, MemorySyncError>;
+}
+
+/// What one export did to the memory repository's manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportOutcome {
+    /// Engram wrote a chunk: the id is the one that the manifest gained.
+    Created(ChunkId),
+    /// Everything was already exported; `latest` is the manifest's last
+    /// chunk, absent when the manifest has none.
+    NothingNew {
+        /// The last chunk of the manifest.
+        latest: Option<ChunkId>,
+    },
+}
+
+/// How a recorded export ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerOutcome {
+    /// Engram created a chunk.
+    Created,
+    /// Engram had nothing new to export.
+    NothingNew,
+    /// The export failed.
+    Failed,
+}
+
+impl LedgerOutcome {
+    /// The outcome's stable token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::NothingNew => "nothing-new",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// The outcome of `token`, or `None` for an unknown token.
+    #[must_use]
+    pub fn parse(token: &str) -> Option<Self> {
+        match token {
+            "created" => Some(Self::Created),
+            "nothing-new" => Some(Self::NothingNew),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// One line of the device-local memory ledger (RSP-001-R12): what a publish
+/// ran, how it ended, and the watermark on either side. Never memory
+/// content, a path or a credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerEntry {
+    /// The command's argv without any path, for example
+    /// `["engram", "sync", "--project", "omnifrons"]`.
+    pub command: Vec<String>,
+    /// How the call ended.
+    pub outcome: LedgerOutcome,
+    /// The manifest's last chunk before the call.
+    pub watermark_before: Option<ChunkId>,
+    /// The manifest's last chunk after the call.
+    pub watermark_after: Option<ChunkId>,
+    /// When the call ended, in UTC seconds since the Unix epoch.
+    pub at_unix_secs: u64,
+}
+
+/// Why the ledger could not be read or written. Closed: never a raw
+/// `io::Error`, whose text can carry a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum LedgerError {
+    /// The entry could not be made durable.
+    #[error("the memory ledger could not be written")]
+    WriteFailed,
+    /// The ledger could not be read.
+    #[error("the memory ledger could not be read")]
+    Unreadable,
+    /// A line of the ledger is not an entry of this version.
+    #[error("the memory ledger is corrupt")]
+    Corrupt,
+}
+
+/// The device-local, append-only record of what Publish ran (RSP-001-R12).
+/// It never roams and never carries memory content.
+pub trait MemoryLedger {
+    /// Record `entry`; it is durable when this returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LedgerError::WriteFailed`] when the entry could not be
+    /// made durable.
+    fn append(&mut self, entry: &LedgerEntry) -> Result<(), LedgerError>;
+
+    /// The newest entry that did not fail: the last export that proves a
+    /// watermark. `None` for a ledger without one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LedgerError::Unreadable`] when the ledger cannot be read,
+    /// or [`LedgerError::Corrupt`] when a line of it is not an entry.
+    fn last_publish(&self) -> Result<Option<LedgerEntry>, LedgerError>;
 }

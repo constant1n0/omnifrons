@@ -6,6 +6,12 @@
 //! - `sync --status [--project <name>]`: `Sync status:` and then the three
 //!   count lines on stdout (`main.go:2480-2482`), preceded on stderr by the
 //!   update banner when asked to print one (`main.go:948-953`);
+//! - `sync --project <name>` (export): prints the `Exporting memories ...`
+//!   banner and then `Created chunk <id>` plus its detail lines
+//!   (`main.go:2535-2576`), after writing the chunk file and appending its
+//!   entry to `.engram/manifest.json` under the working directory, as
+//!   Engram does; or `Nothing new to sync for project "<name>" — all
+//!   memories already exported.`, leaving the repository as it is;
 //! - any other command exits 2.
 //!
 //! The "data directory" is `$ENGRAM_DATA_DIR`, as for the real binary. Under
@@ -16,6 +22,9 @@
 //! Modes: `version=<x.y.z>` (default `3.7.2`), `counts=<local>,<remote>,
 //! <pending>` (default `0,0,0`), `banner` (an update banner on stderr),
 //! `version-garbage` and `status-garbage` (output no parser accepts, exit 0),
+//! `export-id=<8 hex>` (the chunk the next export creates, default
+//! `a1b2c3d4`), `nothing-new` (an export has nothing to write),
+//! `export-garbage` (an export prints something no parser accepts, exit 0),
 //! `fail` (stderr `engram: parse manifest: invalid character`, exit 1),
 //! `fail-late` (the normal answer on stdout, then exit 1) and `hang` (sleeps
 //! for a minute, so a deadline has to end the call).
@@ -137,10 +146,70 @@ impl Fake {
                 println!("  Pending import:  {}", next());
                 ExitCode::SUCCESS
             }
+            ["sync", "--project", name] if !name.is_empty() => self.export(name),
             _ => {
                 eprintln!("fake-engram: unknown command");
                 ExitCode::from(2)
             }
         }
     }
+
+    /// An export: the answer of `engram sync --project <name>` and, for a
+    /// new chunk, its file and manifest entry under `./.engram`.
+    fn export(&self, name: &str) -> ExitCode {
+        if self.has("export-garbage") {
+            println!("exported, probably");
+            return ExitCode::SUCCESS;
+        }
+        println!("Exporting memories for project {name:?}...");
+        println!(
+            "Prompts excluded from Git sync (use --include-prompts to intentionally share them)."
+        );
+        if self.has("nothing-new") {
+            println!(
+                "Nothing new to sync for project {name:?} \u{2014} all memories already exported."
+            );
+            return ExitCode::SUCCESS;
+        }
+        let id = self.value("export-id").unwrap_or("a1b2c3d4");
+        if let Err(error) = write_chunk(id) {
+            eprintln!("fake-engram: {error}");
+            return ExitCode::from(1);
+        }
+        println!("Created chunk {id}");
+        println!("  Sessions:     1");
+        println!("  Observations: 2");
+        println!("  Prompts:      0");
+        ExitCode::SUCCESS
+    }
+}
+
+/// Write `./.engram/chunks/<id>.jsonl.gz` and append `id` to
+/// `./.engram/manifest.json`, which is created when absent. A chunk already
+/// in the manifest is not added twice, as in Engram.
+fn write_chunk(id: &str) -> Result<(), String> {
+    let dir = Path::new(".engram");
+    fs::create_dir_all(dir.join("chunks")).map_err(|error| error.to_string())?;
+    fs::write(dir.join("chunks").join(format!("{id}.jsonl.gz")), id)
+        .map_err(|error| error.to_string())?;
+    let path = dir.join("manifest.json");
+    let mut manifest: serde_json::Value = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string())?,
+        Err(_) => json!({ "version": 1, "chunks": [] }),
+    };
+    let chunks = manifest["chunks"]
+        .as_array_mut()
+        .ok_or("the manifest has no chunks")?;
+    if !chunks.iter().any(|chunk| chunk["id"] == id) {
+        chunks.push(json!({
+            "id": id,
+            "created_by": "fake",
+            "created_at": "2026-12-20T00:00:00Z",
+            "sessions": 1,
+            "memories": 2,
+            "prompts": 0,
+        }));
+    }
+    let text = serde_json::to_string_pretty(&manifest).map_err(|error| error.to_string())?;
+    fs::write(&path, text).map_err(|error| error.to_string())
 }

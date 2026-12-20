@@ -49,9 +49,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use omnifrons_app::memory_sync::{MemorySyncError, MemorySyncPort};
+use omnifrons_app::memory_sync::{ExportOutcome, MemorySyncError, MemorySyncPort};
 use omnifrons_domain::executable::Sha256Digest;
-use omnifrons_domain::memory_sync::{EngramVersion, ManifestState, SyncStatusCounts};
+use omnifrons_domain::memory_sync::{ChunkId, EngramVersion, ManifestState, SyncStatusCounts};
 
 use crate::cli_runner::{self, Class, CliError, CliLimits, Output};
 
@@ -197,27 +197,77 @@ impl MemorySyncPort for EngramCli {
     /// missing or mistyped repository is never read as one with no
     /// manifest yet.
     fn manifest(&self, repository: &Path) -> Result<ManifestState, MemorySyncError> {
-        if !repository.is_dir() {
-            return Err(MemorySyncError::Unavailable);
-        }
-        let path = repository.join(".engram").join("manifest.json");
-        let mut file = match open_regular(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ManifestState::Absent);
-            }
-            Err(_) => return Err(MemorySyncError::Unreadable),
-        };
-        let mut bytes = Vec::new();
-        file.by_ref()
-            .take(MANIFEST_LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| MemorySyncError::Unreadable)?;
-        if bytes.len() as u64 > MANIFEST_LIMIT {
+        Ok(read_manifest(repository)?
+            .map_or(ManifestState::Absent, |bytes| wire::manifest_state(&bytes)))
+    }
+
+    /// Runs `engram sync --project <project>` in `repository` and reads the
+    /// new chunk from the manifest's ids before and after. Nothing runs, and
+    /// the call is `Unreadable`, for an invalid project or a conflicted
+    /// manifest (RSP-001 D7); `Unavailable` for a repository that is not a
+    /// directory. The printed chunk id must be the manifest's last new one;
+    /// anything else (a failed exit, an answer that is not one of the two
+    /// documented, a manifest that did not change as the answer says) is
+    /// `Unreadable`.
+    fn export(&self, repository: &Path, project: &str) -> Result<ExportOutcome, MemorySyncError> {
+        if !is_valid_project(project) {
             return Err(MemorySyncError::Unreadable);
         }
-        Ok(wire::manifest_state(&bytes))
+        let before = manifest_ids(repository)?;
+        let output = self.call(&["sync", "--project", project], repository)?;
+        let printed =
+            wire::parse_export(&output.stdout, project).ok_or(MemorySyncError::Unreadable)?;
+        let after = manifest_ids(repository)?;
+        match printed {
+            wire::ExportPrinted::Created(printed) => {
+                let created = after.iter().rfind(|id| !before.contains(id));
+                if created == Some(&printed) {
+                    Ok(ExportOutcome::Created(printed))
+                } else {
+                    Err(MemorySyncError::Unreadable)
+                }
+            }
+            wire::ExportPrinted::NothingNew if after == before => Ok(ExportOutcome::NothingNew {
+                latest: after.last().cloned(),
+            }),
+            wire::ExportPrinted::NothingNew => Err(MemorySyncError::Unreadable),
+        }
     }
+}
+
+/// The manifest's bytes, at most [`MANIFEST_LIMIT`]; `None` when there is no
+/// manifest. A repository that is not a directory is `Unavailable`.
+fn read_manifest(repository: &Path) -> Result<Option<Vec<u8>>, MemorySyncError> {
+    if !repository.is_dir() {
+        return Err(MemorySyncError::Unavailable);
+    }
+    let path = repository.join(".engram").join("manifest.json");
+    let mut file = match open_regular(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(MemorySyncError::Unreadable),
+    };
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MANIFEST_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| MemorySyncError::Unreadable)?;
+    if bytes.len() as u64 > MANIFEST_LIMIT {
+        return Err(MemorySyncError::Unreadable);
+    }
+    Ok(Some(bytes))
+}
+
+/// The chunk ids of the manifest, in order; none for an absent manifest. A
+/// conflicted or unparseable manifest is `Unreadable`.
+fn manifest_ids(repository: &Path) -> Result<Vec<ChunkId>, MemorySyncError> {
+    let Some(bytes) = read_manifest(repository)? else {
+        return Ok(Vec::new());
+    };
+    if wire::manifest_state(&bytes) == ManifestState::Conflicted {
+        return Err(MemorySyncError::Unreadable);
+    }
+    wire::manifest_chunk_ids(&bytes).ok_or(MemorySyncError::Unreadable)
 }
 
 /// Open `path` for reading if it is a regular file. On Unix the open never

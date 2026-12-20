@@ -14,9 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use omnifrons_adapters::EngramCli;
-use omnifrons_app::memory_sync::{MemorySyncError, MemorySyncPort};
+use omnifrons_app::memory_sync::{ExportOutcome, MemorySyncError, MemorySyncPort};
 use omnifrons_domain::executable::Sha256Digest;
-use omnifrons_domain::memory_sync::{EngramVersion, ManifestState, SyncStatusCounts};
+use omnifrons_domain::memory_sync::{ChunkId, EngramVersion, ManifestState, SyncStatusCounts};
 use serde_json::Value;
 
 struct TempDir(PathBuf);
@@ -475,6 +475,169 @@ fn an_oversized_or_non_file_manifest_is_unreadable() {
     );
 }
 
+fn chunk(id: &str) -> ChunkId {
+    ChunkId::parse(id).expect("a chunk id")
+}
+
+fn manifest_ids(harness: &Harness) -> Vec<String> {
+    let bytes = std::fs::read(harness.manifest_path()).expect("manifest");
+    let manifest: Value = serde_json::from_slice(&bytes).expect("manifest json");
+    manifest["chunks"]
+        .as_array()
+        .expect("chunks")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("id").to_owned())
+        .collect()
+}
+
+/// An export runs exactly `engram sync --project <name>` in the memory
+/// repository under the scrubbed environment, and the chunk it reports is
+/// the one the manifest gained.
+#[test]
+fn an_export_creates_the_chunk_the_manifest_gained() {
+    let harness = Harness::new();
+    harness.set_modes(&["banner", "export-id=0123abcd"]);
+    harness.write_manifest(br#"{"version":1,"chunks":[{"id":"ffffffff"}]}"#);
+
+    let outcome = harness.cli().export(&harness.repo(), "omnifrons");
+
+    assert_eq!(outcome, Ok(ExportOutcome::Created(chunk("0123abcd"))));
+    assert_eq!(manifest_ids(&harness), ["ffffffff", "0123abcd"]);
+    let calls = harness.calls();
+    assert_eq!(calls.len(), 1, "one call");
+    assert_eq!(argv_of(&calls[0]), ["sync", "--project", "omnifrons"]);
+    assert_eq!(environment_of(&calls[0]), expected_environment(&harness));
+    let cwd = calls[0]["cwd"].as_str().expect("the recorded cwd");
+    assert_eq!(
+        std::fs::canonicalize(cwd).expect("cwd exists"),
+        std::fs::canonicalize(harness.repo()).expect("repo exists"),
+        "run in the memory repository"
+    );
+}
+
+/// The first export of a repository with no manifest creates it.
+#[test]
+fn the_first_export_creates_the_manifest() {
+    let harness = Harness::new();
+    assert_eq!(
+        harness.cli().export(&harness.repo(), "omnifrons"),
+        Ok(ExportOutcome::Created(chunk("a1b2c3d4")))
+    );
+    assert_eq!(manifest_ids(&harness), ["a1b2c3d4"]);
+}
+
+/// "Nothing new to sync" is `NothingNew` with the manifest's last chunk,
+/// and the repository is left as it was.
+#[test]
+fn nothing_new_reports_the_latest_chunk() {
+    let harness = Harness::new();
+    harness.set_modes(&["nothing-new"]);
+    let manifest = br#"{"version":1,"chunks":[{"id":"11111111"},{"id":"22222222"}]}"#;
+    harness.write_manifest(manifest);
+
+    assert_eq!(
+        harness.cli().export(&harness.repo(), "omnifrons"),
+        Ok(ExportOutcome::NothingNew {
+            latest: Some(chunk("22222222"))
+        })
+    );
+    assert_eq!(
+        std::fs::read(harness.manifest_path()).expect("manifest"),
+        manifest
+    );
+
+    let empty = Harness::new();
+    empty.set_modes(&["nothing-new"]);
+    assert_eq!(
+        empty.cli().export(&empty.repo(), "omnifrons"),
+        Ok(ExportOutcome::NothingNew { latest: None })
+    );
+}
+
+/// A non-zero exit, even after a complete answer, and an answer no parser
+/// accepts are `Unreadable`.
+#[test]
+fn a_failed_or_unrecognized_export_is_unreadable() {
+    for mode in ["fail", "fail-late", "export-garbage"] {
+        let harness = Harness::new();
+        harness.set_modes(&[mode]);
+        assert_eq!(
+            harness.cli().export(&harness.repo(), "omnifrons"),
+            Err(MemorySyncError::Unreadable),
+            "{mode}"
+        );
+    }
+}
+
+/// A conflicted manifest (D7), an invalid project and a repository that is
+/// not a directory each refuse up front: the fake would have recorded a call.
+#[test]
+fn a_refused_export_runs_nothing() {
+    let harness = Harness::new();
+    harness.write_manifest(b"<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> other\n");
+    assert_eq!(
+        harness.cli().export(&harness.repo(), "omnifrons"),
+        Err(MemorySyncError::Unreadable),
+        "a conflicted manifest"
+    );
+
+    harness.write_manifest(br#"{"version":1,"chunks":[]}"#);
+    for project in ["", "  ", "-p", "a\nb", &"p".repeat(257)] {
+        assert_eq!(
+            harness.cli().export(&harness.repo(), project),
+            Err(MemorySyncError::Unreadable),
+            "{project:?}"
+        );
+    }
+
+    assert_eq!(
+        harness
+            .cli()
+            .export(&harness.tmp.0.join("no-such-repo"), "omnifrons"),
+        Err(MemorySyncError::Unavailable),
+        "a missing repository"
+    );
+    let file = harness.tmp.0.join("a-file");
+    std::fs::write(&file, b"not a repository").expect("a regular file");
+    assert_eq!(
+        harness.cli().export(&file, "omnifrons"),
+        Err(MemorySyncError::Unavailable),
+        "a repository that is a file"
+    );
+    assert!(
+        !harness.fake().join("calls.jsonl").exists(),
+        "nothing ran: the fake would have recorded its call"
+    );
+}
+
+/// A binary under another digest never exports.
+#[test]
+fn an_unapproved_binary_never_exports() {
+    let harness = Harness::new();
+    let cli = harness.cli_with(Sha256Digest([9; 32]), Duration::from_secs(10));
+
+    assert_eq!(
+        cli.export(&harness.repo(), "omnifrons"),
+        Err(MemorySyncError::Unapproved)
+    );
+    assert!(!harness.fake().join("calls.jsonl").exists());
+    assert!(!harness.manifest_path().exists(), "nothing was written");
+}
+
+/// An export whose manifest is not the one the answer describes is
+/// unreadable, never guessed: the printed chunk is already in the manifest.
+#[test]
+fn a_chunk_the_manifest_did_not_gain_is_unreadable() {
+    let harness = Harness::new();
+    harness.set_modes(&["export-id=11111111"]);
+    harness.write_manifest(br#"{"version":1,"chunks":[{"id":"11111111"}]}"#);
+
+    assert_eq!(
+        harness.cli().export(&harness.repo(), "omnifrons"),
+        Err(MemorySyncError::Unreadable)
+    );
+}
+
 /// The real Engram, isolated: `HOME` and `ENGRAM_DATA_DIR` point into a
 /// scratch directory and the memory repository is a scratch directory too,
 /// so neither the user's store nor any real repository is touched. It needs
@@ -523,6 +686,13 @@ fn smoke_against_the_real_engram() {
         "a store and a repository with nothing in them"
     );
 
+    // An export of an empty store has nothing new to write.
+    assert_eq!(
+        cli.export(&repo, "omnifrons-smoke"),
+        Ok(ExportOutcome::NothingNew { latest: None }),
+        "an empty store exports nothing"
+    );
+
     // A conflicted manifest: Engram exits 1 reading it, and the manifest
     // check sees the markers without running Engram.
     std::fs::create_dir_all(repo.join(".engram")).expect(".engram");
@@ -535,5 +705,10 @@ fn smoke_against_the_real_engram() {
     assert_eq!(
         cli.status(&repo, "omnifrons-smoke"),
         Err(MemorySyncError::Unreadable)
+    );
+    assert_eq!(
+        cli.export(&repo, "omnifrons-smoke"),
+        Err(MemorySyncError::Unreadable),
+        "an export of a conflicted manifest is refused"
     );
 }

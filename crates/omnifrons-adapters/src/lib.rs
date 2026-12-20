@@ -119,6 +119,7 @@ pub mod json_outbox_policy_store;
 pub mod jsonl_approval_store;
 pub mod jsonl_catalog_store;
 pub mod jsonl_ignore_ledger;
+pub mod jsonl_memory_ledger;
 pub mod jsonl_publication_journal;
 pub mod line_agent;
 pub mod local_dir_blob_store;
