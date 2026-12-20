@@ -1849,6 +1849,10 @@ mod tests {
         /// How long the manifest read takes to return after Git answered, so
         /// the fetch outcome describes the repository as it was.
         delay: Duration,
+        /// Runs once Git has answered the manifest read and before it
+        /// returns, so a test can order other threads against a fetch in
+        /// flight whose outcome already describes the repository.
+        in_fetch: Option<&'a dyn Fn()>,
     }
 
     impl MemoryRepoPort for CountingRepo<'_> {
@@ -1873,6 +1877,9 @@ mod tests {
             repository: &Path,
         ) -> Result<UpstreamManifest, MemoryRepoError> {
             let manifest = self.git.manifest_at_upstream(repository);
+            if let Some(hook) = self.in_fetch {
+                hook();
+            }
             std::thread::sleep(self.delay);
             manifest
         }
@@ -2047,16 +2054,17 @@ mod tests {
         /// Git port that counts its fetches and notes whether the Publish
         /// slot was held while it fetched.
         fn read(&self, reuse_recent: bool, last_run_end: Option<u64>, now: u64) -> Read {
-            self.read_slowly(reuse_recent, last_run_end, now, Duration::ZERO)
+            self.read_gated(reuse_recent, last_run_end, now, Duration::ZERO, None)
         }
 
         /// [`Self::read`] whose upstream read returns `delay` after Git answered.
-        fn read_slowly(
+        fn read_gated(
             &self,
             reuse_recent: bool,
             last_run_end: Option<u64>,
             now: u64,
             delay: Duration,
+            in_fetch: Option<&dyn Fn()>,
         ) -> Read {
             let git = self.git_cli();
             let counting = CountingRepo {
@@ -2065,6 +2073,7 @@ mod tests {
                 fetches: std::cell::Cell::new(0),
                 slot_held_while_fetching: std::cell::Cell::new(true),
                 delay,
+                in_fetch,
             };
             let env = PublicationEnv {
                 git: &counting,
@@ -2371,11 +2380,37 @@ mod tests {
     fn two_overlapping_status_reads_both_report_the_fetched_continuity() {
         let p = Published::new("overlap");
         p.publish(None, None, NOW).expect("published");
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (second_tx, second_rx) = std::sync::mpsc::channel::<()>();
+        let p = &p;
         std::thread::scope(|scope| {
-            let first =
-                scope.spawn(|| p.read_slowly(false, None, NOW + 1, Duration::from_millis(800)));
-            std::thread::sleep(Duration::from_millis(300));
-            let second = p.read(false, None, NOW + 1);
+            let first = scope.spawn(move || {
+                // Slack after the release, so the second read is waiting
+                // before this one finishes.
+                p.read_gated(
+                    false,
+                    None,
+                    NOW + 1,
+                    Duration::from_millis(300),
+                    Some(&|| {
+                        let _ = inside_tx.send(());
+                        let _ = release_rx.recv();
+                    }),
+                )
+            });
+            // The second read starts once the first holds the fetch slot
+            // and is inside its fetch.
+            inside_rx
+                .recv()
+                .expect("the first read is inside its fetch");
+            let second = scope.spawn(move || {
+                let _ = second_tx.send(());
+                p.read(false, None, NOW + 1)
+            });
+            second_rx.recv().expect("the second read has started");
+            release_tx.send(()).expect("release the first read");
+            let second = second.join().expect("the second read");
             let first = first.join().expect("the first read");
             assert_eq!(first.status.state, "current", "{:?}", first.status);
             assert_eq!(second.status.state, "current", "{:?}", second.status);
@@ -2388,15 +2423,24 @@ mod tests {
     #[test]
     fn a_fetch_in_flight_across_a_publish_is_not_kept() {
         let p = Published::new("fetch-across-publish");
+        let (captured_tx, captured_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let p = &p;
         std::thread::scope(|scope| {
-            let slow = scope.spawn(|| {
+            let slow = scope.spawn(move || {
                 let git = p.git_cli();
                 let counting = CountingRepo {
                     git: &git,
                     setup: &p.device.setup,
                     fetches: std::cell::Cell::new(0),
                     slot_held_while_fetching: std::cell::Cell::new(true),
-                    delay: Duration::from_millis(1500),
+                    delay: Duration::ZERO,
+                    in_fetch: Some(&|| {
+                        // The epoch is captured and the fetch has answered.
+                        // The publish pushes after this point.
+                        let _ = captured_tx.send(());
+                        let _ = release_rx.recv();
+                    }),
                 };
                 let env = PublicationEnv {
                     git: &counting,
@@ -2412,7 +2456,9 @@ mod tests {
                 )
                 .expect("observed")
             });
-            std::thread::sleep(Duration::from_millis(500));
+            captured_rx
+                .recv()
+                .expect("the observation is inside its fetch");
             p.publish(None, None, NOW + 1).expect("published");
             let kept = || {
                 let generation = p.device.setup.generation();
@@ -2423,6 +2469,7 @@ mod tests {
             };
             let after_publish = kept();
             assert!(after_publish.is_some(), "the publish's own read is kept");
+            release_tx.send(()).expect("release the observation");
             slow.join().expect("the slow observation");
             assert_eq!(kept(), after_publish, "the late fetch did not replace it");
         });
