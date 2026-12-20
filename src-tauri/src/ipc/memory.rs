@@ -207,6 +207,21 @@ pub fn observe_memory(
     factory: EngineFactory<'_>,
     now: u64,
 ) -> Result<MemoryStatusDto, ShellError> {
+    observe_reading(setup, executables, factory, now).map(|(status, _)| status)
+}
+
+/// [`observe_memory`], also returning the domain continuity the status was
+/// built from, so a caller needs no round trip through the wire tokens.
+///
+/// # Errors
+///
+/// As [`observe_memory`].
+pub(crate) fn observe_reading(
+    setup: &MemorySetup,
+    executables: &ExecutableState,
+    factory: EngineFactory<'_>,
+    now: u64,
+) -> Result<(MemoryStatusDto, MemoryContinuity), ShellError> {
     let generation = setup.generation();
     let view = setup.resolve(executables).map_err(config_unavailable)?;
     let probe = match &view.target {
@@ -232,12 +247,8 @@ pub fn observe_memory(
         BinaryStanding::ApprovalStale => BinaryTag::ApprovalStale,
         BinaryStanding::Approved { .. } => BinaryTag::Approved,
     };
-    Ok(status_dto(
-        &continuity,
-        &stored,
-        binary,
-        view.target.as_ref(),
-    ))
+    let status = status_dto(&continuity, &stored, binary, view.target.as_ref());
+    Ok((status, continuity))
 }
 
 /// Set the memory repository and project, then observe. Nothing is stored
@@ -469,8 +480,9 @@ mod tests {
     use crate::executable_state::{CandidateId, ExecutableState};
     use crate::ipc::dto::ShellErrorCode;
     use crate::ipc::provider::probe_candidate;
-    use crate::memory_state::{MemorySetup, MemoryTarget, StoredReading};
+    use crate::memory_state::{BinaryStanding, MemorySetup, MemoryTarget, StoredReading};
     use omnifrons_adapters::EngramCli;
+    use omnifrons_app::memory_sync::MemorySyncPort as _;
     use omnifrons_domain::executable::Sha256Digest;
     use omnifrons_domain::memory_sync::MemoryContinuity;
 
@@ -1010,5 +1022,79 @@ mod tests {
         assert!(
             observe_memory(&device.setup, &device.executables, &device.factory(), NOW).is_err()
         );
+    }
+
+    /// An observation that started before a new configuration and finishes
+    /// after it must not leave its reading behind: it describes the old
+    /// target. The fake hangs, so the observation spans the configuration.
+    #[test]
+    fn an_observation_finishing_after_a_new_configuration_is_not_stored() {
+        let device = Device::ready("late-observation");
+        assert!(device.setup.reusable_reading(NOW).is_some(), "control");
+        device.modes(&["hang"]);
+        std::thread::scope(|scope| {
+            let observer = scope.spawn(|| {
+                observe_memory(&device.setup, &device.executables, &device.factory(), NOW)
+            });
+            std::thread::sleep(Duration::from_millis(1500));
+            let other = device.root().join("other-repo");
+            std::fs::create_dir_all(&other).expect("other repository");
+            device
+                .setup
+                .configure(&MemoryTarget {
+                    repository: other,
+                    project: "other".to_string(),
+                })
+                .expect("configured while the observation hangs");
+            observer.join().expect("the observation finished").ok();
+        });
+        assert!(
+            device.setup.reusable_reading(NOW).is_none(),
+            "the late reading described the old target"
+        );
+    }
+
+    /// The project bound is 256 bytes, not characters: 256 pass, 257 are
+    /// refused, and the adapter itself runs nothing for 257.
+    #[test]
+    fn the_project_name_is_bounded_in_bytes_by_configure_and_by_the_adapter() {
+        let device = Device::ready("project-bound");
+        let repo = device.repo();
+        let configure = |project: &str| {
+            configure_memory(
+                &device.setup,
+                &device.executables,
+                &device.factory(),
+                repo.to_str().expect("utf-8"),
+                project,
+                NOW,
+            )
+            .map_err(|error| error.code)
+        };
+        assert!(configure(&"p".repeat(256)).is_ok());
+        assert_eq!(
+            configure(&"p".repeat(257)).err(),
+            Some(ShellErrorCode::MemoryProjectInvalid)
+        );
+        assert!(configure(&"é".repeat(128)).is_ok(), "256 bytes");
+        assert_eq!(
+            configure(&"é".repeat(129)).err(),
+            Some(ShellErrorCode::MemoryProjectInvalid),
+            "258 bytes"
+        );
+        let BinaryStanding::Approved { path, digest } = device
+            .setup
+            .resolve(&device.executables)
+            .expect("resolved")
+            .binary
+        else {
+            panic!("the binary is approved");
+        };
+        let cli = (device.factory())(path, digest);
+        let before = device.runs();
+        assert!(cli.status(&repo, &"p".repeat(257)).is_err());
+        assert_eq!(device.runs(), before, "a 257-byte name ran nothing");
+        cli.status(&repo, &"p".repeat(256)).expect("256 bytes read");
+        assert_eq!(device.runs(), before + 1);
     }
 }
