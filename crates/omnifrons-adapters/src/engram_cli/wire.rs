@@ -101,9 +101,27 @@ pub(super) fn parse_export(stdout: &[u8], project: &str) -> Option<ExportPrinted
             .map(ExportPrinted::Created);
     }
     let expected = format!(
-        "Nothing new to sync for project \"{project}\" \u{2014} all memories already exported."
+        "Nothing new to sync for project {} \u{2014} all memories already exported.",
+        go_quoted(project)
     );
     (answer == expected).then_some(ExportPrinted::NothingNew)
+}
+
+/// `project` quoted the way Engram's Go `%q` prints it: in double quotes,
+/// with a backslash before a quote or a backslash. Project names never hold
+/// control characters (`is_valid_project`); a name Go would escape further
+/// does not match, so its answer reads as unreadable, never as nothing new.
+fn go_quoted(project: &str) -> String {
+    let mut quoted = String::with_capacity(project.len() + 2);
+    quoted.push('"');
+    for character in project.chars() {
+        if matches!(character, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(character);
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// The chunk ids of the manifest, in file order. An empty or whitespace-only
@@ -251,6 +269,13 @@ mod tests {
             "Nothing new to sync for project \"p\" \u{2014} all memories already exported.\n";
         assert_eq!(
             parse_export(nothing.as_bytes(), "p"),
+            Some(ExportPrinted::NothingNew)
+        );
+        // Engram quotes the project with Go's `%q`: a quote or a backslash in
+        // an accepted project name is escaped in its answer.
+        let escaped = "Nothing new to sync for project \"a\\\"b\\\\c\" \u{2014} all memories already exported.\n";
+        assert_eq!(
+            parse_export(escaped.as_bytes(), "a\"b\\c"),
             Some(ExportPrinted::NothingNew)
         );
         for (bad, project) in [
