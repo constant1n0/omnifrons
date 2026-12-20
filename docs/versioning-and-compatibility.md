@@ -72,9 +72,20 @@ Automatic cross-device claim is not a 1.0 guarantee until the planned handoff an
 
 ### Synchronization states
 
-Public states include at least `local`, `prepared`, `publication-pending`, `published-unverified`, `claimable`, `claimed`, `stale`, `forked`, `conflicted`, `offline`, `uncertain`, `aborted`, and `failed`. User-facing wording must preserve these distinctions.
+Public states include at least `local`, `prepared`, `publication-pending`, `published-unverified`, `claimable`, `claimed`, `current`, `stale`, `forked`, `conflicted`, `offline`, `uncertain`, `aborted`, and `failed`. User-facing wording must preserve these distinctions.
+
+`current` is the memory continuity state that says the memory is replicated up to a watermark. It is emitted only with a proving watermark, an Engram chunk id carried beside it, and never without one; a state that cannot show that proof is `uncertain`. Adding it rides this compatibility policy: the handoff envelope's minor 2 carries it, and a reader that does not know it still reads the legacy `uncertain` memory record (see Handoff envelope minor 2 below).
 
 `Workspace Git roaming` and the `Engram Git Sync profile` are different mechanisms. Each data plane has one observed active authority. Switching Engram Git Sync to Engram Cloud remains unsupported automation until the planned roaming and migration protocols define a quiesced, reversible cutover; the UI must block or label any manual change as externally managed and unverified.
+
+### Handoff envelope minor 2
+
+Handoff envelope 1.2 (`omnifrons.handoff-envelope/1.2`) adds the observed memory plane under the policy above, so no major bump is needed:
+
+- An observed plane is written at minor 2 with `memory.observed.state`, `memory.observed.reason` and, only for `current`, `memory.observed.watermark`. The values are the Engram Git Sync continuity tokens; the watermark is a chunk id.
+- The legacy `memory.state` and `memory.reason` records stay `uncertain` and `no-sync-profile`, so a 1.1 reader accepts the envelope, keeps the new records as unknown fields (HTP-001-R13) and reads the memory as not travelling, which is the safe reading. This was checked against the 1.1 parser, which returns the legacy plane and the three records as extras.
+- A vector whose memory plane is not observed is still written at minor 1, byte for byte as before, and an envelope with no vector at minor 0.
+- A 1.2 parser reads 1.0, 1.1 and 1.2. In 1.2 it validates the observed records strictly (known tokens only, `current` requires a valid watermark, a watermark without `current` is refused); a 1.2 text without them is not observed. A 1.1 text carrying an observed record is refused, because the record belongs to 1.2.
 
 ### Built-in harness behavior
 

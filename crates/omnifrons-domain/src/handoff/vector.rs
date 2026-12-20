@@ -9,10 +9,11 @@
 //! - the **runtime plane**: the source adapter's id and how its last run
 //!   ended. Only a proven end travels, because prepare refuses a run that
 //!   is not observed ended with every descendant stopped;
-//! - the **memory plane**: always `uncertain`, reason `no-sync-profile`.
-//!   No Engram synchronization profile exists to observe it, so a
-//!   receiver never renders the handoff `claimable` (the pre-alpha
-//!   exception to HTP-001-R4 and RSP-001-R9).
+//! - the **memory plane**: the legacy records are always `uncertain`,
+//!   reason `no-sync-profile`, so a receiver never renders the handoff
+//!   `claimable` from them (the pre-alpha exception to HTP-001-R4 and
+//!   RSP-001-R9). From envelope minor 2 the plane may also carry what the
+//!   Engram Git Sync profile observed on the source device.
 //!
 //! Knowledge and delivery files ride the workspace commit with no plane
 //! record. Nothing signs the vector, and it names no source device and no
@@ -23,6 +24,7 @@
 
 use super::credential_scan::{ContentScan, scan_content};
 use super::ids::LogicalAgentId;
+use crate::memory_sync::MemoryContinuity;
 use crate::switch_brief::BRIEF_GOAL_MAX_BYTES;
 
 /// The task a handoff carries: the goal the resumed harness receives,
@@ -251,31 +253,61 @@ pub struct RuntimePlane {
 }
 
 /// The memory plane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// Whatever the variant, the legacy records stay `uncertain` and
+/// `no-sync-profile` ([`Self::state`], [`Self::reason`]), so an envelope
+/// reader older than minor 2 still accepts the envelope and reads the memory
+/// as not travelling. The observed continuity travels beside them, from
+/// envelope minor 2 ([`Self::observed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryPlane {
     /// No synchronization profile observed the memory: `uncertain`,
     /// reason `no-sync-profile`. The memory does not travel.
     NotObserved,
+    /// The Engram Git Sync profile observed the memory on the source
+    /// device (RSP-001 Profile A).
+    Observed(MemoryContinuity),
+}
+
+impl std::hash::Hash for MemoryPlane {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::NotObserved => 0_u8.hash(state),
+            Self::Observed(continuity) => {
+                1_u8.hash(state);
+                continuity.state().hash(state);
+                continuity.reason().hash(state);
+                continuity.watermark().hash(state);
+            }
+        }
+    }
 }
 
 impl MemoryPlane {
-    /// The plane's state token.
+    /// The legacy state token: `uncertain` for every variant, frozen so
+    /// older readers accept the envelope.
     #[must_use]
-    pub const fn state(self) -> &'static str {
+    pub const fn state(&self) -> &'static str {
+        "uncertain"
+    }
+
+    /// The legacy reason token: `no-sync-profile` for every variant.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        "no-sync-profile"
+    }
+
+    /// The observed continuity, when a profile observed the memory.
+    #[must_use]
+    pub const fn observed(&self) -> Option<&MemoryContinuity> {
         match self {
-            Self::NotObserved => "uncertain",
+            Self::NotObserved => None,
+            Self::Observed(continuity) => Some(continuity),
         }
     }
 
-    /// The reason token.
-    #[must_use]
-    pub const fn reason(self) -> &'static str {
-        match self {
-            Self::NotObserved => "no-sync-profile",
-        }
-    }
-
-    /// The plane `state` and `reason` name, if this build knows it.
+    /// The plane the legacy `state` and `reason` records name, if this
+    /// build knows it: always [`Self::NotObserved`].
     #[must_use]
     pub fn parse(state: &str, reason: &str) -> Option<Self> {
         (state == Self::NotObserved.state() && reason == Self::NotObserved.reason())

@@ -675,7 +675,7 @@ fn send_and_claim_with_a_vector(sandbox: &Sandbox) -> Claimed {
             memory: MemoryPlane::NotObserved,
         })
     );
-    let memory = previewed.vector.as_ref().expect("a vector").memory;
+    let memory = previewed.vector.as_ref().expect("a vector").memory.clone();
     assert_eq!(
         (memory.state(), memory.reason()),
         ("uncertain", "no-sync-profile")

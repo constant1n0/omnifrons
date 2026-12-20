@@ -27,7 +27,7 @@ use std::fmt::Write as _;
 use crate::adapter::{AgentPrompt, PromptError};
 use crate::executable::Sha256Digest;
 use crate::handoff::ids::HandoffId;
-use crate::handoff::vector::{RunOutcome, StateVector};
+use crate::handoff::vector::{MemoryPlane, RunOutcome, StateVector};
 use crate::redaction::scrub_secrets;
 use crate::scope::ProcessTerminalState;
 use crate::switch_checkpoint::{
@@ -150,12 +150,7 @@ pub fn render_resume_brief(
         vector.runtime.adapter.as_str(),
         run_sentence(vector.runtime.run)
     );
-    let _ = writeln!(
-        out,
-        "Memory: the memory did not travel: {} ({}), so nothing proves the source's memory reached this device.",
-        vector.memory.state(),
-        vector.memory.reason()
-    );
+    out.push_str(&memory_line(&vector.memory));
     out.push_str(match condition {
         WorktreeCondition::Unchanged => {
             "Workspace: the claimed worktree is at the handoff commit with no change since the claim.\n"
@@ -432,4 +427,27 @@ fn cut_to_bound(text: &str) -> String {
     out.push_str(TRUNCATED);
     out.push_str(FOOTER);
     out
+}
+
+/// The brief's memory line. An observed plane states the continuity and the
+/// reason verbatim (`uncertain` is never softened), plus the watermark for
+/// `current`; the memory itself never travels with the handoff.
+fn memory_line(plane: &MemoryPlane) -> String {
+    match plane.observed() {
+        None => format!(
+            "Memory: the memory did not travel: {} ({}), so nothing proves the source's memory reached this device.\n",
+            plane.state(),
+            plane.reason()
+        ),
+        Some(observed) => {
+            let detail = observed.watermark().map_or_else(
+                || observed.reason().as_str().to_string(),
+                |watermark| format!("{}, watermark {watermark}", observed.reason().as_str()),
+            );
+            format!(
+                "Memory: the source device observed its memory as {} ({detail}); the memory did not travel with the handoff, so nothing proves it reached this device.\n",
+                observed.state().as_str()
+            )
+        }
+    }
 }

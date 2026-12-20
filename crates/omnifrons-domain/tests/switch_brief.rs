@@ -441,6 +441,9 @@ mod resume {
     use omnifrons_domain::handoff::vector::{
         AdapterToken, HandoffTask, MemoryPlane, RunOutcome, RuntimePlane, StateVector,
     };
+    use omnifrons_domain::memory_sync::{
+        ChunkId, ContinuityReason, ContinuityState, MemoryContinuity,
+    };
     use omnifrons_domain::switch_brief::{BRIEF_MAX_BYTES, WorktreeCondition, render_resume_brief};
 
     fn handoff() -> HandoffId {
@@ -486,6 +489,69 @@ mod resume {
         assert!(brief.contains("Resume state: ready\n"), "{brief}");
         assert!(brief.contains("Unresolved risks: none.\n"), "{brief}");
         assert!(brief.ends_with("[End of startup brief]\n"));
+    }
+
+    fn memory_line(plane: MemoryPlane) -> String {
+        let vector = StateVector {
+            memory: plane,
+            ..vector(None, RunOutcome::NoRun)
+        };
+        let brief = render_resume_brief(&handoff(), &vector, WorktreeCondition::Unchanged);
+        brief
+            .lines()
+            .find(|line| line.starts_with("Memory:"))
+            .expect("a memory line")
+            .to_string()
+    }
+
+    #[test]
+    fn an_observed_plane_states_its_continuity_and_reason_verbatim() {
+        for (state, reason, tokens) in [
+            (
+                ContinuityState::Stale,
+                ContinuityReason::PendingImport,
+                "stale (pending-import)",
+            ),
+            (
+                ContinuityState::Conflicted,
+                ContinuityReason::ManifestConflict,
+                "conflicted (manifest-conflict)",
+            ),
+            (
+                ContinuityState::Uncertain,
+                ContinuityReason::ExportUnproven,
+                "uncertain (export-unproven)",
+            ),
+        ] {
+            let plane = MemoryPlane::Observed(
+                MemoryContinuity::without_watermark(state, reason).expect("not current"),
+            );
+            assert_eq!(
+                memory_line(plane),
+                format!(
+                    "Memory: the source device observed its memory as {tokens}; the memory did not travel with the handoff, so nothing proves it reached this device."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_current_observed_plane_adds_its_watermark() {
+        let plane = MemoryPlane::Observed(MemoryContinuity::current(
+            ChunkId::parse("0a1b2c3d").expect("a chunk id"),
+        ));
+        assert_eq!(
+            memory_line(plane),
+            "Memory: the source device observed its memory as current (watermark-published, watermark 0a1b2c3d); the memory did not travel with the handoff, so nothing proves it reached this device."
+        );
+    }
+
+    #[test]
+    fn a_not_observed_plane_keeps_its_exact_memory_line() {
+        assert_eq!(
+            memory_line(MemoryPlane::NotObserved),
+            "Memory: the memory did not travel: uncertain (no-sync-profile), so nothing proves the source's memory reached this device."
+        );
     }
 
     #[test]

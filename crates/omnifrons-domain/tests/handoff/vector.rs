@@ -9,6 +9,7 @@ use omnifrons_domain::handoff::ids::{
 use omnifrons_domain::handoff::vector::{
     AdapterToken, HandoffTask, MemoryPlane, RunOutcome, RuntimePlane, StateVector, TaskError,
 };
+use omnifrons_domain::memory_sync::{ChunkId, ContinuityReason, ContinuityState, MemoryContinuity};
 
 const ROOT: &str = "1111111111111111111111111111111111111111";
 const BASE: &str = "2222222222222222222222222222222222222222";
@@ -367,6 +368,225 @@ fn a_newer_minor_keeps_the_vector_and_its_unknown_records() {
     assert_eq!(
         parsed.extra_fields(),
         [("runtime.version".to_string(), "9.9".to_string())]
+    );
+    assert_eq!(parsed.encode(), text);
+}
+
+// -- Envelope 1.2: the observed memory plane (RSP-001 D5; T2 S4d) --
+
+const WATERMARK: &str = "0a1b2c3d";
+
+fn observed(state: ContinuityState, reason: ContinuityReason) -> MemoryPlane {
+    MemoryPlane::Observed(MemoryContinuity::without_watermark(state, reason).expect("not current"))
+}
+
+fn current_plane() -> MemoryPlane {
+    MemoryPlane::Observed(MemoryContinuity::current(
+        ChunkId::parse(WATERMARK).expect("a chunk id"),
+    ))
+}
+
+fn with_memory(memory: MemoryPlane) -> StateVector {
+    StateVector {
+        memory,
+        ..vector(
+            Some("finish the parser in src/lib.rs"),
+            RunOutcome::Exited { code: Some(0) },
+        )
+    }
+}
+
+/// The legacy records, then the 1.2 observed ones.
+fn observed_records(extra: &[(&str, &str)]) -> String {
+    vector_records(None, None) + &extra.iter().map(|(k, v)| rec(k, v)).collect::<String>()
+}
+
+#[test]
+fn an_observed_plane_keeps_the_legacy_records_frozen_and_exposes_its_continuity() {
+    let plane = observed(ContinuityState::Stale, ContinuityReason::PendingImport);
+    assert_eq!(plane.state(), "uncertain");
+    assert_eq!(plane.reason(), "no-sync-profile");
+    assert_eq!(current_plane().state(), "uncertain");
+    assert_eq!(current_plane().reason(), "no-sync-profile");
+    assert_eq!(MemoryPlane::NotObserved.observed(), None);
+    assert_eq!(
+        plane.observed().map(MemoryContinuity::state),
+        Some(ContinuityState::Stale)
+    );
+}
+
+#[test]
+fn every_observed_state_round_trips_at_minor_2() {
+    let planes = [
+        (
+            observed(ContinuityState::Stale, ContinuityReason::PendingImport),
+            vec![
+                ("memory.observed.state", "stale"),
+                ("memory.observed.reason", "pending-import"),
+            ],
+        ),
+        (
+            observed(
+                ContinuityState::Conflicted,
+                ContinuityReason::ManifestConflict,
+            ),
+            vec![
+                ("memory.observed.state", "conflicted"),
+                ("memory.observed.reason", "manifest-conflict"),
+            ],
+        ),
+        (
+            observed(ContinuityState::Uncertain, ContinuityReason::ExportUnproven),
+            vec![
+                ("memory.observed.state", "uncertain"),
+                ("memory.observed.reason", "export-unproven"),
+            ],
+        ),
+        (
+            current_plane(),
+            vec![
+                ("memory.observed.state", "current"),
+                ("memory.observed.reason", "watermark-published"),
+                ("memory.observed.watermark", WATERMARK),
+            ],
+        ),
+    ];
+    for (plane, records) in planes {
+        let envelope = Envelope::new(fields(Some(with_memory(plane.clone())))).expect("valid");
+        assert_eq!(envelope.minor(), Envelope::OBSERVED_MEMORY_MINOR);
+        assert_eq!(Envelope::OBSERVED_MEMORY_MINOR, 2);
+        let expected = head("omnifrons.handoff-envelope/1.2") + &observed_records(&records);
+        assert_eq!(envelope.encode(), expected);
+        let parsed = Envelope::parse(&expected).expect("parses");
+        assert_eq!(parsed, envelope);
+        assert_eq!(
+            parsed.fields().vector.as_ref().map(|v| &v.memory),
+            Some(&plane)
+        );
+    }
+}
+
+#[test]
+fn a_not_observed_vector_is_still_written_at_minor_1_byte_for_byte() {
+    let envelope = Envelope::new(fields(Some(vector(
+        Some("finish the parser in src/lib.rs"),
+        RunOutcome::Exited { code: Some(0) },
+    ))))
+    .expect("valid");
+    assert_eq!(envelope.minor(), 1);
+    assert_eq!(
+        envelope.encode(),
+        head("omnifrons.handoff-envelope/1.1") + &vector_records(None, None)
+    );
+}
+
+#[test]
+fn a_minor_2_envelope_without_observed_records_reads_as_not_observed() {
+    let text = head("omnifrons.handoff-envelope/1.2") + &vector_records(None, None);
+    let parsed = Envelope::parse(&text).expect("parses");
+    let memory = parsed.fields().vector.as_ref().map(|v| v.memory.clone());
+    assert_eq!(memory, Some(MemoryPlane::NotObserved));
+}
+
+#[test]
+fn a_current_state_needs_a_valid_watermark_and_nothing_else_carries_one() {
+    let base = [
+        ("memory.observed.state", "current"),
+        ("memory.observed.reason", "watermark-published"),
+    ];
+    let refused = |extra: &[(&str, &str)]| {
+        Envelope::parse(&(head("omnifrons.handoff-envelope/1.2") + &observed_records(extra)))
+    };
+    // `current` without a watermark.
+    assert_eq!(
+        refused(&base),
+        Err(EnvelopeError::MissingField("memory.observed.watermark"))
+    );
+    // `current` with a malformed watermark.
+    for bad in ["", "0A1B2C3D", "0a1b2c3", "0a1b2c3d4", "zzzzzzzz"] {
+        let mut records = base.to_vec();
+        records.push(("memory.observed.watermark", bad));
+        assert_eq!(
+            refused(&records),
+            Err(EnvelopeError::InvalidValue("memory.observed.watermark")),
+            "watermark {bad:?}"
+        );
+    }
+    // A watermark beside any state other than `current`.
+    assert_eq!(
+        refused(&[
+            ("memory.observed.state", "stale"),
+            ("memory.observed.reason", "pending-import"),
+            ("memory.observed.watermark", WATERMARK),
+        ]),
+        Err(EnvelopeError::InvalidValue("memory.observed.watermark"))
+    );
+}
+
+#[test]
+fn unknown_or_partial_observed_records_are_refused() {
+    let refused = |extra: &[(&str, &str)]| {
+        Envelope::parse(&(head("omnifrons.handoff-envelope/1.2") + &observed_records(extra)))
+    };
+    assert_eq!(
+        refused(&[
+            ("memory.observed.state", "in-sync"),
+            ("memory.observed.reason", "pending-import"),
+        ]),
+        Err(EnvelopeError::InvalidValue("memory.observed.state"))
+    );
+    assert_eq!(
+        refused(&[
+            ("memory.observed.state", "stale"),
+            ("memory.observed.reason", "watermark-behind"),
+        ]),
+        Err(EnvelopeError::InvalidValue("memory.observed.reason"))
+    );
+    assert_eq!(
+        refused(&[("memory.observed.state", "stale")]),
+        Err(EnvelopeError::MissingField("memory.observed.reason"))
+    );
+    assert_eq!(
+        refused(&[("memory.observed.reason", "pending-import")]),
+        Err(EnvelopeError::MissingField("memory.observed.state"))
+    );
+    assert_eq!(
+        refused(&[("memory.observed.watermark", WATERMARK)]),
+        Err(EnvelopeError::MissingField("memory.observed.state"))
+    );
+}
+
+#[test]
+fn a_minor_1_envelope_holding_observed_records_is_refused() {
+    let text = head("omnifrons.handoff-envelope/1.1")
+        + &observed_records(&[
+            ("memory.observed.state", "stale"),
+            ("memory.observed.reason", "pending-import"),
+        ]);
+    assert_eq!(
+        Envelope::parse(&text),
+        Err(EnvelopeError::InvalidValue("memory.observed.state"))
+    );
+    let minor_0 = head("omnifrons.handoff-envelope/1.0") + &rec("memory.observed.state", "stale");
+    assert_eq!(
+        Envelope::parse(&minor_0),
+        Err(EnvelopeError::InvalidValue("memory.observed.state"))
+    );
+}
+
+#[test]
+fn a_higher_unknown_minor_still_reads_the_observed_plane_and_keeps_its_extras() {
+    let text = head("omnifrons.handoff-envelope/1.3")
+        + &observed_records(&[
+            ("memory.observed.state", "stale"),
+            ("memory.observed.reason", "pending-import"),
+            ("signature", "later"),
+        ]);
+    let parsed = Envelope::parse(&text).expect("parses");
+    assert_eq!(parsed.minor(), 3);
+    assert_eq!(
+        parsed.extra_fields(),
+        [("signature".to_string(), "later".to_string())]
     );
     assert_eq!(parsed.encode(), text);
 }

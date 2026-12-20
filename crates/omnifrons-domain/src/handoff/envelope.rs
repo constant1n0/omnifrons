@@ -28,12 +28,22 @@
 //! `runtime.run`, `memory.state`, `memory.reason`) and every one but
 //! `task` is required. A 1.0 reader keeps them as unknown fields. A
 //! minor-0 text holding a vector record is refused.
+//!
+//! Minor 2 adds the observed memory plane (`memory.observed.state`,
+//! `memory.observed.reason` and, only for `current`,
+//! `memory.observed.watermark`). The legacy `memory.state` and
+//! `memory.reason` records stay `uncertain` and `no-sync-profile`, so a 1.1
+//! reader accepts the text and keeps the new records as unknown fields. A
+//! minor-1 text holding an observed record is refused, and so is a minor-2
+//! observed record the parser cannot read strictly.
 
 use super::ids::{
     GitObjectId, HandoffId, LogicalAgentId, ManagedRef, ManifestDigest, ProjectIdentity,
 };
 use super::records::{self, FramingError};
 use super::state::HandoffState;
+use crate::memory_sync::{ChunkId, ContinuityReason, ContinuityState, MemoryContinuity};
+
 use super::vector::{
     AdapterToken, HandoffTask, MemoryPlane, RunOutcome, RuntimePlane, StateVector, TaskError,
 };
@@ -117,7 +127,7 @@ pub enum EnvelopeError {
 }
 
 /// The known keys, in encoding order.
-const KEYS: [&str; 14] = [
+const KEYS: [&str; 17] = [
     "handoff",
     "agent",
     "project",
@@ -132,15 +142,28 @@ const KEYS: [&str; 14] = [
     "runtime.run",
     "memory.state",
     "memory.reason",
+    "memory.observed.state",
+    "memory.observed.reason",
+    "memory.observed.watermark",
 ];
 
 /// The vector's keys, which only minor 1 and later hold.
-const VECTOR_KEYS: [&str; 5] = [
+const VECTOR_KEYS: [&str; 8] = [
     "task",
     "runtime.adapter",
     "runtime.run",
     "memory.state",
     "memory.reason",
+    "memory.observed.state",
+    "memory.observed.reason",
+    "memory.observed.watermark",
+];
+
+/// The observed memory records, which only minor 2 and later hold.
+const OBSERVED_MEMORY_KEYS: [&str; 3] = [
+    "memory.observed.state",
+    "memory.observed.reason",
+    "memory.observed.watermark",
 ];
 
 impl Envelope {
@@ -149,16 +172,23 @@ impl Envelope {
     /// The schema major this build reads and writes.
     pub const MAJOR: u32 = 1;
     /// The schema minor this build writes when the fields hold a state
-    /// vector.
+    /// vector whose memory plane is not observed: the legacy memory records
+    /// only, byte for byte what a 1.1 writer wrote.
     pub const MINOR: u32 = 1;
+    /// The schema minor this build writes when the vector's memory plane is
+    /// observed: the legacy records stay `uncertain`/`no-sync-profile`, so a
+    /// 1.1 reader keeps the `memory.observed.*` records as unknown fields
+    /// (HTP-001-R13) and reads the memory as not travelling.
+    pub const OBSERVED_MEMORY_MINOR: u32 = 2;
     /// The schema minor of fields without a state vector: the workspace
     /// plane alone.
     pub const WORKSPACE_ONLY_MINOR: u32 = 0;
     /// The largest envelope text a parser reads.
     pub const MAX_BYTES: usize = 256 * 1024;
 
-    /// The envelope of `fields`: at [`Self::MINOR`] with a state vector,
-    /// at [`Self::WORKSPACE_ONLY_MINOR`] without one.
+    /// The envelope of `fields`: at [`Self::OBSERVED_MEMORY_MINOR`] with an
+    /// observed memory plane, at [`Self::MINOR`] with any other state
+    /// vector, at [`Self::WORKSPACE_ONLY_MINOR`] without one.
     ///
     /// # Errors
     ///
@@ -172,10 +202,10 @@ impl Envelope {
         if fields.predecessor.as_ref() == Some(&fields.handoff) {
             return Err(EnvelopeError::PredecessorIsSelf);
         }
-        let minor = if fields.vector.is_some() {
-            Self::MINOR
-        } else {
-            Self::WORKSPACE_ONLY_MINOR
+        let minor = match &fields.vector {
+            Some(vector) if vector.memory.observed().is_some() => Self::OBSERVED_MEMORY_MINOR,
+            Some(_) => Self::MINOR,
+            None => Self::WORKSPACE_ONLY_MINOR,
         };
         Ok(Self {
             fields,
@@ -247,6 +277,17 @@ impl Envelope {
             records::push(&mut out, "runtime.run", &vector.runtime.run.as_token());
             records::push(&mut out, "memory.state", vector.memory.state());
             records::push(&mut out, "memory.reason", vector.memory.reason());
+            if let Some(observed) = vector.memory.observed() {
+                records::push(&mut out, "memory.observed.state", observed.state().as_str());
+                records::push(
+                    &mut out,
+                    "memory.observed.reason",
+                    observed.reason().as_str(),
+                );
+                if let Some(watermark) = observed.watermark() {
+                    records::push(&mut out, "memory.observed.watermark", watermark.as_str());
+                }
+            }
         }
         for (key, value) in &self.extra {
             records::push(&mut out, key, value);
@@ -264,7 +305,9 @@ impl Envelope {
     /// `published-unverified`, a claim other than `manual`, a vector record
     /// in a minor-0 text, a missing or malformed vector record from minor
     /// 1 (a run end that is not proven, a memory plane other than
-    /// `uncertain`/`no-sync-profile`), a task [`HandoffTask::new`]
+    /// `uncertain`/`no-sync-profile`), an observed memory record in a
+    /// minor-1 text, an unknown, partial or watermark-inconsistent observed
+    /// memory plane from minor 2, a task [`HandoffTask::new`]
     /// refuses, or what [`Self::new`] refuses.
     pub fn parse(text: &str) -> Result<Self, EnvelopeError> {
         if text.len() > Self::MAX_BYTES {
@@ -330,7 +373,7 @@ impl Envelope {
                 }
                 None
             } else {
-                Some(parse_vector(&optional)?)
+                Some(parse_vector(&optional, minor)?)
             },
         };
         let mut envelope = Self::new(fields)?;
@@ -343,6 +386,7 @@ impl Envelope {
 /// The vector a minor-1 or later text holds, from its known records.
 fn parse_vector<'a>(
     optional: &dyn Fn(&'static str) -> Option<&'a str>,
+    minor: u32,
 ) -> Result<StateVector, EnvelopeError> {
     let required = |name: &'static str| optional(name).ok_or(EnvelopeError::MissingField(name));
     let task = optional("task")
@@ -358,13 +402,58 @@ fn parse_vector<'a>(
     if state != MemoryPlane::NotObserved.state() {
         return Err(EnvelopeError::InvalidValue("memory.state"));
     }
-    let memory =
+    let legacy =
         MemoryPlane::parse(state, reason).ok_or(EnvelopeError::InvalidValue("memory.reason"))?;
+    let memory = if minor >= Envelope::OBSERVED_MEMORY_MINOR {
+        parse_observed_memory(optional)?.map_or(legacy, MemoryPlane::Observed)
+    } else {
+        if let Some(key) = OBSERVED_MEMORY_KEYS
+            .into_iter()
+            .find(|key| optional(key).is_some())
+        {
+            return Err(EnvelopeError::InvalidValue(key));
+        }
+        legacy
+    };
     Ok(StateVector {
         task,
         runtime: RuntimePlane { adapter, run },
         memory,
     })
+}
+
+/// The observed memory continuity a minor-2 or later text holds, strictly:
+/// known tokens only, `current` with a valid watermark, a watermark with no
+/// other state refused. `None` when the text holds no observed record.
+fn parse_observed_memory<'a>(
+    optional: &dyn Fn(&'static str) -> Option<&'a str>,
+) -> Result<Option<MemoryContinuity>, EnvelopeError> {
+    if OBSERVED_MEMORY_KEYS
+        .into_iter()
+        .all(|key| optional(key).is_none())
+    {
+        return Ok(None);
+    }
+    let required = |name: &'static str| optional(name).ok_or(EnvelopeError::MissingField(name));
+    let state = ContinuityState::parse(required("memory.observed.state")?)
+        .ok_or(EnvelopeError::InvalidValue("memory.observed.state"))?;
+    let reason = ContinuityReason::parse(required("memory.observed.reason")?)
+        .ok_or(EnvelopeError::InvalidValue("memory.observed.reason"))?;
+    let watermark = optional("memory.observed.watermark");
+    if state == ContinuityState::Current {
+        if reason != ContinuityReason::WatermarkPublished {
+            return Err(EnvelopeError::InvalidValue("memory.observed.reason"));
+        }
+        let watermark = ChunkId::parse(required("memory.observed.watermark")?)
+            .map_err(invalid("memory.observed.watermark"))?;
+        return Ok(Some(MemoryContinuity::current(watermark)));
+    }
+    if watermark.is_some() {
+        return Err(EnvelopeError::InvalidValue("memory.observed.watermark"));
+    }
+    MemoryContinuity::without_watermark(state, reason)
+        .map(Some)
+        .map_err(invalid("memory.observed.state"))
 }
 
 /// A `map_err` adapter that reports `name` as malformed, whatever the
