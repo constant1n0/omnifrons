@@ -364,3 +364,284 @@ fn a_reading_is_reusable_up_to_and_including_24_hours() {
 fn a_reading_from_the_future_is_never_reused() {
     assert!(!reading_is_reusable(2_000, 1_000));
 }
+
+// ---- Delivery 2: publication evidence (S4c, S5, D1, D5, R10) ----
+
+use omnifrons_domain::memory_sync::{
+    FetchOutcome, MAX_READING_AGE_SECS, PublicationEvidence, PublishRecord,
+    derive_memory_continuity_with,
+};
+use std::collections::HashSet;
+
+const NOW: u64 = 2_000_000_000;
+const PUBLISHED: u64 = NOW - 3_600;
+
+fn id(hex: &str) -> ChunkId {
+    ChunkId::parse(hex).expect("valid chunk id")
+}
+
+fn set(ids: &[&str]) -> HashSet<ChunkId> {
+    ids.iter().map(|h| id(h)).collect()
+}
+
+fn fetched(upstream: &[&str], local: &[&str]) -> FetchOutcome {
+    FetchOutcome::Fetched {
+        upstream_chunks: set(upstream),
+        local_chunks: set(local),
+    }
+}
+
+fn ev(fetch: FetchOutcome) -> PublicationEvidence {
+    PublicationEvidence {
+        fetch,
+        last_publish: Some(PublishRecord {
+            watermark: id("aaaaaaaa"),
+            published_at_unix_secs: PUBLISHED,
+        }),
+        last_agent_run_end_unix_secs: None,
+        now_unix_secs: NOW,
+        remote_equals_workspace_remote: false,
+    }
+}
+
+fn healthy() -> PublicationEvidence {
+    ev(fetched(&["aaaaaaaa"], &["aaaaaaaa"]))
+}
+
+fn clean_probe() -> MemoryProbe {
+    read(Some(SUPPORTED), ManifestState::Present, Some(counts(0)))
+}
+
+fn with(probe: MemoryProbe, e: &PublicationEvidence) -> (ContinuityState, ContinuityReason) {
+    let c = derive_memory_continuity_with(probe, Some(e));
+    (c.state(), c.reason())
+}
+
+#[test]
+fn a_published_watermark_on_the_remote_is_current() {
+    let c = derive_memory_continuity_with(clean_probe(), Some(&healthy()));
+    assert_eq!(c.state(), ContinuityState::Current);
+    assert_eq!(c.reason(), ContinuityReason::WatermarkPublished);
+    assert_eq!(c.watermark(), Some(&id("aaaaaaaa")));
+}
+
+#[test]
+fn none_evidence_is_identical_to_delivery_one_for_every_probe() {
+    let probes = [
+        MemoryProbe::NotConfigured,
+        MemoryProbe::BinaryUnapproved,
+        read(None, ManifestState::Present, Some(counts(0))),
+        read(Some(SUPPORTED), ManifestState::Conflicted, None),
+        read(Some(SUPPORTED), ManifestState::Present, None),
+        read(Some(SUPPORTED), ManifestState::Present, Some(counts(2))),
+        clean_probe(),
+        read(
+            Some(EngramVersion {
+                major: 3,
+                minor: 8,
+                patch: 0,
+            }),
+            ManifestState::Absent,
+            Some(counts(0)),
+        ),
+    ];
+    for p in probes {
+        assert_eq!(
+            derive_memory_continuity_with(p, None),
+            derive_memory_continuity(p)
+        );
+    }
+}
+
+#[test]
+fn steps_one_to_three_win_over_every_piece_of_evidence() {
+    let mut e = healthy();
+    e.remote_equals_workspace_remote = true;
+    let cases = [
+        (
+            MemoryProbe::NotConfigured,
+            ContinuityState::Uncertain,
+            ContinuityReason::NotConfigured,
+        ),
+        (
+            MemoryProbe::BinaryUnapproved,
+            ContinuityState::Uncertain,
+            ContinuityReason::BinaryUnapproved,
+        ),
+        (
+            read(
+                Some(EngramVersion {
+                    major: 3,
+                    minor: 8,
+                    patch: 0,
+                }),
+                ManifestState::Present,
+                Some(counts(0)),
+            ),
+            ContinuityState::Uncertain,
+            ContinuityReason::EngramVersionUnsupported,
+        ),
+        (
+            read(Some(SUPPORTED), ManifestState::Conflicted, None),
+            ContinuityState::Conflicted,
+            ContinuityReason::ManifestConflict,
+        ),
+        (
+            read(Some(SUPPORTED), ManifestState::Present, None),
+            ContinuityState::Uncertain,
+            ContinuityReason::StatusUnreadable,
+        ),
+    ];
+    for (probe, state, reason) in cases {
+        assert_eq!(with(probe, &e), (state, reason));
+        let mut unreachable = e.clone();
+        unreachable.fetch = FetchOutcome::Unreachable;
+        assert_eq!(with(probe, &unreachable), (state, reason));
+    }
+}
+
+#[test]
+fn a_public_remote_is_an_authority_conflict_above_stale_and_offline() {
+    let mut e = ev(FetchOutcome::Unreachable);
+    e.remote_equals_workspace_remote = true;
+    let pending = read(Some(SUPPORTED), ManifestState::Present, Some(counts(3)));
+    for probe in [clean_probe(), pending] {
+        assert_eq!(
+            with(probe, &e),
+            (
+                ContinuityState::AuthorityConflict,
+                ContinuityReason::PublicRemote
+            )
+        );
+    }
+}
+
+#[test]
+fn pending_import_is_stale_above_offline_and_publication_evidence() {
+    let pending = read(Some(SUPPORTED), ManifestState::Present, Some(counts(1)));
+    for fetch in [
+        FetchOutcome::Unreachable,
+        FetchOutcome::NoUpstream,
+        fetched(&["aaaaaaaa"], &["aaaaaaaa"]),
+    ] {
+        assert_eq!(
+            with(pending, &ev(fetch)),
+            (ContinuityState::Stale, ContinuityReason::PendingImport)
+        );
+    }
+}
+
+#[test]
+fn an_upstream_chunk_missing_locally_is_stale() {
+    let e = ev(fetched(&["aaaaaaaa", "bbbbbbbb"], &["aaaaaaaa"]));
+    assert_eq!(
+        with(clean_probe(), &e),
+        (ContinuityState::Stale, ContinuityReason::PendingImport)
+    );
+}
+
+#[test]
+fn a_local_only_chunk_does_not_make_it_stale() {
+    let e = ev(fetched(&["aaaaaaaa"], &["aaaaaaaa", "cccccccc"]));
+    assert_eq!(with(clean_probe(), &e).0, ContinuityState::Current);
+}
+
+#[test]
+fn an_unreachable_remote_is_offline() {
+    assert_eq!(
+        with(clean_probe(), &ev(FetchOutcome::Unreachable)),
+        (
+            ContinuityState::Offline,
+            ContinuityReason::RemoteUnreachable
+        )
+    );
+}
+
+#[test]
+fn no_upstream_is_export_unproven() {
+    assert_eq!(
+        with(clean_probe(), &ev(FetchOutcome::NoUpstream)),
+        (ContinuityState::Uncertain, ContinuityReason::ExportUnproven)
+    );
+}
+
+#[test]
+fn no_ledger_publish_is_export_unproven() {
+    let mut e = healthy();
+    e.last_publish = None;
+    assert_eq!(
+        with(clean_probe(), &e),
+        (ContinuityState::Uncertain, ContinuityReason::ExportUnproven)
+    );
+}
+
+#[test]
+fn a_future_dated_publish_is_export_unproven() {
+    let mut e = healthy();
+    e.last_publish.as_mut().unwrap().published_at_unix_secs = NOW + 1;
+    assert_eq!(
+        with(clean_probe(), &e),
+        (ContinuityState::Uncertain, ContinuityReason::ExportUnproven)
+    );
+}
+
+#[test]
+fn a_publish_at_exactly_now_is_trusted() {
+    let mut e = healthy();
+    e.last_publish.as_mut().unwrap().published_at_unix_secs = NOW;
+    assert_eq!(with(clean_probe(), &e).0, ContinuityState::Current);
+}
+
+#[test]
+fn a_watermark_missing_upstream_is_publication_pending() {
+    let e = ev(fetched(&["bbbbbbbb"], &["bbbbbbbb"]));
+    assert_eq!(
+        with(clean_probe(), &e),
+        (
+            ContinuityState::PublicationPending,
+            ContinuityReason::ExportNotPublished
+        )
+    );
+}
+
+#[test]
+fn a_run_ending_after_the_publish_is_publication_pending() {
+    let mut e = healthy();
+    e.last_agent_run_end_unix_secs = Some(PUBLISHED + 1);
+    assert_eq!(
+        with(clean_probe(), &e),
+        (
+            ContinuityState::PublicationPending,
+            ContinuityReason::ExportNotPublished
+        )
+    );
+}
+
+#[test]
+fn a_run_ending_exactly_at_the_publish_keeps_it_current() {
+    let mut e = healthy();
+    e.last_agent_run_end_unix_secs = Some(PUBLISHED);
+    assert_eq!(with(clean_probe(), &e).0, ContinuityState::Current);
+}
+
+#[test]
+fn a_run_ending_before_the_publish_keeps_it_current() {
+    let mut e = healthy();
+    e.last_agent_run_end_unix_secs = Some(PUBLISHED - 1);
+    assert_eq!(with(clean_probe(), &e).0, ContinuityState::Current);
+}
+
+#[test]
+fn a_publish_exactly_24_hours_old_is_current_and_one_second_more_is_not() {
+    let mut e = healthy();
+    e.last_publish.as_mut().unwrap().published_at_unix_secs = NOW - MAX_READING_AGE_SECS;
+    assert_eq!(with(clean_probe(), &e).0, ContinuityState::Current);
+    e.last_publish.as_mut().unwrap().published_at_unix_secs = NOW - MAX_READING_AGE_SECS - 1;
+    assert_eq!(
+        with(clean_probe(), &e),
+        (
+            ContinuityState::PublicationPending,
+            ContinuityReason::ExportNotPublished
+        )
+    );
+}

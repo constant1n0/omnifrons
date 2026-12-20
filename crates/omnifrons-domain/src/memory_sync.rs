@@ -395,3 +395,125 @@ pub const fn derive_memory_continuity(probe: MemoryProbe) -> MemoryContinuity {
         _ => MemoryContinuity::plain(S::Uncertain, R::StatusUnreadable),
     }
 }
+
+/// What the shell's fetch of the memory repository found (delivery 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchOutcome {
+    /// The fetch succeeded. Both sets list chunk ids from the manifest: the
+    /// one at the upstream head and the one in the local working copy.
+    Fetched {
+        /// Chunk ids in the manifest at the fetched upstream head.
+        upstream_chunks: std::collections::HashSet<ChunkId>,
+        /// Chunk ids in the local manifest.
+        local_chunks: std::collections::HashSet<ChunkId>,
+    },
+    /// The remote could not be reached.
+    Unreachable,
+    /// The memory repository has no upstream configured.
+    NoUpstream,
+}
+
+/// The last product-run "Publish memory" the R12 ledger records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishRecord {
+    /// The chunk id the publish exported (the watermark).
+    pub watermark: ChunkId,
+    /// When the publish completed, in UTC unix seconds.
+    pub published_at_unix_secs: u64,
+}
+
+/// The publication evidence the shell gathers in delivery 2. The domain has
+/// no clock, IO or Git: the shell reads them and passes the facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationEvidence {
+    /// The fetch outcome.
+    pub fetch: FetchOutcome,
+    /// The last product-run publish from the ledger, if any.
+    pub last_publish: Option<PublishRecord>,
+    /// When the latest agent run ended on this device (UTC unix seconds).
+    pub last_agent_run_end_unix_secs: Option<u64>,
+    /// The current time (UTC unix seconds).
+    pub now_unix_secs: u64,
+    /// RSP-001 R10: the memory repository's remote equals a workspace
+    /// remote.
+    pub remote_equals_workspace_remote: bool,
+}
+
+/// Derives memory continuity with delivery 2's publication evidence.
+///
+/// With `None` it is exactly [`derive_memory_continuity`]. With evidence the
+/// order extends S4c:
+///
+/// 1. `uncertain`: `not-configured`, `binary-unapproved`,
+///    `engram-version-unsupported`;
+/// 2. `conflicted` `manifest-conflict`;
+/// 3. `uncertain` `status-unreadable`;
+/// 4. `authority-conflict` `public-remote`;
+/// 5. `stale` `pending-import`: pending import above 0, or the upstream
+///    manifest holds a chunk the local manifest lacks;
+/// 6. `offline` `remote-unreachable`: the fetch failed;
+/// 7. `uncertain` `export-unproven`: no upstream, no ledger publish, or a
+///    publish dated after `now` (nothing proves an export reached a remote);
+/// 8. `publication-pending` `export-not-published`, per S5: "It stays
+///    `current` while the published chunk is on the remote, nothing is
+///    pending import, no agent run has finished on this machine since the
+///    publish, and less than 24 h have passed (D1)". So it is pending when
+///    the watermark is not in the upstream manifest, an agent run ended
+///    after the publish, or the publish is older than 24 hours;
+/// 9. otherwise `current` (`watermark-published`), proven by the watermark
+///    (D5).
+#[must_use]
+pub fn derive_memory_continuity_with(
+    probe: MemoryProbe,
+    evidence: Option<&PublicationEvidence>,
+) -> MemoryContinuity {
+    use ContinuityReason as R;
+    use ContinuityState as S;
+    let base = derive_memory_continuity(probe);
+    let Some(ev) = evidence else {
+        return base;
+    };
+    // Steps 1-3 keep delivery 1's order; step 4 sits right after them.
+    let readable = matches!(
+        (base.state(), base.reason()),
+        (S::Uncertain, R::ExportUnproven | R::PendingImport) | (S::Stale, R::PendingImport)
+    );
+    if !readable {
+        return base;
+    }
+    if ev.remote_equals_workspace_remote {
+        return MemoryContinuity::plain(S::AuthorityConflict, R::PublicRemote);
+    }
+    if base.state() == S::Stale {
+        return base;
+    }
+    let (upstream, local) = match &ev.fetch {
+        FetchOutcome::Unreachable => {
+            return MemoryContinuity::plain(S::Offline, R::RemoteUnreachable);
+        }
+        FetchOutcome::NoUpstream => return base,
+        FetchOutcome::Fetched {
+            upstream_chunks,
+            local_chunks,
+        } => (upstream_chunks, local_chunks),
+    };
+    if !upstream.is_subset(local) {
+        return MemoryContinuity::plain(S::Stale, R::PendingImport);
+    }
+    let Some(publish) = &ev.last_publish else {
+        return base;
+    };
+    if publish.published_at_unix_secs > ev.now_unix_secs {
+        return base;
+    }
+    let ran_after = ev
+        .last_agent_run_end_unix_secs
+        .is_some_and(|end| end > publish.published_at_unix_secs);
+    if !upstream.contains(&publish.watermark)
+        || ran_after
+        || !reading_is_reusable(publish.published_at_unix_secs, ev.now_unix_secs)
+    {
+        return MemoryContinuity::plain(S::PublicationPending, R::ExportNotPublished);
+    }
+    MemoryContinuity::current(publish.watermark.clone())
+}
