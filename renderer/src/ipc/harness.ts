@@ -26,6 +26,7 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 
 import type { HandoffDetailCode, HandoffDetailShellError, HandoffShellCode } from './handoff'
+import type { MemoryShellCode } from './memory'
 import type { ProviderShellCode } from './provider'
 import type { VaultShellCode } from './vault'
 
@@ -553,6 +554,12 @@ export type ShellErrorCode =
    * once in `./provider.ts`, whose wrappers answer them.
    */
   | ProviderShellCode
+  /**
+   * The Engram Git Sync profile's own codes (`memory_configure`'s refusals,
+   * `memory-config-unavailable`, and `memory_approve`'s `memory-not-engram`):
+   * declared once in `./memory.ts`.
+   */
+  | MemoryShellCode
 
 /** `changed-since-approval`'s detail: both digests as short hex prefixes. */
 export interface ChangedSinceApprovalDetail {

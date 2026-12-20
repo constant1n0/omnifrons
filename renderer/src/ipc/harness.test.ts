@@ -1884,6 +1884,10 @@ describe('slice 5b closed sets', () => {
         case 'over-limit':
         case 'observation-unavailable':
         case 'transfer-in-flight':
+        case 'memory-repository-invalid':
+        case 'memory-project-invalid':
+        case 'memory-config-unavailable':
+        case 'memory-not-engram':
           return code
         default: {
           const unreachable: never = code
@@ -2017,8 +2021,12 @@ describe('slice 5b closed sets', () => {
       'over-limit',
       'observation-unavailable',
       'transfer-in-flight',
+      'memory-repository-invalid',
+      'memory-project-invalid',
+      'memory-config-unavailable',
+      'memory-not-engram',
     ]
-    expect(new Set(codes).size).toBe(124)
+    expect(new Set(codes).size).toBe(128)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -4104,6 +4112,10 @@ const SHELL_ERROR_CODES = [
   'over-limit',
   'observation-unavailable',
   'transfer-in-flight',
+  'memory-repository-invalid',
+  'memory-project-invalid',
+  'memory-config-unavailable',
+  'memory-not-engram',
 ] as const
 /** Every token {@link ApprovalStatus} declares. */
 const APPROVAL_STATUSES = ['active', 'revoked'] as const

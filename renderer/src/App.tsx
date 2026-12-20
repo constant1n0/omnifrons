@@ -5,6 +5,7 @@ import { ApprovalSurface } from './ApprovalSurface'
 import { HarnessPanel } from './HarnessPanel'
 import { onVaultRefresh, vaultCheck, vaultStatus, type Vault } from './ipc/vault'
 import { PanelErrorBoundary } from './PanelErrorBoundary'
+import { MemorySection } from './MemorySection'
 import { ProviderSection } from './ProviderSection'
 import { UntrustedText } from './UntrustedText'
 import { VaultBanner } from './VaultBanner'
@@ -165,6 +166,11 @@ export function App({ untrustedContent = DEFAULT_UNTRUSTED_CONTENT }: AppProps) 
           the vault, and independent of any workspace. */}
       <PanelErrorBoundary name="Proton Drive provider">
         <ProviderSection />
+      </PanelErrorBoundary>
+      {/* The memory observation (RSP-001 Profile A): device-level and
+          independent of any workspace; it only reads. */}
+      <PanelErrorBoundary name="Memory">
+        <MemorySection />
       </PanelErrorBoundary>
       {/* Each panel gets its own boundary, so a render-time throw in one
           costs that one panel and not the page. These three are siblings

@@ -154,8 +154,10 @@ impl EngramCli {
 
 /// A project name Engram takes as the value of `--project`: not blank, not
 /// starting with `-` (Engram rejects that, `main.go:224-231`), and one
-/// line.
-fn is_valid_project(project: &str) -> bool {
+/// line. Public so the shell validates a configured project by the very
+/// rule the adapter applies.
+#[must_use]
+pub fn is_valid_project(project: &str) -> bool {
     !project.trim().is_empty()
         && !project.starts_with('-')
         && !project.chars().any(char::is_control)

@@ -2504,6 +2504,18 @@ pub enum ShellErrorCode {
     /// whose transfer is already running (issue #269): the second call is
     /// refused before it touches the provider. Other commands proceed.
     TransferInFlight,
+    /// `memory_configure`: the memory repository is not an absolute path
+    /// to an existing directory. Nothing was stored.
+    MemoryRepositoryInvalid,
+    /// `memory_configure`: the Engram project name is not one Engram
+    /// accepts (blank, leading `-`, or not one line). Nothing was stored.
+    MemoryProjectInvalid,
+    /// The memory configuration (`memory.json`) could not be read or
+    /// written. The configuration is unchanged.
+    MemoryConfigUnavailable,
+    /// `memory_approve`: the probed file did not answer `engram version`
+    /// as Engram does, so it was not approved.
+    MemoryNotEngram,
 }
 
 /// Structured detail for a [`ShellError`], carrying values a fixed
@@ -8781,6 +8793,19 @@ mod tests {
                 "observation-unavailable",
             ),
             (ShellErrorCode::TransferInFlight, "transfer-in-flight"),
+            (
+                ShellErrorCode::MemoryRepositoryInvalid,
+                "memory-repository-invalid",
+            ),
+            (
+                ShellErrorCode::MemoryProjectInvalid,
+                "memory-project-invalid",
+            ),
+            (
+                ShellErrorCode::MemoryConfigUnavailable,
+                "memory-config-unavailable",
+            ),
+            (ShellErrorCode::MemoryNotEngram, "memory-not-engram"),
         ] {
             assert_eq!(
                 json(&ShellError::new(code, "m")),

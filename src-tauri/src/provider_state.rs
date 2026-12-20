@@ -89,7 +89,7 @@ impl std::fmt::Display for DeviceFileError {
 impl std::error::Error for DeviceFileError {}
 
 /// Read `file` up to `max` bytes; `None` when it does not exist.
-fn read_bounded(file: &Path, max: u64) -> Result<Option<Vec<u8>>, DeviceFileError> {
+pub(crate) fn read_bounded(file: &Path, max: u64) -> Result<Option<Vec<u8>>, DeviceFileError> {
     let handle = match std::fs::File::open(file) {
         Ok(handle) => handle,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -111,7 +111,7 @@ static SCRATCH_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// Replace `file` with `bytes` atomically and owner-only: the content is
 /// written and synced to a temporary file beside it, then renamed over it,
 /// so a crash leaves the old file or the new one, never a partial one.
-fn write_atomic(file: &Path, bytes: &[u8]) -> Result<(), DeviceFileError> {
+pub(crate) fn write_atomic(file: &Path, bytes: &[u8]) -> Result<(), DeviceFileError> {
     let dir = file.parent().ok_or(DeviceFileError::WriteFailed)?;
     let name = file
         .file_name()
@@ -259,7 +259,7 @@ impl ProviderConfigStore {
 
 /// An approval id as 16 lowercase hex characters, the wire convention of
 /// `ApprovalIdDto`.
-fn parse_approval_id(text: &str) -> Option<ApprovalId> {
+pub(crate) fn parse_approval_id(text: &str) -> Option<ApprovalId> {
     if text.len() != 16 || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }

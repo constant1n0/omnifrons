@@ -13,6 +13,7 @@ mod harness_log;
 mod health;
 mod ipc;
 mod lock_recovery;
+mod memory_state;
 mod outbox_state;
 mod provider_state;
 mod publication_state;
@@ -45,6 +46,7 @@ use ipc::handoff::{
     handoff_resume_prepare, handoff_resume_release, handoff_resume_release_preview,
     handoff_resume_start,
 };
+use ipc::memory::{memory_approve, memory_configure, memory_pick_and_probe, memory_status};
 use ipc::provider::{
     artifact_hydrate, artifact_retry_upload, provider_approve, provider_pick_and_probe,
     provider_status,
@@ -54,6 +56,7 @@ use ipc::recovery::{recovery_approve, recovery_list};
 use ipc::switch::{SwitchCheckpoints, switch_cancel, switch_prepare, switch_restart};
 use ipc::vault::{vault_check, vault_pick, vault_status};
 use ipc::wrong_root::{misplaced_list, misplaced_remedy, wrongroot_scan, wrongroot_status};
+use memory_state::MemorySetup;
 use omnifrons_supervisor::TokioProcessSupervisor;
 use outbox_state::OutboxState;
 use provider_state::ProviderSetup;
@@ -160,6 +163,10 @@ pub fn run() {
             // it (`crate::provider_state`): the approved binary's approval
             // id and path, read on use and never sent over IPC.
             app.manage(ProviderSetup::under(&store_dir));
+            // The Engram Git Sync profile's device configuration sits
+            // beside it (`crate::memory_state`): the memory repository,
+            // the Engram project and the approved binary's approval.
+            app.manage(MemorySetup::under(&store_dir));
             app.manage(ExecutableState::open(store_dir)?);
 
             // The closed, built-in adapter catalog and the single active-
@@ -204,6 +211,10 @@ pub fn run() {
             provider_status,
             provider_pick_and_probe,
             provider_approve,
+            memory_status,
+            memory_configure,
+            memory_pick_and_probe,
+            memory_approve,
             guidance_status,
             guidance_preview,
             guidance_apply,
