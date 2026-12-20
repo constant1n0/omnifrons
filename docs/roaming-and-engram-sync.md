@@ -110,6 +110,10 @@ Profile A is delivered for the pre-alpha, on Linux only, in two deliveries. Deli
 
 **How long a publish proves `current` (decided 2026-12-20).** Condition 2 above cannot be read from Engram, so Omnifrons proves it only at the moment it publishes. A publish stays `current` while the published chunk is in the manifest at the fetched upstream head, nothing is pending import, no agent run has ended on this machine since the publish, and at most 24 hours have passed (D1). When a run ends it becomes `publication-pending`, and the panel proposes publishing, never automatically (D2).
 
+**Publications are scoped to their target.** The ledger is device-wide, so every entry records its target: the Engram project and a SHA-256 fingerprint of the memory repository's canonical path (never the path, R12). A reading uses only the newest non-failed entry of the configured target. Reconfiguring to another project, or to another repository, therefore reads `uncertain` (`export-unproven`) with no watermark until that target is published, and returning to the first target counts its publish again. An entry that records no target matches none, and compaction keeps the newest non-failed entry of every target.
+
+**Every evidence read takes the publish guard.** The Memory status, the handoff's plane and the receiver's reading gather publication evidence under the same slot as Publish. While a publish runs they read without a fetch and never report `current`, and the observation that ends a publish runs while the publish still holds the slot.
+
 **Residuals.**
 
 - Memory saved outside Omnifrons after a publish is not detected: no Engram command says when the last memory was saved or how many are not yet exported, so the state reads `current` until a run ends or 24 hours pass.

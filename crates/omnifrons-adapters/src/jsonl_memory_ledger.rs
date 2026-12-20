@@ -6,9 +6,13 @@
 //! (`0o600` on unix when created), a `schema` on every line,
 //! `deny_unknown_fields`, `sync_data` before `append` returns, and a line
 //! that does not parse exactly, or of another schema, is
-//! [`LedgerError::Corrupt`]. A line holds the command (argv without paths),
-//! the outcome, the watermark before and after and the UTC time: never
-//! memory content, a path or a credential.
+//! [`LedgerError::Corrupt`]. A line holds its target (the Engram project and
+//! a SHA-256 fingerprint of the memory repository's canonical path, see
+//! [`ledger_target`]), the command (argv without paths), the outcome, the
+//! watermark before and after and the UTC time: never memory content, a
+//! path or a credential. The ledger is device-wide, so a reading uses only
+//! the entries of its own target; a line that records none matches no
+//! target.
 //!
 //! Unlike the journal, the file is bounded. Past [`MAX_ENTRIES`] entries the
 //! ledger is compacted to its last [`KEEP_ENTRIES`], atomically (a sibling
@@ -16,17 +20,22 @@
 //! reached after years of use and a line is a couple of hundred bytes: the
 //! file stays near a quarter of a megabyte at most. Keeping half rather than
 //! trimming one line makes the rewrite happen once per [`KEEP_ENTRIES`]
-//! publishes, not on every one. The one entry that matters for `current`,
-//! the last export that proved a watermark, is always among the newest, so
-//! compaction never drops what a later reading needs. A ledger that cannot
+//! publishes, not on every one. The entry that matters for `current`, the
+//! last export of a target that proved a watermark, is kept per target even
+//! behind a run of failures or of another target's entries, so compaction
+//! never drops what a later reading needs. A ledger that cannot
 //! be parsed is never compacted: its evidence is left as it is.
 
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
-use omnifrons_app::memory_sync::{LedgerEntry, LedgerError, LedgerOutcome, MemoryLedger};
+use omnifrons_app::memory_sync::{
+    LedgerEntry, LedgerError, LedgerOutcome, LedgerTarget, MemoryLedger,
+};
+use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::memory_sync::ChunkId;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 /// The only `schema` value this version writes or accepts.
 const SCHEMA_VERSION: u32 = 1;
@@ -46,6 +55,13 @@ const READ_LIMIT: u64 = 4 * 1024 * 1024;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Line {
     schema: u32,
+    /// The Engram project the call was for. A line without it (or without
+    /// `repository`) matches no target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<String>,
+    /// A SHA-256 hex digest of the memory repository's canonical path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository: Option<String>,
     command: Vec<String>,
     outcome: String,
     watermark_before: Option<String>,
@@ -57,6 +73,11 @@ impl Line {
     fn from_domain(entry: &LedgerEntry) -> Self {
         Self {
             schema: SCHEMA_VERSION,
+            project: entry.target.as_ref().map(|target| target.project.clone()),
+            repository: entry
+                .target
+                .as_ref()
+                .map(|target| target.repository.clone()),
             command: entry.command.clone(),
             outcome: entry.outcome.as_str().to_owned(),
             watermark_before: entry
@@ -81,13 +102,36 @@ impl Line {
                 .map_err(|_| LedgerError::Corrupt),
             None => Ok(None),
         };
+        let target = match (self.project, self.repository) {
+            (Some(project), Some(repository)) => Some(LedgerTarget {
+                project,
+                repository,
+            }),
+            _ => None,
+        };
         Ok(LedgerEntry {
+            target,
             command: self.command,
             outcome: LedgerOutcome::parse(&self.outcome).ok_or(LedgerError::Corrupt)?,
             watermark_before: watermark(self.watermark_before)?,
             watermark_after: watermark(self.watermark_after)?,
             at_unix_secs: self.at_unix_secs,
         })
+    }
+}
+
+/// The ledger target of the memory repository at `repository` for Engram
+/// project `project`: the project name and a SHA-256 hex digest of the
+/// repository's canonical path (the path as given when it cannot be
+/// canonicalized), so the ledger holds no path (R12) yet two repositories,
+/// or two spellings of a project, never share evidence.
+#[must_use]
+pub fn ledger_target(repository: &Path, project: &str) -> LedgerTarget {
+    let canonical = std::fs::canonicalize(repository).unwrap_or_else(|_| repository.to_path_buf());
+    let digest = Sha256::digest(canonical.as_os_str().to_string_lossy().as_bytes());
+    LedgerTarget {
+        project: project.to_owned(),
+        repository: Sha256Digest(digest.into()).to_hex(),
     }
 }
 
@@ -141,6 +185,9 @@ impl JsonlMemoryLedger {
         entry: &LedgerEntry,
         between: impl FnOnce(),
     ) -> Result<(), LedgerError> {
+        if entry.target.is_none() {
+            return Err(LedgerError::WriteFailed);
+        }
         let line = serde_json::to_string(&Line::from_domain(entry))
             .map_err(|_| LedgerError::WriteFailed)?;
         let _lock = Lock::exclusive(&self.path).map_err(|_| LedgerError::WriteFailed)?;
@@ -149,8 +196,8 @@ impl JsonlMemoryLedger {
         Ok(())
     }
 
-    /// Keep the last [`KEEP_ENTRIES`] lines (and the newest entry that did
-    /// not fail, wherever it is) when the ledger holds more than
+    /// Keep the last [`KEEP_ENTRIES`] lines (and, per target, the newest
+    /// entry that did not fail, wherever it is) when the ledger holds more than
     /// [`MAX_ENTRIES`], through a sibling file and a rename. Best effort: a
     /// ledger that cannot be read, or parsed, or rewritten is left as it is.
     fn compact(&self, between: impl FnOnce()) {
@@ -164,18 +211,31 @@ impl JsonlMemoryLedger {
             return;
         }
         let recent = parsed.len() - KEEP_ENTRIES;
-        let mut kept: Vec<&str> = Vec::with_capacity(KEEP_ENTRIES + 1);
-        // The publish that counts must outlive any run of failures.
-        if let Some((line, _)) = parsed[..recent]
-            .iter()
-            .rev()
-            .find(|(_, entry)| entry.outcome != LedgerOutcome::Failed)
-            && parsed[recent..]
+        // The publish that counts, of every target, must outlive any run of
+        // failures and any other target's entries.
+        let proves = |entry: &LedgerEntry, target: &LedgerTarget| {
+            entry.outcome != LedgerOutcome::Failed && entry.target.as_ref() == Some(target)
+        };
+        let mut older: Vec<usize> = Vec::new();
+        let mut seen: Vec<&LedgerTarget> = Vec::new();
+        for (index, (_, entry)) in parsed[..recent].iter().enumerate().rev() {
+            let Some(target) = entry.target.as_ref() else {
+                continue;
+            };
+            if seen.contains(&target) || entry.outcome == LedgerOutcome::Failed {
+                continue;
+            }
+            seen.push(target);
+            if !parsed[recent..]
                 .iter()
-                .all(|(_, entry)| entry.outcome == LedgerOutcome::Failed)
-        {
-            kept.push(line);
+                .any(|(_, later)| proves(later, target))
+            {
+                older.push(index);
+            }
         }
+        older.sort_unstable();
+        let mut kept: Vec<&str> = Vec::with_capacity(KEEP_ENTRIES + older.len());
+        kept.extend(older.iter().map(|&index| parsed[index].0));
         kept.extend(parsed[recent..].iter().map(|(line, _)| *line));
         between();
         let _ = self.rewrite(&kept);
@@ -339,12 +399,10 @@ impl MemoryLedger for JsonlMemoryLedger {
         self.append_locked(entry, || {})
     }
 
-    fn last_publish(&self) -> Result<Option<LedgerEntry>, LedgerError> {
-        Ok(self
-            .entries()?
-            .into_iter()
-            .rev()
-            .find(|entry| entry.outcome != LedgerOutcome::Failed))
+    fn last_publish(&self, target: &LedgerTarget) -> Result<Option<LedgerEntry>, LedgerError> {
+        Ok(self.entries()?.into_iter().rev().find(|entry| {
+            entry.outcome != LedgerOutcome::Failed && entry.target.as_ref() == Some(target)
+        }))
     }
 }
 
@@ -357,6 +415,10 @@ mod tests {
 
     fn entry(at: u64) -> LedgerEntry {
         LedgerEntry {
+            target: Some(LedgerTarget {
+                project: "omnifrons".to_owned(),
+                repository: "0".repeat(64),
+            }),
             command: ["engram", "sync"].map(String::from).to_vec(),
             outcome: LedgerOutcome::NothingNew,
             watermark_before: None,

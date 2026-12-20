@@ -23,13 +23,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use omnifrons_adapters::engram_cli::is_valid_project;
 use omnifrons_adapters::git_cli::GitCliOptions;
+use omnifrons_adapters::jsonl_memory_ledger::ledger_target;
 use omnifrons_adapters::{EngramCli, GitCli, JsonlMemoryLedger};
 use omnifrons_app::memory_repo::{
     FetchOutcome as RepoFetch, MemoryRepoError, MemoryRepoPort, PushOutcome, RemoteIdentity,
     RemoteUrl, RepoRemote, UpstreamManifest,
 };
 use omnifrons_app::memory_sync::{
-    ExportOutcome, LedgerEntry, LedgerOutcome, MemoryLedger as _, MemorySyncError,
+    ExportOutcome, LedgerEntry, LedgerOutcome, LedgerTarget, MemoryLedger as _, MemorySyncError,
     MemorySyncPort as _,
 };
 use omnifrons_domain::executable::Sha256Digest;
@@ -307,6 +308,8 @@ pub(crate) fn observe_reading(
 /// [`observe_reading`] with the publication evidence of delivery 2 when
 /// `env` is given (the same evidence [`observe_publication`] gathers), so a
 /// handoff can carry `current` with its watermark or propose publishing.
+/// With `env` it reads under the same guard as the status
+/// ([`observe_guarded`]): while a publish runs it does not fetch.
 ///
 /// # Errors
 ///
@@ -318,7 +321,7 @@ pub(crate) fn observe_reading_with(
     env: Option<&PublicationEnv<'_>>,
     now: u64,
 ) -> Result<(MemoryStatusDto, MemoryContinuity), ShellError> {
-    observe_inner(setup, executables, factory, env, FetchPlan::Always, now)
+    observe_guarded(setup, executables, factory, env, false, now)
 }
 
 /// What a receiver's claim needs from this device's memory (RSP-001-R9):
@@ -331,7 +334,8 @@ pub(crate) struct ReceiverReading {
     pub local_chunks: Option<HashSet<ChunkId>>,
 }
 
-/// Take the receiver's fresh delivery-2 reading, then read the local
+/// Take the receiver's delivery-2 reading (under the publish guard, as
+/// [`observe_reading_with`]), then read the local
 /// manifest's chunk ids through the Engram adapter (never its store).
 ///
 /// Blocking: it hashes and runs the approved binary, and may run Git.
@@ -346,8 +350,7 @@ pub(crate) fn observe_receiver(
     env: Option<&PublicationEnv<'_>>,
     now: u64,
 ) -> Result<ReceiverReading, ShellError> {
-    let (status, continuity) =
-        observe_inner(setup, executables, factory, env, FetchPlan::Always, now)?;
+    let (status, continuity) = observe_guarded(setup, executables, factory, env, false, now)?;
     let view = setup.resolve(executables).map_err(config_unavailable)?;
     let local_chunks = match (&view.target, &view.binary) {
         (Some(target), BinaryStanding::Approved { path, digest }) => factory(path.clone(), *digest)
@@ -367,8 +370,10 @@ pub(crate) fn observe_receiver(
 /// upstream, the ledger's last publish, the last agent run end and the R10
 /// remote check decide `current`, `publication-pending`, `offline`,
 /// `stale` and `authority-conflict`. It fetches, so it is network work
-/// bounded by the Git adapter's deadlines; it holds no lock while it does.
-/// Always fresh, and stored under the configuration generation captured
+/// bounded by the Git adapter's deadlines. It fetches under the fetch slot
+/// every publication-evidence read shares ([`observe_guarded`]): a publish
+/// that is running makes it read without a fetch, which is never `current`.
+/// Otherwise fresh, and stored under the configuration generation captured
 /// when it started, so a reading taken across a reconfiguration is dropped.
 ///
 /// Blocking: it hashes and runs the approved binary and runs Git.
@@ -376,6 +381,7 @@ pub(crate) fn observe_receiver(
 /// # Errors
 ///
 /// `memory-config-unavailable` when the configuration cannot be read.
+#[cfg(test)]
 pub fn observe_publication(
     setup: &MemorySetup,
     executables: &ExecutableState,
@@ -383,15 +389,7 @@ pub fn observe_publication(
     env: &PublicationEnv<'_>,
     now: u64,
 ) -> Result<MemoryStatusDto, ShellError> {
-    observe_inner(
-        setup,
-        executables,
-        factory,
-        Some(env),
-        FetchPlan::Always,
-        now,
-    )
-    .map(|(status, _)| status)
+    observe_guarded(setup, executables, factory, Some(env), false, now).map(|(status, _)| status)
 }
 
 /// The status the Memory section and the run-end proposal read (RSP-001
@@ -420,6 +418,32 @@ pub fn read_memory_status(
     reuse_recent: bool,
     now: u64,
 ) -> Result<MemoryStatusDto, ShellError> {
+    observe_guarded(setup, executables, factory, Some(env), reuse_recent, now)
+        .map(|(status, _)| status)
+}
+
+/// Every read of the publication evidence goes through here (the status,
+/// the handoff's plane, the receiver's reading): with `env` it takes the
+/// status slot first, so no evidence is gathered across an export or a push
+/// (Git's ref locks, and a fetch that describes a repository mid-publish).
+/// A running publish, or a fetch that outlasts the wait, makes it read
+/// without a fetch, which never proves `current`. Without `env` there is
+/// no evidence to gather, so nothing is fetched and no slot is taken.
+/// The slot is held until the reading is built.
+///
+/// Never call it while holding the [`MemorySetup::publish_slot`]: the locks
+/// are not reentrant. A publish observes with [`observe_inner`] instead.
+fn observe_guarded(
+    setup: &MemorySetup,
+    executables: &ExecutableState,
+    factory: EngineFactory<'_>,
+    env: Option<&PublicationEnv<'_>>,
+    reuse_recent: bool,
+    now: u64,
+) -> Result<(MemoryStatusDto, MemoryContinuity), ShellError> {
+    if env.is_none() {
+        return observe_inner(setup, executables, factory, None, FetchPlan::Always, now);
+    }
     let slot = setup.status_slot(Duration::from_secs(FETCH_WAIT_SECS));
     let plan = match (&slot, reuse_recent) {
         (StatusSlot::Publishing | StatusSlot::TimedOut, _) => FetchPlan::Skip,
@@ -429,7 +453,7 @@ pub fn read_memory_status(
         }
         (StatusSlot::Held { .. }, false) => FetchPlan::Always,
     };
-    observe_inner(setup, executables, factory, Some(env), plan, now).map(|(status, _)| status)
+    observe_inner(setup, executables, factory, env, plan, now)
 }
 
 fn observe_inner(
@@ -535,15 +559,24 @@ fn remote_facts(
     Ok((memory, equal))
 }
 
-/// The last non-failed export the ledger holds, as the domain's record. A
-/// ledger that does not exist (nothing was ever published) or cannot be
-/// read proves nothing. Reading never creates the file.
-fn last_publish(setup: &MemorySetup) -> Option<PublishRecord> {
+/// The ledger's key for the configured target: the project and a
+/// fingerprint of the repository's canonical path, never the path itself
+/// (R12). The ledger is device-wide, so only an entry of this key is
+/// evidence about this target.
+fn ledger_key(target: &MemoryTarget) -> LedgerTarget {
+    ledger_target(&target.repository, &target.project)
+}
+
+/// The last non-failed export of the configured `target` the ledger holds,
+/// as the domain's record. A ledger that does not exist (nothing was ever
+/// published) or cannot be read proves nothing, and neither does an entry
+/// of another project or repository. Reading never creates the file.
+fn last_publish(setup: &MemorySetup, target: &MemoryTarget) -> Option<PublishRecord> {
     if !setup.ledger_path().exists() {
         return None;
     }
     let ledger = JsonlMemoryLedger::open(setup.ledger_path().to_path_buf()).ok()?;
-    let entry = ledger.last_publish().ok()??;
+    let entry = ledger.last_publish(&ledger_key(target)).ok()??;
     Some(PublishRecord {
         watermark: entry.watermark_after?,
         published_at_unix_secs: entry.at_unix_secs,
@@ -617,7 +650,7 @@ fn gather_evidence(
     // visibility unverified (Publish refuses on the same read).
     let (has_remote, equal) = remote_facts(env, &target.repository)
         .map_or((true, false), |(memory, equal)| (!memory.is_empty(), equal));
-    let last_publish = last_publish(setup);
+    let last_publish = last_publish(setup, target);
     let fetch = if equal || pending_import > 0 {
         FetchOutcome::NoUpstream
     } else {
@@ -859,6 +892,7 @@ fn publish_steps(
         Err(_) => (LedgerOutcome::Failed, before.clone()),
     };
     let recorded = ledger.append(&LedgerEntry {
+        target: Some(ledger_key(&target)),
         command: export_command(&target.project),
         outcome,
         watermark_before: before,
@@ -950,15 +984,25 @@ pub fn publish_memory(
     env: &PublicationEnv<'_>,
     now: u64,
 ) -> Result<MemoryStatusDto, ShellError> {
-    {
-        let _slot = setup.publish_slot();
-        // The push changes what the upstream holds: no earlier fetch is
-        // evidence of it, whatever the steps end in.
-        let steps = publish_steps(setup, executables, factory, env, now);
-        setup.forget_fetch();
-        steps?;
-    }
-    observe_publication(setup, executables, factory, env, now)
+    // The slot is held through the closing observation too: no status read
+    // fetches across the export, the push or the fetch that proves them.
+    // The observation therefore reads with [`observe_inner`], never through
+    // a guard that would wait on the slot this publish holds.
+    let _slot = setup.publish_slot();
+    // The push changes what the upstream holds: no earlier fetch is
+    // evidence of it, whatever the steps end in.
+    let steps = publish_steps(setup, executables, factory, env, now);
+    setup.forget_fetch();
+    steps?;
+    observe_inner(
+        setup,
+        executables,
+        factory,
+        Some(env),
+        FetchPlan::Always,
+        now,
+    )
+    .map(|(status, _)| status)
 }
 
 fn unknown_candidate() -> ShellError {
@@ -2141,6 +2185,72 @@ mod tests {
         assert_eq!(p.status(None, None, NOW + 60).state, "current");
     }
 
+    impl Published {
+        /// Point the device at `repository` and `project` (Engram's own
+        /// validation applies), keeping its approved binary.
+        fn reconfigure(&self, repository: &Path, project: &str) {
+            configure_memory(
+                &self.device.setup,
+                &self.device.executables,
+                &self.device.factory(),
+                repository.to_str().expect("utf-8"),
+                project,
+                NOW,
+            )
+            .expect("reconfigured");
+        }
+    }
+
+    /// The ledger is device-wide, so a publish proves only the target it
+    /// was for (RSP-001 S5, R12): another project of the same repository
+    /// is not `current` on its watermark, and coming back to the first one
+    /// counts the publish again.
+    #[test]
+    fn a_publish_proves_only_its_project() {
+        let p = Published::new("scoped-project");
+        p.publish(None, None, NOW).expect("published");
+        assert_eq!(p.status(None, None, NOW + 1).state, "current");
+
+        p.reconfigure(&p.device.repo(), "another-project");
+        let other = p.status(None, None, NOW + 2);
+        assert_eq!(
+            tokens(&other),
+            ("uncertain", "export-unproven"),
+            "{other:?}"
+        );
+        assert_eq!(other.watermark, None, "no watermark of another project");
+        assert_eq!(other.last_published_at, None);
+
+        p.reconfigure(&p.device.repo(), "omnifrons");
+        let back = p.status(None, None, NOW + 3);
+        assert_eq!(tokens(&back), ("current", "watermark-published"));
+        assert_eq!(back.watermark.as_deref(), Some("a1b2c3d4"));
+    }
+
+    /// The same project name in another memory repository is another
+    /// target, and the ledger holds neither repository's path.
+    #[test]
+    fn a_publish_proves_only_its_repository_and_the_ledger_holds_no_path() {
+        let p = Published::new("scoped-repository");
+        p.publish(None, None, NOW).expect("published");
+        let other = p.other();
+
+        p.reconfigure(&other, "omnifrons");
+        let status = p.status(None, None, NOW + 1);
+        assert_eq!(
+            tokens(&status),
+            ("uncertain", "export-unproven"),
+            "{status:?}"
+        );
+        assert_eq!(status.watermark, None);
+
+        let ledger = p.ledger_lines().join("\n");
+        for path in [p.device.repo(), other] {
+            let path = path.to_str().expect("utf-8");
+            assert!(!ledger.contains(path), "no path in the ledger: {ledger}");
+        }
+    }
+
     #[test]
     fn an_unpublished_device_is_uncertain_and_reads_the_evidence() {
         let p = Published::new("unpublished");
@@ -2418,13 +2528,16 @@ mod tests {
         });
     }
 
-    /// A fetch that started before a publish and ends after it describes
-    /// the repository from before the push, and is not kept (R3-004).
+    /// A fetch that started before a publish cannot end after the push (R3-004):
+    /// every evidence read fetches under the slot a publish holds, so the
+    /// publish waits for the fetch in flight, and what is kept afterwards is
+    /// the publish's own read.
     #[test]
-    fn a_fetch_in_flight_across_a_publish_is_not_kept() {
+    fn a_publish_waits_for_a_fetch_in_flight_and_its_own_read_is_kept() {
         let p = Published::new("fetch-across-publish");
         let (captured_tx, captured_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let p = &p;
         std::thread::scope(|scope| {
             let slow = scope.spawn(move || {
@@ -2436,8 +2549,7 @@ mod tests {
                     slot_held_while_fetching: std::cell::Cell::new(true),
                     delay: Duration::ZERO,
                     in_fetch: Some(&|| {
-                        // The epoch is captured and the fetch has answered.
-                        // The publish pushes after this point.
+                        // The fetch has answered and holds the slot.
                         let _ = captured_tx.send(());
                         let _ = release_rx.recv();
                     }),
@@ -2459,19 +2571,27 @@ mod tests {
             captured_rx
                 .recv()
                 .expect("the observation is inside its fetch");
-            p.publish(None, None, NOW + 1).expect("published");
-            let kept = || {
-                let generation = p.device.setup.generation();
+            let publishing = scope.spawn(move || {
+                let status = p.publish(None, None, NOW + 1).expect("published");
+                let _ = done_tx.send(());
+                status
+            });
+            assert!(
+                done_rx.recv_timeout(Duration::from_millis(1500)).is_err(),
+                "the publish does not run across a fetch in flight"
+            );
+            release_tx.send(()).expect("release the observation");
+            slow.join().expect("the slow observation");
+            let status = publishing.join().expect("the publish");
+            assert_eq!(status.state, "current");
+            let generation = p.device.setup.generation();
+            assert!(
                 p.device
                     .setup
                     .recent_fetch(generation, NOW + 2, 1000)
-                    .map(|outcome| format!("{outcome:?}"))
-            };
-            let after_publish = kept();
-            assert!(after_publish.is_some(), "the publish's own read is kept");
-            release_tx.send(()).expect("release the observation");
-            slow.join().expect("the slow observation");
-            assert_eq!(kept(), after_publish, "the late fetch did not replace it");
+                    .is_some(),
+                "the publish's own read is kept"
+            );
         });
     }
 
@@ -2953,6 +3073,143 @@ mod tests {
         assert_eq!(
             memory.plane.observed().map(MemoryContinuity::state),
             Some(ContinuityState::Current)
+        );
+    }
+
+    // ---- Every evidence read goes through the publish guard ---------------
+
+    impl Published {
+        /// Run `read` over a Git port that counts its fetches and notes
+        /// whether the fetch slot was held while one ran.
+        fn counted<T>(
+            &self,
+            last_run_end: Option<u64>,
+            read: impl FnOnce(&PublicationEnv<'_>) -> T,
+        ) -> (T, u32, bool) {
+            let git = self.git_cli();
+            let counting = CountingRepo {
+                git: &git,
+                setup: &self.device.setup,
+                fetches: std::cell::Cell::new(0),
+                slot_held_while_fetching: std::cell::Cell::new(true),
+                delay: Duration::ZERO,
+                in_fetch: None,
+            };
+            let env = PublicationEnv {
+                git: &counting,
+                workspace: None,
+                last_run_end,
+            };
+            let value = read(&env);
+            (
+                value,
+                counting.fetches.get(),
+                counting.slot_held_while_fetching.get(),
+            )
+        }
+    }
+
+    /// The handoff's plane is publication evidence like the status: while a
+    /// publish runs it does not fetch and never reads `current`; with the
+    /// publish over it fetches under the slot and proves again.
+    #[test]
+    fn a_handoff_plane_read_during_a_publish_does_not_fetch_and_is_not_current() {
+        let p = Published::new("plane-during-publish");
+        p.publish(None, None, NOW).expect("published");
+        let slot = p.device.setup.publish_slot();
+        let (plane, fetches, _) = p.counted(None, |env| {
+            handoff_memory_plane(
+                &p.device.setup,
+                &p.device.executables,
+                &p.device.factory(),
+                Some(env),
+                NOW + 1,
+            )
+        });
+        drop(slot);
+        assert_eq!(fetches, 0, "no fetch while a publish runs");
+        assert_ne!(
+            plane.observed().map(MemoryContinuity::state),
+            Some(ContinuityState::Current),
+            "no fetch proves nothing"
+        );
+
+        let (after, fetches, held) = p.counted(None, |env| {
+            handoff_memory_plane(
+                &p.device.setup,
+                &p.device.executables,
+                &p.device.factory(),
+                Some(env),
+                NOW + 2,
+            )
+        });
+        assert_eq!(fetches, 1);
+        assert!(held, "the fetch ran under the slot");
+        assert_eq!(
+            after.observed().map(MemoryContinuity::state),
+            Some(ContinuityState::Current)
+        );
+    }
+
+    /// The receiver's reading has the same rule.
+    #[test]
+    fn a_receiver_read_during_a_publish_does_not_fetch_and_is_not_current() {
+        let p = Published::new("receiver-during-publish");
+        p.publish(None, None, NOW).expect("published");
+        let slot = p.device.setup.publish_slot();
+        let (memory, fetches, _) = p.counted(None, |env| {
+            receiver_memory(
+                &p.device.setup,
+                &p.device.executables,
+                &p.device.factory(),
+                Some(env),
+                NOW + 1,
+            )
+        });
+        drop(slot);
+        assert_eq!(fetches, 0, "no fetch while a publish runs");
+        assert_ne!(
+            memory.plane.observed().map(MemoryContinuity::state),
+            Some(ContinuityState::Current)
+        );
+
+        let (after, fetches, held) = p.counted(None, |env| {
+            receiver_memory(
+                &p.device.setup,
+                &p.device.executables,
+                &p.device.factory(),
+                Some(env),
+                NOW + 2,
+            )
+        });
+        assert_eq!((fetches, held), (1, true), "under the slot");
+        assert_eq!(
+            after.plane.observed().map(MemoryContinuity::state),
+            Some(ContinuityState::Current)
+        );
+    }
+
+    /// The observation a publish ends with runs while the publish still
+    /// holds the slot, so no status read can fetch across it.
+    #[test]
+    fn the_post_publish_observation_runs_under_the_publish_slot() {
+        let p = Published::new("post-publish-guard");
+        let (status, fetches, held) = p.counted(None, |env| {
+            publish_memory(
+                &p.device.setup,
+                &p.device.executables,
+                &p.device.factory(),
+                env,
+                NOW,
+            )
+            .expect("published")
+        });
+        assert_eq!(status.state, "current");
+        assert_eq!(fetches, 1, "the observation fetched once");
+        assert!(held, "the observation's fetch ran under the slot");
+        assert!(
+            p.device.setup.try_fetch_slot().is_some(),
+            "the slot is free again"
         );
     }
 }

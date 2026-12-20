@@ -149,11 +149,26 @@ impl LedgerOutcome {
     }
 }
 
+/// What a ledger entry's publication is about: the Engram project and a
+/// fingerprint of the memory repository (never its path, R12). The ledger is
+/// device-wide, so evidence of one target is never evidence of another: a
+/// reading counts only the entries of the target it is configured for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LedgerTarget {
+    /// The Engram project the export was for.
+    pub project: String,
+    /// A SHA-256 hex digest of the memory repository's canonical path.
+    pub repository: String,
+}
+
 /// One line of the device-local memory ledger (RSP-001-R12): what a publish
 /// ran, how it ended, and the watermark on either side. Never memory
 /// content, a path or a credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerEntry {
+    /// The target the call was for. `None` only for a line that records none
+    /// (it matches no target); appending `None` is refused.
+    pub target: Option<LedgerTarget>,
     /// The command's argv without any path, for example
     /// `["engram", "sync", "--project", "omnifrons"]`.
     pub command: Vec<String>,
@@ -193,12 +208,13 @@ pub trait MemoryLedger {
     /// made durable.
     fn append(&mut self, entry: &LedgerEntry) -> Result<(), LedgerError>;
 
-    /// The newest entry that did not fail: the last export that proves a
-    /// watermark. `None` for a ledger without one.
+    /// The newest entry of `target` that did not fail: the last export that
+    /// proves a watermark for it. An entry of another target, or one that
+    /// records none, is never returned. `None` for a ledger without one.
     ///
     /// # Errors
     ///
     /// Returns [`LedgerError::Unreadable`] when the ledger cannot be read,
     /// or [`LedgerError::Corrupt`] when a line of it is not an entry.
-    fn last_publish(&self) -> Result<Option<LedgerEntry>, LedgerError>;
+    fn last_publish(&self, target: &LedgerTarget) -> Result<Option<LedgerEntry>, LedgerError>;
 }

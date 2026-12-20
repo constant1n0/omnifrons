@@ -4,8 +4,12 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use omnifrons_adapters::jsonl_memory_ledger::{JsonlMemoryLedger, KEEP_ENTRIES, MAX_ENTRIES};
-use omnifrons_app::memory_sync::{LedgerEntry, LedgerError, LedgerOutcome, MemoryLedger};
+use omnifrons_adapters::jsonl_memory_ledger::{
+    JsonlMemoryLedger, KEEP_ENTRIES, MAX_ENTRIES, ledger_target,
+};
+use omnifrons_app::memory_sync::{
+    LedgerEntry, LedgerError, LedgerOutcome, LedgerTarget, MemoryLedger,
+};
 use omnifrons_domain::memory_sync::ChunkId;
 
 struct TempDir(PathBuf);
@@ -37,13 +41,32 @@ fn chunk(id: &str) -> ChunkId {
     ChunkId::parse(id).expect("a chunk id")
 }
 
+/// The target the plain fixtures publish for.
+fn target() -> LedgerTarget {
+    LedgerTarget {
+        project: "omnifrons".to_owned(),
+        repository: "ab".repeat(32),
+    }
+}
+
 fn entry(
     outcome: LedgerOutcome,
     before: Option<&str>,
     after: Option<&str>,
     at: u64,
 ) -> LedgerEntry {
+    entry_for(&target(), outcome, before, after, at)
+}
+
+fn entry_for(
+    target: &LedgerTarget,
+    outcome: LedgerOutcome,
+    before: Option<&str>,
+    after: Option<&str>,
+    at: u64,
+) -> LedgerEntry {
     LedgerEntry {
+        target: Some(target.clone()),
         command: ["engram", "sync", "--project", "omnifrons"]
             .map(String::from)
             .to_vec(),
@@ -68,7 +91,7 @@ fn lines(tmp: &TempDir) -> Vec<String> {
 fn an_entry_reads_back_as_the_last_publish() {
     let tmp = TempDir::new();
     let mut ledger = JsonlMemoryLedger::open(tmp.ledger_path()).expect("opens");
-    assert_eq!(ledger.last_publish(), Ok(None));
+    assert_eq!(ledger.last_publish(&target()), Ok(None));
 
     let created = entry(
         LedgerOutcome::Created,
@@ -78,7 +101,7 @@ fn an_entry_reads_back_as_the_last_publish() {
     );
     ledger.append(&created).expect("appends");
 
-    assert_eq!(ledger.last_publish(), Ok(Some(created)));
+    assert_eq!(ledger.last_publish(&target()), Ok(Some(created)));
     assert_eq!(lines(&tmp).len(), 1);
 }
 
@@ -100,10 +123,10 @@ fn the_last_publish_skips_failures() {
 
     ledger.append(&created).expect("appends");
     ledger.append(&failed).expect("appends");
-    assert_eq!(ledger.last_publish(), Ok(Some(created)));
+    assert_eq!(ledger.last_publish(&target()), Ok(Some(created)));
     ledger.append(&nothing).expect("appends");
     ledger.append(&failed).expect("appends");
-    assert_eq!(ledger.last_publish(), Ok(Some(nothing)));
+    assert_eq!(ledger.last_publish(&target()), Ok(Some(nothing)));
 }
 
 /// A reopened ledger sees what an earlier one appended.
@@ -118,7 +141,7 @@ fn the_ledger_survives_a_reopen() {
 
     let reopened = JsonlMemoryLedger::open(tmp.ledger_path()).expect("reopens");
 
-    assert_eq!(reopened.last_publish(), Ok(Some(created)));
+    assert_eq!(reopened.last_publish(&target()), Ok(Some(created)));
 }
 
 /// The file is owner-only, and so is it after a compaction.
@@ -162,7 +185,11 @@ fn a_bad_line_is_corrupt() {
         good.replace("bbbbbbbb", "NOT-A-ID"),
     ] {
         std::fs::write(tmp.ledger_path(), format!("{good}\n{bad}\n")).expect("write");
-        assert_eq!(ledger.last_publish(), Err(LedgerError::Corrupt), "{bad}");
+        assert_eq!(
+            ledger.last_publish(&target()),
+            Err(LedgerError::Corrupt),
+            "{bad}"
+        );
     }
 }
 
@@ -183,7 +210,7 @@ fn a_foreign_schema_is_corrupt() {
     )
     .expect("write");
 
-    assert_eq!(ledger.last_publish(), Err(LedgerError::Corrupt));
+    assert_eq!(ledger.last_publish(&target()), Err(LedgerError::Corrupt));
 }
 
 /// A line holds the argv, outcome, watermarks and time, and nothing else:
@@ -207,6 +234,8 @@ fn a_line_holds_only_the_ledger_fields() {
         line,
         serde_json::json!({
             "schema": 1,
+            "project": "omnifrons",
+            "repository": "ab".repeat(32),
             "command": ["engram", "sync", "--project", "omnifrons"],
             "outcome": "created",
             "watermarkBefore": "aaaaaaaa",
@@ -234,7 +263,7 @@ fn the_ledger_is_bounded_and_keeps_the_newest_entries() {
 
     let kept = lines(&tmp);
     assert_eq!(kept.len(), KEEP_ENTRIES, "compacted to the newest half");
-    assert_eq!(ledger.last_publish(), Ok(Some(newest.clone())));
+    assert_eq!(ledger.last_publish(&target()), Ok(Some(newest.clone())));
     let times: Vec<u64> = kept
         .iter()
         .map(|line| {
@@ -277,7 +306,7 @@ fn a_corrupt_ledger_is_not_compacted() {
         .expect("the append itself is durable");
 
     assert_eq!(lines(&tmp).len(), MAX_ENTRIES + 2, "nothing was dropped");
-    assert_eq!(ledger.last_publish(), Err(LedgerError::Corrupt));
+    assert_eq!(ledger.last_publish(&target()), Err(LedgerError::Corrupt));
 }
 
 /// A directory that does not exist cannot hold a ledger.
@@ -303,7 +332,7 @@ fn a_torn_last_line_is_ignored_and_the_next_append_stands_alone() {
     std::fs::write(tmp.ledger_path(), &bytes).expect("tear");
 
     assert_eq!(
-        ledger.last_publish(),
+        ledger.last_publish(&target()),
         Ok(Some(first)),
         "the fragment is ignored"
     );
@@ -316,7 +345,7 @@ fn a_torn_last_line_is_ignored_and_the_next_append_stands_alone() {
     );
     ledger.append(&second).expect("appends after the tear");
 
-    assert_eq!(ledger.last_publish(), Ok(Some(second)));
+    assert_eq!(ledger.last_publish(&target()), Ok(Some(second)));
     assert_eq!(lines(&tmp).len(), 2, "two whole lines");
     let text = std::fs::read_to_string(tmp.ledger_path()).expect("ledger");
     assert!(text.ends_with('\n'));
@@ -329,9 +358,9 @@ fn a_complete_bad_line_is_still_corrupt_beside_a_torn_tail() {
     let tmp = TempDir::new();
     let ledger = JsonlMemoryLedger::open(tmp.ledger_path()).expect("opens");
     std::fs::write(tmp.ledger_path(), b"garbage\n{\"sche").expect("write");
-    assert_eq!(ledger.last_publish(), Err(LedgerError::Corrupt));
+    assert_eq!(ledger.last_publish(&target()), Err(LedgerError::Corrupt));
     std::fs::write(tmp.ledger_path(), b"\xe2\x82").expect("write");
-    assert_eq!(ledger.last_publish(), Ok(None));
+    assert_eq!(ledger.last_publish(&target()), Ok(None));
 }
 
 /// Compaction keeps the newest entry that did not fail, even when more
@@ -352,7 +381,7 @@ fn compaction_keeps_the_last_publish_behind_a_run_of_failures() {
         KEEP_ENTRIES + 1,
         "compacted, plus the publish"
     );
-    assert_eq!(ledger.last_publish(), Ok(Some(publish)));
+    assert_eq!(ledger.last_publish(&target()), Ok(Some(publish)));
 }
 
 /// A pre-existing ledger and a stale staging file both end up owner-only.
@@ -391,4 +420,139 @@ fn a_looser_existing_ledger_or_staging_file_becomes_owner_only() {
         "owner-only after the rewrite"
     );
     assert!(!staging.exists(), "the stale staging file is gone");
+}
+
+/// A target in another project of the same repository.
+fn other_project(of: &LedgerTarget) -> LedgerTarget {
+    LedgerTarget {
+        project: "other".to_owned(),
+        repository: of.repository.clone(),
+    }
+}
+
+/// The publish of one target is not evidence of another (RSP-001 S5): the
+/// project and the repository both have to match, and publishing A again
+/// after B still counts for A.
+#[test]
+fn the_last_publish_is_the_newest_of_the_asked_target() {
+    let tmp = TempDir::new();
+    let mut ledger = JsonlMemoryLedger::open(tmp.ledger_path()).expect("opens");
+    let a = target();
+    let b = other_project(&a);
+    let elsewhere = LedgerTarget {
+        project: a.project.clone(),
+        repository: "cd".repeat(32),
+    };
+    let first = entry_for(&a, LedgerOutcome::Created, None, Some("aaaaaaaa"), 1);
+    ledger.append(&first).expect("appends");
+
+    assert_eq!(ledger.last_publish(&b), Ok(None), "another project");
+    assert_eq!(
+        ledger.last_publish(&elsewhere),
+        Ok(None),
+        "another repository"
+    );
+    assert_eq!(ledger.last_publish(&a), Ok(Some(first.clone())));
+
+    let second = entry_for(&b, LedgerOutcome::Created, None, Some("bbbbbbbb"), 2);
+    ledger.append(&second).expect("appends");
+    ledger
+        .append(&entry_for(&b, LedgerOutcome::Failed, None, None, 3))
+        .expect("appends");
+    assert_eq!(ledger.last_publish(&b), Ok(Some(second)));
+    assert_eq!(ledger.last_publish(&a), Ok(Some(first)), "A counts again");
+}
+
+/// A line that records no target matches none, and an entry without one is
+/// not appended.
+#[test]
+fn a_line_without_a_target_matches_no_target() {
+    let tmp = TempDir::new();
+    let mut ledger = JsonlMemoryLedger::open(tmp.ledger_path()).expect("opens");
+    let line = r#"{"schema":1,"command":["engram","sync"],"outcome":"created","watermarkBefore":null,"watermarkAfter":"bbbbbbbb","atUnixSecs":1}"#;
+    std::fs::write(tmp.ledger_path(), format!("{line}\n")).expect("write");
+    assert_eq!(ledger.last_publish(&target()), Ok(None));
+
+    let mut untargeted = entry(LedgerOutcome::Created, None, Some("bbbbbbbb"), 2);
+    untargeted.target = None;
+    assert_eq!(ledger.append(&untargeted), Err(LedgerError::WriteFailed));
+    assert_eq!(lines(&tmp).len(), 1, "nothing was appended");
+}
+
+/// The fingerprint tells repositories apart, is stable, and the ledger
+/// file never holds the path.
+#[test]
+fn the_ledger_target_fingerprints_the_repository_and_holds_no_path() {
+    let tmp = TempDir::new();
+    let one = tmp.0.join("repo-one");
+    let two = tmp.0.join("repo-two");
+    std::fs::create_dir_all(&one).expect("one");
+    std::fs::create_dir_all(&two).expect("two");
+
+    let first = ledger_target(&one, "omnifrons");
+    assert_eq!(first, ledger_target(&one, "omnifrons"), "stable");
+    assert_eq!(first.repository.len(), 64);
+    assert!(first.repository.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_ne!(
+        first,
+        ledger_target(&two, "omnifrons"),
+        "another repository"
+    );
+    assert_ne!(first, ledger_target(&one, "other"), "another project");
+    assert_eq!(
+        first,
+        ledger_target(&one.join("..").join("repo-one"), "omnifrons"),
+        "the canonical path, not its spelling"
+    );
+
+    let mut ledger = JsonlMemoryLedger::open(tmp.ledger_path()).expect("opens");
+    ledger
+        .append(&entry_for(
+            &first,
+            LedgerOutcome::Created,
+            None,
+            Some("aaaaaaaa"),
+            1,
+        ))
+        .expect("appends");
+    let text = std::fs::read_to_string(tmp.ledger_path()).expect("ledger");
+    let root = tmp.0.to_str().expect("utf-8");
+    assert!(!text.contains(root), "no path in the ledger: {text}");
+    assert!(!text.contains("repo-one"), "{text}");
+}
+
+/// Compaction keeps the newest non-failed entry of every target, so a busy
+/// target never evicts another's proof.
+#[test]
+fn compaction_keeps_each_targets_last_publish() {
+    let tmp = TempDir::new();
+    let mut ledger = JsonlMemoryLedger::open(tmp.ledger_path()).expect("opens");
+    let a = target();
+    let b = other_project(&a);
+    let proof_a = entry_for(&a, LedgerOutcome::Created, None, Some("aaaaaaaa"), 1);
+    let proof_b = entry_for(&b, LedgerOutcome::Created, None, Some("bbbbbbbb"), 2);
+    ledger.append(&proof_a).expect("appends");
+    ledger.append(&proof_b).expect("appends");
+    // B keeps publishing; A is not heard of again.
+    for at in 3..=(MAX_ENTRIES as u64 + 2) {
+        ledger
+            .append(&entry_for(
+                &b,
+                LedgerOutcome::NothingNew,
+                None,
+                Some("bbbbbbbb"),
+                at,
+            ))
+            .expect("appends");
+    }
+    assert_eq!(ledger.last_publish(&a), Ok(Some(proof_a)), "A survives");
+    assert_eq!(
+        ledger
+            .last_publish(&b)
+            .expect("reads")
+            .expect("some")
+            .at_unix_secs,
+        MAX_ENTRIES as u64 + 2
+    );
+    assert!(lines(&tmp).len() <= KEEP_ENTRIES + 2, "still bounded");
 }
