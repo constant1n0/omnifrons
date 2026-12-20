@@ -298,6 +298,13 @@ fn a_missing_repository_is_unavailable() {
         Err(MemorySyncError::Unavailable),
         "a missing repository is not one with no manifest yet"
     );
+    let file = harness.tmp.0.join("a-file");
+    std::fs::write(&file, b"not a repository").expect("a regular file");
+    assert_eq!(
+        harness.cli().manifest(&file),
+        Err(MemorySyncError::Unavailable),
+        "a mistyped repository that names a file is unavailable too"
+    );
     assert!(harness.calls().is_empty());
 }
 
