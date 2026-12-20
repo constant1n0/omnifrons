@@ -459,7 +459,8 @@ pub struct PublicationEvidence {
 ///    pending import, no agent run has finished on this machine since the
 ///    publish, and less than 24 h have passed (D1)". So it is pending when
 ///    the watermark is not in the upstream manifest, an agent run ended
-///    after the publish, or the publish is older than 24 hours;
+///    at or after the publish (whole seconds: the same second counts), or
+///    the publish is older than 24 hours;
 /// 9. otherwise `current` (`watermark-published`), proven by the watermark
 ///    (D5).
 #[must_use]
@@ -506,9 +507,11 @@ pub fn derive_memory_continuity_with(
     if publish.published_at_unix_secs > ev.now_unix_secs {
         return base;
     }
+    // Both clocks count whole seconds, so a run that ended in the publish
+    // second cannot be proven to have ended before it: it invalidates.
     let ran_after = ev
         .last_agent_run_end_unix_secs
-        .is_some_and(|end| end > publish.published_at_unix_secs);
+        .is_some_and(|end| end >= publish.published_at_unix_secs);
     if !upstream.contains(&publish.watermark)
         || ran_after
         || !reading_is_reusable(publish.published_at_unix_secs, ev.now_unix_secs)

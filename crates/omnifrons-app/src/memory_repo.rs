@@ -184,20 +184,77 @@ pub fn remote_identity_in(raw: &str, base: Option<&Path>) -> RemoteIdentity {
     let raw = raw.trim();
     if let Some((scheme, rest)) = raw.split_once("://") {
         if scheme.eq_ignore_ascii_case("file") {
-            // `file://[host]/path`: the host, when there is one, is this one.
-            let path = rest.find('/').map_or("", |at| &rest[at..]);
-            return local_identity(path, base);
+            return local_identity(&file_url_path(rest, cfg!(windows)), base);
         }
+        // Git decodes URL escapes before it connects, so `%72epo` is `repo`.
         let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-        return network_identity(host_of(authority), path);
+        let authority = percent_decode(authority);
+        return network_identity(host_of(&authority), &percent_decode(path));
     }
     if let Some((host, path)) = raw.split_once(':')
         && !host.contains('/')
         && host.len() > 1
     {
+        // The scp-like form is not a URL: a `%` is a literal for Git.
         return network_identity(host_of(host), path);
     }
     local_identity(raw, base)
+}
+
+/// The path of a `file://` URL, `rest` being the text after the scheme:
+/// `[host]/path`, percent-decoded.
+///
+/// With `drives` (Windows), a drive letter names the path in every form Git
+/// accepts: `C:/x` (the drive read as a host), `/C:/x`, and
+/// `localhost/C:/x`, with `/` or `\\` as separator. The result then starts at
+/// the drive. Without it the host is skipped and the rest is the path.
+fn file_url_path(rest: &str, drives: bool) -> String {
+    if drives && let Some(path) = drive_path(&percent_decode(rest)) {
+        return path;
+    }
+    percent_decode(rest.find('/').map_or("", |at| &rest[at..]))
+}
+
+/// `text` from its drive letter on, when `text` is `[localhost][/]X:` and
+/// then nothing or a separator.
+fn drive_path(text: &str) -> Option<String> {
+    let after_host = text
+        .get(..9)
+        .filter(|head| head.eq_ignore_ascii_case("localhost"))
+        .map_or(text, |_| &text[9..]);
+    let path = after_host.trim_start_matches(['/', '\\']);
+    let bytes = path.as_bytes();
+    let drive = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes.get(2).is_none_or(|&b| b == b'/' || b == b'\\');
+    drive.then(|| path.to_string())
+}
+
+/// `text` with its valid `%XX` escapes decoded, as Git does: an invalid
+/// escape stays literal. Bytes that are not UTF-8 once decoded never name a
+/// repository we could compare, so the undecoded text stands (it cannot
+/// equal a decoded identity: a refusal is the only risk, never a leak).
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = |b: u8| char::from(b).to_digit(16);
+        if bytes[at] == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(at + 1).copied().and_then(hex),
+                bytes.get(at + 2).copied().and_then(hex),
+            )
+        {
+            out.push(u8::try_from(high * 16 + low).unwrap_or(b'%'));
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
 fn local_identity(path: &str, base: Option<&Path>) -> RemoteIdentity {
@@ -359,11 +416,139 @@ mod tests {
         let one = remote_identity(plain);
         assert!(matches!(one, RemoteIdentity::Local(_)));
         assert_eq!(remote_identity(&format!("{plain}/")), one);
-        assert_eq!(remote_identity(&format!("file://{plain}")), one);
-        assert_eq!(remote_identity(&format!("file://localhost{plain}")), one);
+        // Git's own `file://` form: `file:///C:/...` on Windows.
+        let (bare, local) = if cfg!(windows) {
+            let forward = plain.replace('\\', "/");
+            (
+                format!("file:///{forward}"),
+                format!("file://localhost/{forward}"),
+            )
+        } else {
+            (
+                format!("file://{plain}"),
+                format!("file://localhost{plain}"),
+            )
+        };
+        assert_eq!(remote_identity(&bare), one);
+        assert_eq!(remote_identity(&local), one);
+        if cfg!(windows) {
+            let forward = plain.replace('\\', "/");
+            assert_eq!(remote_identity(&format!("file://{forward}")), one);
+            assert_eq!(remote_identity(&format!("file://{plain}")), one);
+            assert_eq!(remote_identity(&format!("file:///{plain}")), one);
+        }
         assert_eq!(remote_identity(&format!("{plain}/../repo.git")), one);
         assert_ne!(remote_identity(&format!("{plain}.other")), one);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_url_names_a_windows_drive_path_in_every_form_git_accepts() {
+        for rest in [
+            "C:/x/repo.git",
+            "/C:/x/repo.git",
+            "localhost/C:/x/repo.git",
+            "LocalHost/C:/x/repo.git",
+            "/C:/x/repo.git",
+            r"C:\x\repo.git",
+            r"/C:\x\repo.git",
+            r"localhost\C:\x\repo.git",
+            "C%3A/x/repo.git",
+            "/c:/x/repo.git",
+        ] {
+            let path = file_url_path(rest, true);
+            let norm = path.replace('\\', "/");
+            assert!(
+                norm.eq_ignore_ascii_case("C:/x/repo.git"),
+                "{rest:?} -> {path:?}"
+            );
+        }
+        assert_eq!(file_url_path("C:", true), "C:");
+        assert_eq!(file_url_path("/C:/", true), "C:/");
+    }
+
+    #[test]
+    fn a_file_url_keeps_its_unix_meaning_everywhere_but_on_windows() {
+        // Without drive handling nothing changes: the host is skipped and
+        // the rest is the path, so `/c:/x` stays a directory called `c:`.
+        assert_eq!(file_url_path("/srv/repo.git", false), "/srv/repo.git");
+        assert_eq!(
+            file_url_path("localhost/srv/repo.git", false),
+            "/srv/repo.git"
+        );
+        assert_eq!(file_url_path("/c:/x", false), "/c:/x");
+        assert_eq!(file_url_path("C:/x", false), "/x");
+        assert_eq!(file_url_path("", false), "");
+        // A host that is not `localhost` is not a drive.
+        assert_eq!(file_url_path("host/C:/x", true), "/C:/x");
+        assert_eq!(file_url_path("host/srv/r", true), "/srv/r");
+        // Backslashes mean nothing in a Unix path.
+        assert_eq!(file_url_path(r"/srv/a\b", false), r"/srv/a\b");
+    }
+
+    #[test]
+    fn url_escapes_are_decoded_before_comparing_remotes() {
+        let plain = remote_identity("https://github.com/org/repo.git");
+        for disguised in [
+            "ssh://git@github.com/org/%72epo.git",
+            "https://github.com/org%2Frepo.git",
+            "https://github.com/org/repo%2Egit",
+            "https://%67ithub.com/org/repo.git",
+            "https://github.com/%6Frg/repo.git",
+            "https://github.com/org%2frepo.git",
+            "https://us%65r@GITHUB.com:443/org/repo.git",
+        ] {
+            assert_eq!(remote_identity(disguised), plain, "{disguised}");
+        }
+    }
+
+    #[test]
+    fn escapes_are_decoded_in_file_urls_but_never_in_plain_paths() {
+        let dir = std::env::temp_dir().join(format!("omnifrons-escapes-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("repo.git")).expect("dir");
+        let plain = dir.join("repo.git");
+        let plain = plain.to_str().expect("utf-8");
+        let one = remote_identity(plain);
+        let escaped = plain.replace("repo", "%72epo");
+        let url = if cfg!(windows) {
+            format!("file:///{}", escaped.replace('\\', "/"))
+        } else {
+            format!("file://{escaped}")
+        };
+        assert_eq!(remote_identity(&url), one);
+        // A plain path and the scp-like form keep a literal `%`.
+        assert_ne!(remote_identity(&escaped), one);
+        assert_eq!(
+            remote_identity("git@github.com:org/%72epo.git"),
+            network("github.com", "org/%72epo")
+        );
+        assert_eq!(
+            remote_identity("/srv/100%25/repo.git"),
+            RemoteIdentity::Local(PathBuf::from("/srv/100%25/repo.git"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_invalid_or_non_utf8_escape_never_decodes_into_another_identity() {
+        // Git keeps an invalid escape as it is; non-UTF-8 bytes cannot name
+        // a UTF-8 repository, so the undecoded text is the identity.
+        assert_eq!(
+            remote_identity("https://h.example/o/%zzr"),
+            network("h.example", "o/%zzr")
+        );
+        assert_eq!(
+            remote_identity("https://h.example/o/r%"),
+            network("h.example", "o/r%")
+        );
+        assert_eq!(
+            remote_identity("https://h.example/o/r%ff"),
+            network("h.example", "o/r%ff")
+        );
+        assert_ne!(
+            remote_identity("https://h.example/o/r%ff"),
+            remote_identity("https://h.example/o/r")
+        );
     }
 
     #[test]

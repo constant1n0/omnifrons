@@ -618,10 +618,18 @@ fn a_run_ending_after_the_publish_is_publication_pending() {
 }
 
 #[test]
-fn a_run_ending_exactly_at_the_publish_keeps_it_current() {
+fn a_run_ending_in_the_publish_second_is_publication_pending() {
+    // Timestamps are whole seconds, so a same-second end cannot be proven
+    // to be before the publish (S5: no run has finished since it).
     let mut e = healthy();
     e.last_agent_run_end_unix_secs = Some(PUBLISHED);
-    assert_eq!(with(clean_probe(), &e).0, ContinuityState::Current);
+    assert_eq!(
+        with(clean_probe(), &e),
+        (
+            ContinuityState::PublicationPending,
+            ContinuityReason::ExportNotPublished
+        )
+    );
 }
 
 #[test]

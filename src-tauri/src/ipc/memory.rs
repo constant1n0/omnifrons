@@ -2654,7 +2654,12 @@ mod tests {
     fn a_run_end_after_the_publish_makes_current_pending() {
         let p = Published::new("run-end");
         p.publish(None, None, NOW).expect("published");
-        assert_eq!(p.status(None, Some(NOW), NOW + 5).state, "current");
+        assert_eq!(p.status(None, Some(NOW - 1), NOW + 5).state, "current");
+        assert_eq!(
+            tokens(&p.status(None, Some(NOW), NOW + 5)),
+            ("publication-pending", "export-not-published"),
+            "a run ending in the publish second cannot be proven earlier"
+        );
         assert_eq!(
             tokens(&p.status(None, Some(NOW + 1), NOW + 5)),
             ("publication-pending", "export-not-published")
@@ -2919,14 +2924,15 @@ mod tests {
         );
     }
 
-    /// S5's two limits at their edges: a run that ended at the publish
-    /// does not outdate it, one second later does; 24 hours still prove it,
+    /// S5's two limits at their edges: a run that ended a second before the
+    /// publish does not outdate it, one in the publish second does; 24 hours still prove it,
     /// 24 hours and a second do not.
     #[test]
     fn the_publication_limits_hold_at_their_edges() {
         let p = Published::new("s5-edges");
         p.publish(None, None, NOW).expect("published");
-        assert_eq!(p.status(None, Some(NOW), NOW).state, "current");
+        assert_eq!(p.status(None, Some(NOW - 1), NOW).state, "current");
+        assert_eq!(p.status(None, Some(NOW), NOW).state, "publication-pending");
         assert_eq!(
             p.status(None, Some(NOW + 1), NOW + 1).state,
             "publication-pending"
