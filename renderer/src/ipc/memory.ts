@@ -307,6 +307,10 @@ export async function memoryApprove(candidateId: CandidateId): Promise<MemorySta
   return readStatus('memory_approve', await invoke('memory_approve', { candidateId }))
 }
 
+/** Publishes this window has started that have not settled, from any entry point (the Memory section or the run-end proposal). */
+let publishesInFlight = 0
+const publishSettledListeners = new Set<() => void>()
+
 /**
  * Publish the memory now. Only the user's click may call this: Omnifrons
  * never publishes on its own (RSP-001 D2). The shell runs `engram sync`,
@@ -327,7 +331,32 @@ export async function memoryApprove(candidateId: CandidateId): Promise<MemorySta
  * `memory-config-unavailable`.
  */
 export async function memoryPublish(): Promise<MemoryStatus> {
-  return readStatus('memory_publish', await invoke('memory_publish'))
+  publishesInFlight += 1
+  try {
+    return readStatus('memory_publish', await invoke('memory_publish'))
+  } finally {
+    publishesInFlight -= 1
+    if (publishesInFlight === 0) {
+      for (const listener of [...publishSettledListeners]) listener()
+    }
+  }
+}
+
+/** Whether a publish started by this window is still running. The shell answers a status read during one without a fetch, so such a read proves nothing. */
+export function memoryPublishInFlight(): boolean {
+  return publishesInFlight > 0
+}
+
+/**
+ * Call `listener` each time the last running publish settles, whether it
+ * succeeded or failed. It runs before the settled publish's own caller
+ * continues. Returns the unsubscribe function.
+ */
+export function onMemoryPublishSettled(listener: () => void): () => void {
+  publishSettledListeners.add(listener)
+  return () => {
+    publishSettledListeners.delete(listener)
+  }
 }
 
 /**

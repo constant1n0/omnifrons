@@ -12,6 +12,7 @@ import PANEL_SOURCE from './AgentPanel.tsx?raw'
 import { ApprovalSurface } from './ApprovalSurface'
 import { HarnessPanel } from './HarnessPanel'
 import { executableRevoke } from './ipc/harness'
+import { memoryPublish } from './ipc/memory'
 import { onVaultRefresh } from './ipc/vault'
 import type {
   AdapterDescriptor,
@@ -17152,6 +17153,38 @@ describe('AgentPanel memory publication proposal (RSP-001 D2)', () => {
     // unpublished: the proposal comes back, for that run.
     await screen.findByRole('button', { name: 'Publish memory now' })
     expect(statusArgs).toEqual([{ reuseRecent: true }, { reuseRecent: true }])
+    expect(seen.filter((cmd) => cmd === 'memory_publish')).toHaveLength(1)
+  })
+
+  it('proposes again when a run ended during a publish started from the Memory section', async () => {
+    const seen: string[] = []
+    const statusArgs: unknown[] = []
+    let finish: (wire: unknown) => void = () => undefined
+    const publishing = new Promise((resolve) => {
+      finish = resolve
+    })
+    const channel = await startAndCaptureChannel((cmd, args) => {
+      seen.push(cmd)
+      if (cmd === 'memory_status') {
+        statusArgs.push(args)
+        return MEMORY_WIRE
+      }
+      if (cmd === 'memory_publish') return publishing
+      return null
+    })
+    // The Memory section's own button: the panel did not start this publish.
+    const external = memoryPublish()
+    endRun(channel)
+    await waitFor(() => expect(screen.getByText('exited (code 0)')).toBeTruthy())
+    // The shell would answer `uncertain` without a fetch while it runs, so
+    // the panel reads nothing until the publish settles.
+    expect(statusArgs).toEqual([])
+    await act(async () => {
+      finish(MEMORY_CURRENT)
+      await external
+    })
+    await screen.findByRole('button', { name: 'Publish memory now' })
+    expect(statusArgs).toEqual([{ reuseRecent: true }])
     expect(seen.filter((cmd) => cmd === 'memory_publish')).toHaveLength(1)
   })
 

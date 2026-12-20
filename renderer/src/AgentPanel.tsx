@@ -89,7 +89,7 @@ import {
 import { DefinitionSection } from './DefinitionSection'
 import { HandoffSection, type HandoffResumeAnswer, type HandoffResumeRequest } from './HandoffSection'
 import { handoffResumeStart } from './ipc/handoff'
-import { memoryFailureSentence, memoryPublish, memoryStatus } from './ipc/memory'
+import { memoryFailureSentence, memoryPublish, memoryPublishInFlight, memoryStatus, onMemoryPublishSettled } from './ipc/memory'
 import { requestVaultRefresh } from './ipc/vault'
 import { PlainTextLine } from './PlainTextLine'
 import { PublicationActions } from './PublicationActions'
@@ -2477,7 +2477,9 @@ export function AgentPanel() {
     [],
   )
   const proposeMemoryPublish = useCallback(() => {
-    if (memoryPublishing.current) {
+    // A publish from this panel's button, or from the Memory section's: the
+    // shell reads without a fetch while one runs, so wait for it to settle.
+    if (memoryPublishing.current || memoryPublishInFlight()) {
       runEndedDuringPublish.current = true
       return
     }
@@ -2497,6 +2499,16 @@ export function AgentPanel() {
       },
     )
   }, [])
+  useEffect(
+    () =>
+      onMemoryPublishSettled(() => {
+        // The panel's own publish settles through its own handler below.
+        if (memoryPublishing.current || !runEndedDuringPublish.current) return
+        runEndedDuringPublish.current = false
+        proposeMemoryPublish()
+      }),
+    [proposeMemoryPublish],
+  )
   const publishMemoryNow = () => {
     memoryProposalRequest.current += 1
     const request = memoryProposalRequest.current
@@ -2506,8 +2518,10 @@ export function AgentPanel() {
     memoryPublish().then(
       () => {
         memoryPublishing.current = false
-        const deferred = runEndedDuringPublish.current
-        runEndedDuringPublish.current = false
+        // Another publish (the Memory section's) may still run: the
+        // listener above reads once it settles.
+        const deferred = runEndedDuringPublish.current && !memoryPublishInFlight()
+        if (deferred) runEndedDuringPublish.current = false
         if (request !== memoryProposalRequest.current) return
         setMemoryProposal({ kind: 'published' })
         if (!deferred) return

@@ -173,8 +173,32 @@ pub struct PublicationEnv<'a> {
     pub git: &'a dyn MemoryRepoPort,
     /// The active workspace's root, when one is picked.
     pub workspace: Option<&'a Path>,
-    /// The latest agent run end on this device, when one is known.
-    pub last_run_end: Option<u64>,
+    /// Where the latest agent run end on this device is read from, at the
+    /// moment each piece of evidence is gathered.
+    pub run_end: RunEndSource<'a>,
+}
+
+/// The latest agent run end (S5), read when the evidence is gathered rather
+/// than carried through a publish: a run that ends after the export, while
+/// the push or the closing fetch still runs, must reach the closing reading.
+#[derive(Clone, Copy)]
+pub enum RunEndSource<'a> {
+    /// The shell's clock, read at every use.
+    Live(&'a RunEndClock),
+    /// A fixed value, for tests that need one.
+    #[cfg(test)]
+    Fixed(Option<u64>),
+}
+
+impl RunEndSource<'_> {
+    /// The latest run end known right now.
+    fn last(self) -> Option<u64> {
+        match self {
+            Self::Live(clock) => clock.last(),
+            #[cfg(test)]
+            Self::Fixed(value) => value,
+        }
+    }
 }
 
 /// The current UTC unix time in seconds (0 before the epoch).
@@ -684,7 +708,7 @@ fn gather_evidence(
     let evidence = PublicationEvidence {
         fetch,
         last_publish,
-        last_agent_run_end_unix_secs: env.last_run_end,
+        last_agent_run_end_unix_secs: env.run_end.last(),
         now_unix_secs: now,
         remote_equals_workspace_remote: equal,
     };
@@ -1022,12 +1046,12 @@ pub(crate) fn with_publication_env<T>(
     let workspace = crate::ipc::handoff::workspace_in(&app.state::<AdapterState>())
         .ok()
         .map(|root| root.path().to_path_buf());
-    let last_run_end = app.state::<std::sync::Arc<RunEndClock>>().last();
+    let clock = app.state::<std::sync::Arc<RunEndClock>>();
     match GitCli::locate(GitCliOptions::default()) {
         Ok(git) => body(Some(&PublicationEnv {
             git: &git,
             workspace: workspace.as_deref(),
-            last_run_end,
+            run_end: RunEndSource::Live(&clock),
         })),
         Err(_) => body(None),
     }
@@ -1867,7 +1891,8 @@ mod tests {
     // ---- Publish memory (RSP-001 S4h, delivery 2) -------------------------
 
     use super::{
-        FETCH_REUSE_SECS, PublicationEnv, observe_publication, publish_memory, read_memory_status,
+        FETCH_REUSE_SECS, PublicationEnv, RunEndSource, observe_publication, publish_memory,
+        read_memory_status,
     };
     use omnifrons_adapters::GitCli;
     use omnifrons_adapters::git_cli::{GitCliOptions, GitEnv};
@@ -2060,7 +2085,7 @@ mod tests {
             let env = PublicationEnv {
                 git: &git,
                 workspace,
-                last_run_end,
+                run_end: RunEndSource::Fixed(last_run_end),
             };
             publish_memory(
                 &self.device.setup,
@@ -2082,7 +2107,7 @@ mod tests {
             let env = PublicationEnv {
                 git: &git,
                 workspace,
-                last_run_end,
+                run_end: RunEndSource::Fixed(last_run_end),
             };
             observe_publication(
                 &self.device.setup,
@@ -2122,7 +2147,7 @@ mod tests {
             let env = PublicationEnv {
                 git: &counting,
                 workspace: None,
-                last_run_end,
+                run_end: RunEndSource::Fixed(last_run_end),
             };
             let status = read_memory_status(
                 &self.device.setup,
@@ -2288,7 +2313,7 @@ mod tests {
         let env = PublicationEnv {
             git: &git,
             workspace: None,
-            last_run_end: None,
+            run_end: RunEndSource::Fixed(None),
         };
         let refuse = |device: &Device| {
             publish_memory(
@@ -2557,7 +2582,7 @@ mod tests {
                 let env = PublicationEnv {
                     git: &counting,
                     workspace: None,
-                    last_run_end: None,
+                    run_end: RunEndSource::Fixed(None),
                 };
                 observe_publication(
                     &p.device.setup,
@@ -2593,6 +2618,41 @@ mod tests {
                 "the publish's own read is kept"
             );
         });
+    }
+
+    /// An agent run that ends while a publish is still running (here: during
+    /// the closing fetch, after the export) is in the closing evidence: the
+    /// publish answers `publication-pending`, never `current` (S5). The
+    /// evidence reads the live clock when it is gathered.
+    #[test]
+    fn a_run_end_during_the_publish_makes_it_publication_pending() {
+        let p = Published::new("run-end-during-publish");
+        let clock = super::RunEndClock::default();
+        let git = p.git_cli();
+        let record = || clock.record(NOW);
+        let counting = CountingRepo {
+            git: &git,
+            setup: &p.device.setup,
+            fetches: std::cell::Cell::new(0),
+            slot_held_while_fetching: std::cell::Cell::new(true),
+            delay: Duration::ZERO,
+            in_fetch: Some(&record),
+        };
+        let env = PublicationEnv {
+            git: &counting,
+            workspace: None,
+            run_end: RunEndSource::Live(&clock),
+        };
+        let status = publish_memory(
+            &p.device.setup,
+            &p.device.executables,
+            &p.device.factory(),
+            &env,
+            NOW,
+        )
+        .expect("published");
+        assert_eq!(clock.last(), Some(NOW), "the run end was recorded");
+        assert_eq!(status.state, "publication-pending", "{status:?}");
     }
 
     /// The run-end read reuses a fetch made inside the window; the
@@ -3005,7 +3065,7 @@ mod tests {
             let env = PublicationEnv {
                 git: &git,
                 workspace: None,
-                last_run_end,
+                run_end: RunEndSource::Fixed(last_run_end),
             };
             handoff_memory_plane(
                 &self.device.setup,
@@ -3064,7 +3124,7 @@ mod tests {
         let env = PublicationEnv {
             git: &git,
             workspace: None,
-            last_run_end: None,
+            run_end: RunEndSource::Fixed(None),
         };
         let memory = receiver_memory(
             &p.device.setup,
@@ -3104,7 +3164,7 @@ mod tests {
             let env = PublicationEnv {
                 git: &counting,
                 workspace: None,
-                last_run_end,
+                run_end: RunEndSource::Fixed(last_run_end),
             };
             let value = read(&env);
             (
