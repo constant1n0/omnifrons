@@ -988,9 +988,68 @@ describe('HandoffSection received state vector (S4, S5)', () => {
     fireEvent.click(button('Claim handoff'))
 
     expect(await alertText()).toBe(
-      "memory-import-pending: This device's memory has chunks waiting to be imported. Import memory first; nothing was claimed.",
+      "memory-import-pending: This device's memory has chunks waiting to be imported, or does not hold the memory chunk the handoff names. Receive the memory first (pull and import it); nothing was claimed.",
     )
     expect(screen.queryByLabelText('Claimed')).toBeNull()
+  })
+})
+
+describe('the publish-memory-first proposal (RSP-001-R9, sender side)', () => {
+  const STATUS = {
+    schema: 'omnifrons.memory/1',
+    state: 'current',
+    reason: 'watermark-published',
+    posture: 'manual',
+    watermark: 'a1b2c3d4',
+    counts: null,
+    engram: null,
+    binary: 'approved',
+    repository: null,
+    project: null,
+    readAt: 1_800_000_000,
+    lastPublishedAt: 1_800_000_000,
+    visibilityUnverified: false,
+  }
+
+  it('shows the proposal with a Publish memory button that calls memory_publish, and never blocks the handoff', async () => {
+    const calls = mount(
+      answers({ handoff_prepare: { ...CLEAN, publishMemoryFirst: true }, memory_publish: STATUS }),
+    )
+    fireEvent.click(button('Prepare handoff'))
+    const proposal = await screen.findByLabelText('Publish memory first')
+    expect(proposal.textContent).toMatch(/has not been published since the last run/)
+    // Proposed, not required: the handoff's own steps stay available.
+    expect(button('Approve handoff').disabled).toBe(false)
+    expect(argsOf(calls, 'memory_publish')).toEqual([])
+
+    fireEvent.click(within(proposal).getByRole('button', { name: 'Publish memory' }))
+
+    expect((await within(proposal).findByRole('status')).textContent).toMatch(/Prepare the handoff again/)
+    expect(argsOf(calls, 'memory_publish')).toEqual([{}])
+  })
+
+  it('shows a refused publish in the memory vocabulary and leaves the button usable', async () => {
+    mount(
+      answers({
+        handoff_prepare: { ...CLEAN, publishMemoryFirst: true },
+        memory_publish: () => Promise.reject({ code: 'memory-receive-first', message: 'SHELL TEXT' }),
+      }),
+    )
+    fireEvent.click(button('Prepare handoff'))
+    const proposal = await screen.findByLabelText('Publish memory first')
+
+    fireEvent.click(within(proposal).getByRole('button', { name: 'Publish memory' }))
+
+    expect((await within(proposal).findByRole('alert')).textContent).toMatch(/receive the memory first/i)
+    expect((within(proposal).getByRole('button', { name: 'Publish memory' }) as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('shows no proposal when the shell sends none', async () => {
+    mount(answers({ handoff_prepare: CLEAN }))
+    fireEvent.click(button('Prepare handoff'))
+    await screen.findByRole('region', { name: 'Handoff preview' })
+
+    expect(screen.queryByLabelText('Publish memory first')).toBeNull()
   })
 })
 
@@ -1053,7 +1112,7 @@ const SENTENCES: [string, string][] = [
   ['filter-driver-unsupported', 'The handoff is blocked by a Git filter driver that cannot be turned off.'],
   [
     'memory-import-pending',
-    "This device's memory has chunks waiting to be imported. Import memory first; nothing was claimed.",
+    "This device's memory has chunks waiting to be imported, or does not hold the memory chunk the handoff names. Receive the memory first (pull and import it); nothing was claimed.",
   ],
 ]
 

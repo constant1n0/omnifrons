@@ -60,15 +60,22 @@
 //! # Memory (RSP-001, delivery 1)
 //!
 //! Memory sync is observed, never run. `handoff_prepare` takes a fresh
-//! reading of the memory repository ([`observe_reading`]) when this device
+//! reading of the memory repository ([`observe_reading_with`]) when this device
 //! has one configured, and the handoff carries it as an observed plane
 //! (envelope 1.2); a configured device whose reading failed still sends an
 //! observed `uncertain` plane with its reason. A device with no memory
 //! repository configured sends no plane, exactly as before (envelope 1.1).
 //! The sender is never blocked. `handoff_claim` takes a fresh reading too,
 //! and refuses `memory-import-pending` while this device's own memory is
-//! `stale`; any other reading, or none, claims as before. Comparing the
-//! sender's watermark with the receiver's manifest arrives with delivery 2.
+//! `stale`; any other reading, or none, claims as before.
+//!
+//! Delivery 2 adds the publication evidence to both readings (the path
+//! `memory_status` takes, so a plane can be `current` with its watermark),
+//! the sender's proposal to publish memory first when it is
+//! `publication-pending` (never a block), and the receiver's watermark
+//! check: a configured receiver claiming a handoff whose vector carries
+//! a `current` watermark W is refused with the same code unless W is in its
+//! local manifest and nothing is pending import (RSP-001-R9).
 //!
 //! # Paths and secrets
 //!
@@ -77,6 +84,7 @@
 //! own path is) and, inside `git-failed`, Git's own message as the
 //! adapter scrubbed it of secret-shaped values. Messages are fixed text.
 
+use std::collections::HashSet;
 use std::path::{Component, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -104,7 +112,7 @@ use omnifrons_domain::handoff::manifest::{Manifest, RepoPath};
 use omnifrons_domain::handoff::remote::RemoteUrlError;
 use omnifrons_domain::handoff::vector::{MemoryPlane, TaskError};
 use omnifrons_domain::memory_sync::{
-    ContinuityReason, ContinuityState, ManifestState, MemoryContinuity, MemoryProbe,
+    ChunkId, ContinuityReason, ContinuityState, ManifestState, MemoryContinuity, MemoryProbe,
     derive_memory_continuity,
 };
 use omnifrons_domain::outbox::OutboxPath;
@@ -125,7 +133,9 @@ use crate::ipc::dto::{
     HandoffSentListDto, HarnessFrame, HarnessKindDto, ProcessIdDto, ShellError, ShellErrorCode,
     ShellErrorDetail, SwitchOutcomeTag, WorkspaceDto,
 };
-use crate::ipc::memory::{EngineFactory, observe_reading};
+use crate::ipc::memory::{
+    EngineFactory, PublicationEnv, observe_reading_with, observe_receiver, with_publication_env,
+};
 use crate::ipc::publication::RunActivity;
 use crate::memory_state::MemorySetup;
 use crate::outbox_state::OutboxState;
@@ -641,12 +651,13 @@ pub(crate) fn handoff_memory_plane(
     setup: &MemorySetup,
     executables: &ExecutableState,
     factory: EngineFactory<'_>,
+    env: Option<&PublicationEnv<'_>>,
     now: u64,
 ) -> MemoryPlane {
     // The configuration file is there but cannot be read: the device is
     // configured and its memory cannot be observed, which is an
     // observation (never an unconfigured device).
-    let continuity = observe_reading(setup, executables, factory, now)
+    let continuity = observe_reading_with(setup, executables, factory, env, now)
         .map_or_else(|_| unreadable_continuity(), |(_, continuity)| continuity);
     if continuity.reason() == ContinuityReason::NotConfigured {
         return MemoryPlane::NotObserved;
@@ -654,15 +665,69 @@ pub(crate) fn handoff_memory_plane(
     MemoryPlane::Observed(continuity)
 }
 
-/// [`handoff_memory_plane`] with the shell's own state and the real Engram
-/// adapter. Blocking.
+/// [`handoff_memory_plane`] with the shell's own state, the real Engram
+/// adapter and, when Git can be located, delivery 2's publication evidence
+/// (the same path `memory_status` takes), so the plane can be `current`
+/// with its watermark. Blocking.
 fn observe_now(app: &AppHandle) -> MemoryPlane {
-    handoff_memory_plane(
-        &app.state::<MemorySetup>(),
-        &app.state::<ExecutableState>(),
-        &EngramCli::new,
-        unix_now(),
-    )
+    with_publication_env(app, |env| {
+        handoff_memory_plane(
+            &app.state::<MemorySetup>(),
+            &app.state::<ExecutableState>(),
+            &EngramCli::new,
+            env,
+            unix_now(),
+        )
+    })
+}
+
+/// What this device's memory offers a claim (RSP-001-R9): its observed
+/// plane, and, when they could be read, how many chunks wait to be imported
+/// and the chunk ids of its local manifest.
+pub(crate) struct ReceiverMemory {
+    /// The plane, by the rule [`handoff_memory_plane`] applies.
+    pub plane: MemoryPlane,
+    /// Chunks waiting to be imported; `None` when it could not be read.
+    pub pending_import: Option<u64>,
+    /// The local manifest's chunk ids; `None` when they could not be read.
+    pub local_chunks: Option<HashSet<ChunkId>>,
+}
+
+impl From<MemoryPlane> for ReceiverMemory {
+    /// A plane with nothing read beside it.
+    fn from(plane: MemoryPlane) -> Self {
+        Self {
+            plane,
+            pending_import: None,
+            local_chunks: None,
+        }
+    }
+}
+
+/// The receiver's fresh delivery-2 reading ([`observe_receiver`]), shaped
+/// by the same rule as the sender's plane: a device with no memory
+/// repository observed nothing, and a configuration that cannot be read is
+/// an observed `uncertain` one.
+///
+/// Blocking: it may hash and run the approved Engram binary and run Git.
+pub(crate) fn receiver_memory(
+    setup: &MemorySetup,
+    executables: &ExecutableState,
+    factory: EngineFactory<'_>,
+    env: Option<&PublicationEnv<'_>>,
+    now: u64,
+) -> ReceiverMemory {
+    let Ok(reading) = observe_receiver(setup, executables, factory, env, now) else {
+        return unreadable_plane().into();
+    };
+    if reading.continuity.reason() == ContinuityReason::NotConfigured {
+        return MemoryPlane::NotObserved.into();
+    }
+    ReceiverMemory {
+        plane: MemoryPlane::Observed(reading.continuity),
+        pending_import: reading.pending_import,
+        local_chunks: reading.local_chunks,
+    }
 }
 
 /// What a configured device observed when its memory could not be read
@@ -695,18 +760,32 @@ fn read_guarded(reader: MemoryReader) -> MemoryPlane {
 
 /// [`observe_now`] on the blocking pool. A panicked observation or task
 /// is an observed `uncertain` plane.
-async fn observe_for_handoff(app: &AppHandle) -> MemoryPlane {
+async fn observe_for_claim(app: &AppHandle) -> ReceiverMemory {
     let observer = app.clone();
     run_blocking(
         task_panicked(
             ShellErrorCode::HandoffStoreUnavailable,
             "the memory could not be observed",
         ),
-        move || read_guarded(Box::new(move || observe_now(&observer))),
+        move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_publication_env(&observer, |env| {
+                    receiver_memory(
+                        &observer.state::<MemorySetup>(),
+                        &observer.state::<ExecutableState>(),
+                        &EngramCli::new,
+                        env,
+                        unix_now(),
+                    )
+                })
+            }))
+            .unwrap_or_else(|_| unreadable_plane().into())
+        },
     )
     .await
     .unwrap_or_else(|_| {
         plane_after_task_failure(&app.state::<MemorySetup>(), &app.state::<ExecutableState>())
+            .into()
     })
 }
 
@@ -835,6 +914,9 @@ pub(crate) fn prepare_for(
 ) -> Result<HandoffPrepareDto, ShellError> {
     let harness = prepare_refusals(activity, tracker, &input.workspace)?;
     let memory = input.memory;
+    let propose_publish = memory
+        .observed()
+        .is_some_and(|seen| seen.state() == ContinuityState::PublicationPending);
     let request = PrepareRequest {
         repo: input.workspace.path().to_path_buf(),
         agent: input.agent,
@@ -845,7 +927,8 @@ pub(crate) fn prepare_for(
     };
     let prepared = prepare(ports, request).map_err(handoff_error)?;
     Ok(HandoffPrepareDto::from_prepared(&prepared)
-        .with_task(task_prefill(tracker, &input.workspace)))
+        .with_task(task_prefill(tracker, &input.workspace))
+        .with_memory_proposal(propose_publish))
 }
 
 /// The task the panel prefills: the prompt of the run the handoff leaves
@@ -1002,49 +1085,93 @@ pub(crate) fn receive_preview_for(
         .map_err(handoff_error)
 }
 
-/// The receiver gate (RSP-001 R9, S4e): while this device's own memory is
-/// `stale`, a handoff is not claimed, so the agent never starts on a
-/// workspace whose memory is behind. `memory` is the device's own fresh
-/// observation, taken when the user claims.
+/// The receiver gates (RSP-001 R9, S4e). `memory` is the device's own
+/// fresh reading, taken when the user claims.
 ///
-/// Only `stale` blocks, and only a claim still to be made: a handoff that
-/// already ended on this device (claimed: acknowledged as before; aborted:
-/// reported as before) is left to the coordinator, as is one this device
-/// never previewed. A device with no observation (none configured, or its
-/// reading failed) is not blocked. Watermark comparison against the
-/// sender arrives with delivery 2.
+/// Both apply only to a claim still to be made: a handoff that already
+/// ended on this device (claimed: acknowledged as before; aborted: reported
+/// as before) is left to the coordinator, as is one this device never
+/// previewed. A device with no observation (none configured) is not gated.
+///
+/// 1. While this device's own memory is `stale`, the claim is refused
+///    (`memory-import-pending`, "import memory first").
+/// 2. When the sender's vector carries a `current` plane with watermark W
+///    (`sender` looks it up, only for a claim that reaches this step), the
+///    claim is refused with the same code unless W is among this device's
+///    local manifest chunk ids and nothing is pending import. A reading that
+///    could not establish either is a refusal, never a pass.
+///
+/// A vector without a watermark, or a lookup that finds none (the handoff
+/// cannot be read again from the remote, as when an earlier claim already
+/// consumed it), keeps delivery 1's rule: only `stale` refuses.
 fn require_memory_imported(
     ports: &HandoffPorts<'_>,
     handoff: &HandoffId,
-    memory: &MemoryPlane,
+    memory: &ReceiverMemory,
+    sender: impl FnOnce() -> Option<ChunkId>,
 ) -> Result<(), ShellError> {
-    let stale = memory
-        .observed()
-        .is_some_and(|seen| seen.state() == ContinuityState::Stale);
-    if !stale {
+    let Some(seen) = memory.plane.observed() else {
         return Ok(());
-    }
+    };
     match ports.store.terminal(Role::Receiver, handoff) {
-        Ok(None) => Err(ShellError::new(
+        Ok(None) => {}
+        // Ended already, or never previewed here: the coordinator answers.
+        Ok(Some(_)) | Err(HandoffStoreError::NotFound) => return Ok(()),
+        Err(error) => return Err(handoff_error(HandoffError::Store(error))),
+    }
+    if seen.state() == ContinuityState::Stale {
+        return Err(ShellError::new(
             ShellErrorCode::MemoryImportPending,
             "import memory first",
-        )),
-        // Ended already, or never previewed here: the coordinator answers.
-        Ok(Some(_)) | Err(HandoffStoreError::NotFound) => Ok(()),
-        Err(error) => Err(handoff_error(HandoffError::Store(error))),
+        ));
     }
+    let Some(watermark) = sender() else {
+        return Ok(());
+    };
+    let imported = memory.pending_import == Some(0)
+        && memory
+            .local_chunks
+            .as_ref()
+            .is_some_and(|local| local.contains(&watermark));
+    if imported {
+        return Ok(());
+    }
+    Err(ShellError::new(
+        ShellErrorCode::MemoryImportPending,
+        "receive the memory first: pull and import it, so this device holds the memory chunk the handoff names",
+    ))
+}
+
+/// The watermark the sender's vector carries for `managed_ref`: the
+/// previewed handoff read again, as its preview does. `None` for a vector
+/// without a `current` plane, and when the handoff cannot be read (a failed
+/// reading never makes a claim refuse; the claim itself reports it).
+fn sender_watermark(
+    ports: &HandoffPorts<'_>,
+    workspace: &WorkspaceRoot,
+    managed_ref: &ManagedRef,
+) -> Option<ChunkId> {
+    let preview = receive_preview(ports, workspace.path(), managed_ref).ok()?;
+    preview
+        .vector?
+        .memory
+        .observed()
+        .and_then(MemoryContinuity::watermark)
+        .cloned()
 }
 
 /// Claim the previewed `managed_ref` into a new worktree, unless this
-/// device's own `memory` says an import is pending ([`require_memory_imported`]).
+/// device's own `memory` says an import is pending or lacks the sender's
+/// watermark ([`require_memory_imported`]).
 pub(crate) fn claim_for(
     ports: &HandoffPorts<'_>,
     workspace: &WorkspaceRoot,
     managed_ref: ManagedRef,
     worktree: Option<PathBuf>,
-    memory: &MemoryPlane,
+    memory: &ReceiverMemory,
+    sender: impl FnOnce() -> Option<ChunkId>,
 ) -> Result<HandoffClaimDto, ShellError> {
-    require_memory_imported(ports, managed_ref.handoff(), memory)?;
+    require_memory_imported(ports, managed_ref.handoff(), memory, sender)?;
     let handoff_id = managed_ref.handoff().as_str().to_string();
     let request = ClaimRequest {
         repo: workspace.path().to_path_buf(),
@@ -1756,9 +1883,17 @@ pub async fn handoff_claim(
     let managed_ref = parse_managed_ref(&managed_ref)?;
     let worktree = parse_worktree(worktree)?;
     let workspace = workspace(&app)?;
-    let memory = observe_for_handoff(&app).await;
+    let memory = observe_for_claim(&app).await;
     with_ports(app, "the handoff could not be claimed", move |ports| {
-        claim_for(ports, &workspace, managed_ref, worktree, &memory)
+        let sender = || sender_watermark(ports, &workspace, &managed_ref);
+        claim_for(
+            ports,
+            &workspace,
+            managed_ref.clone(),
+            worktree,
+            &memory,
+            sender,
+        )
     })
     .await
 }
@@ -4519,7 +4654,8 @@ mod tests {
         use crate::ipc::dto::{HandoffVectorDto, ShellErrorCode};
         use crate::ipc::handoff::{
             MemoryReader, claim_for, handoff_memory_plane, plane_after_task_failure, prepare_for,
-            read_guarded, read_memory_and_take_slot, read_memory_for_prepare, unreadable_plane,
+            read_guarded, read_memory_and_take_slot, read_memory_for_prepare, receiver_memory,
+            unreadable_plane,
         };
         use crate::ipc::memory::{approve_memory, configure_memory, observe_reading};
         use crate::ipc::provider::probe_candidate;
@@ -4666,7 +4802,7 @@ mod tests {
 
             /// What a handoff of this device would carry now.
             fn plane(&self) -> MemoryPlane {
-                handoff_memory_plane(&self.setup, &self.executables, &self.factory(), NOW)
+                handoff_memory_plane(&self.setup, &self.executables, &self.factory(), None, NOW)
             }
         }
 
@@ -4760,9 +4896,16 @@ mod tests {
                 LogicalAgentId::new("claude-code").expect("agent"),
                 handoff_id(),
             );
-            claim_for(&real.ports(), &scratch.workspace(), managed, None, memory)
-                .map(|_| ())
-                .map_err(|error| error.code)
+            claim_for(
+                &real.ports(),
+                &scratch.workspace(),
+                managed,
+                None,
+                &memory.clone().into(),
+                || None,
+            )
+            .map(|_| ())
+            .map_err(|error| error.code)
         }
 
         /// A handoff this device never previewed is not this gate's to
@@ -4869,8 +5012,15 @@ mod tests {
                 .expect("terminal");
             let stale = observed(ContinuityState::Stale, ContinuityReason::PendingImport);
             let managed = ManagedRef::new(record.agent.clone(), handoff_id());
-            let claimed = claim_for(&real.ports(), &scratch.workspace(), managed, None, &stale)
-                .expect("an earlier claim is acknowledged, not gated");
+            let claimed = claim_for(
+                &real.ports(),
+                &scratch.workspace(),
+                managed,
+                None,
+                &stale.into(),
+                || None,
+            )
+            .expect("an earlier claim is acknowledged, not gated");
             assert_eq!(claimed.state, "claimed");
             assert_eq!(claimed.worktree_display_path, worktree.to_string_lossy());
         }
@@ -5235,7 +5385,7 @@ mod tests {
                 .expect("a missing directory is a reading, not an error");
             assert_eq!(reading.1.reason(), ContinuityReason::NotConfigured);
             assert_eq!(
-                handoff_memory_plane(&absent, &device.executables, &device.factory(), NOW),
+                handoff_memory_plane(&absent, &device.executables, &device.factory(), None, NOW),
                 MemoryPlane::NotObserved
             );
             assert_eq!(device.runs(), 0, "nothing ran");
@@ -5384,6 +5534,245 @@ mod tests {
                     ContinuityReason::StatusUnreadable
                 )
             );
+        }
+
+        // ---- RSP-001-R9, delivery 2: the receiver's watermark check -------
+
+        /// The chunk the sender's `current` plane names.
+        const WATERMARK: &str = "a1b2c3d4";
+
+        fn watermark() -> ChunkId {
+            ChunkId::parse(WATERMARK).expect("chunk id")
+        }
+
+        /// A configured, approved device whose local manifest holds
+        /// `chunks`, with `counts` as Engram's status.
+        fn receiver(label: &str, counts: &str, chunks: &[&str]) -> Device {
+            let device = Device::new(label);
+            device.configure();
+            device.approve();
+            device.modes(&[counts]);
+            let ids: Vec<String> = chunks
+                .iter()
+                .map(|id| format!("{{\"id\":\"{id}\"}}"))
+                .collect();
+            std::fs::create_dir_all(device.root.join("repo/.engram")).expect(".engram");
+            std::fs::write(
+                device.root.join("repo/.engram/manifest.json"),
+                format!("{{\"version\":1,\"chunks\":[{}]}}", ids.join(",")),
+            )
+            .expect("manifest");
+            device
+        }
+
+        fn claim_receiving(
+            scratch: &Scratch,
+            device: &Device,
+            sender: Option<ChunkId>,
+        ) -> Result<(), ShellErrorCode> {
+            let memory = receiver_memory(
+                &device.setup,
+                &device.executables,
+                &device.factory(),
+                None,
+                NOW,
+            );
+            let real = scratch.ports();
+            let managed = ManagedRef::new(
+                LogicalAgentId::new("claude-code").expect("agent"),
+                handoff_id(),
+            );
+            claim_for(
+                &real.ports(),
+                &scratch.workspace(),
+                managed,
+                None,
+                &memory,
+                || sender,
+            )
+            .map(|_| ())
+            .map_err(|error| error.code)
+        }
+
+        /// A configured receiver that does not hold the chunk the sender
+        /// published is refused, and the refusal creates nothing.
+        #[test]
+        fn a_configured_receiver_missing_the_watermark_is_refused_and_creates_nothing() {
+            let device = receiver("w-missing", "counts=3,3,0", &["deadbeef"]);
+            let scratch = Scratch::new("w-missing-scratch");
+            scratch.init(&[("a.txt", "a\n")]);
+            save_previewed_record(&scratch);
+            let store = files_under(&scratch.store_dir());
+            let refs = git_output(&scratch, &["for-each-ref"]);
+            let siblings = std::fs::read_dir(&scratch.root).expect("root").count();
+            assert_eq!(
+                claim_receiving(&scratch, &device, Some(watermark())),
+                Err(ShellErrorCode::MemoryImportPending)
+            );
+            assert_eq!(files_under(&scratch.store_dir()), store, "store unchanged");
+            assert_eq!(git_output(&scratch, &["for-each-ref"]), refs, "no ref");
+            assert_eq!(
+                std::fs::read_dir(&scratch.root).expect("root").count(),
+                siblings,
+                "no worktree directory"
+            );
+            assert!(matches!(
+                scratch
+                    .ports()
+                    .store
+                    .terminal(Role::Receiver, &handoff_id()),
+                Ok(None)
+            ));
+        }
+
+        /// The same handoff, with the chunk in the local manifest and
+        /// nothing pending, is past the gate.
+        #[test]
+        fn a_receiver_holding_the_watermark_with_nothing_pending_claims() {
+            let device = receiver("w-held", "counts=3,3,0", &["deadbeef", WATERMARK]);
+            let scratch = Scratch::new("w-held-scratch");
+            scratch.init(&[("a.txt", "a\n")]);
+            save_previewed_record(&scratch);
+            assert_ne!(
+                claim_receiving(&scratch, &device, Some(watermark())),
+                Err(ShellErrorCode::MemoryImportPending)
+            );
+        }
+
+        /// A reading that cannot say whether anything is pending proves
+        /// nothing, so it does not pass the watermark check.
+        #[test]
+        fn a_receiver_that_cannot_read_its_pending_count_is_refused() {
+            let device = receiver("w-unreadable", "status-garbage", &[WATERMARK]);
+            let scratch = Scratch::new("w-unreadable-scratch");
+            scratch.init(&[("a.txt", "a\n")]);
+            save_previewed_record(&scratch);
+            assert_eq!(
+                claim_receiving(&scratch, &device, Some(watermark())),
+                Err(ShellErrorCode::MemoryImportPending)
+            );
+        }
+
+        /// Delivery 1's rule stays: a vector without a watermark passes a
+        /// device that is not stale, whatever its manifest holds.
+        #[test]
+        fn a_vector_without_a_watermark_keeps_delivery_ones_rule() {
+            let device = receiver("w-none", "counts=3,3,0", &[]);
+            let scratch = Scratch::new("w-none-scratch");
+            scratch.init(&[("a.txt", "a\n")]);
+            save_previewed_record(&scratch);
+            assert_ne!(
+                claim_receiving(&scratch, &device, None),
+                Err(ShellErrorCode::MemoryImportPending)
+            );
+        }
+
+        /// An unconfigured receiver is unchanged: the sender's watermark is
+        /// not even looked up, and Engram never runs.
+        #[test]
+        fn an_unconfigured_receiver_never_looks_up_the_senders_watermark() {
+            let device = Device::new("w-unconfigured");
+            let scratch = Scratch::new("w-unconfigured-scratch");
+            scratch.init(&[("a.txt", "a\n")]);
+            save_previewed_record(&scratch);
+            let memory = receiver_memory(
+                &device.setup,
+                &device.executables,
+                &device.factory(),
+                None,
+                NOW,
+            );
+            assert_eq!(memory.plane, MemoryPlane::NotObserved);
+            let real = scratch.ports();
+            let managed = ManagedRef::new(
+                LogicalAgentId::new("claude-code").expect("agent"),
+                handoff_id(),
+            );
+            let result = claim_for(
+                &real.ports(),
+                &scratch.workspace(),
+                managed,
+                None,
+                &memory,
+                || panic!("an unconfigured receiver looks nothing up"),
+            );
+            assert_ne!(
+                result.map_err(|error| error.code).err(),
+                Some(ShellErrorCode::MemoryImportPending)
+            );
+            assert_eq!(device.runs(), 0, "nothing ran");
+        }
+
+        /// A stale receiver is refused by delivery 1's rule before any
+        /// lookup of the sender's watermark.
+        #[test]
+        fn a_stale_receiver_is_refused_before_the_watermark_is_looked_up() {
+            let device = receiver("w-stale", "counts=4,6,2", &[WATERMARK]);
+            let scratch = Scratch::new("w-stale-scratch");
+            scratch.init(&[("a.txt", "a\n")]);
+            save_previewed_record(&scratch);
+            let memory = receiver_memory(
+                &device.setup,
+                &device.executables,
+                &device.factory(),
+                None,
+                NOW,
+            );
+            let real = scratch.ports();
+            let managed = ManagedRef::new(
+                LogicalAgentId::new("claude-code").expect("agent"),
+                handoff_id(),
+            );
+            let refused = claim_for(
+                &real.ports(),
+                &scratch.workspace(),
+                managed,
+                None,
+                &memory,
+                || panic!("a stale receiver is refused first"),
+            )
+            .expect_err("stale");
+            assert_eq!(refused.code, ShellErrorCode::MemoryImportPending);
+            assert_eq!(refused.message, "import memory first");
+        }
+
+        /// The sender is proposed, never blocked: a `publication-pending`
+        /// plane prepares as usual and sets the proposal flag; any other
+        /// plane leaves the wire form as it was.
+        #[test]
+        fn a_publication_pending_plane_proposes_publishing_and_never_blocks() {
+            let scratch = Scratch::new("propose");
+            scratch.init(&[("a.txt", "a\n")]);
+            scratch.write("a.txt", "changed\n");
+            let real = scratch.ports();
+            let tracker = RunTracker::default();
+            let slot = begin_step(&tracker).expect("slot");
+            for (plane, proposed) in [
+                (
+                    observed(
+                        ContinuityState::PublicationPending,
+                        ContinuityReason::ExportNotPublished,
+                    ),
+                    true,
+                ),
+                (
+                    MemoryPlane::Observed(MemoryContinuity::current(watermark())),
+                    false,
+                ),
+                (MemoryPlane::NotObserved, false),
+            ] {
+                let mut request = input(&scratch, &[]);
+                request.memory = plane.clone();
+                let wire = json_of(
+                    &prepare_for(&Idle, &tracker, &slot, &real.ports(), request).expect("prepared"),
+                );
+                assert_eq!(wire["recorded"], true, "{plane:?} is prepared");
+                if proposed {
+                    assert_eq!(wire["publishMemoryFirst"], true);
+                } else {
+                    assert!(wire.get("publishMemoryFirst").is_none(), "{wire}");
+                }
+            }
         }
     }
 }

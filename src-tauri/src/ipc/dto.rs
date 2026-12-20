@@ -4554,6 +4554,12 @@ pub struct HandoffPrepareDto {
     /// or `null` when there was no run or no prompt (S4).
     pub task: Option<String>,
     pub preview: HandoffPreviewDto,
+    /// RSP-001-R9, sender side: this device's memory is
+    /// `publication-pending`, so the panel proposes "publish memory first".
+    /// A proposal, never a block: the prepare is answered either way.
+    /// Absent when false, so the wire form is unchanged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub publish_memory_first: bool,
 }
 
 impl HandoffPrepareDto {
@@ -4561,6 +4567,15 @@ impl HandoffPrepareDto {
     #[must_use]
     pub fn with_task(self, task: Option<String>) -> Self {
         Self { task, ..self }
+    }
+
+    /// `self` with the memory proposal set.
+    #[must_use]
+    pub fn with_memory_proposal(self, publish_memory_first: bool) -> Self {
+        Self {
+            publish_memory_first,
+            ..self
+        }
     }
 
     /// The wire form of `prepared`.
@@ -4572,6 +4587,7 @@ impl HandoffPrepareDto {
             recorded: prepared.recorded,
             task: None,
             preview: HandoffPreviewDto::from_preview(&prepared.preview),
+            publish_memory_first: false,
         }
     }
 }

@@ -267,6 +267,64 @@ pub(crate) fn observe_reading(
     observe_inner(setup, executables, factory, None, now)
 }
 
+/// [`observe_reading`] with the publication evidence of delivery 2 when
+/// `env` is given (the same evidence [`observe_publication`] gathers), so a
+/// handoff can carry `current` with its watermark or propose publishing.
+///
+/// # Errors
+///
+/// As [`observe_memory`].
+pub(crate) fn observe_reading_with(
+    setup: &MemorySetup,
+    executables: &ExecutableState,
+    factory: EngineFactory<'_>,
+    env: Option<&PublicationEnv<'_>>,
+    now: u64,
+) -> Result<(MemoryStatusDto, MemoryContinuity), ShellError> {
+    observe_inner(setup, executables, factory, env, now)
+}
+
+/// What a receiver's claim needs from this device's memory (RSP-001-R9):
+/// the fresh reading, how many chunks wait to be imported, and the chunk
+/// ids of the local manifest. The last two are `None` when they could not
+/// be read, which proves nothing.
+pub(crate) struct ReceiverReading {
+    pub continuity: MemoryContinuity,
+    pub pending_import: Option<u64>,
+    pub local_chunks: Option<HashSet<ChunkId>>,
+}
+
+/// Take the receiver's fresh delivery-2 reading, then read the local
+/// manifest's chunk ids through the Engram adapter (never its store).
+///
+/// Blocking: it hashes and runs the approved binary, and may run Git.
+///
+/// # Errors
+///
+/// As [`observe_memory`].
+pub(crate) fn observe_receiver(
+    setup: &MemorySetup,
+    executables: &ExecutableState,
+    factory: EngineFactory<'_>,
+    env: Option<&PublicationEnv<'_>>,
+    now: u64,
+) -> Result<ReceiverReading, ShellError> {
+    let (status, continuity) = observe_inner(setup, executables, factory, env, now)?;
+    let view = setup.resolve(executables).map_err(config_unavailable)?;
+    let local_chunks = match (&view.target, &view.binary) {
+        (Some(target), BinaryStanding::Approved { path, digest }) => factory(path.clone(), *digest)
+            .chunk_ids(&target.repository)
+            .ok()
+            .map(|ids| ids.into_iter().collect()),
+        _ => None,
+    };
+    Ok(ReceiverReading {
+        continuity,
+        pending_import: status.counts.map(|counts| counts.pending_import),
+        local_chunks,
+    })
+}
+
 /// [`observe_memory`] with publication evidence (RSP-001 S4h): the fetched
 /// upstream, the ledger's last publish, the last agent run end and the R10
 /// remote check decide `current`, `publication-pending`, `offline`,
@@ -727,7 +785,7 @@ fn unknown_candidate() -> ShellError {
 /// Run `body` over the memory repository's Git port and the facts the
 /// publication evidence needs from the shell. `None` for the port when Git
 /// cannot be located.
-fn with_publication_env<T>(
+pub(crate) fn with_publication_env<T>(
     app: &AppHandle,
     body: impl FnOnce(Option<&PublicationEnv<'_>>) -> T,
 ) -> T {
@@ -2004,6 +2062,95 @@ mod tests {
             super::repo_error(E::NoUpstream)
                 .message
                 .contains("upstream")
+        );
+    }
+
+    // ---- The handoff's memory plane with delivery-2 evidence (R9) ---------
+
+    use crate::ipc::handoff::{handoff_memory_plane, receiver_memory};
+    use omnifrons_domain::handoff::vector::MemoryPlane;
+    use omnifrons_domain::memory_sync::{ChunkId, ContinuityState};
+
+    impl Published {
+        fn plane(&self, last_run_end: Option<u64>, now: u64) -> MemoryPlane {
+            let git = self.git_cli();
+            let env = PublicationEnv {
+                git: &git,
+                workspace: None,
+                last_run_end,
+            };
+            handoff_memory_plane(
+                &self.device.setup,
+                &self.device.executables,
+                &self.device.factory(),
+                Some(&env),
+                now,
+            )
+        }
+    }
+
+    /// After a publish, the handoff carries `current` with the published
+    /// chunk as its watermark; delivery 1's reading (no evidence) never does.
+    #[test]
+    fn a_published_device_hands_off_current_with_its_watermark() {
+        let p = Published::new("plane-current");
+        p.publish(None, None, NOW).expect("published");
+        let plane = p.plane(None, NOW + 1);
+        let seen = plane.observed().expect("observed");
+        assert_eq!(seen.state(), ContinuityState::Current);
+        assert_eq!(seen.watermark().map(ChunkId::as_str), Some("a1b2c3d4"));
+        let without = handoff_memory_plane(
+            &p.device.setup,
+            &p.device.executables,
+            &p.device.factory(),
+            None,
+            NOW + 1,
+        );
+        assert_ne!(
+            without.observed().map(MemoryContinuity::state),
+            Some(ContinuityState::Current),
+            "delivery 1's evidence proves no publish"
+        );
+    }
+
+    /// A run that ended after the publish makes the plane
+    /// `publication-pending`, which is what the prepare proposes on.
+    #[test]
+    fn a_run_end_after_a_publish_hands_off_publication_pending() {
+        let p = Published::new("plane-pending");
+        p.publish(None, None, NOW).expect("published");
+        let plane = p.plane(Some(NOW + 1), NOW + 5);
+        assert_eq!(
+            plane.observed().map(MemoryContinuity::state),
+            Some(ContinuityState::PublicationPending)
+        );
+    }
+
+    /// The receiver's reading carries the local manifest's chunk ids and
+    /// its pending count, from the same evidence path.
+    #[test]
+    fn the_receivers_reading_carries_its_chunks_and_pending_count() {
+        let p = Published::new("receiver-reading");
+        p.publish(None, None, NOW).expect("published");
+        let git = p.git_cli();
+        let env = PublicationEnv {
+            git: &git,
+            workspace: None,
+            last_run_end: None,
+        };
+        let memory = receiver_memory(
+            &p.device.setup,
+            &p.device.executables,
+            &p.device.factory(),
+            Some(&env),
+            NOW + 1,
+        );
+        assert_eq!(memory.pending_import, Some(0));
+        let local = memory.local_chunks.expect("chunk ids");
+        assert!(local.contains(&ChunkId::parse("a1b2c3d4").expect("id")));
+        assert_eq!(
+            memory.plane.observed().map(MemoryContinuity::state),
+            Some(ContinuityState::Current)
         );
     }
 }

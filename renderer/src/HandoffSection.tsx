@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { stripControlCharacters } from './controlCharacters'
 import { PlainTextLine } from './PlainTextLine'
 import { PROMPT_MAX_BYTES, promptByteLength } from './promptLimits'
+import { memoryFailureSentence, memoryPublish } from './ipc/memory'
 import {
   HANDOFF_OPT_IN_CLASSES,
   handoffApprove,
@@ -115,7 +116,7 @@ const ERROR_SENTENCES: Record<HandoffErrorCode, string> = {
   'git-failed': 'A Git call failed.',
   'filter-driver-unsupported': 'The handoff is blocked by a Git filter driver that cannot be turned off.',
   'memory-import-pending':
-    "This device's memory has chunks waiting to be imported. Import memory first; nothing was claimed.",
+    "This device's memory has chunks waiting to be imported, or does not hold the memory chunk the handoff names. Receive the memory first (pull and import it); nothing was claimed.",
 }
 
 /** After these, the open preview no longer stands for the worktree: Approve needs a new preparation. */
@@ -464,6 +465,51 @@ interface PreviewBlockProps {
   /** True while a step runs or a run is active: the opt-in checkboxes wait. */
   locked: boolean
   onToggle: (path: string) => void
+}
+
+/**
+ * RSP-001-R9, sender side: this device's memory is `publication-pending`, so
+ * publishing it first is proposed. Only the click publishes, and the
+ * handoff never waits on it. A publish does not change the plane the
+ * prepared handoff recorded, so the sentence after it says to prepare again.
+ */
+function MemoryProposal() {
+  const [state, setState] = useState<{ kind: 'idle' | 'publishing' | 'published' } | { kind: 'refused'; text: string }>({
+    kind: 'idle',
+  })
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
+  const publish = () => {
+    setState({ kind: 'publishing' })
+    memoryPublish().then(
+      () => {
+        if (mounted.current) setState({ kind: 'published' })
+      },
+      (error: unknown) => {
+        if (mounted.current) setState({ kind: 'refused', text: memoryFailureSentence(error) })
+      },
+    )
+  }
+  return (
+    <div aria-label="Publish memory first">
+      <p>
+        This device&apos;s memory has not been published since the last run. Publish it first so the receiving device can
+        import it. The handoff does not wait for this; you can go on without publishing.
+      </p>
+      <button type="button" onClick={publish} disabled={state.kind === 'publishing'}>
+        Publish memory
+      </button>
+      {state.kind === 'published' && (
+        <p role="status">Memory published. Prepare the handoff again so it carries the published memory.</p>
+      )}
+      {state.kind === 'refused' && <p role="alert">{state.text}</p>}
+    </div>
+  )
 }
 
 /** The candidate the user approves (S2): its binding, every change, every exclusion with the opt-in ones (S3), and every block (S4). */
@@ -1215,6 +1261,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
             locked={busy || runActive || open.published !== null}
             onToggle={toggle}
           />
+          {open.prepared.publishMemoryFirst === true && <MemoryProposal key={open.prepared.preview.handoffId} />}
           {open.prepared.recorded && (
             <>
               <label htmlFor="handoff-task">Task that will travel</label>

@@ -195,6 +195,12 @@ export interface HandoffPrepare {
    */
   task: string | null
   preview: HandoffPreview
+  /**
+   * RSP-001-R9, sender side: this device's memory is `publication-pending`,
+   * so the panel proposes publishing it first. A proposal, never a block;
+   * absent when there is nothing to propose.
+   */
+  publishMemoryFirst?: boolean
 }
 
 /** {@link handoffApprove}'s payload: what the approval binds (S2). */
@@ -979,6 +985,7 @@ export async function handoffPrepare(adapterId: string, selected: readonly strin
       recorded: r.flag(body.recorded, 'recorded'),
       task: body.task === null ? null : r.anyText(body.task, 'task'),
       preview: readPreview(r, body.preview, 'preview'),
+      publishMemoryFirst: r.optional(body.publishMemoryFirst, () => r.flag(body.publishMemoryFirst, 'publishMemoryFirst')),
     })
   })
 }

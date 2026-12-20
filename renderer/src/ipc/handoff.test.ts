@@ -303,6 +303,17 @@ describe('handoffPrepare', () => {
     await expect(handoffPrepare('claude-code', [])).resolves.toEqual({ ...PREPARED, task: null })
   })
 
+  it('reads the publish-memory-first proposal when present and leaves it absent otherwise (R9)', async () => {
+    answer('handoff_prepare', { ...PREPARED, publishMemoryFirst: true })
+    await expect(handoffPrepare('claude-code', [])).resolves.toEqual({ ...PREPARED, publishMemoryFirst: true })
+  })
+
+  it('refuses a proposal that is not a flag', async () => {
+    answer('handoff_prepare', { ...PREPARED, publishMemoryFirst: 'yes' })
+
+    expect(await malformedField(handoffPrepare('claude-code', []))).toBe('publishMemoryFirst')
+  })
+
   it('refuses an answer without the task field: the shell always sends it', async () => {
     const without: Record<string, unknown> = { ...PREPARED }
     delete without.task
