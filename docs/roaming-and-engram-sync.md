@@ -104,6 +104,20 @@ Condition 2 cannot be read from Engram alone. Omnifrons records the export water
 | `engram sync --status` fails or the CLI is absent | `uncertain` | Never rendered as current |
 | Memory repository remote observed as public | `authority-conflict` | Publish blocked pending human decision |
 
+### Pre-alpha implementation status
+
+Profile A is delivered for the pre-alpha, on Linux only, in two deliveries. Delivery 1 observes (R1-R3, R11) and gates a claim while this device is `stale`. Delivery 2 adds the user-run Publish (R5, R10, R12) and the handoff's watermark: Publish exports with `engram sync --project`, records the export in the device-local ledger, then commits `.engram` and pushes the memory repository's current branch, never forced, and a fresh reading follows it. The handoff carries `current` with its watermark, the sender proposes publishing first when the memory is `publication-pending` (a proposal, never a block), and a configured receiver is refused a claim unless it holds the sender's watermark with nothing pending import (R9, [HTP-001](handoff-transaction-protocol.md)).
+
+**How long a publish proves `current` (decided 2026-12-20).** Condition 2 above cannot be read from Engram, so Omnifrons proves it only at the moment it publishes. A publish stays `current` while the published chunk is in the manifest at the fetched upstream head, nothing is pending import, no agent run has ended on this machine since the publish, and at most 24 hours have passed (D1). When a run ends it becomes `publication-pending`, and the panel proposes publishing, never automatically (D2).
+
+**Residuals.**
+
+- Memory saved outside Omnifrons after a publish is not detected: no Engram command says when the last memory was saved or how many are not yet exported, so the state reads `current` until a run ends or 24 hours pass.
+- The last run end is kept in memory only. After a restart of Omnifrons a publish stays `current` until the next run end or 24 hours, whichever comes first.
+- A concurrent external `engram sync` is not serialized with a product-run publish; Omnifrons serializes only its own.
+- The memory repository's visibility is not verified (R10): Publish is refused when a remote of the memory repository equals a remote of the workspace's repository (`authority-conflict`), and otherwise the Memory section warns that visibility is not verified.
+- Receive, Sync now, the `alert.raised` channel (R4), Cloud (R6, R7) and profile switching (R8) are not implemented.
+
 ### Automation posture
 
 Git Sync has no built-in scheduler. Its posture is `manual`; Omnifrons does not detect an external scheduler and reports `manual` regardless of one. Whether the product should offer its own scheduler is open decision D2.
