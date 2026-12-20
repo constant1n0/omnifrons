@@ -25,6 +25,7 @@ pub mod hydration;
 pub mod ignore_ledger;
 pub mod launch_gate;
 pub mod managed_file;
+pub mod memory_repo;
 pub mod memory_sync;
 pub mod outbox_entry_ops;
 pub mod outbox_policy;

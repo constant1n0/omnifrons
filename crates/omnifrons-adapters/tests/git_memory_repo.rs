@@ -1,0 +1,423 @@
+//! `GitCli` as the memory repository port of "Publish memory" (RSP-001
+//! Profile A, delivery 2; `odd/tasks/engram-git-sync-profile.md`, T5b, S4h,
+//! S6): commit only `.engram/`, push fast-forward only, fetch the
+//! upstream, read the manifest at the upstream head, list the remotes.
+//!
+//! Real `git` on temporary repositories: a bare "remote" plus clones, never
+//! any network. The fixtures are the `GitCli` tests' own sandboxes.
+
+// A test target's root resolves `mod x;` beside itself.
+// The shared fixtures serve several test targets; this one uses a subset.
+#[allow(dead_code)]
+#[path = "git_cli/support.rs"]
+mod support;
+
+use std::path::{Path, PathBuf};
+
+use omnifrons_app::memory_repo::{
+    COMMIT_MESSAGE, CommitOutcome, FetchOutcome, MANIFEST_LIMIT_BYTES, MemoryRepoError,
+    MemoryRepoPort, PushOutcome, UpstreamManifest,
+};
+
+use support::{Sandbox, write};
+
+/// A bare remote, the memory repository `work` tracking its `main`, and a
+/// second clone `other` that plays another device. `work` and `other` have
+/// a Git identity in their local config.
+struct Fixture {
+    sandbox: Sandbox,
+    bare: PathBuf,
+    work: PathBuf,
+}
+
+impl Fixture {
+    fn new(label: &str) -> Self {
+        let sandbox = Sandbox::new(label);
+        let bare = sandbox.init_bare("remote.git");
+        let work = sandbox.init_repo("work", &[("README.md", b"memory\n")]);
+        identify(&sandbox, &work);
+        sandbox.git(&work, &["remote", "add", "origin", path_str(&bare)]);
+        sandbox.git(&work, &["push", "-q", "-u", "origin", "main"]);
+        Self {
+            sandbox,
+            bare,
+            work,
+        }
+    }
+
+    /// Another device: a clone of the remote with its own identity.
+    fn other(&self) -> PathBuf {
+        let other = self.sandbox.path("other");
+        let parent = self.sandbox.path("");
+        self.sandbox
+            .git(&parent, &["clone", "-q", path_str(&self.bare), "other"]);
+        identify(&self.sandbox, &other);
+        other
+    }
+
+    fn cli(&self) -> &dyn MemoryRepoPort {
+        &self.sandbox.cli
+    }
+}
+
+fn path_str(path: &Path) -> &str {
+    path.to_str().expect("utf-8 path")
+}
+
+fn identify(sandbox: &Sandbox, repo: &Path) {
+    sandbox.git(repo, &["config", "user.name", "Test User"]);
+    sandbox.git(repo, &["config", "user.email", "test@example.invalid"]);
+}
+
+/// `repo`'s `HEAD` as a hex string.
+fn head(sandbox: &Sandbox, repo: &Path) -> String {
+    sandbox.git(repo, &["rev-parse", "--verify", "HEAD"])
+}
+
+/// A commit on `repo` adding `.engram/manifest.json` with `bytes`, pushed.
+fn publish_manifest(sandbox: &Sandbox, repo: &Path, bytes: &[u8]) {
+    write(repo, ".engram/manifest.json", bytes);
+    sandbox.git(repo, &["add", "-A"]);
+    sandbox.git(repo, &["commit", "-q", "-m", "manifest"]);
+    sandbox.git(repo, &["push", "-q", "origin", "main"]);
+}
+
+#[test]
+fn the_commit_holds_only_engram_and_leaves_everything_else_alone() {
+    let f = Fixture::new("commit-scope");
+    let s = &f.sandbox;
+    write(&f.work, ".engram/manifest.json", b"{}\n");
+    write(&f.work, ".engram/chunks/a.jsonl.gz", b"chunk");
+    write(&f.work, "README.md", b"dirty\n");
+    write(&f.work, "untracked.txt", b"u\n");
+    write(&f.work, "staged.txt", b"s\n");
+    s.git(&f.work, &["add", "staged.txt"]);
+    let before = head(s, &f.work);
+
+    let outcome = f.cli().commit_engram(&f.work).expect("commit");
+
+    let CommitOutcome::Committed(commit) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(commit, head(s, &f.work));
+    assert_ne!(commit, before);
+    let files = s.git(&f.work, &["show", "--name-only", "--format=%s", "HEAD"]);
+    let mut lines = files.lines();
+    assert_eq!(lines.next(), Some(COMMIT_MESSAGE));
+    let mut paths: Vec<&str> = lines.filter(|line| !line.is_empty()).collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [".engram/chunks/a.jsonl.gz", ".engram/manifest.json"]
+    );
+    let status = s.git(&f.work, &["status", "--porcelain"]);
+    let mut status: Vec<&str> = status.lines().collect();
+    status.sort_unstable();
+    assert_eq!(
+        status,
+        [" M README.md", "?? untracked.txt", "A  staged.txt"]
+    );
+}
+
+#[test]
+fn nothing_changed_gives_nothing_to_commit() {
+    let f = Fixture::new("commit-nothing");
+    let s = &f.sandbox;
+    let before = head(s, &f.work);
+    // No `.engram` at all.
+    assert_eq!(
+        f.cli().commit_engram(&f.work),
+        Ok(CommitOutcome::NothingToCommit)
+    );
+    // Dirty files elsewhere do not count.
+    write(&f.work, "README.md", b"dirty\n");
+    assert_eq!(
+        f.cli().commit_engram(&f.work),
+        Ok(CommitOutcome::NothingToCommit)
+    );
+    // An unchanged `.engram` after its commit.
+    write(&f.work, ".engram/manifest.json", b"{}\n");
+    assert!(matches!(
+        f.cli().commit_engram(&f.work),
+        Ok(CommitOutcome::Committed(_))
+    ));
+    let committed = head(s, &f.work);
+    assert_eq!(
+        f.cli().commit_engram(&f.work),
+        Ok(CommitOutcome::NothingToCommit)
+    );
+    assert_eq!(head(s, &f.work), committed);
+    assert_ne!(committed, before);
+}
+
+#[test]
+fn a_missing_identity_is_its_own_error_and_commits_nothing() {
+    let sandbox = Sandbox::new("commit-identity");
+    let repo = sandbox.init_repo("work", &[("README.md", b"memory\n")]);
+    write(&repo, ".engram/manifest.json", b"{}\n");
+    let before = head(&sandbox, &repo);
+
+    let result = sandbox.cli.commit_engram(&repo);
+
+    assert_eq!(result, Err(MemoryRepoError::NoIdentity));
+    assert_eq!(head(&sandbox, &repo), before);
+    assert_eq!(
+        sandbox.git(&repo, &["diff", "--cached", "--name-only"]),
+        "",
+        "a refused commit stages nothing"
+    );
+}
+
+#[test]
+fn a_subdirectory_of_a_repository_is_not_the_memory_repository() {
+    let f = Fixture::new("commit-subdir");
+    let sub = f.work.join("nested");
+    std::fs::create_dir_all(&sub).expect("nested");
+    write(&sub, ".engram/manifest.json", b"{}\n");
+    assert_eq!(
+        f.cli().commit_engram(&sub),
+        Err(MemoryRepoError::NotARepository)
+    );
+    let plain = f.sandbox.path("plain");
+    std::fs::create_dir_all(&plain).expect("plain");
+    assert_eq!(
+        f.cli().commit_engram(&plain),
+        Err(MemoryRepoError::NotARepository)
+    );
+}
+
+#[test]
+fn a_push_fast_forwards_and_a_repeat_is_up_to_date() {
+    let f = Fixture::new("push-ff");
+    let s = &f.sandbox;
+    write(&f.work, ".engram/manifest.json", b"{}\n");
+    f.cli().commit_engram(&f.work).expect("commit");
+
+    assert_eq!(f.cli().push_current(&f.work), Ok(PushOutcome::Pushed));
+    assert_eq!(head(s, &f.bare), head(s, &f.work));
+
+    assert_eq!(f.cli().push_current(&f.work), Ok(PushOutcome::UpToDate));
+}
+
+#[test]
+fn a_push_to_a_remote_that_is_ahead_is_rejected_and_never_forced() {
+    let f = Fixture::new("push-ahead");
+    let s = &f.sandbox;
+    let other = f.other();
+    write(&other, "elsewhere.txt", b"other device\n");
+    s.git(&other, &["add", "-A"]);
+    s.git(&other, &["commit", "-q", "-m", "ahead"]);
+    s.git(&other, &["push", "-q", "origin", "main"]);
+    let remote_tip = head(s, &f.bare);
+
+    write(&f.work, ".engram/manifest.json", b"{}\n");
+    f.cli().commit_engram(&f.work).expect("commit");
+    let result = f.cli().push_current(&f.work);
+
+    assert_eq!(result, Err(MemoryRepoError::NonFastForward));
+    assert_eq!(head(s, &f.bare), remote_tip, "the remote is untouched");
+}
+
+#[test]
+fn a_branch_without_an_upstream_has_its_own_outcome() {
+    let sandbox = Sandbox::new("no-upstream");
+    let repo = sandbox.init_repo("work", &[("README.md", b"memory\n")]);
+    identify(&sandbox, &repo);
+    assert_eq!(sandbox.cli.push_current(&repo), Ok(PushOutcome::NoUpstream));
+    assert_eq!(
+        sandbox.cli.fetch_upstream(&repo),
+        Ok(FetchOutcome::NoUpstream)
+    );
+    assert_eq!(
+        sandbox.cli.manifest_at_upstream(&repo),
+        Ok(UpstreamManifest::NoUpstream)
+    );
+    // A detached `HEAD` has none either.
+    sandbox.git(&repo, &["checkout", "-q", "--detach"]);
+    assert_eq!(sandbox.cli.push_current(&repo), Ok(PushOutcome::NoUpstream));
+}
+
+#[test]
+fn a_fetch_updates_the_tracking_ref() {
+    let f = Fixture::new("fetch");
+    let s = &f.sandbox;
+    let before = s.git(&f.work, &["rev-parse", "refs/remotes/origin/main"]);
+    let other = f.other();
+    publish_manifest(s, &other, b"{\"v\":1}\n");
+    let tip = head(s, &other);
+    assert_ne!(before, tip);
+
+    let outcome = f.cli().fetch_upstream(&f.work);
+
+    assert_eq!(outcome, Ok(FetchOutcome::Fetched(tip.clone())));
+    assert_eq!(
+        s.git(&f.work, &["rev-parse", "refs/remotes/origin/main"]),
+        tip
+    );
+    // The worktree and the branch did not move.
+    assert_eq!(s.git(&f.work, &["rev-parse", "HEAD"]), before);
+}
+
+#[test]
+fn a_fetch_follows_a_remote_whose_history_was_rewritten() {
+    let f = Fixture::new("fetch-rewritten");
+    let s = &f.sandbox;
+    let other = f.other();
+    write(&other, "x.txt", b"x\n");
+    s.git(&other, &["add", "-A"]);
+    s.git(&other, &["commit", "-q", "--amend", "-m", "rewritten"]);
+    s.git(&other, &["push", "-q", "--force", "origin", "main"]);
+    let tip = head(s, &other);
+
+    assert_eq!(
+        f.cli().fetch_upstream(&f.work),
+        Ok(FetchOutcome::Fetched(tip))
+    );
+}
+
+#[test]
+fn an_unreachable_remote_is_offline() {
+    let f = Fixture::new("offline");
+    let missing = f.sandbox.path("does-not-exist.git");
+    f.sandbox.git(
+        &f.work,
+        &["remote", "set-url", "origin", path_str(&missing)],
+    );
+
+    let fetch = f.cli().fetch_upstream(&f.work);
+    assert_eq!(fetch, Err(MemoryRepoError::Offline));
+    let text = fetch.expect_err("offline").to_string();
+    assert!(!text.contains("does-not-exist"), "{text}");
+
+    write(&f.work, ".engram/manifest.json", b"{}\n");
+    f.cli().commit_engram(&f.work).expect("commit");
+    assert_eq!(f.cli().push_current(&f.work), Err(MemoryRepoError::Offline));
+}
+
+#[test]
+fn the_manifest_is_read_at_the_upstream_head() {
+    let f = Fixture::new("manifest");
+    let s = &f.sandbox;
+    // The upstream head without a manifest.
+    assert_eq!(
+        f.cli().manifest_at_upstream(&f.work),
+        Ok(UpstreamManifest::Absent)
+    );
+    // Another device publishes one; a local, different file is ignored.
+    let other = f.other();
+    publish_manifest(s, &other, b"{\"remote\":true}\n");
+    write(&f.work, ".engram/manifest.json", b"{\"local\":true}\n");
+    // Nothing fetched yet: the tracking ref still holds the old head.
+    assert_eq!(
+        f.cli().manifest_at_upstream(&f.work),
+        Ok(UpstreamManifest::Absent)
+    );
+    f.cli().fetch_upstream(&f.work).expect("fetch");
+    assert_eq!(
+        f.cli().manifest_at_upstream(&f.work),
+        Ok(UpstreamManifest::Present(b"{\"remote\":true}\n".to_vec()))
+    );
+}
+
+#[test]
+fn a_manifest_over_the_bound_is_refused_and_one_at_the_bound_is_read() {
+    let f = Fixture::new("manifest-bound");
+    let s = &f.sandbox;
+    let other = f.other();
+    let limit = usize::try_from(MANIFEST_LIMIT_BYTES).expect("limit");
+    publish_manifest(s, &other, &vec![b' '; limit]);
+    f.cli().fetch_upstream(&f.work).expect("fetch");
+    let at_bound = f.cli().manifest_at_upstream(&f.work);
+    assert!(
+        matches!(&at_bound, Ok(UpstreamManifest::Present(bytes)) if bytes.len() == limit),
+        "at the bound: {:?}",
+        at_bound.map(|_| ())
+    );
+
+    publish_manifest(s, &other, &vec![b' '; limit + 1]);
+    f.cli().fetch_upstream(&f.work).expect("fetch");
+    assert_eq!(
+        f.cli().manifest_at_upstream(&f.work),
+        Err(MemoryRepoError::ManifestTooLarge)
+    );
+}
+
+#[test]
+fn every_remote_is_listed_with_its_urls_after_insteadof() {
+    let f = Fixture::new("remotes");
+    let s = &f.sandbox;
+    let repo = &f.work;
+    s.git(
+        repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.invalid/team/memory.git",
+        ],
+    );
+    s.git(
+        repo,
+        &[
+            "remote",
+            "add",
+            "backup",
+            "ssh://git@example.invalid/backup.git",
+        ],
+    );
+    s.git(
+        repo,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "backup",
+            "https://u:hunter2@example.invalid/push.git",
+        ],
+    );
+    s.git(
+        repo,
+        &[
+            "config",
+            "url.https://mirror.invalid/.insteadOf",
+            "https://example.invalid/",
+        ],
+    );
+
+    let mut remotes = f.cli().remotes(repo).expect("remotes");
+    remotes.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let names: Vec<&str> = remotes.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["backup", "origin"]);
+    let urls = |urls: &[omnifrons_app::memory_repo::RemoteUrl]| -> Vec<String> {
+        urls.iter().map(|u| u.as_str().to_owned()).collect()
+    };
+    let [backup, origin] = remotes.as_slice() else {
+        panic!("two remotes");
+    };
+    assert_eq!(
+        urls(&origin.fetch),
+        ["https://mirror.invalid/team/memory.git"]
+    );
+    assert_eq!(
+        urls(&origin.push),
+        ["https://mirror.invalid/team/memory.git"]
+    );
+    assert_eq!(
+        urls(&backup.fetch),
+        ["ssh://git@example.invalid/backup.git"]
+    );
+    assert_eq!(
+        urls(&backup.push),
+        ["https://u:hunter2@example.invalid/push.git"]
+    );
+    let shown = format!("{:?} {}", backup.push, backup.push[0].redacted());
+    assert!(!shown.contains("hunter2"), "{shown}");
+}
+
+#[test]
+fn a_repository_without_remotes_lists_none() {
+    let sandbox = Sandbox::new("remotes-none");
+    let repo = sandbox.init_repo("work", &[("README.md", b"memory\n")]);
+    assert_eq!(sandbox.cli.remotes(&repo), Ok(Vec::new()));
+}

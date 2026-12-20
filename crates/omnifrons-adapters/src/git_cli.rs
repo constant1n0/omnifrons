@@ -45,6 +45,7 @@ mod config;
 mod error;
 mod exec;
 mod handoff_port;
+mod memory_repo;
 mod remote;
 mod repo;
 mod status;

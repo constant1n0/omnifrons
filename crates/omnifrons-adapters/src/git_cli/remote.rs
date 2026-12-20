@@ -42,7 +42,7 @@ const UNAVAILABLE: [&str; 9] = [
 ];
 
 /// A failed remote call as a typed error.
-fn remote_failure(finished: Finished) -> GitError {
+pub(super) fn remote_failure(finished: Finished) -> GitError {
     let lower = finished.stderr.to_ascii_lowercase();
     if AUTH_FAILURES.iter().any(|needle| lower.contains(needle)) {
         GitError::AuthenticationFailed {
@@ -61,7 +61,7 @@ fn remote_failure(finished: Finished) -> GitError {
 
 /// The rejection a porcelain summary (`[rejected] (non-fast-forward)`)
 /// or a fetch's stderr line names.
-fn rejection(summary: &str) -> Rejection {
+pub(super) fn rejection(summary: &str) -> Rejection {
     let scrubbed = omnifrons_domain::redaction::scrub_secrets(summary.trim());
     if summary.contains("[remote rejected]") {
         let reason = scrubbed
@@ -104,7 +104,7 @@ fn porcelain_lines(stdout: &[u8], dst: &str) -> Vec<(char, String)> {
 /// failure, as is fewer than `push_urls` from a failed push: Git stops at
 /// a URL it cannot reach, which gives no status (nor do the URLs after
 /// it), and a URL whose state is unknown must not read as updated.
-fn every_push_status(
+pub(super) fn every_push_status(
     operation: &'static str,
     finished: Finished,
     dst: &str,
