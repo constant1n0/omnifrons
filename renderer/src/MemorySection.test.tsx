@@ -178,6 +178,45 @@ describe('MemorySection', () => {
     expect((screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement).disabled).toBe(false)
   })
 
+  it('does not show a read failure when the older mount read is rejected after the newer answer', async () => {
+    const reads: { resolve: (value: unknown) => void; reject: (error: unknown) => void }[] = []
+    mockIPC(() => new Promise((resolve, reject) => reads.push({ resolve, reject })))
+    render(
+      <StrictMode>
+        <MemorySection />
+      </StrictMode>,
+    )
+    expect(reads.length).toBe(2)
+    reads[1].resolve(status({ state: 'stale', reason: 'pending-import' }))
+    await waitFor(() => expect(stateLine()).toContain('stale'))
+    reads[0].reject({ code: 'memory-config-unavailable', message: 'M' })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(stateLine()).toContain('stale')
+    expect(document.body.textContent).not.toContain('could not be read')
+  })
+
+  it('keeps its actions disabled while a refresh is in flight and shows that answer', async () => {
+    const refreshes: ((value: unknown) => void)[] = []
+    let first = true
+    mockIPC(() => {
+      if (first) {
+        first = false
+        return status()
+      }
+      return new Promise((resolve) => refreshes.push(resolve))
+    })
+    render(<MemorySection />)
+    const refresh = screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement
+    await waitFor(() => expect(refresh.disabled).toBe(false))
+    fireEvent.click(refresh)
+    for (const name of ['Refresh', 'Save memory settings']) {
+      expect((screen.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true)
+    }
+    refreshes[0](status({ state: 'stale', reason: 'pending-import' }))
+    await waitFor(() => expect(stateLine()).toContain('stale'))
+    expect(refresh.disabled).toBe(false)
+  })
+
   it('refreshes by reading the status again', async () => {
     let reads = 0
     mockIPC((cmd) => {

@@ -709,3 +709,104 @@ fn a_record_naming_half_a_memory_plane_is_corrupt() {
     assert!(SentRecord::decode(&text).is_ok());
     assert!(SentRecord::decode(&without_reason).is_err());
 }
+
+/// A sender record written before the memory plane existed (the baseline
+/// journal format), verbatim.
+const RECORD_BEFORE_THE_MEMORY_PLANE: &str = r"
+schema=26:omnifrons.handoff-sent/1.0
+handoff=33:20261201T103000Z-b72419d7b3cfccda
+agent=7:agent-1
+project=40:f86d75faf9faad1a527c831460f6253165306840
+state=8:prepared
+base=40:f86d75faf9faad1a527c831460f6253165306840
+tree=40:095b1ae4031038497b5d882aac447cccb61d2066
+manifest-digest=64:f7efabeb2834a26f850f4011d94999c7cbb701da55f85dcc1cc719fcff487440
+outbox=17:.omnifrons/outbox
+remote=6:origin
+approved=4:true
+public-confirmed=4:true
+ref-created=5:false
+pushed=5:false
+manifest=226:schema=30:omnifrons.handoff-manifest/1.0
+base=40:f86d75faf9faad1a527c831460f6253165306840
+tree=40:095b1ae4031038497b5d882aac447cccb61d2066
+entry=77:modified tracked 100644 f26b7329b5d3ff6af25fb435443a8bdc6387280e 8 text a.txt
+
+runtime-adapter=7:agent-1
+runtime-run=8:exited:0
+";
+
+/// The baseline record, with the leading newline of the raw literal removed.
+fn baseline_record() -> &'static str {
+    RECORD_BEFORE_THE_MEMORY_PLANE.trim_start_matches('\n')
+}
+
+/// A record from before the memory plane reads as not observed and
+/// re-encodes byte for byte.
+#[test]
+fn a_record_from_before_the_memory_plane_reads_not_observed_and_round_trips() {
+    let text = baseline_record();
+    let decoded = SentRecord::decode(text).expect("a baseline record decodes");
+    assert_eq!(decoded.memory, MemoryPlane::NotObserved);
+    assert_eq!(decoded.encode(), text, "re-encoding is byte-identical");
+}
+
+/// Every partial or inconsistent set of memory keys is corrupt; the two
+/// whole planes are accepted.
+#[test]
+fn partial_or_inconsistent_memory_keys_make_a_record_corrupt() {
+    let with = |lines: &[&str]| {
+        let mut text = baseline_record().to_owned();
+        for line in lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text
+    };
+    let stale = "memory-state=5:stale";
+    let pending = "memory-reason=14:pending-import";
+    let current = "memory-state=7:current";
+    let published = "memory-reason=19:watermark-published";
+    let watermark = "memory-watermark=8:0a1b2c3d";
+    assert!(SentRecord::decode(&with(&[stale, pending])).is_ok());
+    assert!(SentRecord::decode(&with(&[current, published, watermark])).is_ok());
+    for (name, text) in [
+        ("state only", with(&[stale])),
+        ("reason only", with(&[pending])),
+        ("watermark only", with(&[watermark])),
+        ("state and watermark", with(&[stale, watermark])),
+        ("reason and watermark", with(&[pending, watermark])),
+        ("stale with a watermark", with(&[stale, pending, watermark])),
+        ("current without a watermark", with(&[current, published])),
+        (
+            "current with the wrong reason",
+            with(&[current, pending, watermark]),
+        ),
+        (
+            "an unknown state token",
+            with(&["memory-state=3:foo", pending]),
+        ),
+        (
+            "an invalid watermark",
+            with(&[current, published, "memory-watermark=3:xyz"]),
+        ),
+    ] {
+        assert!(SentRecord::decode(&text).is_err(), "{name} must be corrupt");
+    }
+}
+
+/// A `current` plane is published with its watermark after the journal is
+/// the only place it lives.
+#[test]
+fn a_current_plane_publishes_its_watermark_from_the_journal() {
+    let device = device();
+    let watermark = ChunkId::parse("0a1b2c3d").expect("chunk id");
+    let id = ready_observing(
+        &device,
+        MemoryPlane::Observed(MemoryContinuity::current(watermark)),
+    );
+    let published = publish(&device.ports(), device.repo(), &id).expect("publish");
+    let text = message_of(&device, &published.commit);
+    assert!(text.contains("omnifrons.handoff-envelope/1.2"), "{text}");
+    assert!(text.contains("memory.observed.watermark"), "{text}");
+}
