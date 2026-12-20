@@ -25,6 +25,8 @@
 //! `export-id=<8 hex>` (the chunk the next export creates, default
 //! `a1b2c3d4`), `nothing-new` (an export has nothing to write),
 //! `export-garbage` (an export prints something no parser accepts, exit 0),
+//! `export-write-garbage` (an export writes its chunk and manifest entry,
+//! then prints something no parser accepts, exit 0),
 //! `fail` (stderr `engram: parse manifest: invalid character`, exit 1),
 //! `fail-late` (the normal answer on stdout, then exit 1) and `hang` (sleeps
 //! for a minute, so a deadline has to end the call).
@@ -158,6 +160,15 @@ impl Fake {
     /// new chunk, its file and manifest entry under `./.engram`.
     fn export(&self, name: &str) -> ExitCode {
         if self.has("export-garbage") {
+            println!("exported, probably");
+            return ExitCode::SUCCESS;
+        }
+        if self.has("export-write-garbage") {
+            let id = self.value("export-id").unwrap_or("a1b2c3d4");
+            if let Err(error) = write_chunk(id) {
+                eprintln!("fake-engram: {error}");
+                return ExitCode::from(1);
+            }
             println!("exported, probably");
             return ExitCode::SUCCESS;
         }

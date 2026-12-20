@@ -205,33 +205,79 @@ impl MemorySyncPort for EngramCli {
     /// new chunk from the manifest's ids before and after. Nothing runs, and
     /// the call is `Unreadable`, for an invalid project or a conflicted
     /// manifest (RSP-001 D7); `Unavailable` for a repository that is not a
-    /// directory. The printed chunk id must be the manifest's last new one;
-    /// anything else (a failed exit, an answer that is not one of the two
-    /// documented, a manifest that did not change as the answer says) is
-    /// `Unreadable`.
+    /// directory; `Unapproved` for a binary that is not the approved one.
+    ///
+    /// The printed chunk id must be the manifest's last new one. When Engram
+    /// ran and the result does not say so (a failed exit after an answer or
+    /// a change, an answer that is not one of the two documented, a manifest
+    /// that did not change as the answer says or cannot be read) the write
+    /// cannot be confirmed: [`ExportOutcome::Unconfirmed`] carries the
+    /// manifest's last chunk. A failure that left no trace (a non-zero exit
+    /// with no answer and the manifest as it was) is `Unreadable`, and a
+    /// binary that could not run or ran past its deadline is `Unavailable`,
+    /// unless the manifest changed meanwhile.
     fn export(&self, repository: &Path, project: &str) -> Result<ExportOutcome, MemorySyncError> {
         if !is_valid_project(project) {
             return Err(MemorySyncError::Unreadable);
         }
         let before = manifest_ids(repository)?;
-        let output = self.call(&["sync", "--project", project], repository)?;
-        let printed =
-            wire::parse_export(&output.stdout, project).ok_or(MemorySyncError::Unreadable)?;
-        let after = manifest_ids(repository)?;
-        match printed {
-            wire::ExportPrinted::Created(printed) => {
-                let created = after.iter().rfind(|id| !before.contains(id));
-                if created == Some(&printed) {
-                    Ok(ExportOutcome::Created(printed))
-                } else {
-                    Err(MemorySyncError::Unreadable)
-                }
+        let args: Vec<OsString> = ["sync", "--project", project]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        let ran = self.runner.run(&args, repository, Class::Quick);
+        let output = match ran {
+            Err(CliError::Unapproved) => return Err(MemorySyncError::Unapproved),
+            Err(CliError::Unavailable) => {
+                // It may have been killed at its deadline after writing.
+                let after = manifest_ids(repository);
+                return match after {
+                    Ok(ids) if ids == before => Err(MemorySyncError::Unavailable),
+                    other => Ok(unconfirmed(other)),
+                };
             }
-            wire::ExportPrinted::NothingNew if after == before => Ok(ExportOutcome::NothingNew {
-                latest: after.last().cloned(),
-            }),
-            wire::ExportPrinted::NothingNew => Err(MemorySyncError::Unreadable),
+            Ok(output) => output,
+        };
+        let printed = wire::parse_export(&output.stdout, project);
+        let after = manifest_ids(repository);
+        if output.success()
+            && let (Some(printed), Ok(after)) = (&printed, &after)
+            && let Some(confirmed) = confirm(printed, &before, after)
+        {
+            return Ok(confirmed);
         }
+        let traced = printed.is_some() || after.as_ref().map_or(true, |ids| *ids != before);
+        if traced {
+            Ok(unconfirmed(after))
+        } else {
+            Err(MemorySyncError::Unreadable)
+        }
+    }
+}
+
+/// The outcome the answer and the manifest agree on, if they agree.
+fn confirm(
+    printed: &wire::ExportPrinted,
+    before: &[ChunkId],
+    after: &[ChunkId],
+) -> Option<ExportOutcome> {
+    match printed {
+        wire::ExportPrinted::Created(printed) => {
+            let created = after.iter().rfind(|id| !before.contains(id));
+            (created == Some(printed)).then(|| ExportOutcome::Created(printed.clone()))
+        }
+        wire::ExportPrinted::NothingNew if after == before => Some(ExportOutcome::NothingNew {
+            latest: after.last().cloned(),
+        }),
+        wire::ExportPrinted::NothingNew => None,
+    }
+}
+
+/// An export that cannot be confirmed, with the manifest's last chunk when
+/// the manifest could be read.
+fn unconfirmed(after: Result<Vec<ChunkId>, MemorySyncError>) -> ExportOutcome {
+    ExportOutcome::Unconfirmed {
+        latest: after.ok().and_then(|ids| ids.last().cloned()),
     }
 }
 

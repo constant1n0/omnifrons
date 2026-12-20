@@ -554,11 +554,11 @@ fn nothing_new_reports_the_latest_chunk() {
     );
 }
 
-/// A non-zero exit, even after a complete answer, and an answer no parser
-/// accepts are `Unreadable`.
+/// A failure that left no trace (a non-zero exit with no answer, an answer
+/// no parser accepts, the manifest as it was) is `Unreadable`.
 #[test]
-fn a_failed_or_unrecognized_export_is_unreadable() {
-    for mode in ["fail", "fail-late", "export-garbage"] {
+fn a_failed_or_unrecognized_export_that_left_no_trace_is_unreadable() {
+    for mode in ["fail", "export-garbage"] {
         let harness = Harness::new();
         harness.set_modes(&[mode]);
         assert_eq!(
@@ -567,6 +567,45 @@ fn a_failed_or_unrecognized_export_is_unreadable() {
             "{mode}"
         );
     }
+}
+
+/// A non-zero exit after a complete answer, and an answer no parser accepts
+/// after the manifest changed, are writes that cannot be confirmed: the
+/// outcome carries the manifest's last chunk afterwards.
+#[test]
+fn an_export_that_may_have_written_is_unconfirmed_with_the_manifest_after() {
+    let harness = Harness::new();
+    harness.set_modes(&["fail-late", "export-id=0123abcd"]);
+    harness.write_manifest(br#"{"version":1,"chunks":[{"id":"ffffffff"}]}"#);
+    assert_eq!(
+        harness.cli().export(&harness.repo(), "omnifrons"),
+        Ok(ExportOutcome::Unconfirmed {
+            latest: Some(chunk("0123abcd"))
+        }),
+        "fail-late"
+    );
+
+    let harness = Harness::new();
+    harness.set_modes(&["export-write-garbage", "export-id=0123abcd"]);
+    assert_eq!(
+        harness.cli().export(&harness.repo(), "omnifrons"),
+        Ok(ExportOutcome::Unconfirmed {
+            latest: Some(chunk("0123abcd"))
+        }),
+        "garbage after a write"
+    );
+
+    // The answer says nothing new, but the exit status fails.
+    let harness = Harness::new();
+    harness.set_modes(&["fail-late", "nothing-new"]);
+    harness.write_manifest(br#"{"version":1,"chunks":[{"id":"11111111"}]}"#);
+    assert_eq!(
+        harness.cli().export(&harness.repo(), "omnifrons"),
+        Ok(ExportOutcome::Unconfirmed {
+            latest: Some(chunk("11111111"))
+        }),
+        "a failing exit after nothing new"
+    );
 }
 
 /// A conflicted manifest (D7), an invalid project and a repository that is
@@ -625,16 +664,31 @@ fn an_unapproved_binary_never_exports() {
 }
 
 /// An export whose manifest is not the one the answer describes is
-/// unreadable, never guessed: the printed chunk is already in the manifest.
+/// unconfirmed, never guessed: the printed chunk is already in the manifest.
 #[test]
-fn a_chunk_the_manifest_did_not_gain_is_unreadable() {
+fn a_chunk_the_manifest_did_not_gain_is_unconfirmed() {
     let harness = Harness::new();
     harness.set_modes(&["export-id=11111111"]);
     harness.write_manifest(br#"{"version":1,"chunks":[{"id":"11111111"}]}"#);
 
     assert_eq!(
         harness.cli().export(&harness.repo(), "omnifrons"),
-        Err(MemorySyncError::Unreadable)
+        Ok(ExportOutcome::Unconfirmed {
+            latest: Some(chunk("11111111"))
+        })
+    );
+}
+
+/// A call killed at its deadline after it wrote is unconfirmed; one that
+/// wrote nothing is `Unavailable`.
+#[test]
+fn a_hung_export_is_unavailable_unless_the_manifest_changed() {
+    let harness = Harness::new();
+    harness.set_modes(&["hang"]);
+    let cli = harness.cli_with(harness.approved, Duration::from_millis(300));
+    assert_eq!(
+        cli.export(&harness.repo(), "omnifrons"),
+        Err(MemorySyncError::Unavailable)
     );
 }
 

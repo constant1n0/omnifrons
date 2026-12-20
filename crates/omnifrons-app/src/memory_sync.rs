@@ -64,7 +64,9 @@ pub trait MemorySyncPort {
     /// # Errors
     ///
     /// Returns [`MemorySyncError`] when the call is refused up front, the
-    /// binary cannot run, exits non-zero, or its answer cannot be read.
+    /// binary cannot run, or Engram failed with nothing observable written.
+    /// A failure after Engram may have written is not an error but
+    /// [`ExportOutcome::Unconfirmed`].
     fn export(&self, repository: &Path, project: &str) -> Result<ExportOutcome, MemorySyncError>;
 }
 
@@ -77,6 +79,17 @@ pub enum ExportOutcome {
     /// chunk, absent when the manifest has none.
     NothingNew {
         /// The last chunk of the manifest.
+        latest: Option<ChunkId>,
+    },
+    /// Engram ran, but what it did cannot be confirmed: it exited non-zero
+    /// after answering or after the manifest changed, its answer was not
+    /// one of the two documented, the manifest does not say what the answer
+    /// says, or the manifest could not be read afterwards. Engram may have
+    /// written a chunk. The caller records what the manifest holds now (the
+    /// R12 ledger) and publishes nothing as proven.
+    Unconfirmed {
+        /// The manifest's last chunk read after the call; `None` when it has
+        /// no chunk or could not be read.
         latest: Option<ChunkId>,
     },
 }
