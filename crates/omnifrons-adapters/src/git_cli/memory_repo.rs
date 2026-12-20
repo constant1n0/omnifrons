@@ -145,34 +145,38 @@ impl GitCli {
             tracking_ref: tracking_ref.to_owned(),
         }))
     }
-}
 
-impl MemoryRepoPort for GitCli {
-    fn commit_engram(&self, repository: &Path) -> Result<port::CommitOutcome, MemoryRepoError> {
-        self.memory_top_level(repository)?;
-        if !self.memory_identity_configured(repository)? {
-            return Err(MemoryRepoError::NoIdentity);
-        }
-        let staged = self
+    /// Whether the ignore rules would exclude `.engram/manifest.json`,
+    /// whether or not it is already tracked (`check-ignore --no-index`
+    /// exits 0 for an ignored path and 1 for one that is not; the path is a
+    /// fixed literal, and `check-ignore` takes no pathspec magic).
+    fn memory_engram_ignored(&self, repo: &Path) -> Result<bool, MemoryRepoError> {
+        let finished = self
             .exec
-            .run(self.local("memory add", repository).args([
-                "--literal-pathspecs",
-                "add",
-                "--all",
+            .run(self.local("memory ignore check", repo).args([
+                "check-ignore",
+                "--quiet",
+                "--no-index",
                 "--",
-                ENGRAM_DIR,
+                MANIFEST_PATH,
             ]))
             .map_err(|error| local_error(&error))?;
-        if !staged.success() {
-            // Neither the folder nor anything tracked under it exists.
-            if staged.stderr.contains("did not match any files") {
-                return Ok(port::CommitOutcome::NothingToCommit);
-            }
-            return Err(local_error(&staged.into_failure()));
+        match finished.code {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(MemoryRepoError::Unreadable),
         }
+    }
+
+    /// Commit what is staged under `.engram` (after `add`), if anything.
+    fn memory_commit_staged(
+        &self,
+        repo: &Path,
+        neutralizers: &[std::ffi::OsString],
+    ) -> Result<port::CommitOutcome, MemoryRepoError> {
         let diff = self
             .exec
-            .run(self.local("memory diff", repository).args([
+            .run(self.local("memory diff", repo).args([
                 "--literal-pathspecs",
                 "diff",
                 "--cached",
@@ -186,8 +190,9 @@ impl MemoryRepoPort for GitCli {
             Some(1) => {}
             _ => return Err(local_error(&diff.into_failure())),
         }
-        self.exec
-            .run_ok(self.local("memory commit", repository).args([
+        let committed = self
+            .exec
+            .run(self.local("memory commit", repo).args(neutralizers).args([
                 "--literal-pathspecs",
                 "-c",
                 "user.useConfigOnly=true",
@@ -202,13 +207,107 @@ impl MemoryRepoPort for GitCli {
                 ENGRAM_DIR,
             ]))
             .map_err(|error| local_error(&error))?;
+        if !committed.success() {
+            return Err(self.after_failed_step(repo, committed, true));
+        }
         match self
-            .resolve_commit(repository, "HEAD")
+            .resolve_commit(repo, "HEAD")
             .map_err(|error| local_error(&error))?
         {
             Some(commit) => Ok(port::CommitOutcome::Committed(commit.as_str().to_owned())),
             None => Err(MemoryRepoError::Unreadable),
         }
+    }
+
+    /// The error of a failed `add` or `commit`: [`MemoryRepoError::Busy`]
+    /// when another Git process holds the index lock (Git names the lock
+    /// file in its message, and `Exec` pins the C locale), otherwise the
+    /// ordinary class. With `unstage`, the `.engram` index entries go back
+    /// to `HEAD` first (a failed `add` stages nothing).
+    fn after_failed_step(
+        &self,
+        repo: &Path,
+        finished: super::exec::Finished,
+        unstage: bool,
+    ) -> MemoryRepoError {
+        if unstage {
+            self.unstage_engram(repo);
+        }
+        if finished.stderr.contains("index.lock") {
+            return MemoryRepoError::Busy;
+        }
+        local_error(&finished.into_failure())
+    }
+
+    /// Best effort: restore the index entries for `.engram` to `HEAD`,
+    /// leaving every file as it is. A failure here (for example a lock held
+    /// by another process) cannot be reported better than the error that
+    /// led here.
+    fn unstage_engram(&self, repo: &Path) {
+        let _ = self.exec.run(self.local("memory unstage", repo).args([
+            "--literal-pathspecs",
+            "reset",
+            "--quiet",
+            "HEAD",
+            "--",
+            ENGRAM_DIR,
+        ]));
+    }
+
+    /// Delete a remote-tracking ref (and nothing else).
+    fn drop_tracking_ref(&self, repo: &Path, tracking_ref: &str) -> Result<(), MemoryRepoError> {
+        if !tracking_ref.starts_with("refs/remotes/") {
+            return Err(MemoryRepoError::Unreadable);
+        }
+        self.exec
+            .run_ok(self.local("memory drop tracking ref", repo).args([
+                "update-ref",
+                "-d",
+                tracking_ref,
+            ]))
+            .map(|_| ())
+            .map_err(|error| local_error(&error))
+    }
+}
+
+impl MemoryRepoPort for GitCli {
+    fn commit_engram(&self, repository: &Path) -> Result<port::CommitOutcome, MemoryRepoError> {
+        self.memory_top_level(repository)?;
+        if !self.memory_identity_configured(repository)? {
+            return Err(MemoryRepoError::NoIdentity);
+        }
+        // A commit that cannot be pushed must never land.
+        if self.memory_upstream(repository)?.is_none() {
+            return Err(MemoryRepoError::NoUpstream);
+        }
+        if self.memory_engram_ignored(repository)? {
+            return Err(MemoryRepoError::EngramIgnored);
+        }
+        // Neither `add` nor `commit --only` may run a repository filter.
+        let neutralizers = self
+            .filter_neutralizers(repository)
+            .map_err(|error| local_error(&error))?;
+        let staged = self
+            .exec
+            .run(
+                self.local("memory add", repository)
+                    .args(&neutralizers)
+                    .args(["--literal-pathspecs", "add", "--all", "--", ENGRAM_DIR]),
+            )
+            .map_err(|error| local_error(&error))?;
+        if !staged.success() {
+            // Neither the folder nor anything tracked under it exists.
+            if staged.stderr.contains("did not match any files") {
+                return Ok(port::CommitOutcome::NothingToCommit);
+            }
+            return Err(self.after_failed_step(repository, staged, false));
+        }
+        let outcome = self.memory_commit_staged(repository, &neutralizers);
+        if outcome.is_err() {
+            // No half-done commit: `.engram` goes back to `HEAD` in the index.
+            self.unstage_engram(repository);
+        }
+        outcome
     }
 
     fn push_current(&self, repository: &Path) -> Result<port::PushOutcome, MemoryRepoError> {
@@ -289,6 +388,9 @@ impl MemoryRepoPort for GitCli {
             .map_err(|error| network_error(&error))?;
         if !finished.success() {
             if finished.stderr.contains("couldn't find remote ref") {
+                // The remote branch is gone: its tracking ref must not
+                // keep answering for it.
+                self.drop_tracking_ref(repository, &upstream.tracking_ref)?;
                 return Ok(port::FetchOutcome::NoUpstream);
             }
             return Err(network_error(&remote_failure(finished)));
@@ -377,5 +479,51 @@ impl MemoryRepoPort for GitCli {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    // A real authentication failure needs a network remote, so the
+    // classifier is checked on the errors `GitCli` gives it.
+    #[test]
+    fn the_network_classes_map_to_their_own_errors() {
+        let auth = GitError::AuthenticationFailed {
+            operation: "memory push",
+            stderr: String::from("fatal: could not read Username"),
+        };
+        let down = GitError::RemoteUnavailable {
+            operation: "memory fetch",
+            stderr: String::new(),
+        };
+        let slow = GitError::TimedOut {
+            operation: "memory fetch",
+            after: Duration::from_secs(1),
+        };
+        assert_eq!(network_error(&auth), MemoryRepoError::AuthenticationFailed);
+        assert_eq!(network_error(&down), MemoryRepoError::Offline);
+        assert_eq!(network_error(&slow), MemoryRepoError::Offline);
+        assert_eq!(local_error(&slow), MemoryRepoError::Unavailable);
+        assert_eq!(
+            local_error(&GitError::GitNotFound),
+            MemoryRepoError::Unavailable
+        );
+    }
+
+    #[test]
+    fn no_error_text_carries_a_path_or_a_url() {
+        for error in [
+            MemoryRepoError::EngramIgnored,
+            MemoryRepoError::Busy,
+            MemoryRepoError::NoUpstream,
+            MemoryRepoError::AuthenticationFailed,
+        ] {
+            let text = error.to_string();
+            assert!(!text.contains("://") && !text.contains('/'), "{text}");
+        }
     }
 }

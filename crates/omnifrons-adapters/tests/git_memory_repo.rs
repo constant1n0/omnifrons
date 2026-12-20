@@ -421,3 +421,197 @@ fn a_repository_without_remotes_lists_none() {
     let repo = sandbox.init_repo("work", &[("README.md", b"memory\n")]);
     assert_eq!(sandbox.cli.remotes(&repo), Ok(Vec::new()));
 }
+
+/// The names of `repo`'s staged changes under `.engram`.
+fn staged_engram(sandbox: &Sandbox, repo: &Path) -> String {
+    sandbox.git(repo, &["diff", "--cached", "--name-only", "--", ".engram"])
+}
+
+#[test]
+fn a_commit_that_fails_after_the_add_leaves_engram_unstaged() {
+    let f = Fixture::new("commit-rollback");
+    let s = &f.sandbox;
+    write(&f.work, ".engram/manifest.json", b"{}\n");
+    write(&f.work, "staged.txt", b"s\n");
+    s.git(&f.work, &["add", "staged.txt"]);
+    // A merge in progress refuses a partial commit, after the add ran.
+    let before = head(s, &f.work);
+    write(&f.work, ".git/MERGE_HEAD", format!("{before}\n").as_bytes());
+
+    let result = f.cli().commit_engram(&f.work);
+
+    assert!(result.is_err(), "the commit was refused: {result:?}");
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(staged_engram(s, &f.work), "", "no half-done commit");
+    assert_eq!(
+        s.git(&f.work, &["diff", "--cached", "--name-only"]),
+        "staged.txt",
+        "the user's own staged file is left alone"
+    );
+    assert!(f.work.join(".engram/manifest.json").exists());
+}
+
+#[test]
+fn an_ignored_engram_folder_has_its_own_error_and_stages_nothing() {
+    let f = Fixture::new("commit-ignored");
+    let s = &f.sandbox;
+    write(&f.work, ".gitignore", b".engram/\n");
+    write(&f.work, ".engram/manifest.json", b"{}\n");
+    let before = head(s, &f.work);
+    assert_eq!(
+        f.cli().commit_engram(&f.work),
+        Err(MemoryRepoError::EngramIgnored)
+    );
+    // Also through the info/exclude file.
+    write(&f.work, ".gitignore", b"");
+    write(&f.work, ".git/info/exclude", b"/.engram\n");
+    assert_eq!(
+        f.cli().commit_engram(&f.work),
+        Err(MemoryRepoError::EngramIgnored)
+    );
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(s.git(&f.work, &["diff", "--cached", "--name-only"]), "");
+    let text = MemoryRepoError::EngramIgnored.to_string();
+    assert!(!text.contains('/'), "{text}");
+}
+
+#[test]
+fn a_held_index_lock_is_busy_and_nothing_is_committed() {
+    let f = Fixture::new("commit-busy");
+    let s = &f.sandbox;
+    write(&f.work, ".engram/manifest.json", b"{}\n");
+    write(&f.work, ".git/index.lock", b"");
+    let before = head(s, &f.work);
+
+    let result = f.cli().commit_engram(&f.work);
+
+    assert_eq!(result, Err(MemoryRepoError::Busy));
+    assert_eq!(head(s, &f.work), before);
+    assert!(
+        f.work.join(".git/index.lock").exists(),
+        "another process's lock stays"
+    );
+    std::fs::remove_file(f.work.join(".git/index.lock")).expect("unlock");
+    assert_eq!(staged_engram(s, &f.work), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repository_clean_filter_never_runs_on_commit() {
+    let f = Fixture::new("commit-filter");
+    let s = &f.sandbox;
+    let marker = s.path("marker");
+    write(&f.work, ".gitattributes", b".engram/** filter=spy\n");
+    s.git(&f.work, &["add", ".gitattributes"]);
+    s.git(&f.work, &["commit", "-q", "-m", "attributes"]);
+    s.git(&f.work, &["push", "-q", "origin", "main"]);
+    s.git(
+        &f.work,
+        &[
+            "config",
+            "filter.spy.clean",
+            &format!("sh -c 'echo ran >> {}; cat'", marker.display()),
+        ],
+    );
+    write(&f.work, ".engram/manifest.json", b"{}\n");
+
+    let outcome = f.cli().commit_engram(&f.work).expect("commit");
+
+    assert!(matches!(outcome, CommitOutcome::Committed(_)));
+    assert!(!marker.exists(), "the clean driver ran");
+    let blob = s.git(&f.work, &["show", "HEAD:.engram/manifest.json"]);
+    assert_eq!(blob, "{}");
+}
+
+#[test]
+fn a_commit_that_could_never_be_pushed_is_refused_before_staging() {
+    let f = Fixture::new("commit-no-upstream");
+    let s = &f.sandbox;
+    write(&f.work, ".engram/manifest.json", b"{}\n");
+    let before = head(s, &f.work);
+    // Detached HEAD.
+    s.git(&f.work, &["checkout", "-q", "--detach"]);
+    assert_eq!(
+        f.cli().commit_engram(&f.work),
+        Err(MemoryRepoError::NoUpstream)
+    );
+    assert_eq!(staged_engram(s, &f.work), "");
+    // A branch without an upstream.
+    s.git(&f.work, &["checkout", "-q", "-b", "lonely"]);
+    assert_eq!(
+        f.cli().commit_engram(&f.work),
+        Err(MemoryRepoError::NoUpstream)
+    );
+    assert_eq!(staged_engram(s, &f.work), "");
+    assert_eq!(head(s, &f.work), before);
+}
+
+#[test]
+fn a_deleted_remote_branch_leaves_no_stale_manifest() {
+    let f = Fixture::new("fetch-gone");
+    let s = &f.sandbox;
+    publish_manifest(s, &f.work, b"{\"chunks\":[]}\n");
+    assert_eq!(
+        f.cli()
+            .fetch_upstream(&f.work)
+            .map(|o| matches!(o, FetchOutcome::Fetched(_))),
+        Ok(true)
+    );
+    assert!(matches!(
+        f.cli().manifest_at_upstream(&f.work),
+        Ok(UpstreamManifest::Present(_))
+    ));
+    // The remote branch goes away (HEAD of the bare remote moves first).
+    s.git(&f.bare, &["symbolic-ref", "HEAD", "refs/heads/elsewhere"]);
+    s.git(&f.bare, &["branch", "-D", "main"]);
+
+    assert_eq!(
+        f.cli().fetch_upstream(&f.work),
+        Ok(FetchOutcome::NoUpstream)
+    );
+    assert_eq!(
+        f.cli().manifest_at_upstream(&f.work),
+        Ok(UpstreamManifest::NoUpstream)
+    );
+}
+
+#[test]
+fn a_push_refused_for_another_reason_is_rejected() {
+    let f = Fixture::new("push-rejected");
+    let s = &f.sandbox;
+    // A non-bare remote with `main` checked out refuses a push to it.
+    let remote = s.path("checked-out");
+    let parent = s.path("");
+    s.git(&parent, &["clone", "-q", path_str(&f.bare), "checked-out"]);
+    s.git(&f.work, &["remote", "set-url", "origin", path_str(&remote)]);
+    write(&f.work, "more.txt", b"m\n");
+    s.git(&f.work, &["add", "more.txt"]);
+    s.git(&f.work, &["commit", "-q", "-m", "more"]);
+
+    assert_eq!(
+        f.cli().push_current(&f.work),
+        Err(MemoryRepoError::Rejected)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_manifest_at_the_upstream_is_refused() {
+    let f = Fixture::new("manifest-symlink");
+    let s = &f.sandbox;
+    std::fs::create_dir_all(f.work.join(".engram")).expect("dir");
+    std::os::unix::fs::symlink("/etc/hostname", f.work.join(".engram/manifest.json"))
+        .expect("symlink");
+    s.git(&f.work, &["add", "-A"]);
+    s.git(&f.work, &["commit", "-q", "-m", "link"]);
+    s.git(&f.work, &["push", "-q", "origin", "main"]);
+    assert!(matches!(
+        f.cli().fetch_upstream(&f.work),
+        Ok(FetchOutcome::Fetched(_))
+    ));
+
+    assert_eq!(
+        f.cli().manifest_at_upstream(&f.work),
+        Err(MemoryRepoError::Unreadable)
+    );
+}

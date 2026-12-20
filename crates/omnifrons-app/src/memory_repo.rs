@@ -26,6 +26,19 @@ pub enum MemoryRepoError {
     /// is ever invented.
     #[error("no Git identity is configured; set user.name and user.email")]
     NoIdentity,
+    /// `.engram/` is ignored by the repository's ignore rules, so it could
+    /// never be committed. Detected with `git check-ignore`, before anything
+    /// is staged.
+    #[error(".engram is ignored by the memory repository's ignore rules")]
+    EngramIgnored,
+    /// Another Git process holds the repository's index lock; nothing was
+    /// staged or committed. Retry once it finishes.
+    #[error("another Git process is using the memory repository")]
+    Busy,
+    /// The current branch has no upstream (or `HEAD` is detached), so a
+    /// commit could never be pushed. Nothing is staged.
+    #[error("the memory repository has no upstream branch to publish to")]
+    NoUpstream,
     /// The remote could not be reached (offline, no such repository, or a
     /// network deadline).
     #[error("the memory remote is offline or unreachable")]
@@ -140,12 +153,22 @@ pub struct RepoRemote {
 pub trait MemoryRepoPort {
     /// Stage and commit only `.engram/`, when it changed, under
     /// [`COMMIT_MESSAGE`] and the user's configured Git identity. Nothing
-    /// else in the repository is staged or committed.
+    /// else in the repository is staged or committed, and no repository
+    /// filter driver runs.
+    ///
+    /// Nothing is staged unless the commit can be pushed: a detached `HEAD`
+    /// or a branch without an upstream is refused first. If the commit
+    /// fails after `.engram/` was staged, the index entries for `.engram/`
+    /// are restored to `HEAD` (so any change to `.engram/` the user had
+    /// staged beforehand is unstaged too; the files are untouched).
     ///
     /// # Errors
     ///
-    /// [`MemoryRepoError::NoIdentity`] without a configured identity, or
-    /// another [`MemoryRepoError`].
+    /// [`MemoryRepoError::NoIdentity`] without a configured identity,
+    /// [`MemoryRepoError::NoUpstream`] on a detached `HEAD` or a branch
+    /// without an upstream, [`MemoryRepoError::EngramIgnored`] when
+    /// `.engram/` is ignored, [`MemoryRepoError::Busy`] when another Git
+    /// process holds the index lock, or another [`MemoryRepoError`].
     fn commit_engram(&self, repository: &Path) -> Result<CommitOutcome, MemoryRepoError>;
 
     /// Push the current branch to its upstream, fast-forward only; never
