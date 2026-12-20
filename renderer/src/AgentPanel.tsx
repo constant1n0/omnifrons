@@ -2458,6 +2458,12 @@ export function AgentPanel() {
     { kind: 'proposed' } | { kind: 'publishing' } | { kind: 'published' } | { kind: 'failed'; text: string } | null
   >(null)
   const memoryProposalRequest = useRef(0)
+  /**
+   * A publish started from the proposal is still running. A run end that
+   * lands meanwhile must not clear it or invalidate its answer: the result
+   * of an export that already ran is the user's to see.
+   */
+  const memoryPublishing = useRef(false)
   useEffect(
     () => () => {
       memoryProposalRequest.current += 1
@@ -2465,10 +2471,12 @@ export function AgentPanel() {
     [],
   )
   const proposeMemoryPublish = useCallback(() => {
+    if (memoryPublishing.current) return
     memoryProposalRequest.current += 1
     const request = memoryProposalRequest.current
     setMemoryProposal(null)
-    memoryStatus().then(
+    // The read after a run end reuses a fetch made in the last 30 seconds.
+    memoryStatus({ reuseRecent: true }).then(
       (status) => {
         if (request !== memoryProposalRequest.current) return
         setMemoryProposal(
@@ -2483,12 +2491,15 @@ export function AgentPanel() {
   const publishMemoryNow = () => {
     memoryProposalRequest.current += 1
     const request = memoryProposalRequest.current
+    memoryPublishing.current = true
     setMemoryProposal({ kind: 'publishing' })
     memoryPublish().then(
       () => {
+        memoryPublishing.current = false
         if (request === memoryProposalRequest.current) setMemoryProposal({ kind: 'published' })
       },
       (error: unknown) => {
+        memoryPublishing.current = false
         if (request === memoryProposalRequest.current) {
           setMemoryProposal({ kind: 'failed', text: memoryFailureSentence(error) })
         }

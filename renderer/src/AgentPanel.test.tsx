@@ -16995,11 +16995,11 @@ describe('AgentPanel memory publication proposal (RSP-001 D2)', () => {
     visibilityUnverified: true,
   }
 
-  function endRun(channel: { onmessage: (frame: HarnessFrame) => void }) {
+  function endRun(channel: { onmessage: (frame: HarnessFrame) => void }, seq = 1) {
     act(() => {
       channel.onmessage({
         stream: 'state',
-        body: { id: 7, seq: 1, droppedBefore: 0, state: 'exited', code: 0 },
+        body: { id: 7, seq, droppedBefore: 0, state: 'exited', code: 0 },
       })
     })
   }
@@ -17062,6 +17062,64 @@ describe('AgentPanel memory publication proposal (RSP-001 D2)', () => {
     endRun(channel)
     await waitFor(() => expect(screen.getByText('exited (code 0)')).toBeTruthy())
     expect(screen.queryByLabelText('Memory publication proposal')).toBeNull()
+  })
+
+  it('reads the status after a run end with the recent fetch allowed to be reused', async () => {
+    const statusArgs: unknown[] = []
+    const channel = await startAndCaptureChannel((cmd, args) => {
+      if (cmd === 'memory_status') {
+        statusArgs.push(args)
+        return MEMORY_WIRE
+      }
+      return null
+    })
+    endRun(channel)
+    await screen.findByLabelText('Memory publication proposal')
+    expect(statusArgs).toEqual([{ reuseRecent: true }])
+  })
+
+  it('keeps a publish in flight when another run ends, and shows its result', async () => {
+    const seen: string[] = []
+    let finish: (wire: unknown) => void = () => undefined
+    const publishing = new Promise((resolve) => {
+      finish = resolve
+    })
+    const channel = await startAndCaptureChannel(memoryCommands(MEMORY_WIRE, seen, () => publishing))
+    endRun(channel)
+    fireEvent.click(await screen.findByRole('button', { name: 'Publish memory now' }))
+    await screen.findByRole('button', { name: 'Publishing memory…' })
+
+    endRun(channel, 2)
+
+    // The run end neither clears the publishing state nor reads the status.
+    expect(screen.getByRole('button', { name: 'Publishing memory…' })).toBeTruthy()
+    expect(seen.filter((cmd) => cmd === 'memory_status')).toHaveLength(1)
+    await act(async () => {
+      finish({ ...MEMORY_WIRE, state: 'current', reason: 'watermark-published', watermark: 'abcd1234' })
+      await publishing
+    })
+    await screen.findByText('Memory published.')
+    expect(seen.filter((cmd) => cmd === 'memory_publish')).toHaveLength(1)
+  })
+
+  it('shows the failure of a publish that was in flight when another run ended', async () => {
+    const seen: string[] = []
+    let fail: (error: unknown) => void = () => undefined
+    const publishing = new Promise((_resolve, reject) => {
+      fail = reject
+    })
+    const channel = await startAndCaptureChannel(memoryCommands(MEMORY_WIRE, seen, () => publishing))
+    endRun(channel)
+    fireEvent.click(await screen.findByRole('button', { name: 'Publish memory now' }))
+    await screen.findByRole('button', { name: 'Publishing memory…' })
+    endRun(channel, 2)
+    await act(async () => {
+      fail({ code: 'memory-publish-interrupted', message: 'SHELL TEXT' })
+      await publishing.catch(() => undefined)
+    })
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toMatch(/stopped unexpectedly/i)
+    expect(alert.textContent).not.toMatch(/nothing was committed/i)
   })
 
   it('says why a refused publish failed, in plain words, and keeps the proposal', async () => {

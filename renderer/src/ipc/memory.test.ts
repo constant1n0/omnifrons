@@ -88,6 +88,18 @@ describe('the status read', () => {
     expect(calls).toEqual([{ cmd: 'memory_status', args: {} }])
   })
 
+  it('passes reuseRecent only for the run-end read, and nothing otherwise', async () => {
+    const calls = answering(STATUS_WIRE)
+    await memoryStatus({ reuseRecent: true })
+    await memoryStatus({ reuseRecent: false })
+    await memoryStatus({})
+    expect(calls).toEqual([
+      { cmd: 'memory_status', args: { reuseRecent: true } },
+      { cmd: 'memory_status', args: {} },
+      { cmd: 'memory_status', args: {} },
+    ])
+  })
+
   it('reads an unconfigured device: every optional part is null', async () => {
     const wire = {
       ...STATUS_WIRE,
@@ -173,6 +185,16 @@ describe('publishing', () => {
     const error = { code: 'memory-receive-first', message: 'M' }
     mockIPC(() => Promise.reject(error))
     await expect(memoryPublish()).rejects.toEqual(error)
+  })
+
+  it('does not claim what a stopped publish did, and says when the export could not be recorded', () => {
+    const stopped = memoryFailureSentence({ code: 'memory-publish-interrupted', message: 'M' })
+    expect(stopped).toMatch(/stopped unexpectedly/i)
+    expect(stopped).not.toMatch(/nothing was|not committed|not pushed/i)
+    const unrecorded = memoryFailureSentence({ code: 'memory-receive-first-unrecorded', message: 'M' })
+    expect(unrecorded).toMatch(/receive the memory first/i)
+    expect(unrecorded).toMatch(/could not record/i)
+    expect(memoryFailureSentence({ code: 'memory-receive-first', message: 'M' })).toMatch(/export is recorded/i)
   })
 
   it('says, in plain words, to receive the memory first and that an upstream is needed', () => {

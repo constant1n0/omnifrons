@@ -41,6 +41,10 @@ export const MEMORY_SHELL_CODES = [
   'memory-repo-unusable',
   'memory-ledger-unavailable',
   'memory-engram-unsupported',
+  // `memory_publish`'s own task stopped (it panicked): what it did is not known.
+  'memory-publish-interrupted',
+  // `memory-receive-first`, when this device also could not record its export.
+  'memory-receive-first-unrecorded',
 ] as const
 export type MemoryShellCode = (typeof MEMORY_SHELL_CODES)[number]
 
@@ -246,11 +250,20 @@ function readProbe(command: string, answer: unknown): MemoryProbe {
  * Read the memory state now. The shell reads fresh every time: it runs the
  * approved `engram` and derives the state. Invokes `memory_status`.
  *
+ * It fetches the memory repository's remote, except while a publish runs
+ * (then it reads without a fetch and never answers `current`). With
+ * `reuseRecent` (the read after an agent run ends) a fetch made in the last
+ * 30 seconds is reused; the section's open and Refresh always fetch. With
+ * no option it invokes `memory_status` with no arguments.
+ *
  * # Errors
  * Rejects with `memory-config-unavailable` when the configuration cannot be
  * read.
  */
-export async function memoryStatus(): Promise<MemoryStatus> {
+export async function memoryStatus(options?: { reuseRecent?: boolean }): Promise<MemoryStatus> {
+  if (options?.reuseRecent === true) {
+    return readStatus('memory_status', await invoke('memory_status', { reuseRecent: true }))
+  }
   return readStatus('memory_status', await invoke('memory_status'))
 }
 
@@ -309,7 +322,9 @@ export async function memoryApprove(candidateId: CandidateId): Promise<MemorySta
  * `memory-push-rejected`, `memory-no-identity`, `memory-engram-ignored`,
  * `memory-repo-busy`, `memory-repo-unusable`, `memory-ledger-unavailable`,
  * `memory-engram-unsupported` (the approved Engram is outside the supported
- * range, or its version cannot be read) or `memory-config-unavailable`.
+ * range, or its version cannot be read), `memory-publish-interrupted` (its
+ * task stopped unexpectedly), `memory-receive-first-unrecorded` or
+ * `memory-config-unavailable`.
  */
 export async function memoryPublish(): Promise<MemoryStatus> {
   return readStatus('memory_publish', await invoke('memory_publish'))
@@ -363,6 +378,10 @@ export const MEMORY_FAILURE_SENTENCES: Record<MemoryShellCode, string> = {
   'memory-ledger-unavailable': 'This device’s publish record could not be written or read.',
   'memory-engram-unsupported':
     'This Engram version has not been validated by Omnifrons, or its version could not be read, so nothing was exported or published.',
+  'memory-publish-interrupted':
+    'The publish stopped unexpectedly, so what it did is not known. Check the Memory status before you publish again.',
+  'memory-receive-first-unrecorded':
+    'The remote has memory this device has not received. Receive the memory first, then publish again. This device could not record your export, so check the Memory status before you do.',
 }
 
 /** The warning of RSP-001-R10: shown whenever the memory repository has a remote nobody proved private. */

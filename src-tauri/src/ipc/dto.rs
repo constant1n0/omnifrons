@@ -2548,6 +2548,10 @@ pub enum ShellErrorCode {
     MemoryLedgerUnavailable,
     /// `memory_publish`: the approved Engram's version is not in the supported range, or could not be read. Nothing ran beyond the version read: no export, commit or push.
     MemoryEngramUnsupported,
+    /// `memory_publish`: the publish task stopped unexpectedly (it panicked), so what it did, if anything, is not known. Never states that nothing happened.
+    MemoryPublishInterrupted,
+    /// `memory_publish`: as `memory-receive-first`, and this device also could not write its ledger entry, so the export is not recorded here.
+    MemoryReceiveFirstUnrecorded,
 }
 
 /// Structured detail for a [`ShellError`], carrying values a fixed
@@ -8894,6 +8898,14 @@ mod tests {
             (
                 ShellErrorCode::MemoryEngramUnsupported,
                 "memory-engram-unsupported",
+            ),
+            (
+                ShellErrorCode::MemoryPublishInterrupted,
+                "memory-publish-interrupted",
+            ),
+            (
+                ShellErrorCode::MemoryReceiveFirstUnrecorded,
+                "memory-receive-first-unrecorded",
             ),
         ] {
             assert_eq!(

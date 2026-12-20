@@ -27,7 +27,7 @@ use std::sync::Mutex;
 use omnifrons_app::{ApprovalStoreError, GateDecision};
 use omnifrons_domain::executable::{ExecutableIdentity, Sha256Digest};
 use omnifrons_domain::memory_sync::{
-    EngramVersion, MemoryContinuity, SyncStatusCounts, reading_is_reusable,
+    EngramVersion, FetchOutcome, MemoryContinuity, SyncStatusCounts, reading_is_reusable,
 };
 use serde::{Deserialize, Serialize};
 
@@ -191,6 +191,16 @@ struct LastReading {
     /// Bumped, under the write lock, by every change of the configuration.
     generation: u64,
     reading: Option<StoredReading>,
+    /// The latest fetch of the memory repository, for a status read that
+    /// may reuse a recent one. Dropped with the reading.
+    fetch: Option<CachedFetch>,
+}
+
+/// A fetch outcome and when it was made.
+#[derive(Debug)]
+struct CachedFetch {
+    at_unix_secs: u64,
+    outcome: FetchOutcome,
 }
 
 impl MemorySetup {
@@ -362,6 +372,52 @@ impl MemorySetup {
         }
     }
 
+    /// Keep `outcome`, a fetch made at `at_unix_secs`, for
+    /// [`Self::recent_fetch`], only under the configuration it was made
+    /// for.
+    pub fn store_fetch(&self, generation: u64, at_unix_secs: u64, outcome: FetchOutcome) {
+        let mut last = self.lock_last();
+        if last.generation == generation {
+            last.fetch = Some(CachedFetch {
+                at_unix_secs,
+                outcome,
+            });
+        }
+    }
+
+    /// The latest fetch, if it was made under this configuration
+    /// `generation` and no more than `max_age_secs` before `now_unix_secs`.
+    /// A fetch dated after `now_unix_secs` is never reused.
+    #[must_use]
+    pub fn recent_fetch(
+        &self,
+        generation: u64,
+        now_unix_secs: u64,
+        max_age_secs: u64,
+    ) -> Option<FetchOutcome> {
+        let last = self.lock_last();
+        let fetch = last.fetch.as_ref()?;
+        (last.generation == generation
+            && fetch.at_unix_secs <= now_unix_secs
+            && now_unix_secs - fetch.at_unix_secs <= max_age_secs)
+            .then(|| fetch.outcome.clone())
+    }
+
+    /// Forget the kept fetch: the repository changed under it (a publish).
+    pub fn forget_fetch(&self) {
+        self.lock_last().fetch = None;
+    }
+
+    /// Take the Publish slot only if it is free: a status read that finds a
+    /// publish running does not wait for it.
+    pub fn try_publish_slot(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.publish_lock.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     fn lock_last(&self) -> std::sync::MutexGuard<'_, LastReading> {
         self.last
             .lock()
@@ -385,6 +441,7 @@ impl MemorySetup {
         let mut last = self.lock_last();
         last.generation += 1;
         last.reading = None;
+        last.fetch = None;
     }
 }
 

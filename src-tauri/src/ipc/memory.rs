@@ -127,6 +127,36 @@ struct PublicationFacts {
     visibility_unverified: bool,
 }
 
+/// How long a run-end status read may reuse the last fetch, in seconds.
+///
+/// Agent runs end in clusters (a batch of runs, a run right after another),
+/// and each fetch is a network round trip bounded only by Git's deadlines.
+/// 30 seconds is longer than such a cluster takes to finish and far shorter
+/// than anything the continuity depends on (the 24 hour limit of D1, a
+/// publish): a run end moves `current` through the run-end clock, which the
+/// derivation reads on every status, not through the fetch.
+pub const FETCH_REUSE_SECS: u64 = 30;
+
+/// Whether a status read fetches the memory repository's upstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchPlan {
+    /// Fetch now.
+    Always,
+    /// Reuse the last fetch when it is no older than this many seconds,
+    /// else fetch.
+    ReuseWithin(u64),
+    /// Do not fetch: the read reports the evidence it has without one,
+    /// which never proves `current`.
+    Skip,
+}
+
+/// The configuration generation a reading belongs to and how it may fetch.
+#[derive(Debug, Clone, Copy)]
+struct FetchRead {
+    generation: u64,
+    plan: FetchPlan,
+}
+
 /// What publication evidence needs from outside the Engram adapter: the
 /// Git port over the memory repository, the active workspace's repository
 /// (R10) and the latest agent run end (S5).
@@ -264,7 +294,7 @@ pub(crate) fn observe_reading(
     factory: EngineFactory<'_>,
     now: u64,
 ) -> Result<(MemoryStatusDto, MemoryContinuity), ShellError> {
-    observe_inner(setup, executables, factory, None, now)
+    observe_inner(setup, executables, factory, None, FetchPlan::Always, now)
 }
 
 /// [`observe_reading`] with the publication evidence of delivery 2 when
@@ -281,7 +311,7 @@ pub(crate) fn observe_reading_with(
     env: Option<&PublicationEnv<'_>>,
     now: u64,
 ) -> Result<(MemoryStatusDto, MemoryContinuity), ShellError> {
-    observe_inner(setup, executables, factory, env, now)
+    observe_inner(setup, executables, factory, env, FetchPlan::Always, now)
 }
 
 /// What a receiver's claim needs from this device's memory (RSP-001-R9):
@@ -309,7 +339,8 @@ pub(crate) fn observe_receiver(
     env: Option<&PublicationEnv<'_>>,
     now: u64,
 ) -> Result<ReceiverReading, ShellError> {
-    let (status, continuity) = observe_inner(setup, executables, factory, env, now)?;
+    let (status, continuity) =
+        observe_inner(setup, executables, factory, env, FetchPlan::Always, now)?;
     let view = setup.resolve(executables).map_err(config_unavailable)?;
     let local_chunks = match (&view.target, &view.binary) {
         (Some(target), BinaryStanding::Approved { path, digest }) => factory(path.clone(), *digest)
@@ -345,7 +376,50 @@ pub fn observe_publication(
     env: &PublicationEnv<'_>,
     now: u64,
 ) -> Result<MemoryStatusDto, ShellError> {
-    observe_inner(setup, executables, factory, Some(env), now).map(|(status, _)| status)
+    observe_inner(
+        setup,
+        executables,
+        factory,
+        Some(env),
+        FetchPlan::Always,
+        now,
+    )
+    .map(|(status, _)| status)
+}
+
+/// The status the Memory section and the run-end proposal read (RSP-001
+/// S4f, D2): [`observe_publication`] that never waits behind Publish and
+/// never fetches while one runs.
+///
+/// The fetch takes the Publish slot, so it cannot overlap an export or a
+/// push over the same repository (Git's ref locks). When a publish holds the
+/// slot this read does not wait: it reports the evidence it has without a
+/// fetch, which reads as `uncertain` (`export-unproven`), `stale` or
+/// `authority-conflict`, and never as `current` (nothing proved the remote
+/// since the publish began). `reuse_recent` is the run-end read: it reuses a
+/// fetch made within [`FETCH_REUSE_SECS`]. Every other read fetches.
+///
+/// Blocking: as [`observe_publication`], plus the wait for a fetch that is
+/// already running.
+///
+/// # Errors
+///
+/// As [`observe_publication`].
+pub fn read_memory_status(
+    setup: &MemorySetup,
+    executables: &ExecutableState,
+    factory: EngineFactory<'_>,
+    env: &PublicationEnv<'_>,
+    reuse_recent: bool,
+    now: u64,
+) -> Result<MemoryStatusDto, ShellError> {
+    let slot = setup.try_publish_slot();
+    let plan = match (&slot, reuse_recent) {
+        (None, _) => FetchPlan::Skip,
+        (Some(_), true) => FetchPlan::ReuseWithin(FETCH_REUSE_SECS),
+        (Some(_), false) => FetchPlan::Always,
+    };
+    observe_inner(setup, executables, factory, Some(env), plan, now).map(|(status, _)| status)
 }
 
 fn observe_inner(
@@ -353,6 +427,7 @@ fn observe_inner(
     executables: &ExecutableState,
     factory: EngineFactory<'_>,
     env: Option<&PublicationEnv<'_>>,
+    plan: FetchPlan,
     now: u64,
 ) -> Result<(MemoryStatusDto, MemoryContinuity), ShellError> {
     let generation = setup.generation();
@@ -373,6 +448,7 @@ fn observe_inner(
             },
         ) if manifest != ManifestState::Conflicted => Some(gather_evidence(
             setup,
+            FetchRead { generation, plan },
             target,
             &factory(path.clone(), *digest),
             env,
@@ -495,12 +571,27 @@ fn fetch_error_outcome(error: MemoryRepoError) -> FetchOutcome {
     }
 }
 
+/// Fetch the upstream now and keep the outcome for a run-end read.
+fn fresh_fetch(
+    setup: &MemorySetup,
+    generation: u64,
+    cli: &EngramCli,
+    env: &PublicationEnv<'_>,
+    repository: &Path,
+    now: u64,
+) -> FetchOutcome {
+    let outcome = fetch_outcome(env, cli, repository);
+    setup.store_fetch(generation, now, outcome.clone());
+    outcome
+}
+
 /// The publication evidence of a configured, approved, readable device.
 /// Nothing is fetched when the answer cannot depend on it: a remote shared
 /// with the workspace (`authority-conflict` comes first) or chunks pending
 /// import (`stale` comes first).
 fn gather_evidence(
     setup: &MemorySetup,
+    read: FetchRead,
     target: &MemoryTarget,
     cli: &EngramCli,
     env: &PublicationEnv<'_>,
@@ -515,7 +606,16 @@ fn gather_evidence(
     let fetch = if equal || pending_import > 0 {
         FetchOutcome::NoUpstream
     } else {
-        fetch_outcome(env, cli, &target.repository)
+        let FetchRead { generation, plan } = read;
+        match plan {
+            FetchPlan::Skip => FetchOutcome::NoUpstream,
+            FetchPlan::ReuseWithin(max_age) => setup
+                .recent_fetch(generation, now, max_age)
+                .unwrap_or_else(|| {
+                    fresh_fetch(setup, generation, cli, env, &target.repository, now)
+                }),
+            FetchPlan::Always => fresh_fetch(setup, generation, cli, env, &target.repository, now),
+        }
     };
     let facts = PublicationFacts {
         last_published_at: last_publish.as_ref().map(|r| r.published_at_unix_secs),
@@ -745,18 +845,33 @@ fn publish_steps(
     }
     // A chunk exported earlier but never pushed (a refused push) still has
     // to travel, so an export with nothing new also commits and pushes.
-    env.git
-        .commit_engram(&target.repository)
-        .map_err(repo_error)?;
-    match env
-        .git
-        .push_current(&target.repository)
-        .map_err(repo_error)?
-    {
-        PushOutcome::NoUpstream => return Err(repo_error(MemoryRepoError::NoUpstream)),
-        PushOutcome::Pushed | PushOutcome::UpToDate => {}
+    let shipped = commit_and_push(env, &target.repository);
+    match (shipped, recorded) {
+        // The receive-first sentence says the export is recorded here; it
+        // is not when the ledger append failed.
+        (Err(error), Err(_)) if error.code == ShellErrorCode::MemoryReceiveFirst => {
+            Err(receive_first_unrecorded())
+        }
+        (Err(error), _) => Err(error),
+        (Ok(()), recorded) => recorded.map_err(|_| ledger_unavailable()),
     }
-    recorded.map_err(|_| ledger_unavailable())
+}
+
+/// Commit `.engram` and push it, fast-forward only.
+fn commit_and_push(env: &PublicationEnv<'_>, repository: &Path) -> Result<(), ShellError> {
+    env.git.commit_engram(repository).map_err(repo_error)?;
+    match env.git.push_current(repository).map_err(repo_error)? {
+        PushOutcome::NoUpstream => Err(repo_error(MemoryRepoError::NoUpstream)),
+        PushOutcome::Pushed | PushOutcome::UpToDate => Ok(()),
+    }
+}
+
+fn receive_first_unrecorded() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::MemoryReceiveFirstUnrecorded,
+        "the remote is ahead of this memory repository: receive the memory first, then \
+         publish again (this device could not record the export in its ledger)",
+    )
 }
 
 fn publish_refusal_for_version() -> ShellError {
@@ -798,7 +913,9 @@ fn ledger_unavailable() -> ShellError {
 /// `memory-config-unavailable`), then `memory-engram-unsupported`
 /// (the version is outside the supported range, or unreadable),
 /// `memory-conflicted`, `authority-conflict`, `memory-ledger-unavailable`,
-/// `memory-export-failed`, and the Git codes of [`repo_error`].
+/// `memory-export-failed`, `memory-receive-first-unrecorded` (the remote is
+/// ahead and the ledger entry could not be written), and the Git codes of
+/// [`repo_error`].
 pub fn publish_memory(
     setup: &MemorySetup,
     executables: &ExecutableState,
@@ -808,7 +925,11 @@ pub fn publish_memory(
 ) -> Result<MemoryStatusDto, ShellError> {
     {
         let _slot = setup.publish_slot();
-        publish_steps(setup, executables, factory, env, now)?;
+        // The push changes what the upstream holds: no earlier fetch is
+        // evidence of it, whatever the steps end in.
+        let steps = publish_steps(setup, executables, factory, env, now);
+        setup.forget_fetch();
+        steps?;
     }
     observe_publication(setup, executables, factory, env, now)
 }
@@ -843,13 +964,19 @@ pub(crate) fn with_publication_env<T>(
 
 /// Where this device's memory observation stands, read fresh, with the
 /// publication evidence when Git is available. Run when the Memory section
-/// opens or refreshes.
+/// opens or refreshes (a fetch), and after an agent run ends with
+/// `reuse_recent` (a fetch made in the last [`FETCH_REUSE_SECS`] seconds is
+/// reused). A running publish makes it read without a fetch
+/// ([`read_memory_status`]).
 ///
 /// # Errors
 ///
 /// `memory-config-unavailable`, also when its blocking task panicked.
 #[tauri::command]
-pub async fn memory_status(app: AppHandle) -> Result<MemoryStatusDto, ShellError> {
+pub async fn memory_status(
+    app: AppHandle,
+    reuse_recent: Option<bool>,
+) -> Result<MemoryStatusDto, ShellError> {
     run_blocking(
         task_panicked(
             ShellErrorCode::MemoryConfigUnavailable,
@@ -859,9 +986,14 @@ pub async fn memory_status(app: AppHandle) -> Result<MemoryStatusDto, ShellError
             let setup = app.state::<MemorySetup>();
             let executables = app.state::<ExecutableState>();
             with_publication_env(&app, |env| match env {
-                Some(env) => {
-                    observe_publication(&setup, &executables, &EngramCli::new, env, unix_now())
-                }
+                Some(env) => read_memory_status(
+                    &setup,
+                    &executables,
+                    &EngramCli::new,
+                    env,
+                    reuse_recent == Some(true),
+                    unix_now(),
+                ),
                 None => observe_memory(&setup, &executables, &EngramCli::new, unix_now()),
             })
         },
@@ -869,28 +1001,32 @@ pub async fn memory_status(app: AppHandle) -> Result<MemoryStatusDto, ShellError
     .await?
 }
 
+/// What `memory_publish` answers when its blocking task panicked. The
+/// publish may have exported, recorded or pushed before it stopped, so the
+/// sentence says nothing about what was done.
+fn publish_interrupted() -> impl FnOnce() -> ShellError {
+    task_panicked(
+        ShellErrorCode::MemoryPublishInterrupted,
+        "the publish stopped unexpectedly; check the Memory status to see what was done",
+    )
+}
+
 /// Publish the memory now: the user's click, and nothing else, calls this.
 ///
 /// # Errors
 ///
 /// As [`publish_memory`]; `memory-repo-unusable` when Git cannot be
-/// located; `memory-export-failed` when its blocking task panicked.
+/// located; `memory-publish-interrupted` when its blocking task panicked.
 #[tauri::command]
 pub async fn memory_publish(app: AppHandle) -> Result<MemoryStatusDto, ShellError> {
-    run_blocking(
-        task_panicked(
-            ShellErrorCode::MemoryExportFailed,
-            "the memory could not be published",
-        ),
-        move || {
-            let setup = app.state::<MemorySetup>();
-            let executables = app.state::<ExecutableState>();
-            with_publication_env(&app, |env| {
-                let env = env.ok_or_else(|| repo_error(MemoryRepoError::Unavailable))?;
-                publish_memory(&setup, &executables, &EngramCli::new, env, unix_now())
-            })
-        },
-    )
+    run_blocking(publish_interrupted(), move || {
+        let setup = app.state::<MemorySetup>();
+        let executables = app.state::<ExecutableState>();
+        with_publication_env(&app, |env| {
+            let env = env.ok_or_else(|| repo_error(MemoryRepoError::Unavailable))?;
+            publish_memory(&setup, &executables, &EngramCli::new, env, unix_now())
+        })
+    })
     .await?
 }
 
@@ -1659,9 +1795,60 @@ mod tests {
 
     // ---- Publish memory (RSP-001 S4h, delivery 2) -------------------------
 
-    use super::{PublicationEnv, observe_publication, publish_memory};
+    use super::{
+        FETCH_REUSE_SECS, PublicationEnv, observe_publication, publish_memory, read_memory_status,
+    };
     use omnifrons_adapters::GitCli;
     use omnifrons_adapters::git_cli::{GitCliOptions, GitEnv};
+    use omnifrons_app::memory_repo::{
+        CommitOutcome, FetchOutcome as RepoFetch, MemoryRepoError, MemoryRepoPort, PushOutcome,
+        RepoRemote, UpstreamManifest,
+    };
+
+    /// What one status read did.
+    struct Read {
+        status: MemoryStatusDto,
+        fetches: u32,
+        slot_held_while_fetching: bool,
+    }
+
+    /// The real Git port, counting fetches, and noting that the Publish
+    /// slot could not be taken while one ran.
+    struct CountingRepo<'a> {
+        git: &'a GitCli,
+        setup: &'a MemorySetup,
+        fetches: std::cell::Cell<u32>,
+        slot_held_while_fetching: std::cell::Cell<bool>,
+    }
+
+    impl MemoryRepoPort for CountingRepo<'_> {
+        fn commit_engram(&self, repository: &Path) -> Result<CommitOutcome, MemoryRepoError> {
+            self.git.commit_engram(repository)
+        }
+
+        fn push_current(&self, repository: &Path) -> Result<PushOutcome, MemoryRepoError> {
+            self.git.push_current(repository)
+        }
+
+        fn fetch_upstream(&self, repository: &Path) -> Result<RepoFetch, MemoryRepoError> {
+            self.fetches.set(self.fetches.get() + 1);
+            if self.setup.try_publish_slot().is_some() {
+                self.slot_held_while_fetching.set(false);
+            }
+            self.git.fetch_upstream(repository)
+        }
+
+        fn manifest_at_upstream(
+            &self,
+            repository: &Path,
+        ) -> Result<UpstreamManifest, MemoryRepoError> {
+            self.git.manifest_at_upstream(repository)
+        }
+
+        fn remotes(&self, repository: &Path) -> Result<Vec<RepoRemote>, MemoryRepoError> {
+            self.git.remotes(repository)
+        }
+    }
 
     /// A device whose memory repository is a real Git clone of a bare
     /// upstream, plus a second clone that plays another device and a
@@ -1822,6 +2009,38 @@ mod tests {
                 now,
             )
             .expect("observed")
+        }
+
+        /// The status read the section and the run-end proposal use, over a
+        /// Git port that counts its fetches and notes whether the Publish
+        /// slot was held while it fetched.
+        fn read(&self, reuse_recent: bool, last_run_end: Option<u64>, now: u64) -> Read {
+            let git = self.git_cli();
+            let counting = CountingRepo {
+                git: &git,
+                setup: &self.device.setup,
+                fetches: std::cell::Cell::new(0),
+                slot_held_while_fetching: std::cell::Cell::new(true),
+            };
+            let env = PublicationEnv {
+                git: &counting,
+                workspace: None,
+                last_run_end,
+            };
+            let status = read_memory_status(
+                &self.device.setup,
+                &self.device.executables,
+                &self.device.factory(),
+                &env,
+                reuse_recent,
+                now,
+            )
+            .expect("read");
+            Read {
+                status,
+                fetches: counting.fetches.get(),
+                slot_held_while_fetching: counting.slot_held_while_fetching.get(),
+            }
         }
 
         fn ledger_lines(&self) -> Vec<String> {
@@ -2003,6 +2222,40 @@ mod tests {
         );
     }
 
+    /// R3-005: when the remote is ahead and the ledger entry could not be
+    /// written, the answer must not say the export is recorded here.
+    #[test]
+    fn a_refused_push_with_an_unwritable_ledger_does_not_claim_the_export_is_recorded() {
+        let p = Published::new("receive-first-unrecorded");
+        p.push_from_other("NOTES.md", "another device\n");
+        // A directory where the ledger's lock file belongs: the ledger
+        // opens, and its append fails.
+        std::fs::create_dir(p.root().join("memory-ledger.jsonl.lock")).expect("lock blocker");
+        let error = p.publish(None, None, NOW).expect_err("the remote is ahead");
+        assert_eq!(error, ShellErrorCode::MemoryReceiveFirstUnrecorded);
+        assert!(p.ledger_lines().is_empty(), "nothing was recorded");
+        let sentence = super::receive_first_unrecorded().message;
+        assert!(sentence.contains("could not record"), "{sentence}");
+        assert!(!sentence.contains("is recorded"), "{sentence}");
+    }
+
+    /// A panic in the publish task says nothing about what was done.
+    #[test]
+    fn a_panicking_publish_task_does_not_say_nothing_happened() {
+        let error: crate::ipc::dto::ShellError = tauri::async_runtime::block_on(
+            super::run_blocking(super::publish_interrupted(), || -> () {
+                panic!("the publish task panics")
+            }),
+        )
+        .expect_err("the task panicked");
+        assert_eq!(error.code, ShellErrorCode::MemoryPublishInterrupted);
+        let message = error.message.to_lowercase();
+        assert!(message.contains("stopped unexpectedly"), "{message}");
+        for claim in ["nothing was", "not committed", "not pushed"] {
+            assert!(!message.contains(claim), "{message}");
+        }
+    }
+
     #[test]
     fn two_publishes_never_overlap() {
         let p = Published::new("serialized");
@@ -2020,6 +2273,106 @@ mod tests {
             p.device.runs() > runs,
             "the publish ran once the slot was free"
         );
+    }
+
+    /// RSP-001 S4f: the status fetch takes the Publish slot, so it never
+    /// overlaps an export or a push.
+    #[test]
+    fn a_status_fetch_holds_the_publish_slot_while_it_runs() {
+        let p = Published::new("fetch-slot");
+        let read = p.read(false, None, NOW);
+        assert_eq!(read.fetches, 1);
+        assert!(
+            read.slot_held_while_fetching,
+            "the fetch ran under the slot"
+        );
+        assert!(
+            p.device.setup.try_publish_slot().is_some(),
+            "the slot is free again"
+        );
+    }
+
+    /// A status read that finds a publish running does not wait and does not
+    /// fetch: it reports what it has, and never `current`.
+    #[test]
+    fn a_status_during_a_publish_does_not_fetch_and_does_not_wait() {
+        let p = Published::new("status-during-publish");
+        p.publish(None, None, NOW).expect("published");
+        assert_eq!(p.read(false, None, NOW + 1).status.state, "current");
+        // This thread holds the publish slot for the whole read, so a read
+        // that waited for it would never return.
+        let slot = p.device.setup.publish_slot();
+        let read = p.read(false, None, NOW + 2);
+        drop(slot);
+        assert_eq!(read.fetches, 0, "no fetch while a publish runs");
+        assert_ne!(read.status.state, "current", "no fetch proves nothing");
+        assert_eq!(
+            tokens(&read.status),
+            ("uncertain", "export-unproven"),
+            "the evidence it has"
+        );
+        assert!(
+            read.status.last_published_at.is_some(),
+            "the ledger is read"
+        );
+        // Once the publish is over, the read fetches and proves again.
+        let after = p.read(false, None, NOW + 3);
+        assert_eq!((after.fetches, after.status.state), (1, "current"));
+    }
+
+    /// The run-end read reuses a fetch made inside the window; the
+    /// section's open and refresh always fetch.
+    #[test]
+    fn run_end_reads_inside_the_window_fetch_once_and_a_refresh_always_fetches() {
+        let p = Published::new("fetch-window");
+        assert_eq!(p.read(true, None, NOW).fetches, 1, "the first read fetches");
+        assert_eq!(
+            p.read(true, None, NOW + FETCH_REUSE_SECS).fetches,
+            0,
+            "the second run end, at the edge of the window, reuses it"
+        );
+        assert_eq!(
+            p.read(true, None, NOW + FETCH_REUSE_SECS + 1).fetches,
+            1,
+            "past the window it fetches again"
+        );
+        assert_eq!(p.read(false, None, NOW + FETCH_REUSE_SECS + 2).fetches, 1);
+        assert_eq!(
+            p.read(false, None, NOW + FETCH_REUSE_SECS + 2).fetches,
+            1,
+            "a refresh fetches even when one was just made"
+        );
+        assert_eq!(
+            p.read(true, None, NOW + FETCH_REUSE_SECS + 3).fetches,
+            0,
+            "and its fetch is the one a run end reuses"
+        );
+    }
+
+    /// A reused fetch is still read against the run end: it moves `current`
+    /// to `publication-pending` with no new fetch.
+    #[test]
+    fn a_reused_fetch_still_sees_the_run_that_ended() {
+        let p = Published::new("fetch-reuse-run-end");
+        p.publish(None, None, NOW).expect("published");
+        let before = p.read(true, None, NOW + 1);
+        assert_eq!(before.status.state, "current");
+        let after = p.read(true, Some(NOW + 2), NOW + 3);
+        assert_eq!(after.fetches, 0, "reused");
+        assert_eq!(after.status.state, "publication-pending");
+    }
+
+    /// A publish drops the fetch it made no longer true: a read after it
+    /// proves against the pushed head, not against an earlier fetch.
+    #[test]
+    fn a_publish_drops_an_earlier_fetch() {
+        let p = Published::new("fetch-after-publish");
+        let first = p.read(true, None, NOW);
+        assert_eq!(first.fetches, 1);
+        assert_ne!(first.status.state, "current");
+        p.publish(None, None, NOW + 1).expect("published");
+        let after = p.read(true, None, NOW + 2);
+        assert_eq!(after.status.state, "current", "{:?}", after.status);
     }
 
     #[test]

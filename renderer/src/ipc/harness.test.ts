@@ -1902,6 +1902,8 @@ describe('slice 5b closed sets', () => {
         case 'memory-repo-busy':
         case 'memory-repo-unusable':
         case 'memory-ledger-unavailable':
+        case 'memory-publish-interrupted':
+        case 'memory-receive-first-unrecorded':
         case 'memory-engram-unsupported':
           return code
         default: {
@@ -2055,8 +2057,10 @@ describe('slice 5b closed sets', () => {
       'memory-repo-unusable',
       'memory-ledger-unavailable',
       'memory-engram-unsupported',
+      'memory-publish-interrupted',
+      'memory-receive-first-unrecorded',
     ]
-    expect(new Set(codes).size).toBe(143)
+    expect(new Set(codes).size).toBe(145)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -4161,6 +4165,8 @@ const SHELL_ERROR_CODES = [
   'memory-repo-unusable',
   'memory-ledger-unavailable',
   'memory-engram-unsupported',
+  'memory-publish-interrupted',
+  'memory-receive-first-unrecorded',
 ] as const
 /** Every token {@link ApprovalStatus} declares. */
 const APPROVAL_STATUSES = ['active', 'revoked'] as const
