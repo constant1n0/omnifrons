@@ -1204,8 +1204,11 @@ describe('HANDOFF_ERROR_CODES, read against the shell', () => {
 
 describe('the observed memory plane, read against the shell', () => {
   it('names the wire fields dto.rs serializes, and the tokens the domain defines', async () => {
-    const { default: dto } = await import('../../../src-tauri/src/ipc/dto.rs?raw')
-    const { default: domain } = await import('../../../crates/omnifrons-domain/src/memory_sync.rs?raw')
+    // A Windows checkout gives the Rust sources CRLF line ends.
+    const { default: dtoRaw } = await import('../../../src-tauri/src/ipc/dto.rs?raw')
+    const { default: domainRaw } = await import('../../../crates/omnifrons-domain/src/memory_sync.rs?raw')
+    const dto = dtoRaw.replace(/\r\n/g, '\n')
+    const domain = domainRaw.replace(/\r\n/g, '\n')
     const vector = dto.slice(dto.indexOf('pub struct HandoffVectorDto {'), dto.indexOf('impl HandoffVectorDto'))
     for (const field of ['memory_observed_state', 'memory_observed_reason', 'memory_watermark']) {
       expect(vector).toContain(`pub ${field}:`)
