@@ -55,8 +55,10 @@ use omnifrons_domain::memory_sync::{EngramVersion, ManifestState, SyncStatusCoun
 
 use crate::cli_runner::{self, Class, CliError, CliLimits, Output};
 
-/// The variables forwarded when the process has them.
-const INHERITED: [&str; 2] = ["HOME", "ENGRAM_DATA_DIR"];
+/// The variables forwarded when the process has them. Engram resolves its
+/// home before `ENGRAM_DATA_DIR` applies: from `HOME`, or on Windows, where
+/// `HOME` is usually unset, from `USERPROFILE` or `LOCALAPPDATA`.
+const INHERITED: [&str; 4] = ["HOME", "USERPROFILE", "LOCALAPPDATA", "ENGRAM_DATA_DIR"];
 
 /// The deadline of a call: `version` and `sync --status` answer at once.
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -264,6 +266,26 @@ mod tests {
 
         let with = build_environment([pair("ENGRAM_DATA_DIR", "/data")]);
         assert_eq!(contains(&with, "ENGRAM_DATA_DIR"), Some("/data".into()));
+    }
+
+    /// Engram resolves its home before `ENGRAM_DATA_DIR` applies, and on
+    /// Windows, where `HOME` is usually unset, it falls back to
+    /// `USERPROFILE` or `LOCALAPPDATA`: both pass when the process has them.
+    #[test]
+    fn the_windows_home_variables_pass_through() {
+        let windows = build_environment([
+            pair("USERPROFILE", "C:\\Users\\user"),
+            pair("LOCALAPPDATA", "C:\\Users\\user\\AppData\\Local"),
+        ]);
+        assert_eq!(
+            contains(&windows, "USERPROFILE"),
+            Some("C:\\Users\\user".into())
+        );
+        assert_eq!(
+            contains(&windows, "LOCALAPPDATA"),
+            Some("C:\\Users\\user\\AppData\\Local".into())
+        );
+        assert_eq!(contains(&windows, "HOME"), None);
     }
 
     /// A forwarded value never overrides a pinned one, and the Cloud, token
