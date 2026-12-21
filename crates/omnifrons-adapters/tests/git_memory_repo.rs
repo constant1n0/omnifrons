@@ -351,6 +351,34 @@ fn a_confirmed_commit_records_only_a_manifest_the_check_accepts() {
     assert_ne!(head(&f.sandbox, &f.work), before);
 }
 
+/// `commit --only` reads `.engram` from the working tree again: a write
+/// right after the staged manifest was checked is caught on what the commit
+/// recorded, and the commit is taken back (the verifier's probe).
+#[test]
+fn a_write_after_the_staged_check_is_never_left_committed() {
+    let f = Fixture::new("confirmed-late-write");
+    let before = head(&f.sandbox, &f.work);
+    let confirmed: &[u8] = b"{\"confirmed\":1}\n";
+    write(&f.work, ".engram/manifest.json", confirmed);
+    let work = f.work.clone();
+    let refused = f.cli().commit_engram_confirmed(&f.work, &|manifest| {
+        let ok = manifest == Some(confirmed);
+        write(&work, ".engram/manifest.json", b"{\"LATE\":2}\n");
+        ok
+    });
+    assert_eq!(refused, Err(MemoryRepoError::ManifestUnconfirmed));
+    assert_eq!(
+        head(&f.sandbox, &f.work),
+        before,
+        "the commit was taken back"
+    );
+    assert_eq!(
+        staged_engram(&f.sandbox, &f.work),
+        "",
+        "nothing left staged"
+    );
+}
+
 /// With no `.engram` at all there is nothing to stage: the check still
 /// decides, with no manifest, whether that is what it confirmed.
 #[test]

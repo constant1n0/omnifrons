@@ -239,6 +239,30 @@ impl GitCli {
         local_error(&finished.into_failure())
     }
 
+    /// Take back `commit`, just made on top of `parent`: move `HEAD` back to
+    /// `parent` only if it still points at `commit` (a compare and swap, so
+    /// a commit someone else made meanwhile is never dropped), then put the
+    /// `.engram` index entries back to that `HEAD`. The files are untouched.
+    /// Best effort, like [`Self::unstage_engram`]: without a parent (the
+    /// repository's first commit), or if `HEAD` moved, the commit stays and
+    /// only the refusal reports it.
+    fn take_back(&self, repo: &Path, commit: &ObjectId, parent: Option<&ObjectId>) {
+        let Some(parent) = parent else {
+            return;
+        };
+        let moved = self.exec.run(self.local("memory take back", repo).args([
+            "update-ref",
+            "-m",
+            "omnifrons: take back an unconfirmed memory commit",
+            "HEAD",
+            parent.as_str(),
+            commit.as_str(),
+        ]));
+        if moved.is_ok_and(|finished| finished.success()) {
+            self.unstage_engram(repo);
+        }
+    }
+
     /// Best effort: restore the index entries for `.engram` to `HEAD`,
     /// leaving every file as it is. A failure here (for example a lock held
     /// by another process) cannot be reported better than the error that
@@ -324,12 +348,40 @@ impl MemoryRepoPort for GitCli {
             self.unstage_engram(repository);
             return Err(error);
         }
-        let outcome = self.memory_commit_staged(repository, &neutralizers);
-        if outcome.is_err() {
-            // No half-done commit: `.engram` goes back to `HEAD` in the index.
-            self.unstage_engram(repository);
+        let parent = self
+            .resolve_commit(repository, "HEAD")
+            .map_err(|error| local_error(&error))?;
+        let outcome = match self.memory_commit_staged(repository, &neutralizers) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // No half-done commit: `.engram` goes back to `HEAD` in the
+                // index.
+                self.unstage_engram(repository);
+                return Err(error);
+            }
+        };
+        // `commit --only` reads `.engram` from the working tree again, so a
+        // write right after the check above can still be recorded: check
+        // what `HEAD` holds now, and take a commit of something else back.
+        let head = match &outcome {
+            port::CommitOutcome::Committed(id) => {
+                ObjectId::parse(id).ok_or(MemoryRepoError::Unreadable)?
+            }
+            port::CommitOutcome::NothingToCommit => match parent.clone() {
+                Some(parent) => parent,
+                None if confirm(None) => return Ok(outcome),
+                None => return Err(MemoryRepoError::ManifestUnconfirmed),
+            },
+        };
+        let refusal = match self.manifest_in(repository, &head) {
+            Ok(manifest) if confirm(manifest.as_deref()) => return Ok(outcome),
+            Ok(_) => MemoryRepoError::ManifestUnconfirmed,
+            Err(error) => error,
+        };
+        if matches!(outcome, port::CommitOutcome::Committed(_)) {
+            self.take_back(repository, &head, parent.as_ref());
         }
-        outcome
+        Err(refusal)
     }
 
     fn push_current(&self, repository: &Path) -> Result<port::PushOutcome, MemoryRepoError> {

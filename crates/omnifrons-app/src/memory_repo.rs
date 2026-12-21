@@ -334,9 +334,13 @@ pub trait MemoryRepoPort {
 
     /// [`Self::commit_engram`], committing only what `confirm` accepts:
     /// once `.engram/` is staged, the staged `.engram/manifest.json` (`None`
-    /// when there is none) is handed to `confirm`. What would be committed
-    /// is then exactly what was checked, however the working tree changes
-    /// afterwards.
+    /// when there is none) is handed to `confirm`, and then the manifest
+    /// `HEAD` holds after the commit, since Git reads `.engram` from the
+    /// working tree again when it commits. A commit whose manifest `confirm`
+    /// refuses is taken back (`HEAD` moves back to its parent only if it
+    /// still points at that commit) and `.engram` is unstaged, so a refused
+    /// manifest is never left committed, except on a repository's very
+    /// first commit, which has no parent to move back to.
     ///
     /// # Errors
     ///
