@@ -351,6 +351,53 @@ fn a_torn_last_line_is_ignored_and_the_next_append_stands_alone() {
     assert!(text.ends_with('\n'));
 }
 
+/// An unterminated tail longer than any entry (a damaged ledger, not a torn
+/// append) is still no entry: reading ignores it, and the next append drops
+/// it like any torn line instead of failing every append from then on.
+#[test]
+fn an_unterminated_tail_longer_than_any_entry_never_blocks_the_next_append() {
+    let tmp = TempDir::new();
+    let mut ledger = JsonlMemoryLedger::open(tmp.ledger_path()).expect("opens");
+    let first = entry(LedgerOutcome::Created, None, Some("aaaaaaaa"), 1);
+    ledger.append(&first).expect("appends");
+    let mut bytes = std::fs::read(tmp.ledger_path()).expect("ledger");
+    bytes.extend(std::iter::repeat_n(b'x', 200 * 1024));
+    std::fs::write(tmp.ledger_path(), &bytes).expect("damage");
+    assert_eq!(ledger.last_publish(&target()), Ok(Some(first.clone())));
+
+    let second = entry(
+        LedgerOutcome::Created,
+        Some("aaaaaaaa"),
+        Some("bbbbbbbb"),
+        2,
+    );
+    ledger
+        .append(&second)
+        .expect("appends past the long fragment");
+
+    assert_eq!(ledger.last_publish(&target()), Ok(Some(second)));
+    let text = std::fs::read_to_string(tmp.ledger_path()).expect("ledger");
+    assert!(!text.contains("xxxx"), "the fragment is gone");
+    assert!(text.ends_with('\n'));
+    assert_eq!(lines(&tmp).len(), 2, "the first entry and the new one");
+}
+
+/// A ledger that is nothing but a long unterminated fragment holds no
+/// entry: the next append leaves only its own line.
+#[test]
+fn a_ledger_that_is_only_a_long_fragment_is_replaced_by_the_next_append() {
+    let tmp = TempDir::new();
+    let mut ledger = JsonlMemoryLedger::open(tmp.ledger_path()).expect("opens");
+    std::fs::write(tmp.ledger_path(), vec![b'x'; 200 * 1024]).expect("damage");
+    assert_eq!(ledger.last_publish(&target()), Ok(None));
+
+    let only = entry(LedgerOutcome::NothingNew, None, Some("aaaaaaaa"), 3);
+    ledger.append(&only).expect("appends");
+
+    assert_eq!(ledger.last_publish(&target()), Ok(Some(only)));
+    assert_eq!(lines(&tmp).len(), 1);
+}
+
 /// Only an unterminated tail is forgiven: a complete bad line is `Corrupt`,
 /// and a tail torn in the middle of a multibyte character is forgiven too.
 #[test]

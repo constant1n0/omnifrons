@@ -115,14 +115,17 @@ pub enum ExportOutcome {
     },
 }
 
-/// How a recorded export ended.
+/// How a recorded export ended: RSP-001-R12's outcome, recorded in place
+/// of the raw exit status it is decided from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedgerOutcome {
-    /// Engram created a chunk.
+    /// Engram exited 0 and created a chunk, which the manifest confirms.
     Created,
-    /// Engram had nothing new to export.
+    /// Engram exited 0 with nothing new to export, and the manifest did not
+    /// change.
     NothingNew,
-    /// The export failed.
+    /// Anything else: a non-zero exit, a command that could not run or
+    /// outlived its deadline, or an answer the manifest does not confirm.
     Failed,
 }
 

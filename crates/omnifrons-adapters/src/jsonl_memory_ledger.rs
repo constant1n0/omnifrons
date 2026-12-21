@@ -295,20 +295,9 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
         .write(true)
         .open(path)?;
     let len = file.metadata()?.len();
-    if len > 0 {
-        let tail_len = len.min(TAIL_WINDOW);
-        file.seek(SeekFrom::Start(len - tail_len))?;
-        let mut tail = vec![0_u8; usize::try_from(tail_len).unwrap_or(0)];
-        file.read_exact(&mut tail)?;
-        if tail.last() != Some(&b'\n') {
-            let keep = match tail.iter().rposition(|&byte| byte == b'\n') {
-                Some(at) => len - tail_len + at as u64 + 1,
-                None if tail_len == len => 0,
-                // A fragment longer than any entry: not ours to cut.
-                None => return Err(std::io::Error::other("unterminated tail too long")),
-            };
-            file.set_len(keep)?;
-        }
+    let keep = end_of_last_line(&mut file, len)?;
+    if keep != len {
+        file.set_len(keep)?;
     }
     file.seek(SeekFrom::End(0))?;
     let mut bytes = Vec::with_capacity(line.len() + 1);
@@ -318,8 +307,30 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     file.sync_data()
 }
 
-/// How much of the end of the file is searched for the last newline when
-/// an append finds an unterminated line: far above one entry's size.
+/// The length of the first `len` bytes of `file` up to and including its
+/// last newline. Whatever follows was never acknowledged (every append ends
+/// with a newline, and reading ignores an unterminated last line), however
+/// long it is: a torn append, or a damaged ledger. The file is searched
+/// backwards [`TAIL_WINDOW`] bytes at a time, so a long fragment is dropped
+/// instead of failing every later append.
+fn end_of_last_line(file: &mut std::fs::File, len: u64) -> std::io::Result<u64> {
+    let mut end = len;
+    let mut window = Vec::new();
+    while end > 0 {
+        let start = end.saturating_sub(TAIL_WINDOW);
+        window.resize(usize::try_from(end - start).unwrap_or(0), 0);
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut window)?;
+        if let Some(at) = window.iter().rposition(|&byte| byte == b'\n') {
+            return Ok(start + at as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
+/// How much of the file [`end_of_last_line`] reads at a time: far above one
+/// entry's size, so an intact ledger is answered by its first read.
 const TAIL_WINDOW: u64 = 64 * 1024;
 
 /// Write-and-create options with the ledger's mode.
@@ -425,6 +436,33 @@ mod tests {
             watermark_after: None,
             at_unix_secs: at,
         }
+    }
+
+    /// The ledger lock excludes another handle until it is released, on
+    /// every platform the ledger runs on (`flock` on unix, `LockFileEx` on
+    /// Windows, which CI runs). Asked without waiting, so the test never
+    /// depends on timing.
+    #[test]
+    fn the_ledger_lock_excludes_another_handle_until_released() {
+        let dir =
+            std::env::temp_dir().join(format!("omnifrons-ledger-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("ledger.jsonl");
+        let held = Lock::exclusive(&path).expect("locks");
+        let mut name = path.clone().into_os_string();
+        name.push(".lock");
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(PathBuf::from(name))
+            .expect("the lock file exists");
+        assert!(
+            matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "a second handle cannot take the held lock"
+        );
+        drop(held);
+        other.try_lock().expect("free once released");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An append from a second handle that lands between a compaction's
