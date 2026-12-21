@@ -319,22 +319,36 @@ fn the_manifest_is_read_at_the_upstream_head() {
     );
 }
 
-/// The manifest at `HEAD` is the committed one: never the working tree's,
-/// and none when `HEAD` holds none.
+/// A confirmed commit hands the staged manifest to the check, and commits
+/// only when it accepts: refused, `.engram` is unstaged again and `HEAD`
+/// does not move.
 #[test]
-fn the_manifest_is_read_at_head_as_committed() {
-    let f = Fixture::new("manifest-head");
-    assert_eq!(f.cli().manifest_at_head(&f.work), Ok(None));
-    write(&f.work, ".engram/manifest.json", b"{\"committed\":true}\n");
-    assert!(matches!(
-        f.cli().commit_engram(&f.work),
-        Ok(CommitOutcome::Committed(_))
-    ));
-    write(&f.work, ".engram/manifest.json", b"{\"later\":true}\n");
+fn a_confirmed_commit_records_only_a_manifest_the_check_accepts() {
+    let f = Fixture::new("confirmed-commit");
+    let before = head(&f.sandbox, &f.work);
+    write(&f.work, ".engram/manifest.json", b"{\"seen\":true}\n");
+    let seen = std::cell::RefCell::new(Vec::new());
+    let refused = f.cli().commit_engram_confirmed(&f.work, &|staged| {
+        seen.borrow_mut().push(staged.map(<[u8]>::to_vec));
+        false
+    });
+    assert_eq!(refused, Err(MemoryRepoError::ManifestUnconfirmed));
+    assert_eq!(*seen.borrow(), [Some(b"{\"seen\":true}\n".to_vec())]);
+    assert_eq!(head(&f.sandbox, &f.work), before, "nothing committed");
     assert_eq!(
-        f.cli().manifest_at_head(&f.work),
-        Ok(Some(b"{\"committed\":true}\n".to_vec()))
+        staged_engram(&f.sandbox, &f.work),
+        "",
+        "nothing left staged"
     );
+
+    let accepted = f.cli().commit_engram_confirmed(&f.work, &|staged| {
+        staged == Some(b"{\"seen\":true}\n".as_slice())
+    });
+    assert!(
+        matches!(accepted, Ok(CommitOutcome::Committed(_))),
+        "{accepted:?}"
+    );
+    assert_ne!(head(&f.sandbox, &f.work), before);
 }
 
 #[test]

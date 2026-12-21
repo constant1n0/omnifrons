@@ -210,8 +210,8 @@ impl MemorySyncPort for EngramCli {
     /// The manifest must be the one before with the printed chunk appended
     /// (or unchanged, when nothing was new). A documented answer with exit 0
     /// beside a manifest changed in another way is
-    /// [`ExportOutcome::Concurrent`]: another export of the same repository
-    /// ran meanwhile. When Engram
+    /// [`ExportOutcome::Concurrent`]: something else, most likely another
+    /// export, wrote the manifest meanwhile. When Engram
     /// ran and the result does not say so (a failed exit after an answer or
     /// a change, an answer that is not one of the two documented, a manifest
     /// that did not change as the answer says or cannot be read) the write
@@ -299,9 +299,9 @@ fn confirm(
 
 /// Whether the manifest changed in a way the answer does not explain: a
 /// chunk appeared that the answer did not report, or a chunk that was there
-/// is gone. Engram 3.7.2 takes no lock on `.engram` and rewrites the
-/// manifest in place, so this is another export of the same repository
-/// running at the same time.
+/// is gone. Something else wrote it meanwhile: Engram 3.7.2 takes no lock
+/// on `.engram` and rewrites the manifest in place, so most likely another
+/// export of the same repository ran at the same time.
 fn changed_by_another(
     printed: &wire::ExportPrinted,
     before: &[ChunkId],

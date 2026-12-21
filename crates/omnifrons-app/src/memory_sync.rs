@@ -116,9 +116,10 @@ pub enum ExportOutcome {
     },
     /// Engram answered as documented and exited 0, but the manifest changed
     /// in a way its answer does not explain: a chunk it did not report
-    /// appeared, or a chunk that was there is gone. Only another export of
-    /// the same repository changes it so (Engram takes no lock on
-    /// `.engram`), so nothing is proven, as for [`Self::Unconfirmed`].
+    /// appeared, or a chunk that was there is gone. Something else wrote the
+    /// manifest meanwhile, most likely another export of the same repository
+    /// (Engram takes no lock on `.engram`). Nothing is proven, as for
+    /// [`Self::Unconfirmed`].
     Concurrent {
         /// The manifest's last chunk read after the call.
         latest: Option<ChunkId>,

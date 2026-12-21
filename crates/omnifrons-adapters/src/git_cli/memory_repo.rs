@@ -271,7 +271,11 @@ impl GitCli {
 }
 
 impl MemoryRepoPort for GitCli {
-    fn commit_engram(&self, repository: &Path) -> Result<port::CommitOutcome, MemoryRepoError> {
+    fn commit_engram_confirmed(
+        &self,
+        repository: &Path,
+        confirm: &dyn Fn(Option<&[u8]>) -> bool,
+    ) -> Result<port::CommitOutcome, MemoryRepoError> {
         self.memory_top_level(repository)?;
         if !self.memory_identity_configured(repository)? {
             return Err(MemoryRepoError::NoIdentity);
@@ -298,9 +302,26 @@ impl MemoryRepoPort for GitCli {
         if !staged.success() {
             // Neither the folder nor anything tracked under it exists.
             if staged.stderr.contains("did not match any files") {
-                return Ok(port::CommitOutcome::NothingToCommit);
+                return if confirm(None) {
+                    Ok(port::CommitOutcome::NothingToCommit)
+                } else {
+                    Err(MemoryRepoError::ManifestUnconfirmed)
+                };
             }
             return Err(self.after_failed_step(repository, staged, false));
+        }
+        // What `commit` will record is the index: check it there, after
+        // the working tree was read, so a later write cannot slip in.
+        match self.staged_manifest(repository) {
+            Ok(manifest) if confirm(manifest.as_deref()) => {}
+            refused => {
+                self.unstage_engram(repository);
+                return Err(match refused {
+                    Err(MemoryRepoError::Busy) => MemoryRepoError::Busy,
+                    Err(MemoryRepoError::Unavailable) => MemoryRepoError::Unavailable,
+                    _ => MemoryRepoError::ManifestUnconfirmed,
+                });
+            }
         }
         let outcome = self.memory_commit_staged(repository, &neutralizers);
         if outcome.is_err() {
@@ -426,16 +447,6 @@ impl MemoryRepoPort for GitCli {
         })
     }
 
-    fn manifest_at_head(&self, repository: &Path) -> Result<Option<Vec<u8>>, MemoryRepoError> {
-        let Some(head) = self
-            .resolve_commit(repository, "HEAD")
-            .map_err(|error| local_error(&error))?
-        else {
-            return Ok(None);
-        };
-        self.manifest_in(repository, &head)
-    }
-
     fn remotes(&self, repository: &Path) -> Result<Vec<port::RepoRemote>, MemoryRepoError> {
         let names = self
             .exec
@@ -473,6 +484,42 @@ impl MemoryRepoPort for GitCli {
 }
 
 impl GitCli {
+    /// `.engram/manifest.json` as staged in the index, at most
+    /// [`MANIFEST_LIMIT_BYTES`] bytes; `None` when it is not staged. An
+    /// entry that is not a regular file is unreadable, never followed.
+    fn staged_manifest(&self, repository: &Path) -> Result<Option<Vec<u8>>, MemoryRepoError> {
+        let listing = self
+            .exec
+            .run_ok(self.local("memory staged manifest", repository).args([
+                "--literal-pathspecs",
+                "ls-files",
+                "--stage",
+                "-z",
+                "--",
+                MANIFEST_PATH,
+            ]))
+            .map_err(|error| local_error(&error))?;
+        if listing.is_empty() {
+            return Ok(None);
+        }
+        let text = String::from_utf8_lossy(&listing);
+        let record = text.trim_end_matches('\0');
+        let (meta, _path) = record.split_once('\t').ok_or(MemoryRepoError::Unreadable)?;
+        let mut parts = meta.split_whitespace();
+        let (Some(mode), Some(oid), Some("0"), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(MemoryRepoError::Unreadable);
+        };
+        if mode != "100644" && mode != "100755" {
+            return Err(MemoryRepoError::Unreadable);
+        }
+        let oid = ObjectId::parse(oid).ok_or(MemoryRepoError::Unreadable)?;
+        self.read_blob(repository, &oid, MANIFEST_LIMIT_BYTES)
+            .map(Some)
+            .map_err(|error| local_error(&error))
+    }
+
     /// `.engram/manifest.json` in `commit`, at most [`MANIFEST_LIMIT_BYTES`]
     /// bytes; `None` when the commit has none. A symlink or any other
     /// non-file entry is unreadable, never followed.

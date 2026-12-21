@@ -846,6 +846,7 @@ fn repo_error(error: MemoryRepoError) -> ShellError {
             C::MemoryRepoBusy,
             "another Git process is using the memory repository",
         ),
+        E::ManifestUnconfirmed => return export_concurrent(),
         E::Unavailable | E::NotARepository | E::Unreadable | E::ManifestTooLarge => (
             C::MemoryRepoUnusable,
             "Git is unavailable, or the memory folder is not the top level of a readable \
@@ -969,26 +970,25 @@ fn publish_steps(
     }
 }
 
-/// Commit `.engram` and push it, fast-forward only, when the committed
+/// Commit `.engram` and push it, fast-forward only, only when the staged
 /// manifest is the one the export `confirmed`. Engram takes no lock on
-/// `.engram`, so another export can still write between the export and the
-/// commit: what the push would carry is read back from `HEAD` first, and a
-/// manifest that is not the confirmed one (another chunk, or torn mid-write)
-/// is never pushed.
+/// `.engram`, so something else (most likely another export) can still
+/// write between the export and the commit. The check runs on what the
+/// commit records, after staging, so a manifest that is not the confirmed
+/// one (another chunk, or torn mid-write) is neither committed nor pushed.
 fn commit_and_push(
     env: &PublicationEnv<'_>,
     cli: &EngramCli,
     repository: &Path,
     confirmed: &[ChunkId],
 ) -> Result<(), ShellError> {
-    env.git.commit_engram(repository).map_err(repo_error)?;
-    let committed = match env.git.manifest_at_head(repository).map_err(repo_error)? {
-        None => Vec::new(),
-        Some(bytes) => cli.chunk_ids_in(&bytes).map_err(|_| export_concurrent())?,
+    let confirm = |staged: Option<&[u8]>| match staged {
+        None => confirmed.is_empty(),
+        Some(bytes) => cli.chunk_ids_in(bytes).is_ok_and(|ids| ids == confirmed),
     };
-    if committed != confirmed {
-        return Err(export_concurrent());
-    }
+    env.git
+        .commit_engram_confirmed(repository, &confirm)
+        .map_err(repo_error)?;
     match env.git.push_current(repository).map_err(repo_error)? {
         PushOutcome::NoUpstream => Err(repo_error(MemoryRepoError::NoUpstream)),
         PushOutcome::Pushed | PushOutcome::UpToDate => Ok(()),
@@ -1022,8 +1022,8 @@ fn export_failed() -> ShellError {
 fn export_concurrent() -> ShellError {
     ShellError::new(
         ShellErrorCode::MemoryExportConcurrent,
-        "another Engram export changed the memory repository while this one ran, so nothing \
-         was pushed. Publish again once it has finished",
+        "the memory manifest changed while this export ran, most likely through another Engram \
+         export, so nothing was committed or pushed. Publish again once it has finished",
     )
 }
 
@@ -1981,8 +1981,12 @@ mod tests {
     }
 
     impl MemoryRepoPort for CountingRepo<'_> {
-        fn commit_engram(&self, repository: &Path) -> Result<CommitOutcome, MemoryRepoError> {
-            self.git.commit_engram(repository)
+        fn commit_engram_confirmed(
+            &self,
+            repository: &Path,
+            confirm: &dyn Fn(Option<&[u8]>) -> bool,
+        ) -> Result<CommitOutcome, MemoryRepoError> {
+            self.git.commit_engram_confirmed(repository, confirm)
         }
 
         fn push_current(&self, repository: &Path) -> Result<PushOutcome, MemoryRepoError> {
@@ -2007,10 +2011,6 @@ mod tests {
             }
             std::thread::sleep(self.delay);
             manifest
-        }
-
-        fn manifest_at_head(&self, repository: &Path) -> Result<Option<Vec<u8>>, MemoryRepoError> {
-            self.git.manifest_at_head(repository)
         }
 
         fn remotes(&self, repository: &Path) -> Result<Vec<RepoRemote>, MemoryRepoError> {
@@ -2423,25 +2423,35 @@ mod tests {
         );
     }
 
-    /// The real Git port, with another export landing between Publish's
-    /// export and its commit: it appends a chunk to the manifest just before
-    /// `.engram` is committed.
+    /// The real Git port, with something else writing the manifest between
+    /// Publish's export and its commit, just before `.engram` is staged:
+    /// another chunk appended, or the manifest torn mid-write.
     struct LateWriter<'a> {
         git: &'a GitCli,
+        torn: bool,
     }
 
     impl MemoryRepoPort for LateWriter<'_> {
-        fn commit_engram(&self, repository: &Path) -> Result<CommitOutcome, MemoryRepoError> {
+        fn commit_engram_confirmed(
+            &self,
+            repository: &Path,
+            confirm: &dyn Fn(Option<&[u8]>) -> bool,
+        ) -> Result<CommitOutcome, MemoryRepoError> {
             let path = repository.join(".engram").join("manifest.json");
             let text = std::fs::read_to_string(&path).expect("the export wrote a manifest");
-            let mut manifest: serde_json::Value =
-                serde_json::from_str(&text).expect("manifest json");
-            manifest["chunks"]
-                .as_array_mut()
-                .expect("chunks")
-                .push(serde_json::json!({ "id": "99999999" }));
-            std::fs::write(&path, manifest.to_string()).expect("the late write");
-            self.git.commit_engram(repository)
+            let late = if self.torn {
+                text[..text.len() / 2].to_string()
+            } else {
+                let mut manifest: serde_json::Value =
+                    serde_json::from_str(&text).expect("manifest json");
+                manifest["chunks"]
+                    .as_array_mut()
+                    .expect("chunks")
+                    .push(serde_json::json!({ "id": "99999999" }));
+                manifest.to_string()
+            };
+            std::fs::write(&path, late).expect("the late write");
+            self.git.commit_engram_confirmed(repository, confirm)
         }
 
         fn push_current(&self, repository: &Path) -> Result<PushOutcome, MemoryRepoError> {
@@ -2459,48 +2469,63 @@ mod tests {
             self.git.manifest_at_upstream(repository)
         }
 
-        fn manifest_at_head(&self, repository: &Path) -> Result<Option<Vec<u8>>, MemoryRepoError> {
-            self.git.manifest_at_head(repository)
-        }
-
         fn remotes(&self, repository: &Path) -> Result<Vec<RepoRemote>, MemoryRepoError> {
             self.git.remotes(repository)
         }
     }
 
     /// A manifest changed after the export confirmed it and before the
-    /// commit (#290) is never pushed: what a push would carry is checked
-    /// against the confirmed export first.
+    /// commit (#290), with another chunk or torn mid-write, is neither
+    /// committed nor pushed: the staged manifest is checked against the
+    /// confirmed export, and `.engram` is unstaged again.
     #[test]
-    fn a_manifest_changed_before_the_commit_is_never_pushed() {
-        let p = Published::new("late-writer");
-        p.device.modes(&["export-id=0123abcd"]);
-        let git = p.git_cli();
-        let env = PublicationEnv {
-            git: &LateWriter { git: &git },
-            workspace: None,
-            run_end: RunEndSource::Fixed(None),
-        };
-        let refused = publish_memory(
-            &p.device.setup,
-            &p.device.executables,
-            &p.device.factory(),
-            &env,
-            NOW,
-        )
-        .expect_err("refused");
-        assert_eq!(refused.code, ShellErrorCode::MemoryExportConcurrent);
-        assert_eq!(
-            p.upstream_file(".engram/manifest.json"),
-            None,
-            "nothing pushed"
-        );
-        let ledger = p.ledger_lines();
-        assert_eq!(ledger.len(), 1);
-        assert!(
-            ledger[0].contains("\"created\""),
-            "the export itself was clean"
-        );
+    fn a_manifest_changed_before_the_commit_is_neither_committed_nor_pushed() {
+        for torn in [false, true] {
+            let p = Published::new(if torn { "late-torn" } else { "late-chunk" });
+            p.device.modes(&["export-id=0123abcd"]);
+            let repo = p.device.repo();
+            let head = p.git(&repo, &["rev-parse", "HEAD"]);
+            let git = p.git_cli();
+            let env = PublicationEnv {
+                git: &LateWriter { git: &git, torn },
+                workspace: None,
+                run_end: RunEndSource::Fixed(None),
+            };
+            let refused = publish_memory(
+                &p.device.setup,
+                &p.device.executables,
+                &p.device.factory(),
+                &env,
+                NOW,
+            )
+            .expect_err("refused");
+            assert_eq!(
+                refused.code,
+                ShellErrorCode::MemoryExportConcurrent,
+                "torn {torn}"
+            );
+            assert_eq!(
+                p.git(&repo, &["rev-parse", "HEAD"]),
+                head,
+                "torn {torn}: no commit"
+            );
+            assert_eq!(
+                p.git(&repo, &["diff", "--cached", "--name-only"]),
+                "",
+                "torn {torn}: nothing left staged"
+            );
+            assert_eq!(
+                p.upstream_file(".engram/manifest.json"),
+                None,
+                "torn {torn}"
+            );
+            let ledger = p.ledger_lines();
+            assert_eq!(ledger.len(), 1);
+            assert!(
+                ledger[0].contains("\"created\""),
+                "the export itself was clean"
+            );
+        }
     }
 
     #[test]

@@ -323,7 +323,7 @@ const publishSettledListeners = new Set<() => void>()
  * Rejects with `memory-repository-invalid` (not configured),
  * `memory-not-engram` (the binary is not approved), `memory-conflicted`,
  * `authority-conflict`, `memory-export-failed`, `memory-export-concurrent`
- * (another Engram export ran in the memory repository meanwhile),
+ * (the manifest changed meanwhile, most likely through another export),
  * `memory-receive-first`,
  * `memory-no-upstream`, `memory-offline`, `memory-auth-failed`,
  * `memory-push-rejected`, `memory-no-identity`, `memory-engram-ignored`,
@@ -397,7 +397,7 @@ export const MEMORY_FAILURE_SENTENCES: Record<MemoryShellCode, string> = {
   'memory-export-failed':
     'Engram’s export failed or could not be confirmed, so nothing was committed or pushed. Check the memory, then publish again.',
   'memory-export-concurrent':
-    'Another Engram export changed the memory repository while this one ran, so nothing was pushed. Publish again once it has finished.',
+    'The memory manifest changed while this export ran, most likely through another Engram export, so nothing was committed or pushed. Publish again once it has finished.',
   'memory-receive-first':
     'The remote has memory this device has not received. Receive the memory first, then publish again. Your export is recorded on this device.',
   'memory-no-upstream': 'The memory repository needs a branch with an upstream before it can be published.',

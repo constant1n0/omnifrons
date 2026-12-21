@@ -163,6 +163,27 @@ impl Fake {
         }
     }
 
+    /// Write this export's chunk `id` and, when `other` is set, another
+    /// export's chunk in the order the modes ask for.
+    fn write_with_another(&self, id: &str, other: Option<&str>) -> Result<(), String> {
+        let Some(other) = other else {
+            return write_chunk(id);
+        };
+        if self.has("concurrent-first") {
+            write_chunk(other)?;
+            write_chunk(id)?;
+        } else {
+            write_chunk(id)?;
+            write_chunk(other)?;
+        }
+        // The other export wrote last from a manifest read before this
+        // one's entry was appended.
+        if self.has("concurrent-lost") {
+            drop_chunk(id)?;
+        }
+        Ok(())
+    }
+
     /// An export: the answer of `engram sync --project <name>` and, for a
     /// new chunk, its file and manifest entry under `./.engram`.
     fn export(&self, name: &str) -> ExitCode {
@@ -206,15 +227,7 @@ impl Fake {
             return ExitCode::SUCCESS;
         }
         let id = self.value("export-id").unwrap_or("a1b2c3d4");
-        let first = self.has("concurrent-first");
-        let lost = self.has("concurrent-lost");
-        let written = other
-            .filter(|_| first)
-            .map_or(Ok(()), write_chunk)
-            .and_then(|()| write_chunk(id))
-            .and_then(|()| other.filter(|_| !first).map_or(Ok(()), write_chunk))
-            .and_then(|()| if lost { drop_chunk(id) } else { Ok(()) });
-        if let Err(error) = written {
+        if let Err(error) = self.write_with_another(id, other) {
             eprintln!("fake-engram: {error}");
             return ExitCode::from(1);
         }

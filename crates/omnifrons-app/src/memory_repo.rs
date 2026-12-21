@@ -62,6 +62,12 @@ pub enum MemoryRepoError {
     /// regular file.
     #[error("the memory repository could not be read")]
     Unreadable,
+    /// The manifest staged for the commit is not the one the caller
+    /// confirmed ([`MemoryRepoPort::commit_engram_confirmed`]): something
+    /// else changed `.engram` meanwhile. `.engram` was unstaged again and
+    /// nothing was committed.
+    #[error("the staged manifest is not the confirmed one")]
+    ManifestUnconfirmed,
 }
 
 /// The result of committing `.engram/`.
@@ -322,7 +328,27 @@ pub trait MemoryRepoPort {
     /// without an upstream, [`MemoryRepoError::EngramIgnored`] when
     /// `.engram/` is ignored, [`MemoryRepoError::Busy`] when another Git
     /// process holds the index lock, or another [`MemoryRepoError`].
-    fn commit_engram(&self, repository: &Path) -> Result<CommitOutcome, MemoryRepoError>;
+    fn commit_engram(&self, repository: &Path) -> Result<CommitOutcome, MemoryRepoError> {
+        self.commit_engram_confirmed(repository, &|_| true)
+    }
+
+    /// [`Self::commit_engram`], committing only what `confirm` accepts:
+    /// once `.engram/` is staged, the staged `.engram/manifest.json` (`None`
+    /// when there is none) is handed to `confirm`. What would be committed
+    /// is then exactly what was checked, however the working tree changes
+    /// afterwards.
+    ///
+    /// # Errors
+    ///
+    /// [`MemoryRepoError::ManifestUnconfirmed`] when `confirm` refuses, or
+    /// when the staged manifest is not a regular file within
+    /// [`MANIFEST_LIMIT_BYTES`]: `.engram/` is unstaged again and nothing is
+    /// committed. Otherwise as [`Self::commit_engram`].
+    fn commit_engram_confirmed(
+        &self,
+        repository: &Path,
+        confirm: &dyn Fn(Option<&[u8]>) -> bool,
+    ) -> Result<CommitOutcome, MemoryRepoError>;
 
     /// Push the current branch to its upstream, fast-forward only; never
     /// forced.
@@ -349,17 +375,6 @@ pub trait MemoryRepoPort {
     /// [`MemoryRepoError::ManifestTooLarge`] over the bound, or another
     /// [`MemoryRepoError`].
     fn manifest_at_upstream(&self, repository: &Path) -> Result<UpstreamManifest, MemoryRepoError>;
-
-    /// `.engram/manifest.json` as committed at `HEAD`, at most
-    /// [`MANIFEST_LIMIT_BYTES`] bytes; `None` when `HEAD` has none or there
-    /// is no commit yet. What a push would carry: Publish reads it after its
-    /// commit, to check it against the export it confirmed.
-    ///
-    /// # Errors
-    ///
-    /// [`MemoryRepoError::ManifestTooLarge`] over the bound, or another
-    /// [`MemoryRepoError`].
-    fn manifest_at_head(&self, repository: &Path) -> Result<Option<Vec<u8>>, MemoryRepoError>;
 
     /// Every remote of `repository`, for R10's comparison with the
     /// workspace's remotes.
