@@ -199,8 +199,9 @@ impl RemoteUrl {
 /// user, a password or a query, so it is safe to hold and hash.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RemoteIdentity {
-    /// A local path or a `file://` URL: the canonical filesystem path (the
-    /// lexical path when it does not exist).
+    /// A local path or a `file://` URL: the canonical filesystem path, or,
+    /// when it does not exist, the path with `.` and `..` resolved on its
+    /// text.
     Local(PathBuf),
     /// A network URL or an `scp`-like address: the lowercase host and the
     /// path without its slashes and `.git` suffix. The scheme, the user and
@@ -301,7 +302,29 @@ fn local_identity(path: &str, base: Option<&Path>) -> RemoteIdentity {
         Some(base) => base.join(path),
         None => PathBuf::from(path),
     };
-    RemoteIdentity::Local(std::fs::canonicalize(&path).unwrap_or(path))
+    RemoteIdentity::Local(std::fs::canonicalize(&path).unwrap_or_else(|_| lexical(&path)))
+}
+
+/// `path` with `.` and `..` resolved on its text, for a path that does not
+/// exist (nothing on disk to canonicalize). A `..` above the root stays at
+/// the root, and a leading `..` of a relative path is kept.
+fn lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(".."),
+            },
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// The host of an authority (`[user[:password]@]host[:port]`), lowercase.
@@ -492,6 +515,29 @@ mod tests {
         ] {
             assert_ne!(remote_identity(url), base, "{url}");
         }
+    }
+
+    /// A relative remote whose target does not exist is normalized
+    /// lexically (#296): `.` and `..` are resolved on the path's text, so
+    /// it names the same identity as its absolute spelling.
+    #[test]
+    fn a_missing_relative_target_is_normalized_lexically() {
+        let base = std::env::temp_dir()
+            .join(format!("omnifrons-missing-{}", std::process::id()))
+            .join("ws")
+            .join("sub");
+        let absolute = base
+            .parent()
+            .and_then(Path::parent)
+            .expect("two levels up")
+            .join("shared.git");
+        let relative = remote_identity_in("../../shared.git", Some(&base));
+        assert_eq!(relative, RemoteIdentity::Local(absolute.clone()));
+        assert_eq!(relative, remote_identity(absolute.to_str().expect("utf-8")));
+        assert_eq!(
+            remote_identity_in("./x/../../../shared.git", Some(&base)),
+            relative
+        );
     }
 
     #[test]
