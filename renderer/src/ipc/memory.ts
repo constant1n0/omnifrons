@@ -31,6 +31,7 @@ export const MEMORY_SHELL_CODES = [
   'authority-conflict',
   'memory-export-failed',
   'memory-export-concurrent',
+  'memory-operation-in-progress',
   'memory-receive-first',
   'memory-no-upstream',
   'memory-offline',
@@ -324,6 +325,7 @@ const publishSettledListeners = new Set<() => void>()
  * `memory-not-engram` (the binary is not approved), `memory-conflicted`,
  * `authority-conflict`, `memory-export-failed`, `memory-export-concurrent`
  * (the manifest changed meanwhile, most likely through another export),
+ * `memory-operation-in-progress` (a merge or rebase in the memory repository),
  * `memory-receive-first`,
  * `memory-no-upstream`, `memory-offline`, `memory-auth-failed`,
  * `memory-push-rejected`, `memory-no-identity`, `memory-engram-ignored`,
@@ -398,6 +400,8 @@ export const MEMORY_FAILURE_SENTENCES: Record<MemoryShellCode, string> = {
     'Engram’s export failed or could not be confirmed, so nothing was committed or pushed. Check the memory, then publish again.',
   'memory-export-concurrent':
     'The memory manifest changed while this export ran, most likely through another Engram export, so nothing was committed or pushed. Publish again once it has finished.',
+  'memory-operation-in-progress':
+    'A merge, rebase, cherry-pick or revert is in progress in the memory repository. Finish or abort it in Git, then publish again; nothing was committed or pushed.',
   'memory-receive-first':
     'The remote has memory this device has not received. Receive the memory first, then publish again. Your export is recorded on this device.',
   'memory-no-upstream': 'The memory repository needs a branch with an upstream before it can be published.',

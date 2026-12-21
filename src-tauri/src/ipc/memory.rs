@@ -847,6 +847,11 @@ fn repo_error(error: MemoryRepoError) -> ShellError {
             "another Git process is using the memory repository",
         ),
         E::ManifestUnconfirmed => return export_concurrent(),
+        E::OperationInProgress => (
+            C::MemoryOperationInProgress,
+            "a merge, rebase, cherry-pick or revert is in progress in the memory repository; \
+             finish or abort it, then publish again (nothing was committed or pushed)",
+        ),
         E::Unavailable | E::NotARepository | E::Unreadable | E::ManifestTooLarge => (
             C::MemoryRepoUnusable,
             "Git is unavailable, or the memory folder is not the top level of a readable \

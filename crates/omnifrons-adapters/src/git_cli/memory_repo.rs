@@ -35,6 +35,11 @@ struct Upstream {
     tracking_ref: String,
 }
 
+/// The object id a plumbing command printed (`write-tree`, `commit-tree`).
+fn printed_object_id(stdout: &[u8]) -> Result<ObjectId, MemoryRepoError> {
+    ObjectId::parse(String::from_utf8_lossy(stdout).trim()).ok_or(MemoryRepoError::Unreadable)
+}
+
 /// An error of a call that stays on this device.
 fn local_error(error: &GitError) -> MemoryRepoError {
     match error {
@@ -262,9 +267,11 @@ impl MemoryRepoPort for GitCli {
         // The user's merge, rebase, cherry-pick or revert is never
         // interleaved with a memory commit.
         if self.memory_operation_in_progress(repository)? {
-            return Err(MemoryRepoError::Unreadable);
+            return Err(MemoryRepoError::OperationInProgress);
         }
-        // `add` may not run a repository filter.
+        // No repository filter driver runs on any call that reads the
+        // working tree or refreshes an index: `add`, `write-tree` and the
+        // `reset` of the user's index included.
         let neutralizers = self
             .filter_neutralizers(repository)
             .map_err(|error| local_error(&error))?;
@@ -495,10 +502,7 @@ impl GitCli {
             .exec
             .run_ok(indexed("memory write-tree").arg("write-tree"))
             .map_err(|error| local_error(&error))
-            .and_then(|stdout| {
-                ObjectId::parse(String::from_utf8_lossy(&stdout).trim())
-                    .ok_or(MemoryRepoError::Unreadable)
-            })?;
+            .and_then(|stdout| printed_object_id(&stdout))?;
         if let Some(before) = before
             && self.tree_of(repository, before)? == tree
         {
@@ -520,10 +524,7 @@ impl GitCli {
             .exec
             .run_ok(commit_tree.args(["-m", COMMIT_MESSAGE]))
             .map_err(|error| local_error(&error))
-            .and_then(|stdout| {
-                ObjectId::parse(String::from_utf8_lossy(&stdout).trim())
-                    .ok_or(MemoryRepoError::Unreadable)
-            })?;
+            .and_then(|stdout| printed_object_id(&stdout))?;
         Ok(Some(commit))
     }
 
@@ -564,6 +565,8 @@ impl GitCli {
             }
             return Err(local_error(&synced.into_failure()));
         }
+        // An all-zero old value is Git's "this ref must not exist yet", the
+        // compare-and-swap of an unborn branch.
         let unborn = "0".repeat(commit.as_str().len());
         let advanced = self
             .exec
@@ -574,15 +577,34 @@ impl GitCli {
                 "HEAD",
                 commit.as_str(),
                 before.map_or(unborn.as_str(), ObjectId::as_str),
-            ]))
-            .map_err(|error| local_error(&error))?;
-        if !advanced.success() {
-            // Someone else moved `HEAD`: their commit stays, this one is
-            // on no branch, and the index goes back to `HEAD` as it is.
-            self.unstage_engram(repository, neutralizers);
-            return Err(MemoryRepoError::Busy);
+            ]));
+        match advanced {
+            Ok(finished) if finished.success() => Ok(()),
+            failed => {
+                // `HEAD` did not move to this commit (or nothing says it
+                // did): the `.engram` index entries go back to `HEAD` as it
+                // is, whatever the failure, so the user's index never stages
+                // a commit that is on no branch.
+                self.unstage_engram(repository, neutralizers);
+                let head = self
+                    .resolve_commit(repository, "HEAD")
+                    .map_err(|error| local_error(&error))?;
+                if head.as_ref() == Some(commit) {
+                    // It landed after all (a call ended after writing).
+                    return Ok(());
+                }
+                if head.as_ref() != before {
+                    // Someone else moved `HEAD`: their commit stays, and
+                    // this one is on no branch.
+                    return Err(MemoryRepoError::Busy);
+                }
+                Err(match failed {
+                    Ok(finished) if finished.stderr.contains(".lock") => MemoryRepoError::Busy,
+                    Ok(finished) => local_error(&finished.into_failure()),
+                    Err(error) => local_error(&error),
+                })
+            }
         }
-        Ok(())
     }
 
     /// `.engram/manifest.json` as staged in the index, at most

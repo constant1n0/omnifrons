@@ -68,6 +68,12 @@ pub enum MemoryRepoError {
     /// user's index is untouched.
     #[error("the staged manifest is not the confirmed one")]
     ManifestUnconfirmed,
+    /// A merge, rebase, cherry-pick or revert is in progress in the memory
+    /// repository, or its index holds a conflict: `git commit` would refuse
+    /// a commit, and so does Publish. Nothing was written; finish or abort
+    /// that operation first.
+    #[error("a Git operation is in progress in the memory repository")]
+    OperationInProgress,
 }
 
 /// The result of committing `.engram/`.
@@ -333,7 +339,8 @@ pub trait MemoryRepoPort {
     /// - [`MemoryRepoError::Busy`] when another Git process holds the index
     ///   lock, or moved `HEAD` meanwhile. Their commit stays, this one is on
     ///   no branch, and the `.engram/` index entries go back to `HEAD`.
-    /// - [`MemoryRepoError::Unreadable`] for an operation in progress.
+    /// - [`MemoryRepoError::OperationInProgress`] for a merge, rebase,
+    ///   cherry-pick or revert in progress, or a conflicted index.
     /// - Another [`MemoryRepoError`].
     fn commit_engram(&self, repository: &Path) -> Result<CommitOutcome, MemoryRepoError> {
         self.commit_engram_confirmed(repository, &|_| true)

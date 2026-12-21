@@ -2528,6 +2528,8 @@ pub enum ShellErrorCode {
     MemoryExportFailed,
     /// `memory_publish`: the memory repository's manifest changed while Publish ran in a way its export does not explain, most likely through another Engram export (Engram takes no lock on `.engram`); nothing was committed or pushed. Publish again once the other export has finished.
     MemoryExportConcurrent,
+    /// `memory_publish`: a merge, rebase, cherry-pick or revert is in progress in the memory repository, or its index holds a conflict; nothing was committed or pushed. Finish or abort that operation, then publish again.
+    MemoryOperationInProgress,
     /// `memory_publish`: the remote is ahead of the memory repository, so the push was refused (non-fast-forward): receive the memory first.
     MemoryReceiveFirst,
     /// `memory_publish`: the memory repository has no branch with an upstream to publish to.
@@ -8887,6 +8889,10 @@ mod tests {
             (
                 ShellErrorCode::MemoryExportConcurrent,
                 "memory-export-concurrent",
+            ),
+            (
+                ShellErrorCode::MemoryOperationInProgress,
+                "memory-operation-in-progress",
             ),
             (ShellErrorCode::MemoryReceiveFirst, "memory-receive-first"),
             (ShellErrorCode::MemoryNoUpstream, "memory-no-upstream"),

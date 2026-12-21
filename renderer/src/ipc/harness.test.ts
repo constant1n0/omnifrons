@@ -1893,6 +1893,7 @@ describe('slice 5b closed sets', () => {
         case 'authority-conflict':
         case 'memory-export-failed':
         case 'memory-export-concurrent':
+        case 'memory-operation-in-progress':
         case 'memory-receive-first':
         case 'memory-no-upstream':
         case 'memory-offline':
@@ -2048,6 +2049,7 @@ describe('slice 5b closed sets', () => {
       'authority-conflict',
       'memory-export-failed',
       'memory-export-concurrent',
+      'memory-operation-in-progress',
       'memory-receive-first',
       'memory-no-upstream',
       'memory-offline',
@@ -2062,7 +2064,7 @@ describe('slice 5b closed sets', () => {
       'memory-publish-interrupted',
       'memory-receive-first-unrecorded',
     ]
-    expect(new Set(codes).size).toBe(146)
+    expect(new Set(codes).size).toBe(147)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -4157,6 +4159,7 @@ const SHELL_ERROR_CODES = [
   'authority-conflict',
   'memory-export-failed',
   'memory-export-concurrent',
+  'memory-operation-in-progress',
   'memory-receive-first',
   'memory-no-upstream',
   'memory-offline',

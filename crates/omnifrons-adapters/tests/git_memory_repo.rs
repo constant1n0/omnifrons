@@ -790,7 +790,7 @@ fn a_commit_that_fails_after_the_add_leaves_engram_unstaged() {
 
     let result = f.cli().commit_engram(&f.work);
 
-    assert!(result.is_err(), "the commit was refused: {result:?}");
+    assert_eq!(result, Err(MemoryRepoError::OperationInProgress));
     assert_eq!(head(s, &f.work), before);
     assert_eq!(staged_engram(s, &f.work), "", "no half-done commit");
     assert_eq!(
@@ -799,6 +799,71 @@ fn a_commit_that_fails_after_the_add_leaves_engram_unstaged() {
         "the user's own staged file is left alone"
     );
     assert!(f.work.join(".engram/manifest.json").exists());
+}
+
+/// Every operation `git commit` refuses to interleave with is refused the
+/// same way, before anything is written: a rebase, cherry-pick or revert
+/// in progress, and a conflicted index.
+#[test]
+fn an_operation_in_progress_is_refused_before_anything_is_written() {
+    for state in [
+        "rebase-merge",
+        "rebase-apply",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ] {
+        let f = Fixture::new("commit-in-progress");
+        let s = &f.sandbox;
+        write(&f.work, ".engram/manifest.json", b"{}\n");
+        let before = head(s, &f.work);
+        let marker = f.work.join(".git").join(state);
+        if state.starts_with("rebase") {
+            std::fs::create_dir_all(&marker).expect("rebase state");
+        } else {
+            write(
+                &f.work,
+                &format!(".git/{state}"),
+                format!("{before}\n").as_bytes(),
+            );
+        }
+        assert_eq!(
+            f.cli().commit_engram(&f.work),
+            Err(MemoryRepoError::OperationInProgress),
+            "{state}"
+        );
+        assert_eq!(head(s, &f.work), before, "{state}");
+        assert_eq!(staged_engram(s, &f.work), "", "{state}");
+    }
+    // A conflicted index: an entry at stage 1 for some path.
+    let f = Fixture::new("commit-conflicted");
+    let s = &f.sandbox;
+    write(&f.work, ".engram/manifest.json", b"{}\n");
+    let before = head(s, &f.work);
+    let blob = s.git(&f.work, &["rev-parse", "HEAD:README.md"]);
+    s.git(&f.work, &["rm", "-q", "--cached", "README.md"]);
+    let mut child = std::process::Command::new(s.cli.program())
+        .current_dir(&f.work)
+        .args(["update-index", "--index-info"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("update-index");
+    std::io::Write::write_all(
+        child.stdin.as_mut().expect("stdin"),
+        format!("100644 {blob} 1\tREADME.md\n").as_bytes(),
+    )
+    .expect("index info");
+    drop(child.stdin.take());
+    assert!(child.wait().expect("update-index").success());
+    assert_ne!(
+        s.git(&f.work, &["ls-files", "--unmerged"]),
+        "",
+        "a conflict"
+    );
+    assert_eq!(
+        f.cli().commit_engram(&f.work),
+        Err(MemoryRepoError::OperationInProgress)
+    );
+    assert_eq!(head(s, &f.work), before);
 }
 
 #[test]
