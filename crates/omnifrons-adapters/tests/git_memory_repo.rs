@@ -507,6 +507,74 @@ fn a_commit_landing_right_before_head_advances_is_never_dropped() {
     );
 }
 
+/// A `git` whose `update-ref` runs `snippet` (a shell fragment, with
+/// `$GIT` the real Git) instead of the real call; every other call is the
+/// real Git.
+#[cfg(unix)]
+fn with_update_ref(f: &Fixture, label: &str, snippet: &str) -> omnifrons_adapters::GitCli {
+    use std::os::unix::fs::PermissionsExt as _;
+    let wrapper_dir = f.sandbox.path(label);
+    std::fs::create_dir_all(&wrapper_dir).expect("wrapper dir");
+    let wrapper = wrapper_dir.join("git");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nGIT='{git}'\ncase \" $* \" in *\" update-ref \"*)\n{snippet}\n;;\nesac\n\
+             exec \"$GIT\" \"$@\"\n",
+            git = f.sandbox.cli.program().display(),
+        ),
+    )
+    .expect("wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    f.sandbox.cli_with_program_dir(&wrapper_dir)
+}
+
+/// An `update-ref` that moved `HEAD` but then reported a failure: the
+/// commit landed, so the result is the commit, with the index matching it.
+#[cfg(unix)]
+#[test]
+fn an_advance_that_landed_despite_a_failure_is_the_commit() {
+    let f = Fixture::new("advance-landed");
+    write(&f.work, ".engram/manifest.json", b"{\"mine\":1}\n");
+    let cli = with_update_ref(&f, "landed", "\"$GIT\" \"$@\"; exit 1");
+    let landed = cli.commit_engram_confirmed(&f.work, &|_| true);
+    let Ok(CommitOutcome::Committed(id)) = landed else {
+        panic!("the commit landed: {landed:?}");
+    };
+    assert_eq!(head(&f.sandbox, &f.work), id);
+    assert_eq!(staged_engram(&f.sandbox, &f.work), "");
+}
+
+/// An `update-ref` refused on a ref lock, with `HEAD` unmoved: `Busy`, and
+/// the user's index goes back to `HEAD`. Any other refusal keeps its own
+/// class rather than reading as `Busy`.
+#[cfg(unix)]
+#[test]
+fn a_refused_advance_restores_the_index_and_keeps_its_class() {
+    let cases = [
+        (
+            "echo \"fatal: cannot lock ref 'HEAD': Unable to create 'HEAD.lock': File exists.\" >&2; exit 128",
+            MemoryRepoError::Busy,
+        ),
+        (
+            "echo 'fatal: something else' >&2; exit 128",
+            MemoryRepoError::Unreadable,
+        ),
+    ];
+    for (index, (snippet, expected)) in cases.into_iter().enumerate() {
+        let f = Fixture::new("advance-refused");
+        write(&f.work, ".engram/manifest.json", b"{\"mine\":1}\n");
+        let before = head(&f.sandbox, &f.work);
+        let cli = with_update_ref(&f, &format!("refused-{index}"), snippet);
+        assert_eq!(
+            cli.commit_engram_confirmed(&f.work, &|_| true),
+            Err(expected)
+        );
+        assert_eq!(head(&f.sandbox, &f.work), before, "{snippet}");
+        assert_eq!(staged_engram(&f.sandbox, &f.work), "", "{snippet}");
+    }
+}
+
 /// With no `.engram` at all there is nothing to stage: the check still
 /// decides, with no manifest, whether that is what it confirmed.
 #[test]
