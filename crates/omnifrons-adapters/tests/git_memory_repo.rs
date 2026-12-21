@@ -493,6 +493,31 @@ fn a_folder_inside_the_git_directory_lists_its_remotes_from_that_folder() {
     );
 }
 
+/// Outside a worktree the folder itself is the base, so it is taken
+/// canonically: reached through a symlink, `../mirror.git` still names the
+/// folder beside the real one.
+#[cfg(unix)]
+#[test]
+fn a_folder_outside_a_worktree_reached_through_a_symlink_resolves_from_its_real_place() {
+    let f = Fixture::new("remotes-relative-symlink");
+    let mirror = f.bare.join("mirror.git");
+    std::fs::create_dir_all(&mirror).expect("mirror folder");
+    f.sandbox
+        .git(&f.bare, &["remote", "add", "mirror", "../mirror.git"]);
+    let elsewhere = f.sandbox.path("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+    let link = elsewhere.join("refs-link");
+    std::os::unix::fs::symlink(f.bare.join("refs"), &link).expect("symlink");
+    let remotes = f.cli().remotes(&link).expect("remotes");
+    let [named] = remotes.as_slice() else {
+        panic!("one remote");
+    };
+    assert_eq!(
+        named.fetch[0].identity(),
+        omnifrons_app::memory_repo::remote_identity(path_str(&mirror))
+    );
+}
+
 #[test]
 fn a_repository_without_remotes_lists_none() {
     let sandbox = Sandbox::new("remotes-none");
