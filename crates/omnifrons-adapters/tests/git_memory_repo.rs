@@ -453,11 +453,13 @@ fn a_relative_remote_read_from_a_subdirectory_is_named_as_git_resolves_it() {
 }
 
 #[test]
-fn a_relative_remote_of_a_bare_repository_is_named_from_its_git_directory() {
+fn a_relative_remote_outside_a_worktree_is_named_from_the_folder_git_runs_in() {
     let f = Fixture::new("remotes-relative-bare");
-    // In a bare repository Git resolves against the git directory, also
-    // when it is run from one of its subdirectories.
-    let mirror = f.sandbox.init_bare("mirror.git");
+    // Outside a worktree Git does not move: from `remote.git/refs` the
+    // remote `../mirror.git` is `remote.git/mirror.git`, not a sibling of
+    // the bare repository.
+    let mirror = f.bare.join("mirror.git");
+    std::fs::create_dir_all(&mirror).expect("mirror folder");
     f.sandbox
         .git(&f.bare, &["remote", "add", "mirror", "../mirror.git"]);
     let refs = f.bare.join("refs");
@@ -468,6 +470,26 @@ fn a_relative_remote_of_a_bare_repository_is_named_from_its_git_directory() {
     assert_eq!(
         named.fetch[0].identity(),
         omnifrons_app::memory_repo::remote_identity(path_str(&mirror))
+    );
+}
+
+#[test]
+fn a_folder_inside_the_git_directory_lists_its_remotes_from_that_folder() {
+    let f = Fixture::new("remotes-relative-git-dir");
+    // Inside `.git` there is no worktree to move to either: Git resolves
+    // `../remote.git` from `work/.git`, which names `work/remote.git`.
+    f.sandbox
+        .git(&f.work, &["remote", "set-url", "origin", "../remote.git"]);
+    let git_dir = f.work.join(".git");
+    let beside = f.work.join("remote.git");
+    std::fs::create_dir_all(&beside).expect("folder beside .git");
+    let remotes = f.cli().remotes(&git_dir).expect("remotes");
+    let [origin] = remotes.as_slice() else {
+        panic!("one remote");
+    };
+    assert_eq!(
+        origin.fetch[0].identity(),
+        omnifrons_app::memory_repo::remote_identity(path_str(&beside))
     );
 }
 

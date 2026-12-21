@@ -495,31 +495,34 @@ impl MemoryRepoPort for GitCli {
 }
 
 impl GitCli {
-    /// The directory Git resolves a relative local remote against, from
-    /// `repository` or any directory inside it: the worktree's top level,
-    /// or the git directory of a bare repository. Git runs its commands
-    /// from there whatever directory it was started in.
+    /// The directory Git resolves a relative local remote against when it
+    /// runs from `repository`. Inside a worktree Git first moves to its top
+    /// level, so a subdirectory resolves from there; anywhere else (a bare
+    /// repository, or inside a `.git` directory) Git stays where it was
+    /// started, so `repository` itself is the base.
     ///
     /// # Errors
     ///
     /// A Git call that fails, or an answer that is not one absolute UTF-8
     /// path: R10 is never decided against a guessed base.
     fn remote_base(&self, repository: &Path) -> Result<std::path::PathBuf, MemoryRepoError> {
-        let rev_parse = |operation: &'static str, flag: &str| {
+        let rev_parse = |flag: &str| {
             self.exec
-                .run_ok(self.local(operation, repository).args(["rev-parse", flag]))
+                .run_ok(
+                    self.local("memory remote base", repository)
+                        .args(["rev-parse", flag]),
+                )
                 .map_err(|error| local_error(&error))
                 .and_then(|stdout| {
                     String::from_utf8(stdout).map_err(|_| MemoryRepoError::Unreadable)
                 })
         };
-        let is_bare = rev_parse("memory remote base", "--is-bare-repository")?;
-        let flag = match is_bare.trim_end() {
-            "true" => "--absolute-git-dir",
-            "false" => "--show-toplevel",
+        match rev_parse("--is-inside-work-tree")?.trim_end() {
+            "true" => {}
+            "false" => return Ok(repository.to_path_buf()),
             _ => return Err(MemoryRepoError::Unreadable),
-        };
-        let printed = rev_parse("memory remote base", flag)?;
+        }
+        let printed = rev_parse("--show-toplevel")?;
         let base = std::path::PathBuf::from(printed.trim_end_matches(['\n', '\r']));
         if base.as_os_str().is_empty() || !base.is_absolute() {
             return Err(MemoryRepoError::Unreadable);
