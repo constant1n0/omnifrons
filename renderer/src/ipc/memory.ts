@@ -30,6 +30,7 @@ export const MEMORY_SHELL_CODES = [
   'memory-conflicted',
   'authority-conflict',
   'memory-export-failed',
+  'memory-export-concurrent',
   'memory-receive-first',
   'memory-no-upstream',
   'memory-offline',
@@ -321,7 +322,9 @@ const publishSettledListeners = new Set<() => void>()
  * # Errors
  * Rejects with `memory-repository-invalid` (not configured),
  * `memory-not-engram` (the binary is not approved), `memory-conflicted`,
- * `authority-conflict`, `memory-export-failed`, `memory-receive-first`,
+ * `authority-conflict`, `memory-export-failed`, `memory-export-concurrent`
+ * (another Engram export ran in the memory repository meanwhile),
+ * `memory-receive-first`,
  * `memory-no-upstream`, `memory-offline`, `memory-auth-failed`,
  * `memory-push-rejected`, `memory-no-identity`, `memory-engram-ignored`,
  * `memory-repo-busy`, `memory-repo-unusable`, `memory-ledger-unavailable`,
@@ -393,6 +396,8 @@ export const MEMORY_FAILURE_SENTENCES: Record<MemoryShellCode, string> = {
     'The memory repository is the workspace’s own repository, so publishing would put your memory in the product. Nothing was published; use a separate private repository.',
   'memory-export-failed':
     'Engram’s export failed or could not be confirmed, so nothing was committed or pushed. Check the memory, then publish again.',
+  'memory-export-concurrent':
+    'Another Engram export changed the memory repository while this one ran, so nothing was pushed. Publish again once it has finished.',
   'memory-receive-first':
     'The remote has memory this device has not received. Receive the memory first, then publish again. Your export is recorded on this device.',
   'memory-no-upstream': 'The memory repository needs a branch with an upstream before it can be published.',

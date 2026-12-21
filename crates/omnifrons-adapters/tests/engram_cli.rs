@@ -679,6 +679,58 @@ fn a_chunk_the_manifest_did_not_gain_is_unconfirmed() {
     );
 }
 
+/// Another export in the same repository while this one runs (#290):
+/// Engram takes no lock on `.engram`, so its write shows in the manifest as
+/// a change this export's answer does not explain. That is `Concurrent`,
+/// never a `Created` guessed from the last new chunk, whatever the order of
+/// the two writes, whether this export's own entry survived, and when this
+/// export had nothing new.
+#[test]
+fn another_export_running_at_the_same_time_is_reported_as_concurrent() {
+    let cases: [(&[&str], &str); 3] = [
+        (&["export-id=0123abcd", "concurrent=99999999"], "99999999"),
+        (
+            &[
+                "export-id=0123abcd",
+                "concurrent=99999999",
+                "concurrent-first",
+            ],
+            "0123abcd",
+        ),
+        (
+            &[
+                "export-id=0123abcd",
+                "concurrent=99999999",
+                "concurrent-lost",
+            ],
+            "99999999",
+        ),
+    ];
+    for (modes, latest) in cases {
+        let harness = Harness::new();
+        harness.set_modes(modes);
+        harness.write_manifest(br#"{"version":1,"chunks":[{"id":"ffffffff"}]}"#);
+        assert_eq!(
+            harness.cli().export(&harness.repo(), "omnifrons"),
+            Ok(ExportOutcome::Concurrent {
+                latest: Some(chunk(latest))
+            }),
+            "{modes:?}"
+        );
+    }
+
+    let harness = Harness::new();
+    harness.set_modes(&["nothing-new", "concurrent=99999999"]);
+    harness.write_manifest(br#"{"version":1,"chunks":[{"id":"11111111"}]}"#);
+    assert_eq!(
+        harness.cli().export(&harness.repo(), "omnifrons"),
+        Ok(ExportOutcome::Concurrent {
+            latest: Some(chunk("99999999"))
+        }),
+        "nothing new, while another export wrote"
+    );
+}
+
 /// A call killed at its deadline after it wrote is unconfirmed; one that
 /// wrote nothing is `Unavailable`.
 #[test]

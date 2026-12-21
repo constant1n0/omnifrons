@@ -350,6 +350,17 @@ pub trait MemoryRepoPort {
     /// [`MemoryRepoError`].
     fn manifest_at_upstream(&self, repository: &Path) -> Result<UpstreamManifest, MemoryRepoError>;
 
+    /// `.engram/manifest.json` as committed at `HEAD`, at most
+    /// [`MANIFEST_LIMIT_BYTES`] bytes; `None` when `HEAD` has none or there
+    /// is no commit yet. What a push would carry: Publish reads it after its
+    /// commit, to check it against the export it confirmed.
+    ///
+    /// # Errors
+    ///
+    /// [`MemoryRepoError::ManifestTooLarge`] over the bound, or another
+    /// [`MemoryRepoError`].
+    fn manifest_at_head(&self, repository: &Path) -> Result<Option<Vec<u8>>, MemoryRepoError>;
+
     /// Every remote of `repository`, for R10's comparison with the
     /// workspace's remotes.
     ///

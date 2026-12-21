@@ -94,7 +94,8 @@ pub trait MemorySyncPort {
 /// What one export did to the memory repository's manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportOutcome {
-    /// Engram wrote a chunk: the id is the one that the manifest gained.
+    /// Engram wrote a chunk: the id is the one that the manifest gained,
+    /// and the only change to it.
     Created(ChunkId),
     /// Everything was already exported; `latest` is the manifest's last
     /// chunk, absent when the manifest has none.
@@ -111,6 +112,15 @@ pub enum ExportOutcome {
     Unconfirmed {
         /// The manifest's last chunk read after the call; `None` when it has
         /// no chunk or could not be read.
+        latest: Option<ChunkId>,
+    },
+    /// Engram answered as documented and exited 0, but the manifest changed
+    /// in a way its answer does not explain: a chunk it did not report
+    /// appeared, or a chunk that was there is gone. Only another export of
+    /// the same repository changes it so (Engram takes no lock on
+    /// `.engram`), so nothing is proven, as for [`Self::Unconfirmed`].
+    Concurrent {
+        /// The manifest's last chunk read after the call.
         latest: Option<ChunkId>,
     },
 }

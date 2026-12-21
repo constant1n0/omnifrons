@@ -319,6 +319,24 @@ fn the_manifest_is_read_at_the_upstream_head() {
     );
 }
 
+/// The manifest at `HEAD` is the committed one: never the working tree's,
+/// and none when `HEAD` holds none.
+#[test]
+fn the_manifest_is_read_at_head_as_committed() {
+    let f = Fixture::new("manifest-head");
+    assert_eq!(f.cli().manifest_at_head(&f.work), Ok(None));
+    write(&f.work, ".engram/manifest.json", b"{\"committed\":true}\n");
+    assert!(matches!(
+        f.cli().commit_engram(&f.work),
+        Ok(CommitOutcome::Committed(_))
+    ));
+    write(&f.work, ".engram/manifest.json", b"{\"later\":true}\n");
+    assert_eq!(
+        f.cli().manifest_at_head(&f.work),
+        Ok(Some(b"{\"committed\":true}\n".to_vec()))
+    );
+}
+
 #[test]
 fn a_manifest_over_the_bound_is_refused_and_one_at_the_bound_is_read() {
     let f = Fixture::new("manifest-bound");

@@ -30,8 +30,13 @@
 //! `export-write-hang` (an export writes its chunk and manifest entry, then
 //! sleeps for a minute, so a deadline kills it after it wrote),
 //! `fail` (stderr `engram: parse manifest: invalid character`, exit 1),
-//! `fail-late` (the normal answer on stdout, then exit 1) and `hang` (sleeps
-//! for a minute, so a deadline has to end the call).
+//! `fail-late` (the normal answer on stdout, then exit 1), `hang` (sleeps
+//! for a minute, so a deadline has to end the call), `concurrent=<8 hex>`
+//! (another export appends that chunk to the manifest while this one runs,
+//! after this one's own write), `concurrent-first` (with `concurrent`, the
+//! other write lands before this one's) and `concurrent-lost` (with
+//! `concurrent`, the other export wrote last from a manifest read before
+//! this one's write, so this one's entry is gone).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -187,14 +192,29 @@ impl Fake {
         println!(
             "Prompts excluded from Git sync (use --include-prompts to intentionally share them)."
         );
+        let other = self.value("concurrent");
         if self.has("nothing-new") {
+            if let Some(other) = other
+                && let Err(error) = write_chunk(other)
+            {
+                eprintln!("fake-engram: {error}");
+                return ExitCode::from(1);
+            }
             println!(
                 "Nothing new to sync for project {name:?} \u{2014} all memories already exported."
             );
             return ExitCode::SUCCESS;
         }
         let id = self.value("export-id").unwrap_or("a1b2c3d4");
-        if let Err(error) = write_chunk(id) {
+        let first = self.has("concurrent-first");
+        let lost = self.has("concurrent-lost");
+        let written = other
+            .filter(|_| first)
+            .map_or(Ok(()), write_chunk)
+            .and_then(|()| write_chunk(id))
+            .and_then(|()| other.filter(|_| !first).map_or(Ok(()), write_chunk))
+            .and_then(|()| if lost { drop_chunk(id) } else { Ok(()) });
+        if let Err(error) = written {
             eprintln!("fake-engram: {error}");
             return ExitCode::from(1);
         }
@@ -204,6 +224,21 @@ impl Fake {
         println!("  Prompts:      0");
         ExitCode::SUCCESS
     }
+}
+
+/// Remove `id`'s entry from `./.engram/manifest.json`, as a write from a
+/// manifest read before `id` was appended does.
+fn drop_chunk(id: &str) -> Result<(), String> {
+    let path = Path::new(".engram").join("manifest.json");
+    let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    manifest["chunks"]
+        .as_array_mut()
+        .ok_or("the manifest has no chunks")?
+        .retain(|chunk| chunk["id"] != id);
+    let text = serde_json::to_string_pretty(&manifest).map_err(|error| error.to_string())?;
+    fs::write(&path, text).map_err(|error| error.to_string())
 }
 
 /// Write `./.engram/chunks/<id>.jsonl.gz` and append `id` to

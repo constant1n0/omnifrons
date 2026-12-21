@@ -420,42 +420,20 @@ impl MemoryRepoPort for GitCli {
         else {
             return Ok(port::UpstreamManifest::NoUpstream);
         };
-        let listing = self
-            .exec
-            .run_ok(self.local("memory manifest", repository).args([
-                "--literal-pathspecs",
-                "ls-tree",
-                "-z",
-                "--long",
-                head.as_str(),
-                "--",
-                MANIFEST_PATH,
-            ]))
-            .map_err(|error| local_error(&error))?;
-        if listing.is_empty() {
-            return Ok(port::UpstreamManifest::Absent);
-        }
-        let text = String::from_utf8_lossy(&listing);
-        let record = text.trim_end_matches('\0');
-        let (meta, _path) = record.split_once('\t').ok_or(MemoryRepoError::Unreadable)?;
-        let mut parts = meta.split_whitespace();
-        let (Some(mode), Some("blob"), Some(oid), Some(size)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
+        Ok(match self.manifest_in(repository, &head)? {
+            Some(bytes) => port::UpstreamManifest::Present(bytes),
+            None => port::UpstreamManifest::Absent,
+        })
+    }
+
+    fn manifest_at_head(&self, repository: &Path) -> Result<Option<Vec<u8>>, MemoryRepoError> {
+        let Some(head) = self
+            .resolve_commit(repository, "HEAD")
+            .map_err(|error| local_error(&error))?
         else {
-            return Err(MemoryRepoError::Unreadable);
+            return Ok(None);
         };
-        // A symlink's blob is its target, never the manifest.
-        if mode != "100644" && mode != "100755" {
-            return Err(MemoryRepoError::Unreadable);
-        }
-        let size: u64 = size.parse().map_err(|_| MemoryRepoError::Unreadable)?;
-        if size > MANIFEST_LIMIT_BYTES {
-            return Err(MemoryRepoError::ManifestTooLarge);
-        }
-        let oid = ObjectId::parse(oid).ok_or(MemoryRepoError::Unreadable)?;
-        self.read_blob(repository, &oid, MANIFEST_LIMIT_BYTES)
-            .map(port::UpstreamManifest::Present)
-            .map_err(|error| local_error(&error))
+        self.manifest_in(repository, &head)
     }
 
     fn remotes(&self, repository: &Path) -> Result<Vec<port::RepoRemote>, MemoryRepoError> {
@@ -495,6 +473,52 @@ impl MemoryRepoPort for GitCli {
 }
 
 impl GitCli {
+    /// `.engram/manifest.json` in `commit`, at most [`MANIFEST_LIMIT_BYTES`]
+    /// bytes; `None` when the commit has none. A symlink or any other
+    /// non-file entry is unreadable, never followed.
+    fn manifest_in(
+        &self,
+        repository: &Path,
+        commit: &ObjectId,
+    ) -> Result<Option<Vec<u8>>, MemoryRepoError> {
+        let listing = self
+            .exec
+            .run_ok(self.local("memory manifest", repository).args([
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                "--long",
+                commit.as_str(),
+                "--",
+                MANIFEST_PATH,
+            ]))
+            .map_err(|error| local_error(&error))?;
+        if listing.is_empty() {
+            return Ok(None);
+        }
+        let text = String::from_utf8_lossy(&listing);
+        let record = text.trim_end_matches('\0');
+        let (meta, _path) = record.split_once('\t').ok_or(MemoryRepoError::Unreadable)?;
+        let mut parts = meta.split_whitespace();
+        let (Some(mode), Some("blob"), Some(oid), Some(size)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(MemoryRepoError::Unreadable);
+        };
+        // A symlink's blob is its target, never the manifest.
+        if mode != "100644" && mode != "100755" {
+            return Err(MemoryRepoError::Unreadable);
+        }
+        let size: u64 = size.parse().map_err(|_| MemoryRepoError::Unreadable)?;
+        if size > MANIFEST_LIMIT_BYTES {
+            return Err(MemoryRepoError::ManifestTooLarge);
+        }
+        let oid = ObjectId::parse(oid).ok_or(MemoryRepoError::Unreadable)?;
+        self.read_blob(repository, &oid, MANIFEST_LIMIT_BYTES)
+            .map(Some)
+            .map_err(|error| local_error(&error))
+    }
+
     /// The directory Git resolves a relative local remote against when it
     /// runs from `repository`. Inside a worktree Git first moves to its top
     /// level, so a subdirectory resolves from there; anywhere else (a bare

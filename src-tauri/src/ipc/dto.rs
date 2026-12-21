@@ -2526,6 +2526,8 @@ pub enum ShellErrorCode {
     AuthorityConflict,
     /// `memory_publish`: Engram's export failed or could not be confirmed. Nothing was committed or pushed.
     MemoryExportFailed,
+    /// `memory_publish`: another Engram export changed the memory repository's manifest while Publish ran (Engram takes no lock on `.engram`), so the export could not be told apart from it; nothing was pushed. Publish again once the other export has finished.
+    MemoryExportConcurrent,
     /// `memory_publish`: the remote is ahead of the memory repository, so the push was refused (non-fast-forward): receive the memory first.
     MemoryReceiveFirst,
     /// `memory_publish`: the memory repository has no branch with an upstream to publish to.
@@ -8882,6 +8884,10 @@ mod tests {
             (ShellErrorCode::MemoryConflicted, "memory-conflicted"),
             (ShellErrorCode::AuthorityConflict, "authority-conflict"),
             (ShellErrorCode::MemoryExportFailed, "memory-export-failed"),
+            (
+                ShellErrorCode::MemoryExportConcurrent,
+                "memory-export-concurrent",
+            ),
             (ShellErrorCode::MemoryReceiveFirst, "memory-receive-first"),
             (ShellErrorCode::MemoryNoUpstream, "memory-no-upstream"),
             (ShellErrorCode::MemoryOffline, "memory-offline"),

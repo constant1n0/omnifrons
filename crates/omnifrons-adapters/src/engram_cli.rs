@@ -207,7 +207,11 @@ impl MemorySyncPort for EngramCli {
     /// manifest (RSP-001 D7); `Unavailable` for a repository that is not a
     /// directory; `Unapproved` for a binary that is not the approved one.
     ///
-    /// The printed chunk id must be the manifest's last new one. When Engram
+    /// The manifest must be the one before with the printed chunk appended
+    /// (or unchanged, when nothing was new). A documented answer with exit 0
+    /// beside a manifest changed in another way is
+    /// [`ExportOutcome::Concurrent`]: another export of the same repository
+    /// ran meanwhile. When Engram
     /// ran and the result does not say so (a failed exit after an answer or
     /// a change, an answer that is not one of the two documented, a manifest
     /// that did not change as the answer says or cannot be read) the write
@@ -242,9 +246,15 @@ impl MemorySyncPort for EngramCli {
         let after = manifest_ids(repository);
         if output.success()
             && let (Some(printed), Ok(after)) = (&printed, &after)
-            && let Some(confirmed) = confirm(printed, &before, after)
         {
-            return Ok(confirmed);
+            if let Some(confirmed) = confirm(printed, &before, after) {
+                return Ok(confirmed);
+            }
+            if changed_by_another(printed, &before, after) {
+                return Ok(ExportOutcome::Concurrent {
+                    latest: after.last().cloned(),
+                });
+            }
         }
         let traced = printed.is_some() || after.as_ref().map_or(true, |ids| *ids != before);
         if traced {
@@ -263,7 +273,10 @@ impl MemorySyncPort for EngramCli {
     }
 }
 
-/// The outcome the answer and the manifest agree on, if they agree.
+/// The outcome the answer and the manifest agree on, if they agree: the
+/// manifest is exactly the one before with the printed chunk appended, or
+/// exactly the one before when nothing was new. Any other change is not
+/// this export's alone, so it is never read as one.
 fn confirm(
     printed: &wire::ExportPrinted,
     before: &[ChunkId],
@@ -271,14 +284,37 @@ fn confirm(
 ) -> Option<ExportOutcome> {
     match printed {
         wire::ExportPrinted::Created(printed) => {
-            let created = after.iter().rfind(|id| !before.contains(id));
-            (created == Some(printed)).then(|| ExportOutcome::Created(printed.clone()))
+            let appended = after.len() == before.len() + 1
+                && after.starts_with(before)
+                && after.last() == Some(printed)
+                && !before.contains(printed);
+            appended.then(|| ExportOutcome::Created(printed.clone()))
         }
         wire::ExportPrinted::NothingNew if after == before => Some(ExportOutcome::NothingNew {
             latest: after.last().cloned(),
         }),
         wire::ExportPrinted::NothingNew => None,
     }
+}
+
+/// Whether the manifest changed in a way the answer does not explain: a
+/// chunk appeared that the answer did not report, or a chunk that was there
+/// is gone. Engram 3.7.2 takes no lock on `.engram` and rewrites the
+/// manifest in place, so this is another export of the same repository
+/// running at the same time.
+fn changed_by_another(
+    printed: &wire::ExportPrinted,
+    before: &[ChunkId],
+    after: &[ChunkId],
+) -> bool {
+    let own = match printed {
+        wire::ExportPrinted::Created(id) => Some(id),
+        wire::ExportPrinted::NothingNew => None,
+    };
+    after
+        .iter()
+        .any(|id| !before.contains(id) && Some(id) != own)
+        || before.iter().any(|id| !after.contains(id))
 }
 
 /// An export that cannot be confirmed, with the manifest's last chunk when
