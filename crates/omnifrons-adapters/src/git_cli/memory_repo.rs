@@ -239,22 +239,47 @@ impl GitCli {
         local_error(&finished.into_failure())
     }
 
-    /// Take back `commit`, just made: move `HEAD` to that commit's own
-    /// parent, read from the commit itself, only if `HEAD` still points at
-    /// `commit` (a compare and swap). A commit someone else made before it
-    /// is its parent and stays; one made after it moved `HEAD`, so nothing
-    /// moves. Then the `.engram` index entries go back to that `HEAD`. The
-    /// files are untouched. Best effort, like [`Self::unstage_engram`]:
-    /// without a parent (the repository's first commit), or if `HEAD` moved,
-    /// the commit stays and only the refusal reports it.
-    fn take_back(&self, repo: &Path, commit: &ObjectId) {
-        let Some(parent) = self
+    /// Whether `commit`, read back as `HEAD`, is Publish's own commit made
+    /// on `before`: its only parent is `before`, its message is
+    /// [`COMMIT_MESSAGE`], and it changes nothing outside `.engram`. A
+    /// commit someone else made right after Publish's own, before `HEAD` was
+    /// read back, fails this and is never taken back. So does Publish's own
+    /// commit when someone else committed between `before` and it.
+    fn is_own_commit(&self, repo: &Path, commit: &ObjectId, before: &ObjectId) -> bool {
+        let on_before = self
             .commit_info(repo, commit)
-            .ok()
-            .and_then(|info| info.parents.into_iter().next())
-        else {
-            return;
-        };
+            .is_ok_and(|info| info.parents.as_slice() == std::slice::from_ref(before));
+        let ours = self
+            .commit_message(repo, commit)
+            .is_ok_and(|message| message.trim_end() == COMMIT_MESSAGE);
+        let only_engram = self
+            .exec
+            .run_ok(self.local("memory own commit", repo).args([
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "-z",
+                before.as_str(),
+                commit.as_str(),
+            ]))
+            .is_ok_and(|names| {
+                names
+                    .split(|&byte| byte == 0)
+                    .filter(|name| !name.is_empty())
+                    .all(|name| name.starts_with(b".engram/"))
+            });
+        on_before && ours && only_engram
+    }
+
+    /// Take back `commit`, proven to be Publish's own on `parent`
+    /// ([`Self::is_own_commit`]): move `HEAD` to `parent` only if it still
+    /// points at `commit` (a compare and swap, so a commit someone made on
+    /// top meanwhile is never dropped), then put the `.engram` index entries
+    /// back to that `HEAD`. The files are untouched. Best effort, like
+    /// [`Self::unstage_engram`]: if `HEAD` moved, the commit stays and only
+    /// the refusal reports it.
+    fn take_back(&self, repo: &Path, commit: &ObjectId, parent: &ObjectId) {
         let moved = self.exec.run(self.local("memory take back", repo).args([
             "update-ref",
             "-m",
@@ -353,6 +378,15 @@ impl MemoryRepoPort for GitCli {
             self.unstage_engram(repository);
             return Err(error);
         }
+        // `HEAD` right before Publish's own commit: a commit is only ever
+        // taken back once it is proven to be that commit, made on it.
+        let before = match self.resolve_commit(repository, "HEAD") {
+            Ok(before) => before,
+            Err(error) => {
+                self.unstage_engram(repository);
+                return Err(local_error(&error));
+            }
+        };
         let outcome = match self.memory_commit_staged(repository, &neutralizers) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -385,8 +419,11 @@ impl MemoryRepoPort for GitCli {
             Ok(_) => MemoryRepoError::ManifestUnconfirmed,
             Err(error) => error,
         };
-        if matches!(outcome, port::CommitOutcome::Committed(_)) {
-            self.take_back(repository, &head);
+        if matches!(outcome, port::CommitOutcome::Committed(_))
+            && let Some(parent) = before.as_ref()
+            && self.is_own_commit(repository, &head, parent)
+        {
+            self.take_back(repository, &head, parent);
         }
         Err(refusal)
     }

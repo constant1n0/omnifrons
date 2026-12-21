@@ -337,10 +337,14 @@ pub trait MemoryRepoPort {
     /// when there is none) is handed to `confirm`, and then the manifest
     /// `HEAD` holds after the commit, since Git reads `.engram` from the
     /// working tree again when it commits. A commit whose manifest `confirm`
-    /// refuses is taken back (`HEAD` moves back to its parent only if it
-    /// still points at that commit) and `.engram` is unstaged, so a refused
-    /// manifest is never left committed, except on a repository's very
-    /// first commit, which has no parent to move back to.
+    /// refuses is taken back and `.engram` is unstaged, but only when it is
+    /// proven to be this call's own commit (its only parent is `HEAD` from
+    /// just before it, its message is [`COMMIT_MESSAGE`], it changes only
+    /// `.engram`), and `HEAD` moves back only if it still points at it. A
+    /// commit someone else made is never dropped. Publish's own refused
+    /// commit therefore stays, and only the error reports it, when another
+    /// process committed around it in the same instant, or on a
+    /// repository's very first commit.
     ///
     /// # Errors
     ///

@@ -466,6 +466,47 @@ fn a_take_back_moves_to_the_refused_commits_own_parent() {
     );
 }
 
+/// Someone else commits right after Publish's own `git commit`, before
+/// Publish reads `HEAD` back, so `HEAD` is their commit. Only a commit
+/// proven to be Publish's own is ever taken back: theirs stays, and the
+/// refusal still stands. A `git` wrapper makes that other commit.
+#[cfg(unix)]
+#[test]
+fn a_take_back_never_drops_a_commit_made_right_after_publishs_own() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new("confirmed-commit-after");
+    write(&f.work, ".engram/manifest.json", b"{\"mine\":1}\n");
+    let wrapper_dir = f.sandbox.path("wrapper");
+    std::fs::create_dir_all(&wrapper_dir).expect("wrapper dir");
+    let flag = f.sandbox.path("committed-after");
+    let wrapper = wrapper_dir.join("git");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in *\" commit \"*\" --only \"*)\n  \
+             '{git}' \"$@\" || exit $?\n  [ -e '{flag}' ] && exit 0\n  : > '{flag}'\n  \
+             exec '{git}' commit -q --allow-empty -m 'someone else' ;;\nesac\nexec '{git}' \"$@\"\n",
+            git = f.sandbox.cli.program().display(),
+            flag = flag.display(),
+        ),
+    )
+    .expect("wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let cli = f.sandbox.cli_with_program_dir(&wrapper_dir);
+    let calls = std::cell::Cell::new(0);
+    let refused = cli.commit_engram_confirmed(&f.work, &|_| {
+        calls.set(calls.get() + 1);
+        calls.get() == 1
+    });
+    assert!(flag.exists(), "the wrapper committed after Publish");
+    assert_eq!(refused, Err(MemoryRepoError::ManifestUnconfirmed));
+    assert_eq!(
+        f.sandbox.git(&f.work, &["log", "-1", "--format=%s"]),
+        "someone else",
+        "the other commit is never dropped"
+    );
+}
+
 /// With no `.engram` at all there is nothing to stage: the check still
 /// decides, with no manifest, whether that is what it confirmed.
 #[test]
