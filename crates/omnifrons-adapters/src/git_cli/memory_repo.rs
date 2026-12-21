@@ -519,10 +519,12 @@ impl GitCli {
         };
         match rev_parse("--is-inside-work-tree")?.trim_end() {
             "true" => {}
-            // Canonical, as Git's own answer below is: a symlinked or
-            // relative spelling must not name another directory.
+            // Absolute, as Git's own answer below is, so a relative spelling
+            // names no other directory. Not canonicalized: on Windows that
+            // gives a verbatim `\\?\` path, under which a joined `..` is
+            // never resolved. The identity canonicalizes the joined path.
             "false" => {
-                return std::fs::canonicalize(repository).map_err(|_| MemoryRepoError::Unreadable);
+                return std::path::absolute(repository).map_err(|_| MemoryRepoError::Unreadable);
             }
             _ => return Err(MemoryRepoError::Unreadable),
         }
