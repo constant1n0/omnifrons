@@ -144,8 +144,8 @@ pub fn ledger_target(repository: &Path, project: &str) -> LedgerTarget {
 /// rewrite. A crash mid-append leaves at most an unterminated last line:
 /// reading ignores it, and the next append drops it (it was never
 /// acknowledged) so the new entry is a line of its own. A dropped tail, of
-/// any length, is first copied to `<ledger>.dropped`, so a damaged ledger
-/// never loses bytes silently.
+/// any length, is first copied to `<ledger>.dropped` when that file can be
+/// written, so a damaged ledger does not lose bytes silently.
 #[derive(Debug, Clone)]
 pub struct JsonlMemoryLedger {
     path: PathBuf,
@@ -299,7 +299,9 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     let len = file.metadata()?.len();
     let keep = end_of_last_line(&mut file, len)?;
     if keep != len {
-        keep_dropped_tail(path, &mut file, keep, len)?;
+        // Best effort: a copy that cannot be written never stops the append,
+        // or a damaged ledger would block every later publish.
+        let _ = keep_dropped_tail(path, &mut file, keep, len);
         file.set_len(keep)?;
     }
     file.seek(SeekFrom::End(0))?;
@@ -312,8 +314,10 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
 
 /// Copy the unterminated tail `keep..len` of `file` to `<ledger>.dropped`
 /// (owner-only, appended to, one fragment per line) before it is cut, so a
-/// dropped tail, a torn append or a damaged ledger, is never lost silently.
-/// If the copy cannot be written, nothing is cut and the append fails.
+/// dropped tail, a torn append or a damaged ledger, is not lost silently.
+/// The caller cuts the tail whatever this returns: keeping it is best
+/// effort, and never worth a ledger that refuses every later append. The
+/// file is never compacted; it only grows when a ledger is damaged.
 fn keep_dropped_tail(
     path: &Path,
     file: &mut std::fs::File,

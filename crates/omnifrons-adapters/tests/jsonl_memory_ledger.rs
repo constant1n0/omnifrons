@@ -394,6 +394,34 @@ fn an_unterminated_tail_longer_than_any_entry_never_blocks_the_next_append() {
     );
 }
 
+/// Keeping the dropped tail is best effort: when `<ledger>.dropped` cannot
+/// be written (here a folder holds its name), the tail is still dropped and
+/// the append still succeeds, so a ledger never wedges on its own damage.
+#[test]
+fn a_dropped_tail_that_cannot_be_kept_never_blocks_the_append() {
+    let tmp = TempDir::new();
+    let mut ledger = JsonlMemoryLedger::open(tmp.ledger_path()).expect("opens");
+    let first = entry(LedgerOutcome::Created, None, Some("aaaaaaaa"), 1);
+    ledger.append(&first).expect("appends");
+    let mut bytes = std::fs::read(tmp.ledger_path()).expect("ledger");
+    bytes.extend_from_slice(b"{\"torn");
+    std::fs::write(tmp.ledger_path(), &bytes).expect("tear");
+    std::fs::create_dir_all(dropped_path(&tmp)).expect("a folder in the way");
+
+    let second = entry(
+        LedgerOutcome::Created,
+        Some("aaaaaaaa"),
+        Some("bbbbbbbb"),
+        2,
+    );
+    ledger
+        .append(&second)
+        .expect("appends although the tail cannot be kept");
+
+    assert_eq!(ledger.last_publish(&target()), Ok(Some(second)));
+    assert_eq!(lines(&tmp).len(), 2);
+}
+
 /// Where an append keeps the unterminated tail it dropped.
 fn dropped_path(tmp: &TempDir) -> PathBuf {
     let mut name = tmp.ledger_path().into_os_string();
