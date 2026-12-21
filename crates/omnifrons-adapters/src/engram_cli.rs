@@ -61,7 +61,7 @@ use crate::cli_runner::{self, Class, CliError, CliLimits, Output};
 const INHERITED: [&str; 4] = ["HOME", "USERPROFILE", "LOCALAPPDATA", "ENGRAM_DATA_DIR"];
 
 /// The deadline of a call: `version` and `sync --status` answer at once.
-const DEADLINE: Duration = Duration::from_secs(10);
+pub const DEADLINE: Duration = Duration::from_secs(10);
 
 /// The most stdout a call may write: three short lines in practice.
 const STDOUT_LIMIT: usize = 64 * 1024;

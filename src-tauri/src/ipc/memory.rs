@@ -138,9 +138,15 @@ struct PublicationFacts {
 /// derivation reads on every status, not through the fetch.
 pub const FETCH_REUSE_SECS: u64 = 30;
 
-/// The longest a status read waits for another status fetch to finish
-/// (Git's own deadlines bound that fetch).
-const FETCH_WAIT_SECS: u64 = 120;
+/// The longest a status read waits for another status read to finish.
+///
+/// A safety net, not a timer the wait is meant to reach: the read it waits
+/// for releases the slot within its own calls' deadlines (Engram's per
+/// call, Git's network and local ones, about 380 seconds if every call ran
+/// to its deadline), and the waiting read then reports the fetch it waited
+/// for. Waiting less could give up just before that fetch ends, and report
+/// nothing fetched for a read that only had to wait.
+const FETCH_WAIT_SECS: u64 = 600;
 
 /// Whether a status read fetches the memory repository's upstream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +156,10 @@ enum FetchPlan {
     /// Reuse the last fetch when it is no older than this many seconds,
     /// else fetch.
     ReuseWithin(u64),
+    /// Reuse the fetch kept after this many were kept
+    /// ([`MemorySetup::fetches_kept`]), which is the one a waiting read
+    /// waited for; fetch when there is none.
+    ReuseSince(u64),
     /// Do not fetch: the read reports the evidence it has without one,
     /// which never proves `current`.
     Skip,
@@ -468,14 +478,18 @@ fn observe_guarded(
     if env.is_none() {
         return observe_inner(setup, executables, factory, None, FetchPlan::Always, now);
     }
+    // Captured before waiting, so only a fetch kept meanwhile counts as
+    // the one this read waited for.
+    let kept = setup.fetches_kept();
     let slot = setup.status_slot(Duration::from_secs(FETCH_WAIT_SECS));
     let plan = match (&slot, reuse_recent) {
         (StatusSlot::Publishing | StatusSlot::TimedOut, _) => FetchPlan::Skip,
-        // Another status fetch just ran: its result is this read's.
-        (StatusSlot::Held { waited: true, .. }, _) | (StatusSlot::Held { .. }, true) => {
-            FetchPlan::ReuseWithin(FETCH_REUSE_SECS)
-        }
-        (StatusSlot::Held { .. }, false) => FetchPlan::Always,
+        (StatusSlot::Held { .. }, true) => FetchPlan::ReuseWithin(FETCH_REUSE_SECS),
+        // Another status read just ran: the fetch it kept is this read's,
+        // and when it kept none (it reused an older one, or fetched
+        // nothing), this read fetches rather than report an older one.
+        (StatusSlot::Held { waited: true, .. }, false) => FetchPlan::ReuseSince(kept),
+        (StatusSlot::Held { waited: false, .. }, false) => FetchPlan::Always,
     };
     observe_inner(setup, executables, factory, env, plan, now)
 }
@@ -698,6 +712,9 @@ fn gather_evidence(
             FetchPlan::ReuseWithin(max_age) => setup
                 .recent_fetch(generation, now, max_age)
                 .unwrap_or_else(fetched),
+            FetchPlan::ReuseSince(kept) => {
+                setup.fetch_since(generation, kept).unwrap_or_else(fetched)
+            }
             FetchPlan::Always => fetched(),
         }
     };
@@ -1922,6 +1939,10 @@ mod tests {
         /// returns, so a test can order other threads against a fetch in
         /// flight whose outcome already describes the repository.
         in_fetch: Option<&'a dyn Fn()>,
+        /// Runs before the remotes are listed, under the fetch slot of a
+        /// publication-evidence read, so a test can hold that slot during a
+        /// read that fetches nothing.
+        in_remotes: Option<&'a dyn Fn()>,
     }
 
     impl MemoryRepoPort for CountingRepo<'_> {
@@ -1954,6 +1975,9 @@ mod tests {
         }
 
         fn remotes(&self, repository: &Path) -> Result<Vec<RepoRemote>, MemoryRepoError> {
+            if let Some(hook) = self.in_remotes {
+                hook();
+            }
             self.git.remotes(repository)
         }
     }
@@ -2126,6 +2150,19 @@ mod tests {
             self.read_gated(reuse_recent, last_run_end, now, Duration::ZERO, None)
         }
 
+        /// [`Self::read`] that runs `in_remotes` under the fetch slot, before
+        /// the evidence is gathered (it fetches or reuses after it).
+        fn read_holding(&self, reuse_recent: bool, now: u64, in_remotes: &dyn Fn()) -> Read {
+            self.read_hooked(
+                reuse_recent,
+                None,
+                now,
+                Duration::ZERO,
+                None,
+                Some(in_remotes),
+            )
+        }
+
         /// [`Self::read`] whose upstream read returns `delay` after Git answered.
         fn read_gated(
             &self,
@@ -2135,6 +2172,19 @@ mod tests {
             delay: Duration,
             in_fetch: Option<&dyn Fn()>,
         ) -> Read {
+            self.read_hooked(reuse_recent, last_run_end, now, delay, in_fetch, None)
+        }
+
+        /// [`Self::read`] with every hook of [`CountingRepo`].
+        fn read_hooked(
+            &self,
+            reuse_recent: bool,
+            last_run_end: Option<u64>,
+            now: u64,
+            delay: Duration,
+            in_fetch: Option<&dyn Fn()>,
+            in_remotes: Option<&dyn Fn()>,
+        ) -> Read {
             let git = self.git_cli();
             let counting = CountingRepo {
                 git: &git,
@@ -2143,6 +2193,7 @@ mod tests {
                 slot_held_while_fetching: std::cell::Cell::new(true),
                 delay,
                 in_fetch,
+                in_remotes,
             };
             let env = PublicationEnv {
                 git: &counting,
@@ -2508,26 +2559,38 @@ mod tests {
         assert_eq!((after.fetches, after.status.state), (1, "current"));
     }
 
+    /// Block until `count` status reads wait for another one's fetch: the
+    /// order the overlap tests need, observed rather than slept for. A
+    /// minute without it means the read never waited, a failure.
+    fn until_waiting(setup: &MemorySetup, count: usize) {
+        let started = std::time::Instant::now();
+        while setup.waiting_status_reads() != count {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "no status read waited"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     /// Two status reads that overlap, with no publish anywhere, are both
     /// ordinary reads (R4-001): the second waits for the first and reports
-    /// the fetched continuity, never `export-unproven`.
+    /// the fetched continuity, never `export-unproven`. The first is let go
+    /// only once the second is seen waiting, so no time slack orders them.
     #[test]
     fn two_overlapping_status_reads_both_report_the_fetched_continuity() {
         let p = Published::new("overlap");
         p.publish(None, None, NOW).expect("published");
         let (inside_tx, inside_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let (second_tx, second_rx) = std::sync::mpsc::channel::<()>();
         let p = &p;
         std::thread::scope(|scope| {
             let first = scope.spawn(move || {
-                // Slack after the release, so the second read is waiting
-                // before this one finishes.
                 p.read_gated(
                     false,
                     None,
                     NOW + 1,
-                    Duration::from_millis(300),
+                    Duration::ZERO,
                     Some(&|| {
                         let _ = inside_tx.send(());
                         let _ = release_rx.recv();
@@ -2539,18 +2602,66 @@ mod tests {
             inside_rx
                 .recv()
                 .expect("the first read is inside its fetch");
-            let second = scope.spawn(move || {
-                let _ = second_tx.send(());
-                p.read(false, None, NOW + 1)
-            });
-            second_rx.recv().expect("the second read has started");
+            let second = scope.spawn(move || p.read(false, None, NOW + 1));
+            until_waiting(&p.device.setup, 1);
             release_tx.send(()).expect("release the first read");
             let second = second.join().expect("the second read");
             let first = first.join().expect("the first read");
             assert_eq!(first.status.state, "current", "{:?}", first.status);
             assert_eq!(second.status.state, "current", "{:?}", second.status);
             assert_eq!(second.fetches, 0, "it reused the fetch it waited for");
+            assert_eq!(p.device.setup.waiting_status_reads(), 0);
         });
+    }
+
+    /// A read that waited for another one reuses only a fetch kept while
+    /// it waited (#287): when the read it waited for reused an older fetch
+    /// and kept none, it fetches for itself instead of reporting that older
+    /// fetch.
+    #[test]
+    fn a_read_that_waited_for_one_that_kept_no_fetch_fetches_for_itself() {
+        let p = Published::new("waited-no-fetch");
+        p.publish(None, None, NOW).expect("published");
+        assert_eq!(p.read(false, None, NOW + 1).fetches, 1, "a fetch is kept");
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let p = &p;
+        std::thread::scope(|scope| {
+            // A run-end read, which reuses the kept fetch, holds the slot.
+            let run_end = scope.spawn(move || {
+                p.read_holding(true, NOW + 5, &|| {
+                    let _ = inside_tx.send(());
+                    let _ = release_rx.recv();
+                })
+            });
+            inside_rx.recv().expect("the run-end read holds the slot");
+            let refresh = scope.spawn(move || p.read(false, None, NOW + 5));
+            until_waiting(&p.device.setup, 1);
+            release_tx.send(()).expect("release the run-end read");
+            let run_end = run_end.join().expect("the run-end read");
+            let refresh = refresh.join().expect("the refresh");
+            assert_eq!(run_end.fetches, 0, "the run-end read reused the kept fetch");
+            assert_eq!(refresh.fetches, 1, "the refresh fetched for itself");
+            assert_eq!(refresh.status.state, "current", "{:?}", refresh.status);
+        });
+    }
+
+    /// A read waiting for another one's fetch waits longer than that read
+    /// can take with every call at its deadline (#287): it reports the
+    /// fetch it waited for, and never gives up just before it ends. The
+    /// budget: two Engram calls, one network call and eight local Git calls
+    /// (the remotes of both repositories and the upstream manifest).
+    #[test]
+    fn the_wait_for_another_read_outlasts_every_deadline_of_that_read() {
+        let git = GitCliOptions::default();
+        let holder = omnifrons_adapters::engram_cli::DEADLINE * 2
+            + git.network_timeout
+            + git.local_timeout * 8;
+        let wait = crate::ipc::memory::FETCH_WAIT_SECS;
+        assert!(
+            Duration::from_secs(wait) > holder,
+            "{wait} s against {holder:?}"
+        );
     }
 
     /// A fetch that started before a publish cannot end after the push (R3-004):
@@ -2578,6 +2689,7 @@ mod tests {
                         let _ = captured_tx.send(());
                         let _ = release_rx.recv();
                     }),
+                    in_remotes: None,
                 };
                 let env = PublicationEnv {
                     git: &counting,
@@ -2637,6 +2749,7 @@ mod tests {
             slot_held_while_fetching: std::cell::Cell::new(true),
             delay: Duration::ZERO,
             in_fetch: Some(&record),
+            in_remotes: None,
         };
         let env = PublicationEnv {
             git: &counting,
@@ -3160,6 +3273,7 @@ mod tests {
                 slot_held_while_fetching: std::cell::Cell::new(true),
                 delay: Duration::ZERO,
                 in_fetch: None,
+                in_remotes: None,
             };
             let env = PublicationEnv {
                 git: &counting,

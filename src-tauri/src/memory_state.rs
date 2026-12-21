@@ -186,6 +186,9 @@ pub struct MemorySetup {
     /// read tells a running publish from another status fetch by
     /// `publish_lock` alone.
     fetch_lock: Mutex<()>,
+    /// How many status reads are waiting for another one's fetch right
+    /// now, so a test can order its threads on the wait itself.
+    status_waiters: std::sync::atomic::AtomicUsize,
     last: Mutex<LastReading>,
 }
 
@@ -224,17 +227,22 @@ struct LastReading {
     /// The latest fetch of the memory repository, for a status read that
     /// may reuse a recent one. Dropped with the reading.
     fetch: Option<CachedFetch>,
+    /// How many fetches were kept so far, never reset: a status read that
+    /// waited for another one reuses only a fetch kept after it started
+    /// waiting ([`MemorySetup::fetch_since`]).
+    fetches_kept: u64,
     /// Bumped by every publish and every reconfiguration: a fetch that
     /// started under an earlier one describes a repository that has since
     /// changed, and is not kept.
     epoch: u64,
 }
 
-/// A fetch outcome and when it was made.
+/// A fetch outcome, when it was made, and its place among the fetches kept.
 #[derive(Debug)]
 struct CachedFetch {
     at_unix_secs: u64,
     outcome: FetchOutcome,
+    seq: u64,
 }
 
 impl MemorySetup {
@@ -248,6 +256,7 @@ impl MemorySetup {
             write_lock: Mutex::new(()),
             publish_lock: Mutex::new(()),
             fetch_lock: Mutex::new(()),
+            status_waiters: std::sync::atomic::AtomicUsize::new(0),
             last: Mutex::new(LastReading::default()),
         }
     }
@@ -280,8 +289,16 @@ impl MemorySetup {
     /// waits, up to `wait`, for another status fetch, and gives up the wait
     /// as soon as a publish starts.
     pub fn status_slot(&self, wait: std::time::Duration) -> StatusSlot<'_> {
+        /// Counts this read among the waiting ones until it stops waiting.
+        struct Waiting<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         let deadline = std::time::Instant::now() + wait;
         let mut waited = false;
+        let mut waiting: Option<Waiting<'_>> = None;
         loop {
             if matches!(
                 self.publish_lock.try_lock(),
@@ -299,8 +316,20 @@ impl MemorySetup {
                 return StatusSlot::TimedOut;
             }
             waited = true;
+            if waiting.is_none() {
+                self.status_waiters
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                waiting = Some(Waiting(&self.status_waiters));
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// How many status reads are waiting for another one's fetch now.
+    #[cfg(test)]
+    pub fn waiting_status_reads(&self) -> usize {
+        self.status_waiters
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The fetch slot if it is free right now.
@@ -475,11 +504,30 @@ impl MemorySetup {
     ) {
         let mut last = self.lock_last();
         if last.generation == generation && last.epoch == epoch {
+            last.fetches_kept += 1;
             last.fetch = Some(CachedFetch {
                 at_unix_secs,
                 outcome,
+                seq: last.fetches_kept,
             });
         }
+    }
+
+    /// How many fetches were kept so far: capture it before a status read
+    /// waits, and hand it to [`Self::fetch_since`].
+    #[must_use]
+    pub fn fetches_kept(&self) -> u64 {
+        self.lock_last().fetches_kept
+    }
+
+    /// The latest fetch, if it was kept after `kept` fetches (so after the
+    /// caller captured that count) under this configuration `generation`:
+    /// the fetch a waiting read waited for, never an older one.
+    #[must_use]
+    pub fn fetch_since(&self, generation: u64, kept: u64) -> Option<FetchOutcome> {
+        let last = self.lock_last();
+        let fetch = last.fetch.as_ref()?;
+        (last.generation == generation && fetch.seq > kept).then(|| fetch.outcome.clone())
     }
 
     /// The latest fetch, if it was made under this configuration
