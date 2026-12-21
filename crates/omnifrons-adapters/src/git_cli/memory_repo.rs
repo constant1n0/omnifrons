@@ -469,11 +469,11 @@ impl MemoryRepoPort for GitCli {
                 }
                 other => local_error(other),
             })?;
+        let base = self.remote_base(repository)?;
         let to_port = |urls: Vec<super::types::RemoteUrl>| -> Vec<port::RemoteUrl> {
             urls.iter()
                 .map(|url| {
-                    port::RemoteUrl::new(url.as_str().to_owned(), url.redacted())
-                        .owned_by(repository)
+                    port::RemoteUrl::new(url.as_str().to_owned(), url.redacted()).owned_by(&base)
                 })
                 .collect()
         };
@@ -491,6 +491,40 @@ impl MemoryRepoPort for GitCli {
                 })
             })
             .collect()
+    }
+}
+
+impl GitCli {
+    /// The directory Git resolves a relative local remote against, from
+    /// `repository` or any directory inside it: the worktree's top level,
+    /// or the git directory of a bare repository. Git runs its commands
+    /// from there whatever directory it was started in.
+    ///
+    /// # Errors
+    ///
+    /// A Git call that fails, or an answer that is not one absolute UTF-8
+    /// path: R10 is never decided against a guessed base.
+    fn remote_base(&self, repository: &Path) -> Result<std::path::PathBuf, MemoryRepoError> {
+        let rev_parse = |operation: &'static str, flag: &str| {
+            self.exec
+                .run_ok(self.local(operation, repository).args(["rev-parse", flag]))
+                .map_err(|error| local_error(&error))
+                .and_then(|stdout| {
+                    String::from_utf8(stdout).map_err(|_| MemoryRepoError::Unreadable)
+                })
+        };
+        let is_bare = rev_parse("memory remote base", "--is-bare-repository")?;
+        let flag = match is_bare.trim_end() {
+            "true" => "--absolute-git-dir",
+            "false" => "--show-toplevel",
+            _ => return Err(MemoryRepoError::Unreadable),
+        };
+        let printed = rev_parse("memory remote base", flag)?;
+        let base = std::path::PathBuf::from(printed.trim_end_matches(['\n', '\r']));
+        if base.as_os_str().is_empty() || !base.is_absolute() {
+            return Err(MemoryRepoError::Unreadable);
+        }
+        Ok(base)
     }
 }
 

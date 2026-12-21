@@ -5961,6 +5961,56 @@ mod tests {
             assert_eq!(failing.terminals.get(), 0, "the claim went no further");
         }
 
+        /// A received record that reads but cannot be decoded (its
+        /// `sender-watermark` names no chunk) is a store failure at the
+        /// gate, never a pass: the gate cannot tell what the preview
+        /// recorded.
+        #[test]
+        fn a_configured_receiver_whose_record_cannot_be_decoded_is_refused() {
+            let device = receiver("w-malformed", "counts=3,3,0", &[WATERMARK]);
+            let scratch = Scratch::new("w-malformed-scratch");
+            scratch.init(&[("a.txt", "a\n")]);
+            save_previewed_with(&scratch, SenderWatermark::Published(watermark()));
+            let record = files_under(&scratch.store_dir())
+                .into_iter()
+                .map(|(path, _)| path)
+                .find(|path| path.extension().is_some_and(|e| e == "record"))
+                .expect("the record file");
+            let text = std::fs::read_to_string(&record).expect("the record");
+            let recorded = format!("sender-watermark=8:{WATERMARK}\n");
+            assert_eq!(text.matches(&recorded).count(), 1, "{text}");
+            std::fs::write(
+                &record,
+                text.replace(&recorded, "sender-watermark=8:zzzzzzzz\n"),
+            )
+            .expect("an undecodable watermark");
+            let memory = receiver_memory(
+                &device.setup,
+                &device.executables,
+                &device.factory(),
+                None,
+                NOW,
+            );
+            let real = scratch.ports();
+            let counting = CountingStore {
+                inner: &real.store,
+                terminals: std::cell::Cell::new(0),
+                fail_loads: std::cell::Cell::new(0),
+            };
+            let ports = HandoffPorts {
+                store: &counting,
+                ..real.ports()
+            };
+            let managed = ManagedRef::new(
+                LogicalAgentId::new("claude-code").expect("agent"),
+                handoff_id(),
+            );
+            let refused = claim_for(&ports, &scratch.workspace(), managed, None, &memory)
+                .expect_err("refused");
+            assert_eq!(refused.code, ShellErrorCode::HandoffStoreUnavailable);
+            assert_eq!(counting.terminals.get(), 0, "the claim went no further");
+        }
+
         /// A watermark makes the gate read the terminal, and a store that
         /// cannot say whether the handoff ended is a store failure there,
         /// not an import-pending refusal.

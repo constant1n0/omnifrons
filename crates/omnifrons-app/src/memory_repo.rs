@@ -127,9 +127,10 @@ impl RemoteUrl {
         }
     }
 
-    /// The same URL, owned by the repository at `base`: a relative local
-    /// path names a directory under it, not under the process's working
-    /// directory.
+    /// The same URL, owned by the repository whose Git base is `base` (the
+    /// worktree's top level, or the git directory of a bare repository): a
+    /// relative local path names a directory under it, not under the
+    /// process's working directory.
     #[must_use]
     pub fn owned_by(mut self, base: &Path) -> Self {
         self.base = Some(base.to_path_buf());

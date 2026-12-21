@@ -433,6 +433,45 @@ fn a_relative_remote_is_named_by_the_repository_that_owns_it() {
 }
 
 #[test]
+fn a_relative_remote_read_from_a_subdirectory_is_named_as_git_resolves_it() {
+    let f = Fixture::new("remotes-relative-subdirectory");
+    // Git resolves a relative remote against the worktree's top level, not
+    // the directory it is run from: `../remote.git` from `work/sub/deeper`
+    // is still the bare repository beside `work`.
+    f.sandbox
+        .git(&f.work, &["remote", "set-url", "origin", "../remote.git"]);
+    let deeper = f.work.join("sub").join("deeper");
+    std::fs::create_dir_all(&deeper).expect("subdirectory");
+    f.sandbox.git(&deeper, &["ls-remote", "-q", "origin"]);
+    let remotes = f.cli().remotes(&deeper).expect("remotes");
+    let [origin] = remotes.as_slice() else {
+        panic!("one remote");
+    };
+    let absolute = omnifrons_app::memory_repo::remote_identity(path_str(&f.bare));
+    assert_eq!(origin.fetch[0].identity(), absolute);
+    assert_eq!(origin.push[0].identity(), absolute);
+}
+
+#[test]
+fn a_relative_remote_of_a_bare_repository_is_named_from_its_git_directory() {
+    let f = Fixture::new("remotes-relative-bare");
+    // In a bare repository Git resolves against the git directory, also
+    // when it is run from one of its subdirectories.
+    let mirror = f.sandbox.init_bare("mirror.git");
+    f.sandbox
+        .git(&f.bare, &["remote", "add", "mirror", "../mirror.git"]);
+    let refs = f.bare.join("refs");
+    let remotes = f.cli().remotes(&refs).expect("remotes");
+    let [named] = remotes.as_slice() else {
+        panic!("one remote");
+    };
+    assert_eq!(
+        named.fetch[0].identity(),
+        omnifrons_app::memory_repo::remote_identity(path_str(&mirror))
+    );
+}
+
+#[test]
 fn a_repository_without_remotes_lists_none() {
     let sandbox = Sandbox::new("remotes-none");
     let repo = sandbox.init_repo("work", &[("README.md", b"memory\n")]);
