@@ -349,6 +349,11 @@ fn a_torn_last_line_is_ignored_and_the_next_append_stands_alone() {
     assert_eq!(lines(&tmp).len(), 2, "two whole lines");
     let text = std::fs::read_to_string(tmp.ledger_path()).expect("ledger");
     assert!(text.ends_with('\n'));
+    assert_eq!(
+        std::fs::read(dropped_path(&tmp)).expect("the dropped tail"),
+        b"{\"schema\":1,\"command\":[\"engr\n",
+        "a torn append is kept too"
+    );
 }
 
 /// An unterminated tail longer than any entry (a damaged ledger, not a torn
@@ -380,6 +385,20 @@ fn an_unterminated_tail_longer_than_any_entry_never_blocks_the_next_append() {
     assert!(!text.contains("xxxx"), "the fragment is gone");
     assert!(text.ends_with('\n'));
     assert_eq!(lines(&tmp).len(), 2, "the first entry and the new one");
+    // Dropped, never lost silently: the fragment is kept beside the ledger.
+    let mut kept = vec![b'x'; 200 * 1024];
+    kept.push(b'\n');
+    assert_eq!(
+        std::fs::read(dropped_path(&tmp)).expect("the dropped tail"),
+        kept
+    );
+}
+
+/// Where an append keeps the unterminated tail it dropped.
+fn dropped_path(tmp: &TempDir) -> PathBuf {
+    let mut name = tmp.ledger_path().into_os_string();
+    name.push(".dropped");
+    PathBuf::from(name)
 }
 
 /// A ledger that is nothing but a long unterminated fragment holds no

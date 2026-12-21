@@ -143,7 +143,9 @@ pub fn ledger_target(repository: &Path, project: &str) -> LedgerTarget {
 /// process) appending meanwhile waits and its entry is never dropped by the
 /// rewrite. A crash mid-append leaves at most an unterminated last line:
 /// reading ignores it, and the next append drops it (it was never
-/// acknowledged) so the new entry is a line of its own.
+/// acknowledged) so the new entry is a line of its own. A dropped tail, of
+/// any length, is first copied to `<ledger>.dropped`, so a damaged ledger
+/// never loses bytes silently.
 #[derive(Debug, Clone)]
 pub struct JsonlMemoryLedger {
     path: PathBuf,
@@ -297,6 +299,7 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     let len = file.metadata()?.len();
     let keep = end_of_last_line(&mut file, len)?;
     if keep != len {
+        keep_dropped_tail(path, &mut file, keep, len)?;
         file.set_len(keep)?;
     }
     file.seek(SeekFrom::End(0))?;
@@ -305,6 +308,34 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     bytes.push(b'\n');
     file.write_all(&bytes)?;
     file.sync_data()
+}
+
+/// Copy the unterminated tail `keep..len` of `file` to `<ledger>.dropped`
+/// (owner-only, appended to, one fragment per line) before it is cut, so a
+/// dropped tail, a torn append or a damaged ledger, is never lost silently.
+/// If the copy cannot be written, nothing is cut and the append fails.
+fn keep_dropped_tail(
+    path: &Path,
+    file: &mut std::fs::File,
+    keep: u64,
+    len: u64,
+) -> std::io::Result<()> {
+    let mut name = path.to_path_buf().into_os_string();
+    name.push(".dropped");
+    let mut dropped = create_options().append(true).open(PathBuf::from(name))?;
+    owner_only(&dropped)?;
+    file.seek(SeekFrom::Start(keep))?;
+    let copied = std::io::copy(
+        &mut std::io::Read::take(&mut *file, len - keep),
+        &mut dropped,
+    )?;
+    if copied != len - keep {
+        return Err(std::io::Error::other(
+            "the dropped tail was not copied whole",
+        ));
+    }
+    dropped.write_all(b"\n")?;
+    dropped.sync_data()
 }
 
 /// The length of the first `len` bytes of `file` up to and including its
