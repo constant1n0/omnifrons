@@ -2534,7 +2534,12 @@ export function AgentPanel() {
               setMemoryProposal({ kind: 'proposed' })
             }
           },
-          () => undefined,
+          () => {
+            // Nothing says whether that run left memory unpublished:
+            // propose again rather than keep a "published" that covers
+            // nothing about it.
+            if (request === memoryProposalRequest.current) setMemoryProposal({ kind: 'proposed' })
+          },
         )
       },
       (error: unknown) => {

@@ -17156,6 +17156,41 @@ describe('AgentPanel memory publication proposal (RSP-001 D2)', () => {
     expect(seen.filter((cmd) => cmd === 'memory_publish')).toHaveLength(1)
   })
 
+  it('proposes again when a run ended during a publish and the status read after it fails', async () => {
+    const seen: string[] = []
+    let reads = 0
+    let finish: (wire: unknown) => void = () => undefined
+    const publishing = new Promise((resolve) => {
+      finish = resolve
+    })
+    const channel = await startAndCaptureChannel((cmd) => {
+      seen.push(cmd)
+      if (cmd === 'memory_status') {
+        reads += 1
+        return reads === 1
+          ? MEMORY_WIRE
+          : Promise.reject({ code: 'memory-config-unavailable', message: 'unreadable' })
+      }
+      if (cmd === 'memory_publish') return publishing
+      return null
+    })
+    endRun(channel)
+    fireEvent.click(await screen.findByRole('button', { name: 'Publish memory now' }))
+    await screen.findByRole('button', { name: 'Publishing memory…' })
+    endRun(channel, 2)
+    await act(async () => {
+      finish(MEMORY_CURRENT)
+      await publishing
+    })
+    // The read that would say whether the second run left memory
+    // unpublished failed: the proposal comes back rather than a
+    // "published" that covers nothing about that run.
+    await screen.findByRole('button', { name: 'Publish memory now' })
+    expect(screen.queryByText('Memory published.')).toBeNull()
+    expect(reads).toBe(2)
+    expect(seen.filter((cmd) => cmd === 'memory_publish')).toHaveLength(1)
+  })
+
   it('proposes again when a run ended during a publish started from the Memory section', async () => {
     const seen: string[] = []
     const statusArgs: unknown[] = []
