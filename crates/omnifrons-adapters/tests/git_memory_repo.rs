@@ -351,6 +351,46 @@ fn a_confirmed_commit_records_only_a_manifest_the_check_accepts() {
     assert_ne!(head(&f.sandbox, &f.work), before);
 }
 
+/// With no `.engram` at all there is nothing to stage: the check still
+/// decides, with no manifest, whether that is what it confirmed.
+#[test]
+fn a_confirmed_commit_with_no_engram_folder_asks_the_check_too() {
+    let f = Fixture::new("confirmed-no-engram");
+    assert_eq!(
+        f.cli()
+            .commit_engram_confirmed(&f.work, &|staged| staged.is_some()),
+        Err(MemoryRepoError::ManifestUnconfirmed)
+    );
+    assert_eq!(
+        f.cli()
+            .commit_engram_confirmed(&f.work, &|staged| staged.is_none()),
+        Ok(CommitOutcome::NothingToCommit)
+    );
+}
+
+/// A staged manifest that is not a regular file keeps its own error (a
+/// retry does not clear it), never the check's refusal, and nothing is
+/// committed or left staged.
+#[cfg(unix)]
+#[test]
+fn a_staged_manifest_that_is_a_symlink_is_unreadable_and_nothing_is_committed() {
+    let f = Fixture::new("confirmed-symlink");
+    let before = head(&f.sandbox, &f.work);
+    write(&f.work, ".engram/real.json", b"{}\n");
+    std::os::unix::fs::symlink("real.json", f.work.join(".engram").join("manifest.json"))
+        .expect("symlink");
+    assert_eq!(
+        f.cli().commit_engram_confirmed(&f.work, &|_| true),
+        Err(MemoryRepoError::Unreadable)
+    );
+    assert_eq!(head(&f.sandbox, &f.work), before, "nothing committed");
+    assert_eq!(
+        staged_engram(&f.sandbox, &f.work),
+        "",
+        "nothing left staged"
+    );
+}
+
 #[test]
 fn a_manifest_over_the_bound_is_refused_and_one_at_the_bound_is_read() {
     let f = Fixture::new("manifest-bound");

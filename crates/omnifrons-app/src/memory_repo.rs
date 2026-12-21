@@ -340,10 +340,11 @@ pub trait MemoryRepoPort {
     ///
     /// # Errors
     ///
-    /// [`MemoryRepoError::ManifestUnconfirmed`] when `confirm` refuses, or
-    /// when the staged manifest is not a regular file within
-    /// [`MANIFEST_LIMIT_BYTES`]: `.engram/` is unstaged again and nothing is
-    /// committed. Otherwise as [`Self::commit_engram`].
+    /// [`MemoryRepoError::ManifestUnconfirmed`] when `confirm` refuses;
+    /// [`MemoryRepoError::Unreadable`] when the staged manifest is over
+    /// [`MANIFEST_LIMIT_BYTES`] or not a regular file. In each case
+    /// `.engram/` is unstaged again and nothing is committed. Otherwise as
+    /// [`Self::commit_engram`], which therefore refuses such a manifest too.
     fn commit_engram_confirmed(
         &self,
         repository: &Path,

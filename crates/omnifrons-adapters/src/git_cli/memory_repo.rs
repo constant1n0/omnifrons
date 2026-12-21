@@ -311,17 +311,18 @@ impl MemoryRepoPort for GitCli {
             return Err(self.after_failed_step(repository, staged, false));
         }
         // What `commit` will record is the index: check it there, after
-        // the working tree was read, so a later write cannot slip in.
-        match self.staged_manifest(repository) {
-            Ok(manifest) if confirm(manifest.as_deref()) => {}
-            refused => {
-                self.unstage_engram(repository);
-                return Err(match refused {
-                    Err(MemoryRepoError::Busy) => MemoryRepoError::Busy,
-                    Err(MemoryRepoError::Unavailable) => MemoryRepoError::Unavailable,
-                    _ => MemoryRepoError::ManifestUnconfirmed,
-                });
-            }
+        // the working tree was read, so a later write cannot slip in. Only
+        // the caller's refusal is `ManifestUnconfirmed`; a staged manifest
+        // that cannot be read keeps its own error, which a retry does not
+        // clear.
+        let refusal = match self.staged_manifest(repository) {
+            Ok(manifest) if confirm(manifest.as_deref()) => None,
+            Ok(_) => Some(MemoryRepoError::ManifestUnconfirmed),
+            Err(error) => Some(error),
+        };
+        if let Some(error) = refusal {
+            self.unstage_engram(repository);
+            return Err(error);
         }
         let outcome = self.memory_commit_staged(repository, &neutralizers);
         if outcome.is_err() {
