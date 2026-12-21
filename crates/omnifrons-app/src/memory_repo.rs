@@ -62,10 +62,10 @@ pub enum MemoryRepoError {
     /// regular file.
     #[error("the memory repository could not be read")]
     Unreadable,
-    /// The manifest staged for the commit is not the one the caller
+    /// The manifest the commit would record is not the one the caller
     /// confirmed ([`MemoryRepoPort::commit_engram_confirmed`]): something
-    /// else changed `.engram` meanwhile. `.engram` was unstaged again and
-    /// nothing was committed.
+    /// else changed `.engram` meanwhile. Nothing was committed and the
+    /// user's index is untouched.
     #[error("the staged manifest is not the confirmed one")]
     ManifestUnconfirmed,
 }
@@ -310,49 +310,49 @@ pub struct RepoRemote {
 /// repository (RSP-001 Profile A, delivery 2). Every operation works on the
 /// repository whose top level is `repository`.
 pub trait MemoryRepoPort {
-    /// Stage and commit only `.engram/`, when it changed, under
-    /// [`COMMIT_MESSAGE`] and the user's configured Git identity. Nothing
-    /// else in the repository is staged or committed, and no repository
-    /// filter driver runs.
+    /// Commit only `.engram/`, when it changed, under [`COMMIT_MESSAGE`] and
+    /// the user's configured Git identity. Nothing else in the repository is
+    /// committed, and no repository filter driver runs.
     ///
-    /// Nothing is staged unless the commit can be pushed: a detached `HEAD`
-    /// or a branch without an upstream is refused first. If the commit
-    /// fails after `.engram/` was staged, the index entries for `.engram/`
-    /// are restored to `HEAD` (so any change to `.engram/` the user had
-    /// staged beforehand is unstaged too; the files are untouched).
+    /// Nothing is written unless the commit can be pushed: a detached `HEAD`
+    /// or a branch without an upstream is refused first. So is a merge,
+    /// rebase, cherry-pick or revert in progress, or a conflicted index, as
+    /// `git commit` would refuse them. The commit is built off the branch,
+    /// in a temporary index (`HEAD` plus `.engram/` as the working tree has
+    /// it). The user's index entries for `.engram/` are then set to the new
+    /// commit, and `HEAD` advances to it only by a compare and swap from the
+    /// `HEAD` it was built on. A failure before that leaves no commit on the
+    /// branch and the user's index as it was.
     ///
     /// # Errors
     ///
-    /// [`MemoryRepoError::NoIdentity`] without a configured identity,
-    /// [`MemoryRepoError::NoUpstream`] on a detached `HEAD` or a branch
-    /// without an upstream, [`MemoryRepoError::EngramIgnored`] when
-    /// `.engram/` is ignored, [`MemoryRepoError::Busy`] when another Git
-    /// process holds the index lock, or another [`MemoryRepoError`].
+    /// - [`MemoryRepoError::NoIdentity`] without a configured identity.
+    /// - [`MemoryRepoError::NoUpstream`] on a detached `HEAD` or a branch
+    ///   without an upstream.
+    /// - [`MemoryRepoError::EngramIgnored`] when `.engram/` is ignored.
+    /// - [`MemoryRepoError::Busy`] when another Git process holds the index
+    ///   lock, or moved `HEAD` meanwhile. Their commit stays, this one is on
+    ///   no branch, and the `.engram/` index entries go back to `HEAD`.
+    /// - [`MemoryRepoError::Unreadable`] for an operation in progress.
+    /// - Another [`MemoryRepoError`].
     fn commit_engram(&self, repository: &Path) -> Result<CommitOutcome, MemoryRepoError> {
         self.commit_engram_confirmed(repository, &|_| true)
     }
 
-    /// [`Self::commit_engram`], committing only what `confirm` accepts:
-    /// once `.engram/` is staged, the staged `.engram/manifest.json` (`None`
-    /// when there is none) is handed to `confirm`, and then the manifest
-    /// `HEAD` holds after the commit, since Git reads `.engram` from the
-    /// working tree again when it commits. A commit whose manifest `confirm`
-    /// refuses is taken back and `.engram` is unstaged, but only when it is
-    /// proven to be this call's own commit (its only parent is `HEAD` from
-    /// just before it, its message is [`COMMIT_MESSAGE`], it changes only
-    /// `.engram`), and `HEAD` moves back only if it still points at it. A
-    /// commit someone else made is never dropped. Publish's own refused
-    /// commit therefore stays, and only the error reports it, when another
-    /// process committed around it in the same instant, or on a
-    /// repository's very first commit.
+    /// [`Self::commit_engram`], committing only what `confirm` accepts: the
+    /// `.engram/manifest.json` of the temporary index (`None` when there is
+    /// none) is handed to `confirm` before any commit exists, and the commit
+    /// records exactly that index. A write to the working tree after the
+    /// check stays there.
     ///
     /// # Errors
     ///
-    /// [`MemoryRepoError::ManifestUnconfirmed`] when `confirm` refuses;
-    /// [`MemoryRepoError::Unreadable`] when the staged manifest is over
-    /// [`MANIFEST_LIMIT_BYTES`] or not a regular file. In each case
-    /// `.engram/` is unstaged again and nothing is committed. Otherwise as
-    /// [`Self::commit_engram`], which therefore refuses such a manifest too.
+    /// - [`MemoryRepoError::ManifestUnconfirmed`] when `confirm` refuses.
+    /// - [`MemoryRepoError::Unreadable`] when the manifest is over
+    ///   [`MANIFEST_LIMIT_BYTES`] or not a regular file.
+    ///
+    /// Either way nothing is committed and the user's index is untouched.
+    /// Otherwise as [`Self::commit_engram`].
     fn commit_engram_confirmed(
         &self,
         repository: &Path,

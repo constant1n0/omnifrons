@@ -16,6 +16,7 @@ use omnifrons_app::memory_repo::{
 };
 
 use super::error::GitError;
+use super::exec::ScratchDir;
 use super::remote::{Rejection, every_push_status, rejection, remote_failure};
 use super::types::ObjectId;
 use super::{GitCli, checked_ref, not_an_option};
@@ -168,144 +169,61 @@ impl GitCli {
         }
     }
 
-    /// Commit what is staged under `.engram` (after `add`), if anything.
-    fn memory_commit_staged(
-        &self,
-        repo: &Path,
-        neutralizers: &[std::ffi::OsString],
-    ) -> Result<port::CommitOutcome, MemoryRepoError> {
-        let diff = self
+    /// Whether a merge, rebase, cherry-pick or revert is in progress, or the
+    /// index holds a conflict: `git commit` refuses a commit then, and so
+    /// does Publish, so the user's operation is never interleaved with one.
+    fn memory_operation_in_progress(&self, repo: &Path) -> Result<bool, MemoryRepoError> {
+        const STATE_PATHS: [&str; 5] = [
+            "MERGE_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+        ];
+        let mut call = self.local("memory state", repo).arg("rev-parse");
+        for name in STATE_PATHS {
+            call = call.args(["--git-path", name]);
+        }
+        let paths = self
             .exec
-            .run(self.local("memory diff", repo).args([
-                "--literal-pathspecs",
-                "diff",
-                "--cached",
-                "--quiet",
-                "--",
-                ENGRAM_DIR,
-            ]))
+            .run_ok(call)
             .map_err(|error| local_error(&error))?;
-        match diff.code {
-            Some(0) => return Ok(port::CommitOutcome::NothingToCommit),
-            Some(1) => {}
-            _ => return Err(local_error(&diff.into_failure())),
+        let paths = String::from_utf8_lossy(&paths);
+        if paths.lines().any(|path| repo.join(path).exists()) {
+            return Ok(true);
         }
-        let committed = self
+        let unmerged = self
             .exec
-            .run(self.local("memory commit", repo).args(neutralizers).args([
-                "--literal-pathspecs",
-                "-c",
-                "user.useConfigOnly=true",
-                "commit",
-                "--quiet",
-                "--no-verify",
-                "--no-gpg-sign",
-                "--only",
-                "-m",
-                COMMIT_MESSAGE,
-                "--",
-                ENGRAM_DIR,
-            ]))
+            .run_ok(
+                self.local("memory unmerged", repo)
+                    .args(["ls-files", "--unmerged", "-z"]),
+            )
             .map_err(|error| local_error(&error))?;
-        if !committed.success() {
-            return Err(self.after_failed_step(repo, committed, true));
-        }
-        match self
-            .resolve_commit(repo, "HEAD")
-            .map_err(|error| local_error(&error))?
-        {
-            Some(commit) => Ok(port::CommitOutcome::Committed(commit.as_str().to_owned())),
-            None => Err(MemoryRepoError::Unreadable),
-        }
+        Ok(!unmerged.is_empty())
     }
 
-    /// The error of a failed `add` or `commit`: [`MemoryRepoError::Busy`]
-    /// when another Git process holds the index lock (Git names the lock
-    /// file in its message, and `Exec` pins the C locale), otherwise the
-    /// ordinary class. With `unstage`, the `.engram` index entries go back
-    /// to `HEAD` first (a failed `add` stages nothing).
-    fn after_failed_step(
-        &self,
-        repo: &Path,
-        finished: super::exec::Finished,
-        unstage: bool,
-    ) -> MemoryRepoError {
-        if unstage {
-            self.unstage_engram(repo);
-        }
-        if finished.stderr.contains("index.lock") {
-            return MemoryRepoError::Busy;
-        }
-        local_error(&finished.into_failure())
-    }
-
-    /// Whether `commit`, read back as `HEAD`, is Publish's own commit made
-    /// on `before`: its only parent is `before`, its message is
-    /// [`COMMIT_MESSAGE`], and it changes nothing outside `.engram`. A
-    /// commit someone else made right after Publish's own, before `HEAD` was
-    /// read back, fails this and is never taken back. So does Publish's own
-    /// commit when someone else committed between `before` and it.
-    fn is_own_commit(&self, repo: &Path, commit: &ObjectId, before: &ObjectId) -> bool {
-        let on_before = self
-            .commit_info(repo, commit)
-            .is_ok_and(|info| info.parents.as_slice() == std::slice::from_ref(before));
-        let ours = self
-            .commit_message(repo, commit)
-            .is_ok_and(|message| message.trim_end() == COMMIT_MESSAGE);
-        let only_engram = self
-            .exec
-            .run_ok(self.local("memory own commit", repo).args([
-                "diff-tree",
-                "--no-commit-id",
-                "--name-only",
-                "-r",
-                "-z",
-                before.as_str(),
-                commit.as_str(),
-            ]))
-            .is_ok_and(|names| {
-                names
-                    .split(|&byte| byte == 0)
-                    .filter(|name| !name.is_empty())
-                    .all(|name| name.starts_with(b".engram/"))
-            });
-        on_before && ours && only_engram
-    }
-
-    /// Take back `commit`, proven to be Publish's own on `parent`
-    /// ([`Self::is_own_commit`]): move `HEAD` to `parent` only if it still
-    /// points at `commit` (a compare and swap, so a commit someone made on
-    /// top meanwhile is never dropped), then put the `.engram` index entries
-    /// back to that `HEAD`. The files are untouched. Best effort, like
-    /// [`Self::unstage_engram`]: if `HEAD` moved, the commit stays and only
-    /// the refusal reports it.
-    fn take_back(&self, repo: &Path, commit: &ObjectId, parent: &ObjectId) {
-        let moved = self.exec.run(self.local("memory take back", repo).args([
-            "update-ref",
-            "-m",
-            "omnifrons: take back an unconfirmed memory commit",
-            "HEAD",
-            parent.as_str(),
-            commit.as_str(),
-        ]));
-        if moved.is_ok_and(|finished| finished.success()) {
-            self.unstage_engram(repo);
-        }
+    /// The tree `commit` records.
+    fn tree_of(&self, repo: &Path, commit: &ObjectId) -> Result<ObjectId, MemoryRepoError> {
+        self.commit_info(repo, commit)
+            .map(|info| info.tree)
+            .map_err(|error| local_error(&error))
     }
 
     /// Best effort: restore the index entries for `.engram` to `HEAD`,
     /// leaving every file as it is. A failure here (for example a lock held
     /// by another process) cannot be reported better than the error that
     /// led here.
-    fn unstage_engram(&self, repo: &Path) {
-        let _ = self.exec.run(self.local("memory unstage", repo).args([
-            "--literal-pathspecs",
-            "reset",
-            "--quiet",
-            "HEAD",
-            "--",
-            ENGRAM_DIR,
-        ]));
+    fn unstage_engram(&self, repo: &Path, neutralizers: &[std::ffi::OsString]) {
+        let _ = self
+            .exec
+            .run(self.local("memory unstage", repo).args(neutralizers).args([
+                "--literal-pathspecs",
+                "reset",
+                "--quiet",
+                "HEAD",
+                "--",
+                ENGRAM_DIR,
+            ]));
     }
 
     /// Delete a remote-tracking ref (and nothing else).
@@ -341,91 +259,31 @@ impl MemoryRepoPort for GitCli {
         if self.memory_engram_ignored(repository)? {
             return Err(MemoryRepoError::EngramIgnored);
         }
-        // Neither `add` nor `commit --only` may run a repository filter.
+        // The user's merge, rebase, cherry-pick or revert is never
+        // interleaved with a memory commit.
+        if self.memory_operation_in_progress(repository)? {
+            return Err(MemoryRepoError::Unreadable);
+        }
+        // `add` may not run a repository filter.
         let neutralizers = self
             .filter_neutralizers(repository)
             .map_err(|error| local_error(&error))?;
-        let staged = self
-            .exec
-            .run(
-                self.local("memory add", repository)
-                    .args(&neutralizers)
-                    .args(["--literal-pathspecs", "add", "--all", "--", ENGRAM_DIR]),
-            )
+        // The commit is built off the branch, in a temporary index: `HEAD`
+        // as it is now, plus `.engram` as the working tree has it. The check
+        // runs on exactly that index, the commit object is made from it,
+        // and `HEAD` advances to it only by a compare and swap from
+        // `before`. A refusal leaves no commit and the user's index as it
+        // was, and a `HEAD` that moved meanwhile drops nothing.
+        let before = self
+            .resolve_commit(repository, "HEAD")
             .map_err(|error| local_error(&error))?;
-        if !staged.success() {
-            // Neither the folder nor anything tracked under it exists.
-            if staged.stderr.contains("did not match any files") {
-                return if confirm(None) {
-                    Ok(port::CommitOutcome::NothingToCommit)
-                } else {
-                    Err(MemoryRepoError::ManifestUnconfirmed)
-                };
-            }
-            return Err(self.after_failed_step(repository, staged, false));
-        }
-        // What `commit` will record is the index: check it there, after
-        // the working tree was read, so a later write cannot slip in. Only
-        // the caller's refusal is `ManifestUnconfirmed`; a staged manifest
-        // that cannot be read keeps its own error, which a retry does not
-        // clear.
-        let refusal = match self.staged_manifest(repository) {
-            Ok(manifest) if confirm(manifest.as_deref()) => None,
-            Ok(_) => Some(MemoryRepoError::ManifestUnconfirmed),
-            Err(error) => Some(error),
+        let Some(commit) =
+            self.build_engram_commit(repository, before.as_ref(), &neutralizers, confirm)?
+        else {
+            return Ok(port::CommitOutcome::NothingToCommit);
         };
-        if let Some(error) = refusal {
-            self.unstage_engram(repository);
-            return Err(error);
-        }
-        // `HEAD` right before Publish's own commit: a commit is only ever
-        // taken back once it is proven to be that commit, made on it.
-        let before = match self.resolve_commit(repository, "HEAD") {
-            Ok(before) => before,
-            Err(error) => {
-                self.unstage_engram(repository);
-                return Err(local_error(&error));
-            }
-        };
-        let outcome = match self.memory_commit_staged(repository, &neutralizers) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                // No half-done commit: `.engram` goes back to `HEAD` in the
-                // index.
-                self.unstage_engram(repository);
-                return Err(error);
-            }
-        };
-        // `commit --only` reads `.engram` from the working tree again, so a
-        // write right after the check above can still be recorded: check
-        // what `HEAD` holds now, and take a commit of something else back.
-        let head = match &outcome {
-            port::CommitOutcome::Committed(id) => {
-                ObjectId::parse(id).ok_or(MemoryRepoError::Unreadable)?
-            }
-            // Nothing new was committed: what a push would carry is `HEAD`
-            // as it stands now. The index matches it for `.engram`.
-            port::CommitOutcome::NothingToCommit => match self
-                .resolve_commit(repository, "HEAD")
-                .map_err(|error| local_error(&error))?
-            {
-                Some(head) => head,
-                None if confirm(None) => return Ok(outcome),
-                None => return Err(MemoryRepoError::ManifestUnconfirmed),
-            },
-        };
-        let refusal = match self.manifest_in(repository, &head) {
-            Ok(manifest) if confirm(manifest.as_deref()) => return Ok(outcome),
-            Ok(_) => MemoryRepoError::ManifestUnconfirmed,
-            Err(error) => error,
-        };
-        if matches!(outcome, port::CommitOutcome::Committed(_))
-            && let Some(parent) = before.as_ref()
-            && self.is_own_commit(repository, &head, parent)
-        {
-            self.take_back(repository, &head, parent);
-        }
-        Err(refusal)
+        self.advance_head(repository, &commit, before.as_ref(), &neutralizers)?;
+        Ok(port::CommitOutcome::Committed(commit.as_str().to_owned()))
     }
 
     fn push_current(&self, repository: &Path) -> Result<port::PushOutcome, MemoryRepoError> {
@@ -581,13 +439,163 @@ impl MemoryRepoPort for GitCli {
 }
 
 impl GitCli {
+    /// The commit of `HEAD` (`before`) plus `.engram` as the working tree
+    /// has it, built in a temporary index and on no branch, if `confirm`
+    /// accepts that index's manifest; `None` when there is nothing new.
+    fn build_engram_commit(
+        &self,
+        repository: &Path,
+        before: Option<&ObjectId>,
+        neutralizers: &[std::ffi::OsString],
+        confirm: &dyn Fn(Option<&[u8]>) -> bool,
+    ) -> Result<Option<ObjectId>, MemoryRepoError> {
+        let scratch = ScratchDir::create(&self.scratch_root, "memory-index")
+            .map_err(|_| MemoryRepoError::Unavailable)?;
+        let index: std::ffi::OsString = scratch.path().join("index").into_os_string();
+        // Every call on it runs with the filters off: even `write-tree` can
+        // run a clean filter over an index whose entries carry no stat data.
+        let indexed = |operation| {
+            self.local(operation, repository)
+                .env("GIT_INDEX_FILE", index.clone())
+                .args(neutralizers)
+        };
+        let base = before.map_or("--empty", ObjectId::as_str);
+        self.exec
+            .run_ok(indexed("memory read-tree").args(["read-tree", base]))
+            .map_err(|error| local_error(&error))?;
+        let staged = self
+            .exec
+            .run(indexed("memory add").args([
+                "--literal-pathspecs",
+                "add",
+                "--all",
+                "--",
+                ENGRAM_DIR,
+            ]))
+            .map_err(|error| local_error(&error))?;
+        if !staged.success() {
+            // Neither the folder nor anything tracked under it exists.
+            if staged.stderr.contains("did not match any files") {
+                return if confirm(None) {
+                    Ok(None)
+                } else {
+                    Err(MemoryRepoError::ManifestUnconfirmed)
+                };
+            }
+            return Err(local_error(&staged.into_failure()));
+        }
+        // Only the caller's refusal is `ManifestUnconfirmed`; a staged
+        // manifest that cannot be read keeps its own error, which a retry
+        // does not clear.
+        let manifest = self.staged_manifest(repository, indexed("memory staged manifest"))?;
+        if !confirm(manifest.as_deref()) {
+            return Err(MemoryRepoError::ManifestUnconfirmed);
+        }
+        let tree = self
+            .exec
+            .run_ok(indexed("memory write-tree").arg("write-tree"))
+            .map_err(|error| local_error(&error))
+            .and_then(|stdout| {
+                ObjectId::parse(String::from_utf8_lossy(&stdout).trim())
+                    .ok_or(MemoryRepoError::Unreadable)
+            })?;
+        if let Some(before) = before
+            && self.tree_of(repository, before)? == tree
+        {
+            return Ok(None);
+        }
+        let mut commit_tree = self
+            .local("memory commit", repository)
+            .args([
+                "-c",
+                "user.useConfigOnly=true",
+                "commit-tree",
+                "--no-gpg-sign",
+            ])
+            .arg(tree.as_str());
+        if let Some(before) = before {
+            commit_tree = commit_tree.args(["-p", before.as_str()]);
+        }
+        let commit = self
+            .exec
+            .run_ok(commit_tree.args(["-m", COMMIT_MESSAGE]))
+            .map_err(|error| local_error(&error))
+            .and_then(|stdout| {
+                ObjectId::parse(String::from_utf8_lossy(&stdout).trim())
+                    .ok_or(MemoryRepoError::Unreadable)
+            })?;
+        Ok(Some(commit))
+    }
+
+    /// Set the user's index entries for `.engram` to `commit`, then move
+    /// `HEAD` to it only from `before` (a compare and swap). `Busy` when
+    /// another process holds the index lock (nothing committed) or moved
+    /// `HEAD` (their commit stays; the `.engram` entries go back to `HEAD`).
+    fn advance_head(
+        &self,
+        repository: &Path,
+        commit: &ObjectId,
+        before: Option<&ObjectId>,
+        neutralizers: &[std::ffi::OsString],
+    ) -> Result<(), MemoryRepoError> {
+        // The user's index for `.engram` follows the commit before `HEAD`
+        // moves: another process holding the index lock stops everything
+        // here, with nothing committed.
+        // `reset` refreshes the index, which may run a clean filter: the
+        // filters stay off here too.
+        let synced = self
+            .exec
+            .run(
+                self.local("memory index", repository)
+                    .args(neutralizers)
+                    .args([
+                        "--literal-pathspecs",
+                        "reset",
+                        "--quiet",
+                        commit.as_str(),
+                        "--",
+                        ENGRAM_DIR,
+                    ]),
+            )
+            .map_err(|error| local_error(&error))?;
+        if !synced.success() {
+            if synced.stderr.contains("index.lock") {
+                return Err(MemoryRepoError::Busy);
+            }
+            return Err(local_error(&synced.into_failure()));
+        }
+        let unborn = "0".repeat(commit.as_str().len());
+        let advanced = self
+            .exec
+            .run(self.local("memory advance", repository).args([
+                "update-ref",
+                "-m",
+                &format!("commit: {COMMIT_MESSAGE}"),
+                "HEAD",
+                commit.as_str(),
+                before.map_or(unborn.as_str(), ObjectId::as_str),
+            ]))
+            .map_err(|error| local_error(&error))?;
+        if !advanced.success() {
+            // Someone else moved `HEAD`: their commit stays, this one is
+            // on no branch, and the index goes back to `HEAD` as it is.
+            self.unstage_engram(repository, neutralizers);
+            return Err(MemoryRepoError::Busy);
+        }
+        Ok(())
+    }
+
     /// `.engram/manifest.json` as staged in the index, at most
     /// [`MANIFEST_LIMIT_BYTES`] bytes; `None` when it is not staged. An
     /// entry that is not a regular file is unreadable, never followed.
-    fn staged_manifest(&self, repository: &Path) -> Result<Option<Vec<u8>>, MemoryRepoError> {
+    fn staged_manifest(
+        &self,
+        repository: &Path,
+        index: super::exec::Call<'_>,
+    ) -> Result<Option<Vec<u8>>, MemoryRepoError> {
         let listing = self
             .exec
-            .run_ok(self.local("memory staged manifest", repository).args([
+            .run_ok(index.args([
                 "--literal-pathspecs",
                 "ls-files",
                 "--stage",

@@ -351,38 +351,42 @@ fn a_confirmed_commit_records_only_a_manifest_the_check_accepts() {
     assert_ne!(head(&f.sandbox, &f.work), before);
 }
 
-/// `commit --only` reads `.engram` from the working tree again: a write
-/// right after the staged manifest was checked is caught on what the commit
-/// recorded, and the commit is taken back (the verifier's probe).
+/// The commit records exactly the index the check saw: a write right after
+/// the check (the verifier's probe against `git commit --only`) stays in
+/// the working tree and never reaches the commit.
 #[test]
-fn a_write_after_the_staged_check_is_never_left_committed() {
+fn a_write_after_the_check_never_reaches_the_commit() {
     let f = Fixture::new("confirmed-late-write");
-    let before = head(&f.sandbox, &f.work);
     let confirmed: &[u8] = b"{\"confirmed\":1}\n";
     write(&f.work, ".engram/manifest.json", confirmed);
     let work = f.work.clone();
-    let refused = f.cli().commit_engram_confirmed(&f.work, &|manifest| {
+    let committed = f.cli().commit_engram_confirmed(&f.work, &|manifest| {
         let ok = manifest == Some(confirmed);
         write(&work, ".engram/manifest.json", b"{\"LATE\":2}\n");
         ok
     });
-    assert_eq!(refused, Err(MemoryRepoError::ManifestUnconfirmed));
-    assert_eq!(
-        head(&f.sandbox, &f.work),
-        before,
-        "the commit was taken back"
+    assert!(
+        matches!(committed, Ok(CommitOutcome::Committed(_))),
+        "{committed:?}"
     );
     assert_eq!(
-        staged_engram(&f.sandbox, &f.work),
-        "",
-        "nothing left staged"
+        f.sandbox
+            .git(&f.work, &["show", "HEAD:.engram/manifest.json"]),
+        "{\"confirmed\":1}",
+        "the commit holds what was checked"
+    );
+    assert_eq!(
+        std::fs::read(f.work.join(".engram/manifest.json")).expect("manifest"),
+        b"{\"LATE\":2}\n",
+        "the late write is left in the working tree"
     );
 }
 
-/// With nothing new to commit, the manifest `HEAD` already holds is still
-/// checked: a refusal there is an error and nothing moves.
+/// With nothing new to commit, the check still decides: refused, nothing
+/// moves and nothing is staged; accepted, nothing to commit. The check is
+/// asked once, on the index `HEAD` plus `.engram` makes.
 #[test]
-fn a_confirmed_commit_with_nothing_new_checks_the_manifest_head_holds() {
+fn a_confirmed_commit_with_nothing_new_is_still_checked() {
     let f = Fixture::new("confirmed-nothing-new");
     write(&f.work, ".engram/manifest.json", b"{\"held\":true}\n");
     assert!(matches!(
@@ -393,72 +397,42 @@ fn a_confirmed_commit_with_nothing_new_checks_the_manifest_head_holds() {
     let calls = std::cell::Cell::new(0);
     let refused = f.cli().commit_engram_confirmed(&f.work, &|_| {
         calls.set(calls.get() + 1);
-        calls.get() == 1
+        false
     });
     assert_eq!(refused, Err(MemoryRepoError::ManifestUnconfirmed));
-    assert_eq!(
-        calls.get(),
-        2,
-        "the staged manifest, then the one HEAD holds"
-    );
+    assert_eq!(calls.get(), 1);
     assert_eq!(head(&f.sandbox, &f.work), before);
     assert_eq!(staged_engram(&f.sandbox, &f.work), "");
-}
-
-/// The take-back is a compare and swap: when someone else committed on
-/// top meanwhile, their commit is never dropped. The refusal still stands,
-/// so nothing is pushed.
-#[test]
-fn a_take_back_never_drops_a_commit_made_on_top_meanwhile() {
-    let f = Fixture::new("confirmed-head-moved");
-    write(&f.work, ".engram/manifest.json", b"{\"mine\":1}\n");
-    let work = f.work.clone();
-    let sandbox = &f.sandbox;
-    let calls = std::cell::Cell::new(0);
-    let refused = f.cli().commit_engram_confirmed(&f.work, &|_| {
-        calls.set(calls.get() + 1);
-        if calls.get() == 2 {
-            write(&work, "elsewhere.txt", b"someone else\n");
-            sandbox.git(&work, &["add", "elsewhere.txt"]);
-            sandbox.git(&work, &["commit", "-q", "-m", "someone else"]);
-        }
-        calls.get() == 1
-    });
-    assert_eq!(refused, Err(MemoryRepoError::ManifestUnconfirmed));
     assert_eq!(
-        f.sandbox.git(&f.work, &["log", "-1", "--format=%s"]),
-        "someone else",
-        "the other commit stays on top"
+        f.cli().commit_engram_confirmed(&f.work, &|manifest| {
+            manifest == Some(b"{\"held\":true}\n".as_slice())
+        }),
+        Ok(CommitOutcome::NothingToCommit)
     );
 }
 
-/// Someone else commits after `.engram` is staged and before Publish's own
-/// commit, so Publish's commit sits on top of theirs. Taking it back moves
-/// `HEAD` to that commit's own parent, never past the other commit.
+/// A refusal writes nothing: no commit anywhere on the branch, the user's
+/// index as it was, and a commit someone else made meanwhile untouched.
 #[test]
-fn a_take_back_moves_to_the_refused_commits_own_parent() {
-    let f = Fixture::new("confirmed-parent-moved");
+fn a_refusal_leaves_no_commit_and_another_commit_alone() {
+    let f = Fixture::new("confirmed-refused-other");
     write(&f.work, ".engram/manifest.json", b"{\"mine\":1}\n");
     let work = f.work.clone();
     let sandbox = &f.sandbox;
-    let calls = std::cell::Cell::new(0);
     let refused = f.cli().commit_engram_confirmed(&f.work, &|_| {
-        calls.set(calls.get() + 1);
-        if calls.get() == 1 {
-            write(&work, "elsewhere.txt", b"someone else\n");
-            sandbox.git(&work, &["add", "elsewhere.txt"]);
-            sandbox.git(
-                &work,
-                &["commit", "-q", "-m", "someone else", "--", "elsewhere.txt"],
-            );
-        }
-        calls.get() == 1
+        write(&work, "elsewhere.txt", b"someone else\n");
+        sandbox.git(&work, &["add", "elsewhere.txt"]);
+        sandbox.git(
+            &work,
+            &["commit", "-q", "-m", "someone else", "--", "elsewhere.txt"],
+        );
+        false
     });
     assert_eq!(refused, Err(MemoryRepoError::ManifestUnconfirmed));
     assert_eq!(
-        f.sandbox.git(&f.work, &["log", "-1", "--format=%s"]),
-        "someone else",
-        "the other commit is still HEAD"
+        f.sandbox.git(&f.work, &["log", "--format=%s"]),
+        "someone else\ninitial",
+        "no commit of Publish's on the branch"
     );
     assert_eq!(
         f.sandbox.git(&f.work, &["diff", "--cached", "--name-only"]),
@@ -466,26 +440,56 @@ fn a_take_back_moves_to_the_refused_commits_own_parent() {
     );
 }
 
-/// Someone else commits right after Publish's own `git commit`, before
-/// Publish reads `HEAD` back, so `HEAD` is their commit. Only a commit
-/// proven to be Publish's own is ever taken back: theirs stays, and the
-/// refusal still stands. A `git` wrapper makes that other commit.
+/// `HEAD` advances only by a compare and swap from the `HEAD` the commit was
+/// built on: when someone else committed meanwhile, their commit stays,
+/// Publish's is on no branch, nothing is left staged, and the error is
+/// `Busy`, so nothing is pushed.
+#[test]
+fn a_head_that_moved_meanwhile_is_never_overwritten() {
+    let f = Fixture::new("confirmed-head-moved");
+    write(&f.work, ".engram/manifest.json", b"{\"mine\":1}\n");
+    let work = f.work.clone();
+    let sandbox = &f.sandbox;
+    let raced = f.cli().commit_engram_confirmed(&f.work, &|_| {
+        write(&work, "elsewhere.txt", b"someone else\n");
+        sandbox.git(&work, &["add", "elsewhere.txt"]);
+        sandbox.git(
+            &work,
+            &["commit", "-q", "-m", "someone else", "--", "elsewhere.txt"],
+        );
+        true
+    });
+    assert_eq!(raced, Err(MemoryRepoError::Busy));
+    assert_eq!(
+        f.sandbox.git(&f.work, &["log", "--format=%s"]),
+        "someone else\ninitial"
+    );
+    assert_eq!(
+        staged_engram(&f.sandbox, &f.work),
+        "",
+        "nothing left staged"
+    );
+}
+
+/// The same compare and swap, against a commit landing right before
+/// `update-ref` runs (a `git` wrapper makes it), the last moment another
+/// process could slip in.
 #[cfg(unix)]
 #[test]
-fn a_take_back_never_drops_a_commit_made_right_after_publishs_own() {
+fn a_commit_landing_right_before_head_advances_is_never_dropped() {
     use std::os::unix::fs::PermissionsExt as _;
-    let f = Fixture::new("confirmed-commit-after");
+    let f = Fixture::new("confirmed-just-before");
     write(&f.work, ".engram/manifest.json", b"{\"mine\":1}\n");
     let wrapper_dir = f.sandbox.path("wrapper");
     std::fs::create_dir_all(&wrapper_dir).expect("wrapper dir");
-    let flag = f.sandbox.path("committed-after");
+    let flag = f.sandbox.path("committed-before");
     let wrapper = wrapper_dir.join("git");
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\ncase \" $* \" in *\" commit \"*\" --only \"*)\n  \
-             '{git}' \"$@\" || exit $?\n  [ -e '{flag}' ] && exit 0\n  : > '{flag}'\n  \
-             exec '{git}' commit -q --allow-empty -m 'someone else' ;;\nesac\nexec '{git}' \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in *\" update-ref \"*)\n  if [ ! -e '{flag}' ]; then\n    \
+             : > '{flag}'\n    '{git}' commit -q --allow-empty -m 'someone else' || exit 1\n  \
+             fi ;;\nesac\nexec '{git}' \"$@\"\n",
             git = f.sandbox.cli.program().display(),
             flag = flag.display(),
         ),
@@ -493,13 +497,9 @@ fn a_take_back_never_drops_a_commit_made_right_after_publishs_own() {
     .expect("wrapper");
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("mode");
     let cli = f.sandbox.cli_with_program_dir(&wrapper_dir);
-    let calls = std::cell::Cell::new(0);
-    let refused = cli.commit_engram_confirmed(&f.work, &|_| {
-        calls.set(calls.get() + 1);
-        calls.get() == 1
-    });
-    assert!(flag.exists(), "the wrapper committed after Publish");
-    assert_eq!(refused, Err(MemoryRepoError::ManifestUnconfirmed));
+    let raced = cli.commit_engram_confirmed(&f.work, &|_| true);
+    assert!(flag.exists(), "the wrapper committed first");
+    assert_eq!(raced, Err(MemoryRepoError::Busy));
     assert_eq!(
         f.sandbox.git(&f.work, &["log", "-1", "--format=%s"]),
         "someone else",

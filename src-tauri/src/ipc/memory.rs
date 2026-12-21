@@ -970,12 +970,14 @@ fn publish_steps(
     }
 }
 
-/// Commit `.engram` and push it, fast-forward only, only when the staged
-/// manifest is the one the export `confirmed`. Engram takes no lock on
-/// `.engram`, so something else (most likely another export) can still
-/// write between the export and the commit. The check runs on what the
-/// commit records, after staging, so a manifest that is not the confirmed
-/// one (another chunk, or torn mid-write) is neither committed nor pushed.
+/// Commit `.engram` and push it, fast-forward only, only when the manifest
+/// the commit would record is the one the export `confirmed`. Engram takes
+/// no lock on `.engram`, so something else (most likely another export) can
+/// still write between the export and the commit. The check runs on exactly
+/// what the commit records, so a manifest that is not the confirmed one
+/// (another chunk, or torn mid-write) is neither committed nor pushed.
+/// Chunk ids are what is compared: the watermark and the receiver's import
+/// check are defined on them, and Engram only ever appends an entry.
 fn commit_and_push(
     env: &PublicationEnv<'_>,
     cli: &EngramCli,
@@ -2476,8 +2478,8 @@ mod tests {
 
     /// A manifest changed after the export confirmed it and before the
     /// commit (#290), with another chunk or torn mid-write, is neither
-    /// committed nor pushed: the staged manifest is checked against the
-    /// confirmed export, and `.engram` is unstaged again.
+    /// committed nor pushed: the manifest the commit would record is
+    /// checked against the confirmed export, and nothing is left staged.
     #[test]
     fn a_manifest_changed_before_the_commit_is_neither_committed_nor_pushed() {
         for torn in [false, true] {
