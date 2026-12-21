@@ -311,6 +311,11 @@ impl MemoryRepoPort for GitCli {
         if self.memory_engram_ignored(repository)? {
             return Err(MemoryRepoError::EngramIgnored);
         }
+        // The commit's parent, read before anything is staged, for taking
+        // back a commit whose manifest turns out not to be confirmed.
+        let parent = self
+            .resolve_commit(repository, "HEAD")
+            .map_err(|error| local_error(&error))?;
         // Neither `add` nor `commit --only` may run a repository filter.
         let neutralizers = self
             .filter_neutralizers(repository)
@@ -348,9 +353,6 @@ impl MemoryRepoPort for GitCli {
             self.unstage_engram(repository);
             return Err(error);
         }
-        let parent = self
-            .resolve_commit(repository, "HEAD")
-            .map_err(|error| local_error(&error))?;
         let outcome = match self.memory_commit_staged(repository, &neutralizers) {
             Ok(outcome) => outcome,
             Err(error) => {

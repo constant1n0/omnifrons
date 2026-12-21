@@ -379,6 +379,59 @@ fn a_write_after_the_staged_check_is_never_left_committed() {
     );
 }
 
+/// With nothing new to commit, the manifest `HEAD` already holds is still
+/// checked: a refusal there is an error and nothing moves.
+#[test]
+fn a_confirmed_commit_with_nothing_new_checks_the_manifest_head_holds() {
+    let f = Fixture::new("confirmed-nothing-new");
+    write(&f.work, ".engram/manifest.json", b"{\"held\":true}\n");
+    assert!(matches!(
+        f.cli().commit_engram(&f.work),
+        Ok(CommitOutcome::Committed(_))
+    ));
+    let before = head(&f.sandbox, &f.work);
+    let calls = std::cell::Cell::new(0);
+    let refused = f.cli().commit_engram_confirmed(&f.work, &|_| {
+        calls.set(calls.get() + 1);
+        calls.get() == 1
+    });
+    assert_eq!(refused, Err(MemoryRepoError::ManifestUnconfirmed));
+    assert_eq!(
+        calls.get(),
+        2,
+        "the staged manifest, then the one HEAD holds"
+    );
+    assert_eq!(head(&f.sandbox, &f.work), before);
+    assert_eq!(staged_engram(&f.sandbox, &f.work), "");
+}
+
+/// The take-back is a compare and swap: when someone else committed on
+/// top meanwhile, their commit is never dropped. The refusal still stands,
+/// so nothing is pushed.
+#[test]
+fn a_take_back_never_drops_a_commit_made_on_top_meanwhile() {
+    let f = Fixture::new("confirmed-head-moved");
+    write(&f.work, ".engram/manifest.json", b"{\"mine\":1}\n");
+    let work = f.work.clone();
+    let sandbox = &f.sandbox;
+    let calls = std::cell::Cell::new(0);
+    let refused = f.cli().commit_engram_confirmed(&f.work, &|_| {
+        calls.set(calls.get() + 1);
+        if calls.get() == 2 {
+            write(&work, "elsewhere.txt", b"someone else\n");
+            sandbox.git(&work, &["add", "elsewhere.txt"]);
+            sandbox.git(&work, &["commit", "-q", "-m", "someone else"]);
+        }
+        calls.get() == 1
+    });
+    assert_eq!(refused, Err(MemoryRepoError::ManifestUnconfirmed));
+    assert_eq!(
+        f.sandbox.git(&f.work, &["log", "-1", "--format=%s"]),
+        "someone else",
+        "the other commit stays on top"
+    );
+}
+
 /// With no `.engram` at all there is nothing to stage: the check still
 /// decides, with no manifest, whether that is what it confirmed.
 #[test]
