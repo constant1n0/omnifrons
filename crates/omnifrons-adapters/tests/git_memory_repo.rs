@@ -432,6 +432,40 @@ fn a_take_back_never_drops_a_commit_made_on_top_meanwhile() {
     );
 }
 
+/// Someone else commits after `.engram` is staged and before Publish's own
+/// commit, so Publish's commit sits on top of theirs. Taking it back moves
+/// `HEAD` to that commit's own parent, never past the other commit.
+#[test]
+fn a_take_back_moves_to_the_refused_commits_own_parent() {
+    let f = Fixture::new("confirmed-parent-moved");
+    write(&f.work, ".engram/manifest.json", b"{\"mine\":1}\n");
+    let work = f.work.clone();
+    let sandbox = &f.sandbox;
+    let calls = std::cell::Cell::new(0);
+    let refused = f.cli().commit_engram_confirmed(&f.work, &|_| {
+        calls.set(calls.get() + 1);
+        if calls.get() == 1 {
+            write(&work, "elsewhere.txt", b"someone else\n");
+            sandbox.git(&work, &["add", "elsewhere.txt"]);
+            sandbox.git(
+                &work,
+                &["commit", "-q", "-m", "someone else", "--", "elsewhere.txt"],
+            );
+        }
+        calls.get() == 1
+    });
+    assert_eq!(refused, Err(MemoryRepoError::ManifestUnconfirmed));
+    assert_eq!(
+        f.sandbox.git(&f.work, &["log", "-1", "--format=%s"]),
+        "someone else",
+        "the other commit is still HEAD"
+    );
+    assert_eq!(
+        f.sandbox.git(&f.work, &["diff", "--cached", "--name-only"]),
+        ""
+    );
+}
+
 /// With no `.engram` at all there is nothing to stage: the check still
 /// decides, with no manifest, whether that is what it confirmed.
 #[test]

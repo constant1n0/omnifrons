@@ -239,15 +239,20 @@ impl GitCli {
         local_error(&finished.into_failure())
     }
 
-    /// Take back `commit`, just made on top of `parent`: move `HEAD` back to
-    /// `parent` only if it still points at `commit` (a compare and swap, so
-    /// a commit someone else made meanwhile is never dropped), then put the
-    /// `.engram` index entries back to that `HEAD`. The files are untouched.
-    /// Best effort, like [`Self::unstage_engram`]: without a parent (the
-    /// repository's first commit), or if `HEAD` moved, the commit stays and
-    /// only the refusal reports it.
-    fn take_back(&self, repo: &Path, commit: &ObjectId, parent: Option<&ObjectId>) {
-        let Some(parent) = parent else {
+    /// Take back `commit`, just made: move `HEAD` to that commit's own
+    /// parent, read from the commit itself, only if `HEAD` still points at
+    /// `commit` (a compare and swap). A commit someone else made before it
+    /// is its parent and stays; one made after it moved `HEAD`, so nothing
+    /// moves. Then the `.engram` index entries go back to that `HEAD`. The
+    /// files are untouched. Best effort, like [`Self::unstage_engram`]:
+    /// without a parent (the repository's first commit), or if `HEAD` moved,
+    /// the commit stays and only the refusal reports it.
+    fn take_back(&self, repo: &Path, commit: &ObjectId) {
+        let Some(parent) = self
+            .commit_info(repo, commit)
+            .ok()
+            .and_then(|info| info.parents.into_iter().next())
+        else {
             return;
         };
         let moved = self.exec.run(self.local("memory take back", repo).args([
@@ -311,11 +316,6 @@ impl MemoryRepoPort for GitCli {
         if self.memory_engram_ignored(repository)? {
             return Err(MemoryRepoError::EngramIgnored);
         }
-        // The commit's parent, read before anything is staged, for taking
-        // back a commit whose manifest turns out not to be confirmed.
-        let parent = self
-            .resolve_commit(repository, "HEAD")
-            .map_err(|error| local_error(&error))?;
         // Neither `add` nor `commit --only` may run a repository filter.
         let neutralizers = self
             .filter_neutralizers(repository)
@@ -369,8 +369,13 @@ impl MemoryRepoPort for GitCli {
             port::CommitOutcome::Committed(id) => {
                 ObjectId::parse(id).ok_or(MemoryRepoError::Unreadable)?
             }
-            port::CommitOutcome::NothingToCommit => match parent.clone() {
-                Some(parent) => parent,
+            // Nothing new was committed: what a push would carry is `HEAD`
+            // as it stands now. The index matches it for `.engram`.
+            port::CommitOutcome::NothingToCommit => match self
+                .resolve_commit(repository, "HEAD")
+                .map_err(|error| local_error(&error))?
+            {
+                Some(head) => head,
                 None if confirm(None) => return Ok(outcome),
                 None => return Err(MemoryRepoError::ManifestUnconfirmed),
             },
@@ -381,7 +386,7 @@ impl MemoryRepoPort for GitCli {
             Err(error) => error,
         };
         if matches!(outcome, port::CommitOutcome::Committed(_)) {
-            self.take_back(repository, &head, parent.as_ref());
+            self.take_back(repository, &head);
         }
         Err(refusal)
     }
