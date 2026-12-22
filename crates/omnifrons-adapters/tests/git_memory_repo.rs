@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use omnifrons_app::memory_repo::{
     COMMIT_MESSAGE, CommitOutcome, ConfirmedCommit, FetchOutcome, MANIFEST_LIMIT_BYTES,
-    MemoryRepoError, MemoryRepoPort, PushOutcome, UpstreamManifest,
+    MemoryRepoError, MemoryRepoPort, PushOutcome, PushTarget, UpstreamManifest,
 };
 
 use support::{Sandbox, write};
@@ -672,14 +672,49 @@ fn the_confirmed_commit_is_the_one_pushed() {
     f.sandbox.git(&f.work, &["add", "elsewhere.txt"]);
     f.sandbox.git(&f.work, &["commit", "-q", "-m", "later"]);
     assert_eq!(
-        f.cli().push_confirmed(&f.work, &tip),
+        f.cli().push_confirmed(&f.work, &tip, &nothing.target),
         Ok(PushOutcome::Pushed)
     );
     assert_eq!(f.sandbox.git(&f.bare, &["rev-parse", "main"]), tip);
     assert_eq!(
-        f.cli().push_confirmed(&f.work, "not-an-object"),
+        f.cli()
+            .push_confirmed(&f.work, "not-an-object", &nothing.target),
         Err(MemoryRepoError::Unreadable)
     );
+    let elsewhere = PushTarget {
+        remote: "origin".to_owned(),
+        remote_ref: "main".to_owned(),
+    };
+    assert_eq!(
+        f.cli().push_confirmed(&f.work, &tip, &elsewhere),
+        Err(MemoryRepoError::Unreadable),
+        "a ref outside refs/"
+    );
+    assert_eq!(
+        made.target,
+        PushTarget {
+            remote: "origin".to_owned(),
+            remote_ref: "refs/heads/main".to_owned(),
+        }
+    );
+}
+
+/// A merge started by another process while the commit is being built is
+/// caught before the user's index is touched: the operation check runs
+/// again right before it, and nothing is committed.
+#[test]
+fn an_operation_started_during_the_build_is_caught_before_the_index_changes() {
+    let f = Fixture::new("confirmed-merge-started");
+    write(&f.work, ".engram/manifest.json", b"{\"mine\":1}\n");
+    let before = head(&f.sandbox, &f.work);
+    let work = f.work.clone();
+    let started = f.cli().commit_engram_confirmed(&f.work, &|_| {
+        write(&work, ".git/MERGE_HEAD", format!("{before}\n").as_bytes());
+        true
+    });
+    assert_eq!(started, Err(MemoryRepoError::OperationInProgress));
+    assert_eq!(head(&f.sandbox, &f.work), before);
+    assert_eq!(staged_engram(&f.sandbox, &f.work), "");
 }
 
 /// With no `.engram` at all there is nothing to stage: the check still

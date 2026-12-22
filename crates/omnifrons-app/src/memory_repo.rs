@@ -93,9 +93,22 @@ pub enum CommitOutcome {
 pub struct ConfirmedCommit {
     /// Whether a commit was made.
     pub outcome: CommitOutcome,
+    /// Where it must be pushed: the upstream of the branch it was built
+    /// on, captured then, so a branch checked out afterwards never
+    /// redirects the push.
+    pub target: PushTarget,
     /// The confirmed commit's full object name: what a push must carry,
     /// which is not necessarily the branch's tip by the time it runs.
     pub commit: Option<String>,
+}
+
+/// A push destination: a remote and the ref on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushTarget {
+    /// The remote's name.
+    pub remote: String,
+    /// The full ref on the remote (`refs/heads/...`).
+    pub remote_ref: String,
 }
 
 /// The result of pushing the current branch to its upstream.
@@ -389,20 +402,22 @@ pub trait MemoryRepoPort {
     /// another [`MemoryRepoError`].
     fn push_current(&self, repository: &Path) -> Result<PushOutcome, MemoryRepoError>;
 
-    /// Push exactly `commit` (a full object name) to the current branch's
-    /// upstream ref, fast-forward only; never forced. A commit made on the
-    /// branch after it is not carried. Publish pushes the commit it
-    /// confirmed ([`ConfirmedCommit::commit`]), never whatever the branch
-    /// holds by then.
+    /// Push exactly `commit` (a full object name) to `target`, fast-forward
+    /// only; never forced. Publish pushes the commit it confirmed to the
+    /// destination captured with it ([`ConfirmedCommit`]). Neither a commit
+    /// made on the branch afterwards nor another branch checked out
+    /// meanwhile changes what is pushed, or where.
     ///
     /// # Errors
     ///
     /// As [`Self::push_current`]; [`MemoryRepoError::Unreadable`] for a
-    /// `commit` that is not an object name.
+    /// `commit` that is not an object name, or a `target` that is not a
+    /// remote name and a `refs/` ref.
     fn push_confirmed(
         &self,
         repository: &Path,
         commit: &str,
+        target: &PushTarget,
     ) -> Result<PushOutcome, MemoryRepoError>;
 
     /// Update the remote-tracking ref of the current branch's upstream.

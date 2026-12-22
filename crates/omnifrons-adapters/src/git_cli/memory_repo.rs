@@ -35,6 +35,14 @@ struct Upstream {
     tracking_ref: String,
 }
 
+/// The push destination of `upstream`.
+fn target_of(upstream: &Upstream) -> port::PushTarget {
+    port::PushTarget {
+        remote: upstream.remote.clone(),
+        remote_ref: upstream.remote_ref.clone(),
+    }
+}
+
 /// The object id a plumbing command printed (`write-tree`, `commit-tree`).
 fn printed_object_id(stdout: &[u8]) -> Result<ObjectId, MemoryRepoError> {
     ObjectId::parse(String::from_utf8_lossy(stdout).trim()).ok_or(MemoryRepoError::Unreadable)
@@ -293,6 +301,7 @@ impl MemoryRepoPort for GitCli {
             // holds by then.
             return Ok(port::ConfirmedCommit {
                 outcome: port::CommitOutcome::NothingToCommit,
+                target: target_of(&upstream),
                 commit: before.map(|before| before.as_str().to_owned()),
             });
         };
@@ -305,21 +314,39 @@ impl MemoryRepoPort for GitCli {
         )?;
         Ok(port::ConfirmedCommit {
             outcome: port::CommitOutcome::Committed(commit.as_str().to_owned()),
+            target: target_of(&upstream),
             commit: Some(commit.as_str().to_owned()),
         })
     }
 
     fn push_current(&self, repository: &Path) -> Result<port::PushOutcome, MemoryRepoError> {
-        self.push_to_upstream(repository, None)
+        let Some(upstream) = self.memory_upstream(repository)? else {
+            return Ok(port::PushOutcome::NoUpstream);
+        };
+        self.push_refspec(
+            repository,
+            &upstream.remote,
+            &upstream.branch_ref,
+            &upstream.remote_ref,
+        )
     }
 
     fn push_confirmed(
         &self,
         repository: &Path,
         commit: &str,
+        target: &port::PushTarget,
     ) -> Result<port::PushOutcome, MemoryRepoError> {
         let commit = ObjectId::parse(commit).ok_or(MemoryRepoError::Unreadable)?;
-        self.push_to_upstream(repository, Some(&commit))
+        not_an_option("memory push", "remote", &target.remote)
+            .and_then(|()| checked_ref("memory push", &target.remote_ref).map(|_| ()))
+            .map_err(|_| MemoryRepoError::Unreadable)?;
+        self.push_refspec(
+            repository,
+            &target.remote,
+            commit.as_str(),
+            &target.remote_ref,
+        )
     }
 
     fn fetch_upstream(&self, repository: &Path) -> Result<port::FetchOutcome, MemoryRepoError> {
@@ -423,18 +450,16 @@ impl MemoryRepoPort for GitCli {
 }
 
 impl GitCli {
-    /// Push `commit`, or the current branch when `None`, to the current
-    /// branch's upstream ref.
-    fn push_to_upstream(
+    /// Push `source` (a ref or an object name) to `remote_ref` on `remote`.
+    fn push_refspec(
         &self,
         repository: &Path,
-        commit: Option<&ObjectId>,
+        remote: &str,
+        source: &str,
+        remote_ref: &str,
     ) -> Result<port::PushOutcome, MemoryRepoError> {
-        let Some(upstream) = self.memory_upstream(repository)? else {
-            return Ok(port::PushOutcome::NoUpstream);
-        };
         let push_urls = self
-            .remote_urls(repository, &upstream.remote)
+            .remote_urls(repository, remote)
             .map_err(|error| local_error(&error))?
             .push
             .len();
@@ -449,15 +474,11 @@ impl GitCli {
                 "--no-follow-tags",
                 "--recurse-submodules=no",
                 "--no-signed",
-                upstream.remote.as_str(),
-                &format!(
-                    "{}:{}",
-                    commit.map_or(upstream.branch_ref.as_str(), ObjectId::as_str),
-                    upstream.remote_ref
-                ),
+                remote,
+                &format!("{source}:{remote_ref}"),
             ]))
             .map_err(|error| network_error(&error))?;
-        let statuses = every_push_status("memory push", finished, &upstream.remote_ref, push_urls)
+        let statuses = every_push_status("memory push", finished, remote_ref, push_urls)
             .map_err(|error| network_error(&error))?;
         let mut pushed = false;
         let mut refused = None;
@@ -582,6 +603,11 @@ impl GitCli {
         before: Option<&ObjectId>,
         neutralizers: &[std::ffi::OsString],
     ) -> Result<(), MemoryRepoError> {
+        // A merge or rebase another process started while the commit was
+        // being built is caught here, before the user's index changes.
+        if self.memory_operation_in_progress(repository)? {
+            return Err(MemoryRepoError::OperationInProgress);
+        }
         // The user's index for `.engram` follows the commit before `HEAD`
         // moves: another process holding the index lock stops everything
         // here, with nothing committed.

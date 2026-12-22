@@ -1006,7 +1006,7 @@ fn commit_and_push(
     };
     match env
         .git
-        .push_confirmed(repository, &confirmed)
+        .push_confirmed(repository, &confirmed, &committed.target)
         .map_err(repo_error)?
     {
         PushOutcome::NoUpstream => Err(repo_error(MemoryRepoError::NoUpstream)),
@@ -1969,7 +1969,7 @@ mod tests {
     use omnifrons_adapters::git_cli::{GitCliOptions, GitEnv};
     use omnifrons_app::memory_repo::{
         ConfirmedCommit, FetchOutcome as RepoFetch, MemoryRepoError, MemoryRepoPort, PushOutcome,
-        RepoRemote, UpstreamManifest,
+        PushTarget, RepoRemote, UpstreamManifest,
     };
 
     /// What one status read did.
@@ -2016,8 +2016,9 @@ mod tests {
             &self,
             repository: &Path,
             commit: &str,
+            target: &PushTarget,
         ) -> Result<PushOutcome, MemoryRepoError> {
-            self.git.push_confirmed(repository, commit)
+            self.git.push_confirmed(repository, commit, target)
         }
 
         fn fetch_upstream(&self, repository: &Path) -> Result<RepoFetch, MemoryRepoError> {
@@ -2489,8 +2490,9 @@ mod tests {
             &self,
             repository: &Path,
             commit: &str,
+            target: &PushTarget,
         ) -> Result<PushOutcome, MemoryRepoError> {
-            self.git.push_confirmed(repository, commit)
+            self.git.push_confirmed(repository, commit, target)
         }
 
         fn fetch_upstream(&self, repository: &Path) -> Result<RepoFetch, MemoryRepoError> {
@@ -2589,8 +2591,9 @@ mod tests {
             &self,
             repository: &Path,
             commit: &str,
+            target: &PushTarget,
         ) -> Result<PushOutcome, MemoryRepoError> {
-            self.git.push_confirmed(repository, commit)
+            self.git.push_confirmed(repository, commit, target)
         }
 
         fn fetch_upstream(&self, repository: &Path) -> Result<RepoFetch, MemoryRepoError> {
@@ -2680,6 +2683,51 @@ mod tests {
                 "it stays local"
             );
         }
+    }
+
+    /// Another branch checked out between Publish's commit step and its push
+    /// never redirects the push (#298): the confirmed commit goes to the
+    /// remote ref of the branch it was built on, and the other branch's
+    /// upstream is left alone.
+    #[test]
+    fn a_branch_switch_before_the_push_never_redirects_it() {
+        let p = Published::new("switch-before-push");
+        let repo = p.device.repo();
+        p.git(&repo, &["branch", "other"]);
+        p.git(&repo, &["push", "-q", "-u", "origin", "other"]);
+        let other_before = p.git(&repo, &["rev-parse", "other"]);
+        p.device.modes(&["export-id=0123abcd"]);
+        let after = || {
+            p.git(&repo, &["checkout", "-q", "other"]);
+        };
+        let git = p.git_cli();
+        let env = PublicationEnv {
+            git: &CommitsAfter {
+                git: &git,
+                after: &after,
+            },
+            workspace: None,
+            run_end: RunEndSource::Fixed(None),
+        };
+        publish_memory(
+            &p.device.setup,
+            &p.device.executables,
+            &p.device.factory(),
+            &env,
+            NOW,
+        )
+        .expect("published");
+        let bare = p.root().join("bare.git");
+        assert_eq!(
+            p.git(&bare, &["rev-parse", "other"]),
+            other_before,
+            "the other branch's upstream is untouched"
+        );
+        assert!(
+            p.upstream_file(".engram/manifest.json")
+                .is_some_and(|manifest| manifest.contains("0123abcd")),
+            "the memory reached the branch it was built on"
+        );
     }
 
     #[test]

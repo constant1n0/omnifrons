@@ -123,9 +123,9 @@ Profile A is delivered for the pre-alpha, on Linux only, in two deliveries. Deli
   2. The commit object is made from that index.
   3. The user's index entries for `.engram` are set to it.
   4. The checked-out branch, named, advances only by a compare and swap from the commit it was built on.
-  5. The push carries exactly that commit, or, with nothing new, the tip the check ran on, never the branch's tip by then. A commit another process makes on the branch in between stays local.
+  5. The push carries exactly that commit, or, with nothing new, the tip the check ran on, never the branch's tip by then. It goes to the upstream of the branch it was built on, captured with it. A commit another process makes on the branch in between stays local, and a branch checked out in between never redirects the push.
 
-  A refusal leaves no commit and the user's index as it was. A write after the check stays in the working tree. A merge, rebase, cherry-pick or revert in progress, or a conflicted index, is refused first with `memory-operation-in-progress`, as `git commit` would refuse it.
+  A refusal leaves no commit and the user's index as it was. A write after the check stays in the working tree. A merge, rebase, cherry-pick or revert in progress, or a conflicted index, is refused with `memory-operation-in-progress`, as `git commit` would refuse it. That check runs first, and again right before the user's index changes, so an operation started while the commit was built is caught too.
 
   Another Git process can interfere in two ways:
   - It holds the index lock: the result is `memory-repo-busy`, with nothing committed.
