@@ -523,6 +523,34 @@ fn a_local_change_matching_the_pull_is_refused_and_kept() {
     }
 }
 
+/// A branch named `index` whose ref is locked is still taken back: Git's
+/// message names `refs/heads/index.lock`, which is not the index lock
+/// (#305).
+#[test]
+fn a_locked_ref_of_a_branch_named_index_is_taken_back() {
+    let f = Fixture::new("ff-index-branch");
+    let s = &f.sandbox;
+    let other = f.other();
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    s.git(&f.work, &["branch", "-m", "main", "index"]);
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    write(&f.work, ".git/refs/heads/index.lock", b"");
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::Busy)
+    );
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(
+        s.git(&f.work, &["status", "--porcelain"]),
+        "",
+        "the checkout was taken back"
+    );
+    assert!(!f.work.join(".engram/manifest.json").exists());
+}
+
 /// Local changes the fast-forward would overwrite are refused and kept.
 #[test]
 fn local_changes_in_the_way_are_refused_and_kept() {

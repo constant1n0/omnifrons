@@ -86,6 +86,10 @@ impl GitCli {
     }
 }
 
+/// Git's own words (under `LC_ALL=C`) for a lock file it could not create,
+/// never any path that merely ends in `.lock`.
+const LOCK_HELD: &str = ".lock': File exists";
+
 /// An error of a call that reaches the remote.
 fn network_error(error: &GitError) -> MemoryRepoError {
     match error {
@@ -513,9 +517,6 @@ impl MemoryRepoPort for GitCli {
         if merged.success() {
             return Ok(port::FastForward::Advanced);
         }
-        if merged.stderr.contains("index.lock") {
-            return Err(MemoryRepoError::Busy);
-        }
         if merged.stderr.contains("would be overwritten") {
             return Err(MemoryRepoError::LocalChanges);
         }
@@ -542,9 +543,14 @@ impl MemoryRepoPort for GitCli {
                     .args(["read-tree", "-m", "-u", commit.as_str(), head.as_str()]),
             )
             .map_err(|error| local_error(&error))?;
-        // Git's own words for a lock it could not take (LC_ALL=C), never any
-        // path that merely ends in `.lock`.
-        if taken_back.success() && merged.stderr.contains(".lock': File exists") {
+        // A lock the merge could not take is `Busy`: the index lock (the
+        // merge wrote nothing, and the take-back finds the same lock) or a
+        // branch ref's, whose checkout was just taken back. Which lock is
+        // never read from its path, so a branch named `index` is no index
+        // lock (#305).
+        if merged.stderr.contains(LOCK_HELD)
+            && (taken_back.success() || taken_back.stderr.contains(LOCK_HELD))
+        {
             return Err(MemoryRepoError::Busy);
         }
         Err(local_error(&merged.into_failure()))
