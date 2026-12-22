@@ -83,8 +83,10 @@ pub(super) enum ImportPrinted {
 }
 
 /// The answer of `engram sync --import` (Engram 3.7.2, `cmdSync`): the
-/// first line that is either documented answer. Any other output (an update
-/// banner, a warning) is skipped; no answer at all is `None`.
+/// first line that starts like either documented answer decides. Lines
+/// before it (an update banner, a warning) are skipped; a deciding line
+/// that is not exactly one of the two answers, or no such line, is `None`,
+/// so a malformed answer is never read as a count.
 pub(super) fn parse_import(stdout: &[u8]) -> Option<ImportPrinted> {
     let text = std::str::from_utf8(stdout).ok()?;
     let answer = text

@@ -126,7 +126,8 @@ impl EngramCli {
     ) -> Self {
         let limits = CliLimits {
             deadline,
-            // An import applies every pending chunk, so it gets longer.
+            // Only an import runs as a transfer: it applies every pending
+            // chunk, so it gets longer.
             transfer_deadline: deadline.saturating_mul(IMPORT_DEADLINE_FACTOR),
             stdout_limit: STDOUT_LIMIT,
         };
