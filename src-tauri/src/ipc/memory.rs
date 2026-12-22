@@ -605,7 +605,8 @@ fn ledger_key(target: &MemoryTarget) -> LedgerTarget {
     ledger_target(&target.repository, &target.project)
 }
 
-/// The last non-failed export of the configured `target` the ledger holds,
+/// The last export of the configured `target` that proves a publish
+/// (created or nothing new; never a receive or a failure) the ledger holds,
 /// as the domain's record. A ledger that does not exist (nothing was ever
 /// published) or cannot be read proves nothing, and neither does an entry
 /// of another project or repository. Reading never creates the file.

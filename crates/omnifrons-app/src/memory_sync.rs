@@ -138,6 +138,10 @@ pub enum LedgerOutcome {
     /// Anything else: a non-zero exit, a command that could not run or
     /// outlived its deadline, or an answer the manifest does not confirm.
     Failed,
+    /// A receive: Engram exited 0 and imported new chunks.
+    Imported,
+    /// A receive: Engram exited 0 with no new chunk to import.
+    NothingToImport,
 }
 
 impl LedgerOutcome {
@@ -148,6 +152,8 @@ impl LedgerOutcome {
             Self::Created => "created",
             Self::NothingNew => "nothing-new",
             Self::Failed => "failed",
+            Self::Imported => "imported",
+            Self::NothingToImport => "nothing-to-import",
         }
     }
 
@@ -158,8 +164,18 @@ impl LedgerOutcome {
             "created" => Some(Self::Created),
             "nothing-new" => Some(Self::NothingNew),
             "failed" => Some(Self::Failed),
+            "imported" => Some(Self::Imported),
+            "nothing-to-import" => Some(Self::NothingToImport),
             _ => None,
         }
+    }
+
+    /// Whether an entry with this outcome is publish evidence: an export
+    /// that created a chunk or had nothing new. A receive never is, and
+    /// neither is a failure.
+    #[must_use]
+    pub const fn proves_publish(self) -> bool {
+        matches!(self, Self::Created | Self::NothingNew)
     }
 }
 
@@ -222,9 +238,11 @@ pub trait MemoryLedger {
     /// made durable.
     fn append(&mut self, entry: &LedgerEntry) -> Result<(), LedgerError>;
 
-    /// The newest entry of `target` that did not fail: the last export that
-    /// proves a watermark for it. An entry of another target, or one that
-    /// records none, is never returned. `None` for a ledger without one.
+    /// The newest entry of `target` that proves a publish
+    /// ([`LedgerOutcome::proves_publish`]): the last export that proves a
+    /// watermark for it. A receive never does. An entry of another target,
+    /// or one that records none, is never returned. `None` for a ledger
+    /// without one.
     ///
     /// # Errors
     ///

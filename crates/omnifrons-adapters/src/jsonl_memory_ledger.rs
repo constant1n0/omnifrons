@@ -199,7 +199,7 @@ impl JsonlMemoryLedger {
     }
 
     /// Keep the last [`KEEP_ENTRIES`] lines (and, per target, the newest
-    /// entry that did not fail, wherever it is) when the ledger holds more than
+    /// export that proves a publish, wherever it is) when the ledger holds more than
     /// [`MAX_ENTRIES`], through a sibling file and a rename. Best effort: a
     /// ledger that cannot be read, or parsed, or rewritten is left as it is.
     fn compact(&self, between: impl FnOnce()) {
@@ -216,7 +216,7 @@ impl JsonlMemoryLedger {
         // The publish that counts, of every target, must outlive any run of
         // failures and any other target's entries.
         let proves = |entry: &LedgerEntry, target: &LedgerTarget| {
-            entry.outcome != LedgerOutcome::Failed && entry.target.as_ref() == Some(target)
+            entry.outcome.proves_publish() && entry.target.as_ref() == Some(target)
         };
         let mut older: Vec<usize> = Vec::new();
         let mut seen: Vec<&LedgerTarget> = Vec::new();
@@ -224,7 +224,7 @@ impl JsonlMemoryLedger {
             let Some(target) = entry.target.as_ref() else {
                 continue;
             };
-            if seen.contains(&target) || entry.outcome == LedgerOutcome::Failed {
+            if seen.contains(&target) || !entry.outcome.proves_publish() {
                 continue;
             }
             seen.push(target);
@@ -446,9 +446,11 @@ impl MemoryLedger for JsonlMemoryLedger {
     }
 
     fn last_publish(&self, target: &LedgerTarget) -> Result<Option<LedgerEntry>, LedgerError> {
-        Ok(self.entries()?.into_iter().rev().find(|entry| {
-            entry.outcome != LedgerOutcome::Failed && entry.target.as_ref() == Some(target)
-        }))
+        Ok(self
+            .entries()?
+            .into_iter()
+            .rev()
+            .find(|entry| entry.outcome.proves_publish() && entry.target.as_ref() == Some(target)))
     }
 }
 

@@ -478,6 +478,42 @@ fn compaction_keeps_the_last_publish_behind_a_run_of_failures() {
     assert_eq!(ledger.last_publish(&target()), Ok(Some(publish)));
 }
 
+/// A receive is recorded, but it is never publish evidence (#memory-receive):
+/// the last publish is the newest export of the target, even after a later
+/// receive, and compaction keeps that export behind a run of receives.
+#[test]
+fn a_receive_is_never_read_as_a_publish() {
+    let tmp = TempDir::new();
+    let mut ledger = JsonlMemoryLedger::open(tmp.ledger_path()).expect("opens");
+    let publish = entry(LedgerOutcome::Created, None, Some("cccccccc"), 1);
+    ledger.append(&publish).expect("appends");
+    let received = entry(
+        LedgerOutcome::Imported,
+        Some("cccccccc"),
+        Some("dddddddd"),
+        2,
+    );
+    ledger.append(&received).expect("appends");
+    let nothing = entry(
+        LedgerOutcome::NothingToImport,
+        Some("dddddddd"),
+        Some("dddddddd"),
+        3,
+    );
+    ledger.append(&nothing).expect("appends");
+    assert_eq!(ledger.last_publish(&target()), Ok(Some(publish.clone())));
+    for at in 4..=(MAX_ENTRIES as u64 + 2) {
+        ledger
+            .append(&entry(LedgerOutcome::Imported, None, Some("dddddddd"), at))
+            .expect("appends");
+    }
+    assert_eq!(
+        ledger.last_publish(&target()),
+        Ok(Some(publish)),
+        "compaction kept the export"
+    );
+}
+
 /// A pre-existing ledger and a stale staging file both end up owner-only.
 #[cfg(unix)]
 #[test]
