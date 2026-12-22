@@ -2530,6 +2530,10 @@ pub enum ShellErrorCode {
     MemoryExportConcurrent,
     /// `memory_publish`: a merge, rebase, cherry-pick or revert is in progress in the memory repository, or its index holds a conflict; nothing was committed or pushed. Finish or abort that operation, then publish again.
     MemoryOperationInProgress,
+    /// `memory_receive`: the memory repository and its remote each hold commits the other lacks, so the pull cannot fast-forward; nothing was changed. Reconcile them in Git first.
+    MemoryDiverged,
+    /// `memory_receive`: local changes in the memory repository (for example an unpublished export) would be overwritten by the pull; nothing was changed.
+    MemoryLocalChanges,
     /// `memory_publish`: the remote is ahead of the memory repository, so the push was refused (non-fast-forward): receive the memory first.
     MemoryReceiveFirst,
     /// `memory_publish`: the memory repository has no branch with an upstream to publish to.
@@ -8894,6 +8898,8 @@ mod tests {
                 ShellErrorCode::MemoryOperationInProgress,
                 "memory-operation-in-progress",
             ),
+            (ShellErrorCode::MemoryDiverged, "memory-diverged"),
+            (ShellErrorCode::MemoryLocalChanges, "memory-local-changes"),
             (ShellErrorCode::MemoryReceiveFirst, "memory-receive-first"),
             (ShellErrorCode::MemoryNoUpstream, "memory-no-upstream"),
             (ShellErrorCode::MemoryOffline, "memory-offline"),

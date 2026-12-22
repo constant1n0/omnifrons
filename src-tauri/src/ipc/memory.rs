@@ -848,6 +848,16 @@ fn repo_error(error: MemoryRepoError) -> ShellError {
             "another Git process is using the memory repository",
         ),
         E::ManifestUnconfirmed => return export_concurrent(),
+        E::Diverged => (
+            C::MemoryDiverged,
+            "the memory repository and its remote each hold changes the other lacks; reconcile \
+             them in Git (pull and resolve), then try again (nothing was changed)",
+        ),
+        E::LocalChanges => (
+            C::MemoryLocalChanges,
+            "the memory repository has local changes the remote's would overwrite; publish or \
+             set them aside first (nothing was changed)",
+        ),
         E::OperationInProgress => (
             C::MemoryOperationInProgress,
             "a merge, rebase, cherry-pick or revert is in progress in the memory repository; \
@@ -1969,8 +1979,8 @@ mod tests {
     use omnifrons_adapters::GitCli;
     use omnifrons_adapters::git_cli::{GitCliOptions, GitEnv};
     use omnifrons_app::memory_repo::{
-        ConfirmedCommit, FetchOutcome as RepoFetch, MemoryRepoError, MemoryRepoPort, PushOutcome,
-        PushTarget, RepoRemote, UpstreamManifest,
+        ConfirmedCommit, FastForward, FetchOutcome as RepoFetch, MemoryRepoError, MemoryRepoPort,
+        PushOutcome, PushTarget, RepoRemote, UpstreamManifest,
     };
 
     /// What one status read did.
@@ -2028,6 +2038,14 @@ mod tests {
                 self.slot_held_while_fetching.set(false);
             }
             self.git.fetch_upstream(repository)
+        }
+
+        fn fast_forward(
+            &self,
+            repository: &Path,
+            commit: &str,
+        ) -> Result<FastForward, MemoryRepoError> {
+            self.git.fast_forward(repository, commit)
         }
 
         fn manifest_at_upstream(
@@ -2500,6 +2518,14 @@ mod tests {
             self.git.fetch_upstream(repository)
         }
 
+        fn fast_forward(
+            &self,
+            repository: &Path,
+            commit: &str,
+        ) -> Result<FastForward, MemoryRepoError> {
+            self.git.fast_forward(repository, commit)
+        }
+
         fn manifest_at_upstream(
             &self,
             repository: &Path,
@@ -2599,6 +2625,14 @@ mod tests {
 
         fn fetch_upstream(&self, repository: &Path) -> Result<RepoFetch, MemoryRepoError> {
             self.git.fetch_upstream(repository)
+        }
+
+        fn fast_forward(
+            &self,
+            repository: &Path,
+            commit: &str,
+        ) -> Result<FastForward, MemoryRepoError> {
+            self.git.fast_forward(repository, commit)
         }
 
         fn manifest_at_upstream(

@@ -394,6 +394,65 @@ impl MemoryRepoPort for GitCli {
         }
     }
 
+    fn fast_forward(
+        &self,
+        repository: &Path,
+        commit: &str,
+    ) -> Result<port::FastForward, MemoryRepoError> {
+        self.memory_top_level(repository)?;
+        let commit = ObjectId::parse(commit).ok_or(MemoryRepoError::Unreadable)?;
+        if self.memory_upstream(repository)?.is_none() {
+            return Err(MemoryRepoError::NoUpstream);
+        }
+        if self.memory_operation_in_progress(repository)? {
+            return Err(MemoryRepoError::OperationInProgress);
+        }
+        let head = self
+            .resolve_commit(repository, "HEAD")
+            .map_err(|error| local_error(&error))?
+            .ok_or(MemoryRepoError::NoUpstream)?;
+        let ancestor = |a: &ObjectId, b: &ObjectId| {
+            self.is_ancestor(repository, a, b)
+                .map_err(|error| local_error(&error))
+        };
+        if head == commit || ancestor(&commit, &head)? {
+            return Ok(port::FastForward::UpToDate);
+        }
+        if !ancestor(&head, &commit)? {
+            return Err(MemoryRepoError::Diverged);
+        }
+        // The checkout writes the working tree, which may run a smudge
+        // filter: the filters stay off, as on every Publish call.
+        let neutralizers = self
+            .filter_neutralizers(repository)
+            .map_err(|error| local_error(&error))?;
+        let merged = self
+            .exec
+            .run(
+                self.local("memory fast-forward", repository)
+                    .args(&neutralizers)
+                    .args([
+                        "merge",
+                        "--ff-only",
+                        "--quiet",
+                        "--no-edit",
+                        "--no-verify",
+                        commit.as_str(),
+                    ]),
+            )
+            .map_err(|error| local_error(&error))?;
+        if merged.success() {
+            return Ok(port::FastForward::Advanced);
+        }
+        if merged.stderr.contains("index.lock") {
+            return Err(MemoryRepoError::Busy);
+        }
+        if merged.stderr.contains("would be overwritten") {
+            return Err(MemoryRepoError::LocalChanges);
+        }
+        Err(local_error(&merged.into_failure()))
+    }
+
     fn manifest_at_upstream(
         &self,
         repository: &Path,

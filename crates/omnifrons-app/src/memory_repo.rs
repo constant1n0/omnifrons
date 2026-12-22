@@ -74,6 +74,15 @@ pub enum MemoryRepoError {
     /// that operation first.
     #[error("a Git operation is in progress in the memory repository")]
     OperationInProgress,
+    /// The current branch and the fetched upstream head each hold commits
+    /// the other lacks: a fast-forward is impossible, and nothing is merged
+    /// or rewritten. A person reconciles them (RSP-001 D7).
+    #[error("the memory repository diverged from its upstream")]
+    Diverged,
+    /// Local changes the fast-forward would overwrite (for example an export
+    /// not yet published): nothing moved, and the changes are kept.
+    #[error("local changes in the memory repository are in the way")]
+    LocalChanges,
 }
 
 /// The result of committing `.engram/`.
@@ -109,6 +118,16 @@ pub struct PushTarget {
     pub remote: String,
     /// The full ref on the remote (`refs/heads/...`).
     pub remote_ref: String,
+}
+
+/// What a fast-forward to the fetched upstream head did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastForward {
+    /// The branch, its index and its working tree moved to the head.
+    Advanced,
+    /// The branch already holds the head (it may be ahead of it): nothing
+    /// moved.
+    UpToDate,
 }
 
 /// The result of pushing the current branch to its upstream.
@@ -450,6 +469,28 @@ pub trait MemoryRepoPort {
     /// [`MemoryRepoError::Offline`] when the remote cannot be reached, or
     /// another [`MemoryRepoError`].
     fn fetch_upstream(&self, repository: &Path) -> Result<FetchOutcome, MemoryRepoError>;
+
+    /// Fast-forward the current branch, its index and its working tree to
+    /// `commit` (the head [`Self::fetch_upstream`] returned): Receive's
+    /// pull. Never a merge commit, never a rewrite, and no repository filter
+    /// runs.
+    ///
+    /// # Errors
+    ///
+    /// - [`MemoryRepoError::NoUpstream`] on a detached `HEAD` or a branch
+    ///   without an upstream.
+    /// - [`MemoryRepoError::OperationInProgress`] for a merge, rebase,
+    ///   cherry-pick or revert in progress.
+    /// - [`MemoryRepoError::Diverged`] when the branch and `commit` each hold
+    ///   commits the other lacks.
+    /// - [`MemoryRepoError::LocalChanges`] when local changes are in the way.
+    /// - [`MemoryRepoError::Busy`] when another process holds the index
+    ///   lock.
+    /// - Another [`MemoryRepoError`].
+    ///
+    /// Whatever the error, nothing moved.
+    fn fast_forward(&self, repository: &Path, commit: &str)
+    -> Result<FastForward, MemoryRepoError>;
 
     /// `.engram/manifest.json` at the upstream head, at most
     /// [`MANIFEST_LIMIT_BYTES`] bytes. Reads what is already fetched.

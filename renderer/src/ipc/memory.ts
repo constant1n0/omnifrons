@@ -32,6 +32,8 @@ export const MEMORY_SHELL_CODES = [
   'memory-export-failed',
   'memory-export-concurrent',
   'memory-operation-in-progress',
+  'memory-diverged',
+  'memory-local-changes',
   'memory-receive-first',
   'memory-no-upstream',
   'memory-offline',
@@ -402,6 +404,10 @@ export const MEMORY_FAILURE_SENTENCES: Record<MemoryShellCode, string> = {
     'The memory manifest changed while this export ran, most likely through another Engram export, so nothing was committed or pushed. Publish again once it has finished.',
   'memory-operation-in-progress':
     'A merge, rebase, cherry-pick or revert is in progress in the memory repository. Finish or abort it in Git, then publish again; nothing was committed or pushed.',
+  'memory-diverged':
+    'The memory repository and its remote each have changes the other lacks. Reconcile them in Git, then receive again; nothing was changed.',
+  'memory-local-changes':
+    'The memory repository has local changes the remote’s would overwrite. Publish them or set them aside, then receive again; nothing was changed.',
   'memory-receive-first':
     'The remote has memory this device has not received. Receive the memory first, then publish again. Your export is recorded on this device.',
   'memory-no-upstream': 'The memory repository needs a branch with an upstream before it can be published.',

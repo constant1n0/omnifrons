@@ -15,8 +15,9 @@ mod support;
 use std::path::{Path, PathBuf};
 
 use omnifrons_app::memory_repo::{
-    COMMIT_MESSAGE, CommitOutcome, ConfirmedCommit, FetchOutcome, MANIFEST_LIMIT_BYTES,
-    MemoryRepoError, MemoryRepoPort, PushOutcome, PushTarget, UpstreamManifest,
+    COMMIT_MESSAGE, CommitOutcome, ConfirmedCommit, FastForward, FetchOutcome,
+    MANIFEST_LIMIT_BYTES, MemoryRepoError, MemoryRepoPort, PushOutcome, PushTarget,
+    UpstreamManifest,
 };
 
 use support::{Sandbox, write};
@@ -263,6 +264,135 @@ fn a_fetch_updates_the_tracking_ref() {
     );
     // The worktree and the branch did not move.
     assert_eq!(s.git(&f.work, &["rev-parse", "HEAD"]), before);
+}
+
+/// Fetch, then fast-forward: the branch, its index and its working tree
+/// move to the fetched upstream head (Receive's pull), never through a merge
+/// commit.
+#[test]
+fn a_fast_forward_moves_the_branch_to_the_fetched_head() {
+    let f = Fixture::new("ff-advance");
+    let s = &f.sandbox;
+    let other = f.other();
+    publish_manifest(s, &other, b"{\"v\":2}\n");
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Ok(FastForward::Advanced)
+    );
+    assert_eq!(head(s, &f.work), tip);
+    assert_eq!(
+        std::fs::read(f.work.join(".engram/manifest.json")).expect("manifest"),
+        b"{\"v\":2}\n"
+    );
+    assert_eq!(s.git(&f.work, &["status", "--porcelain"]), "");
+    // Again: nothing to move.
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Ok(FastForward::UpToDate)
+    );
+}
+
+/// A branch already at or ahead of the fetched head (unpushed local
+/// commits) is up to date: nothing moves.
+#[test]
+fn a_branch_ahead_of_the_fetched_head_is_up_to_date() {
+    let f = Fixture::new("ff-ahead");
+    let s = &f.sandbox;
+    let upstream = s.git(&f.work, &["rev-parse", "refs/remotes/origin/main"]);
+    write(&f.work, ".engram/manifest.json", b"{\"local\":1}\n");
+    s.git(&f.work, &["add", "-A"]);
+    s.git(&f.work, &["commit", "-q", "-m", "local"]);
+    let local = head(s, &f.work);
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &upstream),
+        Ok(FastForward::UpToDate)
+    );
+    assert_eq!(head(s, &f.work), local);
+}
+
+/// A branch that diverged from the fetched head is refused, never merged or
+/// rewritten, and nothing moves.
+#[test]
+fn a_diverged_branch_is_refused_and_nothing_moves() {
+    let f = Fixture::new("ff-diverged");
+    let s = &f.sandbox;
+    let other = f.other();
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    write(&f.work, "local.txt", b"local\n");
+    s.git(&f.work, &["add", "local.txt"]);
+    s.git(&f.work, &["commit", "-q", "-m", "local"]);
+    let local = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::Diverged)
+    );
+    assert_eq!(head(s, &f.work), local);
+}
+
+/// Local changes the fast-forward would overwrite are refused and kept.
+#[test]
+fn local_changes_in_the_way_are_refused_and_kept() {
+    let f = Fixture::new("ff-local-changes");
+    let s = &f.sandbox;
+    let other = f.other();
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    write(&f.work, ".engram/manifest.json", b"{\"mine\":1}\n");
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::LocalChanges)
+    );
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(
+        std::fs::read(f.work.join(".engram/manifest.json")).expect("manifest"),
+        b"{\"mine\":1}\n",
+        "the user's change is kept"
+    );
+}
+
+/// A merge or rebase in progress is refused before anything moves, and no
+/// repository filter runs on the checkout the fast-forward does.
+#[test]
+fn a_fast_forward_refuses_an_operation_and_runs_no_filter() {
+    let f = Fixture::new("ff-guards");
+    let s = &f.sandbox;
+    let marker = s.path("smudge-marker");
+    let other = f.other();
+    write(&other, ".gitattributes", b".engram/** filter=spy\n");
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    s.git(
+        &f.work,
+        &[
+            "config",
+            "filter.spy.smudge",
+            &format!("sh -c 'echo ran >> {}; cat'", marker.display()),
+        ],
+    );
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    let before = head(s, &f.work);
+    write(&f.work, ".git/MERGE_HEAD", format!("{before}\n").as_bytes());
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::OperationInProgress)
+    );
+    assert_eq!(head(s, &f.work), before);
+    std::fs::remove_file(f.work.join(".git/MERGE_HEAD")).expect("merge state gone");
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Ok(FastForward::Advanced)
+    );
+    assert!(!marker.exists(), "the smudge driver ran");
 }
 
 #[test]
