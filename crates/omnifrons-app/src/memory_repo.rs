@@ -93,8 +93,9 @@ pub enum CommitOutcome {
 pub struct ConfirmedCommit {
     /// Whether a commit was made.
     pub outcome: CommitOutcome,
-    /// The confirmed commit's full object name.
-    pub tip: Option<String>,
+    /// The confirmed commit's full object name: what a push must carry,
+    /// which is not necessarily the branch's tip by the time it runs.
+    pub commit: Option<String>,
 }
 
 /// The result of pushing the current branch to its upstream.
@@ -391,7 +392,7 @@ pub trait MemoryRepoPort {
     /// Push exactly `commit` (a full object name) to the current branch's
     /// upstream ref, fast-forward only; never forced. A commit made on the
     /// branch after it is not carried. Publish pushes the commit it
-    /// confirmed ([`ConfirmedCommit::tip`]), never whatever the branch
+    /// confirmed ([`ConfirmedCommit::commit`]), never whatever the branch
     /// holds by then.
     ///
     /// # Errors

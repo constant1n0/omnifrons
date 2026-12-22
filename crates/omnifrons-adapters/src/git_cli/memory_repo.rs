@@ -293,7 +293,7 @@ impl MemoryRepoPort for GitCli {
             // holds by then.
             return Ok(port::ConfirmedCommit {
                 outcome: port::CommitOutcome::NothingToCommit,
-                tip: before.map(|before| before.as_str().to_owned()),
+                commit: before.map(|before| before.as_str().to_owned()),
             });
         };
         self.advance_head(
@@ -305,7 +305,7 @@ impl MemoryRepoPort for GitCli {
         )?;
         Ok(port::ConfirmedCommit {
             outcome: port::CommitOutcome::Committed(commit.as_str().to_owned()),
-            tip: Some(commit.as_str().to_owned()),
+            commit: Some(commit.as_str().to_owned()),
         })
     }
 

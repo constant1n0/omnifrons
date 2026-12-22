@@ -999,13 +999,14 @@ fn commit_and_push(
         .map_err(repo_error)?;
     // The push carries exactly the commit whose manifest was confirmed: a
     // commit another process makes on the branch meanwhile never travels
-    // with it. A branch with no commit at all has nothing to publish.
-    let Some(tip) = committed.tip else {
-        return Ok(());
+    // with it. A branch with no commit at all cannot be published, as a
+    // push of it never could.
+    let Some(confirmed) = committed.commit else {
+        return Err(repo_error(MemoryRepoError::NoUpstream));
     };
     match env
         .git
-        .push_confirmed(repository, &tip)
+        .push_confirmed(repository, &confirmed)
         .map_err(repo_error)?
     {
         PushOutcome::NoUpstream => Err(repo_error(MemoryRepoError::NoUpstream)),

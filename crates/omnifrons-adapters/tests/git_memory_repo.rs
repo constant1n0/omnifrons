@@ -644,6 +644,44 @@ fn a_branch_switch_with_a_landed_but_failed_advance_is_busy() {
     assert_eq!(staged_engram(&f.sandbox, &f.work), "");
 }
 
+/// The confirmed commit is what a push must carry: the new commit when one
+/// was made, the tip the check ran on when nothing was new. `push_confirmed`
+/// pushes exactly it, even with another commit on the branch, and refuses
+/// a value that is not an object name.
+#[test]
+fn the_confirmed_commit_is_the_one_pushed() {
+    let f = Fixture::new("confirmed-push");
+    write(&f.work, ".engram/manifest.json", b"{\"one\":1}\n");
+    let made = f
+        .cli()
+        .commit_engram_confirmed(&f.work, &|_| true)
+        .expect("committed");
+    let CommitOutcome::Committed(id) = &made.outcome else {
+        panic!("a commit: {made:?}");
+    };
+    assert_eq!(made.commit.as_deref(), Some(id.as_str()));
+    let tip = head(&f.sandbox, &f.work);
+    let nothing = f
+        .cli()
+        .commit_engram_confirmed(&f.work, &|_| true)
+        .expect("nothing new");
+    assert_eq!(nothing.outcome, CommitOutcome::NothingToCommit);
+    assert_eq!(nothing.commit.as_deref(), Some(tip.as_str()));
+    // Another commit on the branch stays local.
+    write(&f.work, "elsewhere.txt", b"later\n");
+    f.sandbox.git(&f.work, &["add", "elsewhere.txt"]);
+    f.sandbox.git(&f.work, &["commit", "-q", "-m", "later"]);
+    assert_eq!(
+        f.cli().push_confirmed(&f.work, &tip),
+        Ok(PushOutcome::Pushed)
+    );
+    assert_eq!(f.sandbox.git(&f.bare, &["rev-parse", "main"]), tip);
+    assert_eq!(
+        f.cli().push_confirmed(&f.work, "not-an-object"),
+        Err(MemoryRepoError::Unreadable)
+    );
+}
+
 /// With no `.engram` at all there is nothing to stage: the check still
 /// decides, with no manifest, whether that is what it confirmed.
 #[test]
