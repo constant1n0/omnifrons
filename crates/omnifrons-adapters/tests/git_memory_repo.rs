@@ -640,6 +640,80 @@ fn a_fast_forward_refuses_a_bad_id_no_upstream_or_a_held_lock() {
     assert_eq!(head(s, &f.work), before, "nothing moved");
 }
 
+/// A staged change the pull would overwrite is refused as local changes,
+/// and neither `HEAD` nor the index moves (verifier probe, memory-receive).
+#[test]
+fn a_staged_change_in_the_way_is_refused_and_the_index_kept() {
+    let f = Fixture::new("ff-staged");
+    let s = &f.sandbox;
+    let other = f.other();
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    write(&f.work, ".engram/manifest.json", b"{\"mine\":1}\n");
+    s.git(&f.work, &["add", ".engram/manifest.json"]);
+    let before = head(s, &f.work);
+    let index_before = s.git(&f.work, &["diff", "--cached", "--stat"]);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::LocalChanges)
+    );
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(
+        s.git(&f.work, &["diff", "--cached", "--stat"]),
+        index_before
+    );
+}
+
+/// A local change to a file the pull does not touch survives it (verifier
+/// probe, memory-receive).
+#[test]
+fn an_unrelated_local_change_survives_a_fast_forward() {
+    let f = Fixture::new("ff-unrelated-change");
+    let s = &f.sandbox;
+    let other = f.other();
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    write(&f.work, "README.md", b"dirty\n");
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Ok(FastForward::Advanced)
+    );
+    assert_eq!(
+        std::fs::read(f.work.join("README.md")).expect("README"),
+        b"dirty\n"
+    );
+}
+
+/// A remote deletion of a file edited locally is refused as local changes,
+/// and the edit is kept (verifier probe, memory-receive).
+#[test]
+fn a_remote_deletion_of_a_locally_edited_file_is_refused() {
+    let f = Fixture::new("ff-remote-delete");
+    let s = &f.sandbox;
+    let other = f.other();
+    s.git(&other, &["rm", "-q", "README.md"]);
+    s.git(&other, &["commit", "-q", "-m", "rm"]);
+    s.git(&other, &["push", "-q", "origin", "main"]);
+    write(&f.work, "README.md", b"mine\n");
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::LocalChanges)
+    );
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(
+        std::fs::read(f.work.join("README.md")).expect("README"),
+        b"mine\n"
+    );
+}
+
 #[test]
 fn a_fetch_follows_a_remote_whose_history_was_rewritten() {
     let f = Fixture::new("fetch-rewritten");
