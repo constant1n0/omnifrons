@@ -485,7 +485,9 @@ pub trait MemoryRepoPort {
     ///   commits the other lacks.
     /// - [`MemoryRepoError::LocalChanges`] when local changes are in the way.
     /// - [`MemoryRepoError::Busy`] when another process holds the index
-    ///   lock.
+    ///   lock, `commit` is not the upstream tracking ref's head (it moved
+    ///   since the fetch, or never was), or the branch moved during the
+    ///   fast-forward: fetch again and retry.
     /// - Another [`MemoryRepoError`].
     ///
     /// Whatever the error, nothing moved.

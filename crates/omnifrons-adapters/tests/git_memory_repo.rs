@@ -574,6 +574,72 @@ fn a_fast_forward_refuses_an_operation_and_runs_no_filter() {
     assert!(!marker.exists(), "the smudge driver ran");
 }
 
+/// Only the fetched upstream head is fast-forwarded to: a commit that is
+/// not the head of the tracking ref (a stale fetch, or a commit of the
+/// user's own) is refused as `Busy` and nothing moves; Receive fetches
+/// again.
+#[test]
+fn a_commit_that_is_not_the_fetched_upstream_head_is_refused() {
+    let f = Fixture::new("ff-not-upstream");
+    let s = &f.sandbox;
+    let before = head(s, &f.work);
+    s.git(&f.work, &["checkout", "-q", "-b", "side"]);
+    write(&f.work, "side.txt", b"side\n");
+    s.git(&f.work, &["add", "side.txt"]);
+    s.git(&f.work, &["commit", "-q", "-m", "side"]);
+    let side = head(s, &f.work);
+    s.git(&f.work, &["checkout", "-q", "main"]);
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &side),
+        Err(MemoryRepoError::Busy)
+    );
+    assert_eq!(head(s, &f.work), before, "nothing moved");
+}
+
+/// The documented refusals before anything moves: a malformed commit id is
+/// `Unreadable`; a detached `HEAD` or a branch without an upstream is
+/// `NoUpstream`; an index lock held by another Git process is `Busy`.
+#[test]
+fn a_fast_forward_refuses_a_bad_id_no_upstream_or_a_held_lock() {
+    let f = Fixture::new("ff-refusals");
+    let s = &f.sandbox;
+    let other = f.other();
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    let before = head(s, &f.work);
+    assert_eq!(
+        f.cli().fast_forward(&f.work, "not-a-commit"),
+        Err(MemoryRepoError::Unreadable),
+        "a malformed id"
+    );
+
+    write(&f.work, ".git/index.lock", b"");
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::Busy),
+        "a held index lock"
+    );
+    std::fs::remove_file(f.work.join(".git/index.lock")).expect("lock released");
+    assert_eq!(head(s, &f.work), before);
+
+    s.git(&f.work, &["checkout", "-q", "--detach"]);
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::NoUpstream),
+        "a detached HEAD"
+    );
+    s.git(&f.work, &["checkout", "-q", "main"]);
+    s.git(&f.work, &["branch", "--unset-upstream"]);
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::NoUpstream),
+        "a branch without an upstream"
+    );
+    assert_eq!(head(s, &f.work), before, "nothing moved");
+}
+
 #[test]
 fn a_fetch_follows_a_remote_whose_history_was_rewritten() {
     let f = Fixture::new("fetch-rewritten");

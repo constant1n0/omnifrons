@@ -428,8 +428,18 @@ impl MemoryRepoPort for GitCli {
     ) -> Result<port::FastForward, MemoryRepoError> {
         self.memory_top_level(repository)?;
         let commit = ObjectId::parse(commit).ok_or(MemoryRepoError::Unreadable)?;
-        if self.memory_upstream(repository)?.is_none() {
+        let Some(upstream) = self.memory_upstream(repository)? else {
             return Err(MemoryRepoError::NoUpstream);
+        };
+        // Only the fetched upstream head: a tracking ref that moved since
+        // the fetch (another fetch) or a commit that never was its head is
+        // refused, and Receive fetches again.
+        let tracked = self
+            .resolve_commit(repository, &upstream.tracking_ref)
+            .map_err(|error| local_error(&error))?
+            .ok_or(MemoryRepoError::NoUpstream)?;
+        if tracked != commit {
+            return Err(MemoryRepoError::Busy);
         }
         if self.memory_operation_in_progress(repository)? {
             return Err(MemoryRepoError::OperationInProgress);
