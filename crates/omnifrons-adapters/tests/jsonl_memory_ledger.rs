@@ -508,6 +508,11 @@ fn a_receive_is_never_read_as_a_publish() {
             .expect("appends");
     }
     assert_eq!(
+        lines(&tmp).len(),
+        KEEP_ENTRIES + 2,
+        "compacted once: the kept export, the newest half and one append"
+    );
+    assert_eq!(
         ledger.last_publish(&target()),
         Ok(Some(publish)),
         "compaction kept the export"
