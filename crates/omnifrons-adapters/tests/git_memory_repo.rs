@@ -425,6 +425,48 @@ fn a_squash_merge_option_still_advances_the_branch() {
     );
 }
 
+/// A branch ref locked by another Git process (or left locked by one that
+/// was killed) makes the merge write the index and working tree and then
+/// fail to move the branch: the checkout is taken back, so nothing moves,
+/// and the answer is `Busy` (Codex review of #300).
+#[test]
+fn a_locked_branch_ref_is_busy_and_the_checkout_is_taken_back() {
+    let f = Fixture::new("ff-ref-lock");
+    let s = &f.sandbox;
+    let other = f.other();
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    write(&f.work, "unrelated.txt", b"mine\n");
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    write(&f.work, ".git/refs/heads/main.lock", b"");
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::Busy)
+    );
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(
+        s.git(&f.work, &["status", "--porcelain"]),
+        "?? unrelated.txt",
+        "nothing staged or changed but the user's own file"
+    );
+    assert!(
+        !f.work.join(".engram/manifest.json").exists(),
+        "no pulled manifest"
+    );
+
+    std::fs::remove_file(f.work.join(".git/refs/heads/main.lock")).expect("lock released");
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Ok(FastForward::Advanced)
+    );
+    assert_eq!(
+        std::fs::read(f.work.join("unrelated.txt")).expect("kept"),
+        b"mine\n"
+    );
+}
+
 /// Local changes the fast-forward would overwrite are refused and kept.
 #[test]
 fn local_changes_in_the_way_are_refused_and_kept() {

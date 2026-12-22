@@ -459,6 +459,32 @@ impl MemoryRepoPort for GitCli {
         if merged.stderr.contains("would be overwritten") {
             return Err(MemoryRepoError::LocalChanges);
         }
+        // A branch another process moved after the checks above is refused
+        // by the merge; the next Receive classifies it afresh.
+        let moved = self
+            .resolve_commit(repository, "HEAD")
+            .map_err(|error| local_error(&error))?;
+        if moved.as_ref() != Some(&head) {
+            return Err(MemoryRepoError::Busy);
+        }
+        // The merge writes the index and the working tree before it moves
+        // the branch, so a branch ref it could not update (another Git
+        // process holds its lock, or a killed one left it) leaves the pulled
+        // changes checked out on the unmoved branch. Take them back with the
+        // same two-tree switch, from `commit` to `head`: a path the merge
+        // did not reach already matches `head` and is kept, and so is a
+        // local change of the user's, as the merge kept it.
+        let taken_back = self
+            .exec
+            .run(
+                self.local("memory fast-forward take-back", repository)
+                    .args(&neutralizers)
+                    .args(["read-tree", "-m", "-u", commit.as_str(), head.as_str()]),
+            )
+            .map_err(|error| local_error(&error))?;
+        if taken_back.success() && merged.stderr.contains(".lock") {
+            return Err(MemoryRepoError::Busy);
+        }
         Err(local_error(&merged.into_failure()))
     }
 
