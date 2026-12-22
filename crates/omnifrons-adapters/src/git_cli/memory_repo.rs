@@ -434,6 +434,15 @@ impl MemoryRepoPort for GitCli {
                     .args([
                         "merge",
                         "--ff-only",
+                        // The user's configuration never changes what the
+                        // pull does: no autostash (it would reapply local
+                        // changes with conflicts and still succeed), no
+                        // squash (the working tree would move without the
+                        // branch), and an ignored file in the way is
+                        // refused, never overwritten.
+                        "--no-autostash",
+                        "--no-squash",
+                        "--no-overwrite-ignore",
                         "--quiet",
                         "--no-edit",
                         "--no-verify",

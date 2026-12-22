@@ -335,6 +335,96 @@ fn a_diverged_branch_is_refused_and_nothing_moves() {
     assert_eq!(head(s, &f.work), local);
 }
 
+/// The user's Git configuration never changes what the pull does
+/// (Codex review of #300): with `merge.autoStash`, local changes in the way
+/// are still refused, never stashed and reapplied with conflicts; nothing
+/// moves and no stash is left.
+#[test]
+fn an_autostash_configuration_never_stashes_local_changes() {
+    let f = Fixture::new("ff-autostash");
+    let s = &f.sandbox;
+    // Both clones track the manifest; the other one publishes a new one
+    // while this one edits it without publishing (a tracked change).
+    publish_manifest(s, &f.work, b"{\"base\":1}\n");
+    let other = f.other();
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    let before = head(s, &f.work);
+    write(&f.work, ".engram/manifest.json", b"{\"mine\":1}\n");
+    s.git(&f.work, &["config", "merge.autoStash", "true"]);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::LocalChanges)
+    );
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(
+        std::fs::read(f.work.join(".engram/manifest.json")).expect("manifest"),
+        b"{\"mine\":1}\n",
+        "the user's change is kept"
+    );
+    assert_eq!(
+        s.git(&f.work, &["ls-files", "--unmerged"]),
+        "",
+        "no conflict"
+    );
+    assert_eq!(s.git(&f.work, &["stash", "list"]), "", "no stash left");
+}
+
+/// A local file Git ignores, which the pull would bring in as tracked, is
+/// refused as local changes and kept, never overwritten (Codex review of
+/// #300).
+#[test]
+fn an_ignored_local_file_the_pull_would_overwrite_is_refused() {
+    let f = Fixture::new("ff-ignored");
+    let s = &f.sandbox;
+    let other = f.other();
+    write(&other, "notes.txt", b"theirs\n");
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    write(&f.work, ".git/info/exclude", b"notes.txt\n");
+    write(&f.work, "notes.txt", b"mine\n");
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::LocalChanges)
+    );
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(
+        std::fs::read(f.work.join("notes.txt")).expect("notes"),
+        b"mine\n",
+        "the ignored file is kept"
+    );
+}
+
+/// A configured `--squash` merge option never leaves the branch behind
+/// while the working tree moves: the branch advances to the fetched head
+/// (Codex review of #300).
+#[test]
+fn a_squash_merge_option_still_advances_the_branch() {
+    let f = Fixture::new("ff-squash");
+    let s = &f.sandbox;
+    let other = f.other();
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    s.git(&f.work, &["config", "branch.main.mergeOptions", "--squash"]);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Ok(FastForward::Advanced)
+    );
+    assert_eq!(head(s, &f.work), tip, "the branch moved");
+    assert_eq!(
+        s.git(&f.work, &["status", "--porcelain"]),
+        "",
+        "nothing staged"
+    );
+}
+
 /// Local changes the fast-forward would overwrite are refused and kept.
 #[test]
 fn local_changes_in_the_way_are_refused_and_kept() {
