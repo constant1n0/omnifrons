@@ -992,6 +992,70 @@ describe('HandoffSection received state vector (S4, S5)', () => {
     )
     expect(screen.queryByLabelText('Claimed')).toBeNull()
   })
+
+  it('offers Receive memory on that refusal; after it, the user claims again: nothing is chained', async () => {
+    let claims = 0
+    const calls = mount(
+      answers({
+        handoff_list_remote: REMOTE_LIST,
+        handoff_receive_preview: { ...RECEIVED, vector: VECTOR },
+        handoff_claim: () => {
+          claims += 1
+          return Promise.reject({ code: 'memory-import-pending', message: 'import memory first' })
+        },
+        memory_receive: {
+          schema: 'omnifrons.memory/1',
+          state: 'uncertain',
+          reason: 'export-unproven',
+          posture: 'manual',
+          watermark: null,
+          counts: { localChunks: 1, remoteChunks: 1, pendingImport: 0 },
+          engram: null,
+          binary: 'approved',
+          repository: null,
+          project: null,
+          readAt: 1_800_000_000,
+          lastPublishedAt: null,
+          visibilityUnverified: false,
+        },
+      }),
+    )
+    fireEvent.click(button('List remote handoffs'))
+    fireEvent.click(await screen.findByRole('button', { name: `Preview ${HID}` }))
+    await screen.findByRole('region', { name: 'Received handoff' })
+    expect(screen.queryByLabelText('Receive memory first')).toBeNull()
+
+    fireEvent.click(button('Claim handoff'))
+    const offer = await screen.findByLabelText('Receive memory first')
+    fireEvent.click(within(offer).getByRole('button', { name: 'Receive memory' }))
+
+    expect((await within(offer).findByRole('status')).textContent).toBe('Memory received. Claim the handoff again.')
+    expect(argsOf(calls, 'memory_receive')).toEqual([{}])
+    expect(claims).toBe(1)
+  })
+
+  it('shows a refused receive in the memory vocabulary and leaves the button usable', async () => {
+    mount(
+      answers({
+        handoff_list_remote: REMOTE_LIST,
+        handoff_receive_preview: { ...RECEIVED, vector: VECTOR },
+        handoff_claim: () => Promise.reject({ code: 'memory-import-pending', message: 'import memory first' }),
+        memory_receive: () => Promise.reject({ code: 'memory-diverged', message: 'SHELL TEXT' }),
+      }),
+    )
+    fireEvent.click(button('List remote handoffs'))
+    fireEvent.click(await screen.findByRole('button', { name: `Preview ${HID}` }))
+    await screen.findByRole('region', { name: 'Received handoff' })
+    fireEvent.click(button('Claim handoff'))
+    const offer = await screen.findByLabelText('Receive memory first')
+
+    fireEvent.click(within(offer).getByRole('button', { name: 'Receive memory' }))
+
+    const alert = await within(offer).findByRole('alert')
+    expect(alert.textContent).toMatch(/each have changes the other lacks/)
+    expect(alert.textContent).not.toContain('SHELL TEXT')
+    expect((within(offer).getByRole('button', { name: 'Receive memory' }) as HTMLButtonElement).disabled).toBe(false)
+  })
 })
 
 describe('the publish-memory-first proposal (RSP-001-R9, sender side)', () => {

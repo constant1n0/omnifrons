@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { stripControlCharacters } from './controlCharacters'
 import { PlainTextLine } from './PlainTextLine'
 import { PROMPT_MAX_BYTES, promptByteLength } from './promptLimits'
-import { memoryFailureSentence, memoryPublish } from './ipc/memory'
+import { memoryFailureSentence, memoryPublish, memoryReceive, memoryReceiveFailureSentence } from './ipc/memory'
 import {
   HANDOFF_OPT_IN_CLASSES,
   handoffApprove,
@@ -507,6 +507,45 @@ function MemoryProposal() {
       {state.kind === 'published' && (
         <p role="status">Memory published. Prepare the handoff again so it carries the published memory.</p>
       )}
+      {state.kind === 'refused' && <p role="alert">{state.text}</p>}
+    </div>
+  )
+}
+
+/**
+ * RSP-001-R9, receiver side: the claim was refused because this device has
+ * not imported the sender's memory, so receiving it is offered. Only the
+ * click receives, and the claim is never retried by itself: once the memory
+ * is received, the user claims again (two explicit actions).
+ */
+function MemoryReceiveOffer() {
+  const [state, setState] = useState<{ kind: 'idle' | 'receiving' | 'received' } | { kind: 'refused'; text: string }>({
+    kind: 'idle',
+  })
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
+  const receive = () => {
+    setState({ kind: 'receiving' })
+    memoryReceive().then(
+      () => {
+        if (mounted.current) setState({ kind: 'received' })
+      },
+      (error: unknown) => {
+        if (mounted.current) setState({ kind: 'refused', text: memoryReceiveFailureSentence(error) })
+      },
+    )
+  }
+  return (
+    <div aria-label="Receive memory first">
+      <button type="button" onClick={receive} disabled={state.kind === 'receiving'}>
+        {state.kind === 'receiving' ? 'Receiving memory…' : 'Receive memory'}
+      </button>
+      {state.kind === 'received' && <p role="status">Memory received. Claim the handoff again.</p>}
       {state.kind === 'refused' && <p role="alert">{state.text}</p>}
     </div>
   )
@@ -1242,6 +1281,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
           <HandoffErrorLine failure={failure} />
         </p>
       )}
+      {failure?.kind === 'handoff' && failure.error.code === 'memory-import-pending' && <MemoryReceiveOffer />}
 
       <button
         type="button"

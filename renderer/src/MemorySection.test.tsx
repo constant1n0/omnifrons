@@ -433,6 +433,62 @@ describe('MemorySection', () => {
       expect(screen.getAllByLabelText('Memory visibility warning').length).toBe(1)
     })
 
+    it('receives on the click only, busy meanwhile, then shows the fresh status', async () => {
+      const calls: string[] = []
+      let finish: (value: unknown) => void = () => {}
+      mockIPC((cmd) => {
+        calls.push(cmd)
+        if (cmd === 'memory_receive') {
+          return new Promise((resolve) => {
+            finish = resolve
+          })
+        }
+        return status(READY)
+      })
+      render(<MemorySection />)
+      const receive = () => screen.getByRole('button', { name: /^Receiv/ }) as HTMLButtonElement
+      await waitFor(() => expect(receive().disabled).toBe(false))
+      expect(calls).toEqual(['memory_status'])
+      fireEvent.click(receive())
+      await waitFor(() => expect(receive().textContent).toBe('Receiving memory…'))
+      expect(receive().disabled).toBe(true)
+      expect(publishButton().disabled).toBe(true)
+      finish(status({ ...READY, counts: { localChunks: 3, remoteChunks: 3, pendingImport: 0 } }))
+      await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Memory received.'))
+      expect(calls).toEqual(['memory_status', 'memory_receive'])
+      expect(receive().textContent).toBe('Receive memory')
+      expect(receive().disabled).toBe(false)
+    })
+
+    it('keeps Receive off until a repository is configured and the binary approved', async () => {
+      mockIPC(() => status())
+      render(<MemorySection />)
+      await waitFor(() => expect(stateLine()).toContain('uncertain'))
+      expect((screen.getByRole('button', { name: /^Receiv/ }) as HTMLButtonElement).disabled).toBe(true)
+    })
+
+    it.each([
+      ['memory-diverged', /each have changes the other lacks/],
+      ['memory-import-incomplete', /not complete/],
+      ['memory-engram-unsupported', /nothing was received/i],
+    ])('says a refused receive (%s) in plain words and reads the state again', async (code, sentence) => {
+      let reads = 0
+      mockIPC((cmd) => {
+        if (cmd === 'memory_receive') return Promise.reject({ code, message: 'SHELL TEXT' })
+        reads += 1
+        return status(READY)
+      })
+      render(<MemorySection />)
+      const receive = () => screen.getByRole('button', { name: /^Receiv/ }) as HTMLButtonElement
+      await waitFor(() => expect(receive().disabled).toBe(false))
+      fireEvent.click(receive())
+      const alert = await screen.findByRole('alert')
+      expect(alert.textContent).toMatch(sentence)
+      expect(alert.textContent).not.toContain('SHELL TEXT')
+      await waitFor(() => expect(reads).toBe(2))
+      await waitFor(() => expect(receive().disabled).toBe(false))
+    })
+
     it.each([
       ['memory-receive-first', /receive the memory first/i],
       ['memory-no-upstream', /upstream/],

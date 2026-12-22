@@ -22,7 +22,11 @@ import {
   memoryFailureSentence,
   memoryPickAndProbe,
   memoryPublish,
+  memoryPublishInFlight,
+  memoryReceive,
+  memoryReceiveFailureSentence,
   memoryStatus,
+  onMemoryPublishSettled,
 } from './memory'
 
 afterEach(() => {
@@ -201,6 +205,77 @@ describe('publishing', () => {
     expect(memoryFailureSentence({ code: 'memory-receive-first', message: 'M' })).toMatch(/receive the memory first/i)
     expect(memoryFailureSentence({ code: 'memory-no-upstream', message: 'M' })).toMatch(/upstream/)
     expect(memoryFailureSentence({ code: 'authority-conflict', message: 'M' })).toMatch(/workspace’s own repository/)
+  })
+})
+
+describe('receiving', () => {
+  it('invokes memory_receive with no arguments and reads the fresh status', async () => {
+    const answer = {
+      ...STATUS_WIRE,
+      state: 'uncertain',
+      reason: 'export-unproven',
+      counts: { localChunks: 2, remoteChunks: 2, pendingImport: 0 },
+    }
+    const calls = answering(answer)
+    expect(await memoryReceive()).toEqual(answer)
+    expect(calls).toEqual([{ cmd: 'memory_receive', args: {} }])
+  })
+
+  it('reads the answer as strictly as the status, and passes a rejection through', async () => {
+    answering({ ...STATUS_WIRE, visibilityUnverified: null })
+    await expect(memoryReceive()).rejects.toBeInstanceOf(MemoryPayloadError)
+    const error = { code: 'memory-diverged', message: 'M' }
+    mockIPC(() => Promise.reject(error))
+    await expect(memoryReceive()).rejects.toEqual(error)
+  })
+
+  it('counts as in flight like a publish (the shell holds one slot for both) and settles the listeners', async () => {
+    let finish: (value: unknown) => void = () => {}
+    mockIPC(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve
+        }),
+    )
+    let settled = 0
+    const stop = onMemoryPublishSettled(() => {
+      settled += 1
+    })
+    const receiving = memoryReceive()
+    expect(memoryPublishInFlight()).toBe(true)
+    finish(STATUS_WIRE)
+    await receiving
+    expect(memoryPublishInFlight()).toBe(false)
+    expect(settled).toBe(1)
+    stop()
+  })
+
+  it('says what a refused receive did in its own words, never that something was published or pushed', () => {
+    for (const code of [
+      'memory-conflicted',
+      'authority-conflict',
+      'memory-operation-in-progress',
+      'memory-no-upstream',
+      'memory-offline',
+      'memory-auth-failed',
+      'memory-repo-busy',
+      'memory-ledger-unavailable',
+      'memory-engram-unsupported',
+    ]) {
+      const sentence = memoryReceiveFailureSentence({ code, message: 'SHELL TEXT' })
+      expect(sentence, code).not.toMatch(/publish|pushed|SHELL TEXT/i)
+      expect(sentence, code).not.toBe(memoryFailureSentence({ code, message: 'M' }))
+    }
+    for (const code of ['memory-diverged', 'memory-local-changes', 'memory-import-failed', 'memory-import-incomplete']) {
+      expect(memoryReceiveFailureSentence({ code, message: 'M' }), code).toBe(
+        memoryFailureSentence({ code, message: 'M' }),
+      )
+    }
+    const stopped = memoryReceiveFailureSentence({ code: 'memory-receive-interrupted', message: 'M' })
+    expect(stopped).toMatch(/stopped unexpectedly/i)
+    expect(stopped).not.toMatch(/nothing was/i)
+    expect(memoryReceiveFailureSentence({ code: 'memory-import-incomplete', message: 'M' })).toMatch(/not complete/i)
+    expect(memoryReceiveFailureSentence('boom')).toBe('Something unexpected went wrong.')
   })
 })
 

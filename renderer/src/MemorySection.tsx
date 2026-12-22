@@ -9,6 +9,8 @@ import {
   memoryFailureSentence,
   memoryPickAndProbe,
   memoryPublish,
+  memoryReceive,
+  memoryReceiveFailureSentence,
   memoryStatus,
   type MemoryBinaryState,
   type MemoryProbe,
@@ -25,7 +27,7 @@ const BINARY_SENTENCES: Record<MemoryBinaryState, string> = {
 }
 
 /** What the last action left to say. */
-type Note = { kind: 'refused'; text: string } | { kind: 'closed' } | { kind: 'published' } | null
+type Note = { kind: 'refused'; text: string } | { kind: 'closed' } | { kind: 'published' } | { kind: 'received' } | null
 
 /** A UTC unix time as plain text: `2026-12-20 14:05 UTC`. */
 function formatUtc(unixSecs: number): string {
@@ -63,7 +65,8 @@ export function MemorySection() {
   // The first status read is in flight when the section mounts.
   const [busy, setBusy] = useState(true)
   const [note, setNote] = useState<Note>(null)
-  const [publishing, setPublishing] = useState(false)
+  // The slot action running: a publish or a receive (the shell runs one at a time).
+  const [running, setRunning] = useState<'publish' | 'receive' | null>(null)
   const mounted = useRef(true)
   const edited = useRef(false)
   // The newest request's number: only its answer is shown, so an older
@@ -185,27 +188,34 @@ export function MemorySection() {
     )
   }
 
-  /** Publish on the click: the shell exports, records, commits and pushes, then answers a fresh status. */
-  const publish = () => {
+  /**
+   * Publish or receive on the click. Publish: the shell exports, records,
+   * commits and pushes. Receive: it fetches, fast-forwards, imports and
+   * records. Either answers a fresh status.
+   */
+  const transfer = (action: 'publish' | 'receive') => {
     setBusy(true)
-    setPublishing(true)
+    setRunning(action)
     setNote(null)
     latest.current += 1
     const request = latest.current
-    memoryPublish().then(
+    const call = action === 'publish' ? memoryPublish : memoryReceive
+    call().then(
       (answer) => {
         if (!mounted.current || request !== latest.current) return
         setBusy(false)
-        setPublishing(false)
+        setRunning(null)
         adopt(answer)
-        setNote({ kind: 'published' })
+        setNote({ kind: action === 'publish' ? 'published' : 'received' })
       },
       (error: unknown) => {
         if (!mounted.current || request !== latest.current) return
         // The failure is shown, and the state is read again: an export
-        // that was recorded before a refused push already changed it.
-        setPublishing(false)
-        setNote({ kind: 'refused', text: memoryFailureSentence(error) })
+        // recorded before a refused push, or a pull before a failed
+        // import, already changed it.
+        setRunning(null)
+        const text = action === 'publish' ? memoryFailureSentence(error) : memoryReceiveFailureSentence(error)
+        setNote({ kind: 'refused', text })
         latest.current += 1
         settle(memoryStatus(), latest.current)
       },
@@ -293,8 +303,11 @@ export function MemorySection() {
       <button type="button" disabled={busy} onClick={refresh}>
         Refresh
       </button>
-      <button type="button" disabled={busy || !canPublish} onClick={publish}>
-        {publishing ? 'Publishing memory…' : 'Publish memory'}
+      <button type="button" disabled={busy || !canPublish} onClick={() => transfer('publish')}>
+        {running === 'publish' ? 'Publishing memory…' : 'Publish memory'}
+      </button>
+      <button type="button" disabled={busy || !canPublish} onClick={() => transfer('receive')}>
+        {running === 'receive' ? 'Receiving memory…' : 'Receive memory'}
       </button>
       {probe !== null && (
         <div aria-label="Chosen program">
@@ -317,6 +330,7 @@ export function MemorySection() {
       )}
       {note?.kind === 'closed' && <p role="status">No file was chosen.</p>}
       {note?.kind === 'published' && <p role="status">Memory published.</p>}
+      {note?.kind === 'received' && <p role="status">Memory received.</p>}
     </section>
   )
 }

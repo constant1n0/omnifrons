@@ -316,7 +316,12 @@ export async function memoryApprove(candidateId: CandidateId): Promise<MemorySta
   return readStatus('memory_approve', await invoke('memory_approve', { candidateId }))
 }
 
-/** Publishes this window has started that have not settled, from any entry point (the Memory section or the run-end proposal). */
+/**
+ * Publishes and receives this window has started that have not settled, from
+ * any entry point (the Memory section, the run-end proposal, the handoff).
+ * Both hold the shell's one Publish slot, so a status read meanwhile does
+ * not fetch.
+ */
 let publishesInFlight = 0
 const publishSettledListeners = new Set<() => void>()
 
@@ -343,9 +348,37 @@ const publishSettledListeners = new Set<() => void>()
  * `memory-config-unavailable`.
  */
 export async function memoryPublish(): Promise<MemoryStatus> {
+  return holdingTheSlot(async () => readStatus('memory_publish', await invoke('memory_publish')))
+}
+
+/**
+ * Receive the memory now (RSP-001 Receive). Only the user's click may call
+ * this: Omnifrons never receives on its own. The shell fetches the memory
+ * repository, fast-forwards it (never a merge), imports it with the approved
+ * Engram, records the import on this device, and answers a fresh status.
+ * Invokes `memory_receive` with no arguments. It holds the shell's one
+ * Publish slot, so it counts as in flight ({@link memoryPublishInFlight}).
+ *
+ * # Errors
+ * Rejects with `memory-repository-invalid` (not configured),
+ * `memory-not-engram` (the binary is not approved), `memory-config-unavailable`,
+ * `memory-engram-unsupported`, `memory-conflicted`, `authority-conflict`,
+ * `memory-ledger-unavailable`, `memory-import-failed`,
+ * `memory-import-incomplete` (chunks still pending import after it),
+ * `memory-diverged`, `memory-local-changes`, `memory-operation-in-progress`,
+ * `memory-no-upstream`, `memory-offline`, `memory-auth-failed`,
+ * `memory-repo-busy`, `memory-repo-unusable` or `memory-receive-interrupted`
+ * (its task stopped unexpectedly).
+ */
+export async function memoryReceive(): Promise<MemoryStatus> {
+  return holdingTheSlot(async () => readStatus('memory_receive', await invoke('memory_receive')))
+}
+
+/** Run `work` counted as in flight; the listeners run when the last one settles. */
+async function holdingTheSlot(work: () => Promise<MemoryStatus>): Promise<MemoryStatus> {
   publishesInFlight += 1
   try {
-    return readStatus('memory_publish', await invoke('memory_publish'))
+    return await work()
   } finally {
     publishesInFlight -= 1
     if (publishesInFlight === 0) {
@@ -354,14 +387,14 @@ export async function memoryPublish(): Promise<MemoryStatus> {
   }
 }
 
-/** Whether a publish started by this window is still running. The shell answers a status read during one without a fetch, so such a read proves nothing. */
+/** Whether a publish or a receive started by this window is still running. The shell answers a status read during one without a fetch, so such a read proves nothing. */
 export function memoryPublishInFlight(): boolean {
   return publishesInFlight > 0
 }
 
 /**
- * Call `listener` each time the last running publish settles, whether it
- * succeeded or failed. It runs before the settled publish's own caller
+ * Call `listener` each time the last running publish or receive settles,
+ * whether it succeeded or failed. It runs before the settled publish's own caller
  * continues. Returns the unsubscribe function.
  */
 export function onMemoryPublishSettled(listener: () => void): () => void {
@@ -437,6 +470,33 @@ export const MEMORY_FAILURE_SENTENCES: Record<MemoryShellCode, string> = {
     'The receive stopped unexpectedly, so what it did is not known. Check the Memory status before you receive again.',
   'memory-receive-first-unrecorded':
     'The remote has memory this device has not received. Receive the memory first, then publish again. This device could not record your export, so check the Memory status before you do.',
+}
+
+/** Receive's own words where the publish sentence would say something a receive did not do. */
+const MEMORY_RECEIVE_SENTENCES: Partial<Record<MemoryShellCode, string>> = {
+  'memory-conflicted': 'The memory manifest has an unresolved merge conflict. Resolve it in Git first; nothing was imported.',
+  'authority-conflict':
+    'The memory repository is the workspace’s own repository, so it cannot hold your memory. Nothing was received; use a separate private repository.',
+  'memory-operation-in-progress':
+    'A merge, rebase, cherry-pick or revert is in progress in the memory repository. Finish or abort it in Git, then receive again; nothing was changed.',
+  'memory-no-upstream': 'The memory repository needs a branch with an upstream before memory can be received from it.',
+  'memory-offline': 'The memory repository’s remote could not be reached. Nothing was received.',
+  'memory-auth-failed': 'The memory repository’s remote refused the credentials Git holds. Nothing was received.',
+  'memory-repo-busy':
+    'Another Git process is using the memory repository, or it changed while this receive ran. Receive again in a moment; nothing was changed.',
+  'memory-ledger-unavailable':
+    'This device’s record of memory syncs could not be written or read. Check the Memory status to see what was done.',
+  'memory-engram-unsupported':
+    'This Engram version has not been validated by Omnifrons, or its version could not be read, so nothing was received or imported.',
+}
+
+/** A rejected receive, as one fixed sentence: Receive's own where the publish one would mislead, else {@link memoryFailureSentence}. */
+export function memoryReceiveFailureSentence(error: unknown): string {
+  if (isShellError(error)) {
+    const own = (MEMORY_RECEIVE_SENTENCES as Record<string, string | undefined>)[error.code]
+    if (own !== undefined) return own
+  }
+  return memoryFailureSentence(error)
 }
 
 /** The warning of RSP-001-R10: shown whenever the memory repository has a remote nobody proved private. */
