@@ -34,6 +34,9 @@ export const MEMORY_SHELL_CODES = [
   'memory-operation-in-progress',
   'memory-diverged',
   'memory-local-changes',
+  // `memory_receive`'s import failed, or left chunks pending import.
+  'memory-import-failed',
+  'memory-import-incomplete',
   'memory-receive-first',
   'memory-no-upstream',
   'memory-offline',
@@ -47,6 +50,8 @@ export const MEMORY_SHELL_CODES = [
   'memory-engram-unsupported',
   // `memory_publish`'s own task stopped (it panicked): what it did is not known.
   'memory-publish-interrupted',
+  // `memory_receive`'s own task stopped (it panicked): what it did is not known.
+  'memory-receive-interrupted',
   // `memory-receive-first`, when this device also could not record its export.
   'memory-receive-first-unrecorded',
 ] as const
@@ -408,6 +413,10 @@ export const MEMORY_FAILURE_SENTENCES: Record<MemoryShellCode, string> = {
     'The memory repository and its remote each have changes the other lacks. Reconcile them in Git, then receive again; nothing was changed.',
   'memory-local-changes':
     'The memory repository has local changes the remote’s would overwrite. Publish them or set them aside, then receive again; nothing was changed.',
+  'memory-import-failed':
+    'Engram could not import the memory, or the memory manifest could not be read. Anything imported before the failure stays imported. Check the memory repository, then receive again.',
+  'memory-import-incomplete':
+    'Engram finished, but some memory is still waiting to be imported, so the receive is not complete. A chunk may be missing from the memory repository: receive again after the sender publishes.',
   'memory-receive-first':
     'The remote has memory this device has not received. Receive the memory first, then publish again. Your export is recorded on this device.',
   'memory-no-upstream': 'The memory repository needs a branch with an upstream before it can be published.',
@@ -424,6 +433,8 @@ export const MEMORY_FAILURE_SENTENCES: Record<MemoryShellCode, string> = {
     'This Engram version has not been validated by Omnifrons, or its version could not be read, so nothing was exported or published.',
   'memory-publish-interrupted':
     'The publish stopped unexpectedly, so what it did is not known. Check the Memory status before you publish again.',
+  'memory-receive-interrupted':
+    'The receive stopped unexpectedly, so what it did is not known. Check the Memory status before you receive again.',
   'memory-receive-first-unrecorded':
     'The remote has memory this device has not received. Receive the memory first, then publish again. This device could not record your export, so check the Memory status before you do.',
 }

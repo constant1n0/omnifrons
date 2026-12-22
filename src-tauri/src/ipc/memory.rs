@@ -30,8 +30,8 @@ use omnifrons_app::memory_repo::{
     RemoteUrl, RepoRemote, UpstreamManifest,
 };
 use omnifrons_app::memory_sync::{
-    ExportOutcome, LedgerEntry, LedgerOutcome, LedgerTarget, MemoryLedger as _, MemorySyncError,
-    MemorySyncPort as _,
+    ExportOutcome, ImportOutcome, LedgerEntry, LedgerOutcome, LedgerTarget, MemoryLedger as _,
+    MemorySyncError, MemorySyncPort as _,
 };
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::memory_sync::{
@@ -1111,6 +1111,209 @@ pub fn publish_memory(
     .map(|(status, _)| status)
 }
 
+/// The R12 command of a receive, as a fixed argv with no path.
+fn import_command(project: &str) -> Vec<String> {
+    ["engram", "sync", "--import", "--project", project]
+        .map(str::to_string)
+        .to_vec()
+}
+
+fn receive_refusal_for_version() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::MemoryEngramUnsupported,
+        "this Engram version is not validated by Omnifrons, or its version could not be read; \
+         nothing was fetched or imported",
+    )
+}
+
+fn import_failed() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::MemoryImportFailed,
+        "Engram's import failed or answered something undocumented, or the memory manifest \
+         could not be read; chunks imported before the failure stay imported. Check the memory \
+         repository, then receive again",
+    )
+}
+
+fn import_incomplete() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::MemoryImportIncomplete,
+        "Engram's import ended, but chunks are still pending import, or the status could not be \
+         read to confirm it; a chunk file may be missing from the memory repository. Receive \
+         again once the sender has published",
+    )
+}
+
+/// [`repo_error`] in Receive's words where Publish's would mislead.
+fn receive_repo_error(error: MemoryRepoError) -> ShellError {
+    match error {
+        MemoryRepoError::NoUpstream => ShellError::new(
+            ShellErrorCode::MemoryNoUpstream,
+            "the memory repository needs a branch with an upstream to receive from",
+        ),
+        MemoryRepoError::OperationInProgress => ShellError::new(
+            ShellErrorCode::MemoryOperationInProgress,
+            "a merge, rebase, cherry-pick or revert is in progress in the memory repository; \
+             finish or abort it, then receive again (nothing was changed)",
+        ),
+        other => repo_error(other),
+    }
+}
+
+/// RSP-001 D7 for Receive: a conflicted manifest blocks until a person
+/// resolves it.
+fn refuse_conflicted_receive(cli: &EngramCli, repository: &Path) -> Result<(), ShellError> {
+    match cli.manifest(repository) {
+        Ok(ManifestState::Conflicted) => Err(ShellError::new(
+            ShellErrorCode::MemoryConflicted,
+            "the memory manifest holds a merge conflict; resolve it first (nothing was imported)",
+        )),
+        Ok(_) => Ok(()),
+        Err(MemorySyncError::Unapproved) => Err(not_approved()),
+        Err(MemorySyncError::Unavailable) => Err(repo_error(MemoryRepoError::Unavailable)),
+        Err(MemorySyncError::Unreadable) => Err(import_failed()),
+    }
+}
+
+/// The steps of Receive that need the one Publish slot: the refusals, the
+/// fetch and fast-forward, the import, its ledger entry and the status
+/// read that confirms it.
+fn receive_steps(
+    setup: &MemorySetup,
+    executables: &ExecutableState,
+    factory: EngineFactory<'_>,
+    env: &PublicationEnv<'_>,
+    now: u64,
+) -> Result<(), ShellError> {
+    let view = setup.resolve(executables).map_err(config_unavailable)?;
+    let Some(target) = view.target else {
+        return Err(ShellError::new(
+            ShellErrorCode::MemoryRepositoryInvalid,
+            "the memory repository is not configured",
+        ));
+    };
+    let BinaryStanding::Approved { path, digest } = view.binary else {
+        return Err(not_approved());
+    };
+    let cli = factory(path, digest);
+    // S3d: an Engram outside the supported range may migrate its store, so
+    // nothing but its version is ever asked of it.
+    match cli.version() {
+        Ok(version) if is_supported_engram_version(version) => {}
+        Err(MemorySyncError::Unapproved) => return Err(not_approved()),
+        Ok(_) | Err(_) => return Err(receive_refusal_for_version()),
+    }
+    refuse_conflicted_receive(&cli, &target.repository)?;
+    // RSP-001-R10: the memory must not travel with the product.
+    let (_, equal) = remote_facts(env, &target.repository).map_err(repo_error)?;
+    if equal {
+        return Err(ShellError::new(
+            ShellErrorCode::AuthorityConflict,
+            "the memory repository is the workspace's own repository",
+        ));
+    }
+    // An import that could not be recorded never runs (R12).
+    let mut ledger = JsonlMemoryLedger::open(setup.ledger_path().to_path_buf())
+        .map_err(|_| ledger_unavailable())?;
+    let before = cli
+        .chunk_ids(&target.repository)
+        .map_err(|_| import_failed())?
+        .last()
+        .cloned();
+    let fetched = match env
+        .git
+        .fetch_upstream(&target.repository)
+        .map_err(receive_repo_error)?
+    {
+        RepoFetch::Fetched(commit) => commit,
+        RepoFetch::NoUpstream => return Err(receive_repo_error(MemoryRepoError::NoUpstream)),
+    };
+    env.git
+        .fast_forward(&target.repository, &fetched)
+        .map_err(receive_repo_error)?;
+    // D7 again: the pulled manifest may hold a conflict someone pushed.
+    refuse_conflicted_receive(&cli, &target.repository)?;
+    let after = cli
+        .chunk_ids(&target.repository)
+        .ok()
+        .and_then(|ids| ids.last().cloned());
+    let imported = cli.import(&target.repository, &target.project);
+    // Engram answers success also for a chunk file it could not find, so
+    // only a status with nothing pending confirms the import.
+    let pending = match imported {
+        Ok(_) => cli
+            .status(&target.repository, &target.project)
+            .ok()
+            .map(|counts| counts.pending_import),
+        Err(_) => None,
+    };
+    let outcome = match (imported, pending) {
+        (Ok(ImportOutcome::Imported { .. }), Some(0)) => LedgerOutcome::Imported,
+        (Ok(ImportOutcome::NothingToImport), Some(0)) => LedgerOutcome::NothingToImport,
+        _ => LedgerOutcome::Failed,
+    };
+    let recorded = ledger.append(&LedgerEntry {
+        target: Some(ledger_key(&target)),
+        command: import_command(&target.project),
+        outcome,
+        watermark_before: before,
+        watermark_after: after,
+        at_unix_secs: now,
+    });
+    match imported {
+        Err(MemorySyncError::Unapproved) => return Err(not_approved()),
+        Err(_) => return Err(import_failed()),
+        Ok(_) if pending != Some(0) => return Err(import_incomplete()),
+        Ok(_) => {}
+    }
+    recorded.map_err(|_| ledger_unavailable())
+}
+
+/// Receive the memory on the user's click (RSP-001 Receive), and only
+/// then: refusals first (configured, approved, supported version, D7, R10,
+/// a ledger to record in), then a fetch and a fast-forward of the memory
+/// repository (never a merge or a rewrite), D7 on the pulled manifest,
+/// `engram sync --import --project`, a status read that must show nothing
+/// pending import, and one R12 ledger entry for the import whatever it did.
+/// A receive stopped before its import ran records nothing, as a publish
+/// stopped before its export does. The answer is a fresh status. Receives
+/// take the one Publish slot: they never overlap a publish or a status
+/// fetch.
+///
+/// Blocking: it runs Engram and Git, and fetches.
+///
+/// # Errors
+///
+/// The configuration codes (`memory-repository-invalid`,
+/// `memory-not-engram`, `memory-config-unavailable`),
+/// `memory-engram-unsupported`, `memory-conflicted`, `authority-conflict`,
+/// `memory-ledger-unavailable`, `memory-import-failed`,
+/// `memory-import-incomplete`, and the Git codes of [`repo_error`]
+/// (`memory-diverged` and `memory-local-changes` among them).
+pub fn receive_memory(
+    setup: &MemorySetup,
+    executables: &ExecutableState,
+    factory: EngineFactory<'_>,
+    env: &PublicationEnv<'_>,
+    now: u64,
+) -> Result<MemoryStatusDto, ShellError> {
+    let _slot = setup.publish_slot();
+    let steps = receive_steps(setup, executables, factory, env, now);
+    // The fast-forward changed the repository: no earlier fetch describes
+    // it, whatever the steps end in.
+    setup.forget_fetch();
+    steps?;
+    observe_inner(
+        setup,
+        executables,
+        factory,
+        Some(env),
+        FetchPlan::Always,
+        now,
+    )
+    .map(|(status, _)| status)
+}
+
 fn unknown_candidate() -> ShellError {
     ShellError::new(
         ShellErrorCode::NoCandidate,
@@ -1202,6 +1405,35 @@ pub async fn memory_publish(app: AppHandle) -> Result<MemoryStatusDto, ShellErro
         with_publication_env(&app, |env| {
             let env = env.ok_or_else(|| repo_error(MemoryRepoError::Unavailable))?;
             publish_memory(&setup, &executables, &EngramCli::new, env, unix_now())
+        })
+    })
+    .await?
+}
+
+/// What `memory_receive` answers when its blocking task panicked. The
+/// receive may have pulled, imported or recorded before it stopped, so the
+/// sentence says nothing about what was done.
+fn receive_interrupted() -> impl FnOnce() -> ShellError {
+    task_panicked(
+        ShellErrorCode::MemoryReceiveInterrupted,
+        "the receive stopped unexpectedly; check the Memory status to see what was done",
+    )
+}
+
+/// Receive the memory now: the user's click, and nothing else, calls this.
+///
+/// # Errors
+///
+/// As [`receive_memory`]; `memory-repo-unusable` when Git cannot be
+/// located; `memory-receive-interrupted` when its blocking task panicked.
+#[tauri::command]
+pub async fn memory_receive(app: AppHandle) -> Result<MemoryStatusDto, ShellError> {
+    run_blocking(receive_interrupted(), move || {
+        let setup = app.state::<MemorySetup>();
+        let executables = app.state::<ExecutableState>();
+        with_publication_env(&app, |env| {
+            let env = env.ok_or_else(|| repo_error(MemoryRepoError::Unavailable))?;
+            receive_memory(&setup, &executables, &EngramCli::new, env, unix_now())
         })
     })
     .await?
@@ -1974,7 +2206,7 @@ mod tests {
 
     use super::{
         FETCH_REUSE_SECS, PublicationEnv, RunEndSource, observe_publication, publish_memory,
-        read_memory_status,
+        read_memory_status, receive_memory,
     };
     use omnifrons_adapters::GitCli;
     use omnifrons_adapters::git_cli::{GitCliOptions, GitEnv};
@@ -2886,6 +3118,319 @@ mod tests {
         let sentence = super::receive_first_unrecorded().message;
         assert!(sentence.contains("could not record"), "{sentence}");
         assert!(!sentence.contains("is recorded"), "{sentence}");
+    }
+
+    /// The other device's published manifest, as Receive pulls it.
+    const RECEIVED_MANIFEST: &str = "{\"version\":1,\"chunks\":[{\"id\":\"e5f6a7b8\"}]}\n";
+
+    impl Published {
+        fn receive(
+            &self,
+            workspace: Option<&Path>,
+            now: u64,
+        ) -> Result<MemoryStatusDto, ShellErrorCode> {
+            let git = self.git_cli();
+            let env = PublicationEnv {
+                git: &git,
+                workspace,
+                run_end: RunEndSource::Fixed(None),
+            };
+            receive_memory(
+                &self.device.setup,
+                &self.device.executables,
+                &self.device.factory(),
+                &env,
+                now,
+            )
+            .map_err(|error| error.code)
+        }
+
+        /// The argv of every `engram sync --import` the fake ran, with the
+        /// directory it ran in.
+        fn imports(&self) -> Vec<(Vec<String>, PathBuf)> {
+            std::fs::read_to_string(self.root().join("data").join("fake").join("calls.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|call| call["argv"][1] == "--import")
+                .map(|call| {
+                    let argv = serde_json::from_value(call["argv"].clone()).expect("argv");
+                    let cwd = PathBuf::from(call["cwd"].as_str().expect("cwd"));
+                    (argv, cwd)
+                })
+                .collect()
+        }
+
+        fn ledger_entries(&self) -> Vec<serde_json::Value> {
+            self.ledger_lines()
+                .iter()
+                .map(|line| serde_json::from_str(line).expect("a ledger line"))
+                .collect()
+        }
+
+        fn head_of(&self, dir: &Path) -> String {
+            self.git(dir, &["rev-parse", "HEAD"])
+        }
+
+        fn upstream_head(&self) -> String {
+            self.git(&self.root().join("bare.git"), &["rev-parse", "main"])
+        }
+    }
+
+    /// RSP-001 Receive: the user's click fetches the memory repository,
+    /// fast-forwards it, imports with the approved Engram (`sync --import
+    /// --project <p>` in the repository), records one R12 entry and answers
+    /// a fresh status with nothing pending import. A receive is never
+    /// publish evidence.
+    #[test]
+    fn receiving_pulls_imports_records_and_reads_the_status() {
+        let p = Published::new("receive-happy");
+        p.push_from_other(".engram/manifest.json", RECEIVED_MANIFEST);
+        p.device
+            .modes(&["import-count=1", "counts=0,1,1", "import-clears-pending"]);
+        let repo = p.device.repo();
+
+        let status = p.receive(None, NOW).expect("received");
+
+        assert_eq!(p.head_of(&repo), p.upstream_head(), "fast-forwarded");
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".engram/manifest.json")).expect("pulled"),
+            RECEIVED_MANIFEST
+        );
+        let imports = p.imports();
+        assert_eq!(imports.len(), 1, "one import");
+        assert_eq!(imports[0].0, ["sync", "--import", "--project", "omnifrons"]);
+        assert_eq!(
+            std::fs::canonicalize(&imports[0].1).expect("cwd"),
+            std::fs::canonicalize(&repo).expect("repo"),
+            "run in the memory repository"
+        );
+        let ledger = p.ledger_entries();
+        assert_eq!(ledger.len(), 1, "{ledger:?}");
+        assert_eq!(ledger[0]["outcome"], "imported");
+        assert_eq!(
+            ledger[0]["command"],
+            serde_json::json!(["engram", "sync", "--import", "--project", "omnifrons"])
+        );
+        assert_eq!(ledger[0]["watermarkBefore"], serde_json::Value::Null);
+        assert_eq!(ledger[0]["watermarkAfter"], "e5f6a7b8");
+        assert_eq!(ledger[0]["atUnixSecs"], NOW);
+        assert_eq!(
+            status.counts.as_ref().map(|counts| counts.pending_import),
+            Some(0)
+        );
+        assert_eq!(status.last_published_at, None, "a receive is no publish");
+    }
+
+    /// Nothing to import is a success with its own ledger entry, and nothing
+    /// moves.
+    #[test]
+    fn nothing_to_receive_is_a_success_with_its_own_ledger_entry() {
+        let p = Published::new("receive-nothing");
+        let repo = p.device.repo();
+        let head = p.head_of(&repo);
+        let status = p.receive(None, NOW).expect("nothing to import is no error");
+        assert_eq!(p.head_of(&repo), head);
+        assert_eq!(p.imports().len(), 1, "Engram was asked");
+        let ledger = p.ledger_entries();
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(ledger[0]["outcome"], "nothing-to-import");
+        assert_eq!(status.last_published_at, None);
+    }
+
+    /// An import that leaves chunks pending (a chunk file missing from the
+    /// repository: Engram still answers success) is incomplete, recorded as
+    /// failed, never a success; the pull stays, and receiving again once the
+    /// chunks import completes it.
+    #[test]
+    fn chunks_left_pending_make_the_receive_incomplete_until_a_later_one() {
+        let p = Published::new("receive-incomplete");
+        p.push_from_other(".engram/manifest.json", RECEIVED_MANIFEST);
+        p.device.modes(&["import-count=1", "counts=0,1,1"]);
+        let repo = p.device.repo();
+
+        assert_eq!(
+            p.receive(None, NOW),
+            Err(ShellErrorCode::MemoryImportIncomplete)
+        );
+        assert_eq!(p.head_of(&repo), p.upstream_head(), "the pull stays");
+        let ledger = p.ledger_entries();
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(ledger[0]["outcome"], "failed");
+        assert_eq!(ledger[0]["watermarkAfter"], "e5f6a7b8");
+
+        p.device
+            .modes(&["import-count=1", "counts=0,1,1", "import-clears-pending"]);
+        p.receive(None, NOW + 1)
+            .expect("received on the second try");
+        let ledger = p.ledger_entries();
+        assert_eq!(ledger.len(), 2);
+        assert_eq!(ledger[1]["outcome"], "imported");
+        assert_eq!(ledger[1]["watermarkBefore"], "e5f6a7b8");
+    }
+
+    /// A failed import, an undocumented answer and one that could not run
+    /// in time are each `memory-import-failed` and a failed ledger entry.
+    #[test]
+    fn a_failed_import_is_reported_and_recorded() {
+        for mode in ["import-fail", "import-garbage"] {
+            let p = Published::new("receive-failed");
+            p.push_from_other(".engram/manifest.json", RECEIVED_MANIFEST);
+            p.device.modes(&[mode, "counts=0,1,1"]);
+            assert_eq!(
+                p.receive(None, NOW),
+                Err(ShellErrorCode::MemoryImportFailed),
+                "{mode}"
+            );
+            let ledger = p.ledger_entries();
+            assert_eq!(ledger.len(), 1, "{mode}");
+            assert_eq!(ledger[0]["outcome"], "failed", "{mode}");
+        }
+    }
+
+    /// A memory repository that diverged from its remote, or whose local
+    /// changes the pull would overwrite, is refused with the Receive codes
+    /// (#memory-receive T2's mapping): nothing moves, nothing is imported
+    /// and nothing is recorded.
+    #[test]
+    fn a_diverged_or_changed_repository_is_refused_before_any_import() {
+        let p = Published::new("receive-diverged");
+        p.push_from_other(".engram/manifest.json", RECEIVED_MANIFEST);
+        let repo = p.device.repo();
+        std::fs::write(repo.join("local.txt"), "local\n").expect("local file");
+        p.git(&repo, &["add", "local.txt"]);
+        p.git(&repo, &["commit", "-q", "-m", "local"]);
+        let local = p.head_of(&repo);
+        assert_eq!(p.receive(None, NOW), Err(ShellErrorCode::MemoryDiverged));
+        assert_eq!(p.head_of(&repo), local);
+        assert!(p.imports().is_empty() && p.ledger_lines().is_empty());
+
+        let p = Published::new("receive-local-changes");
+        p.push_from_other(".engram/manifest.json", RECEIVED_MANIFEST);
+        let repo = p.device.repo();
+        std::fs::create_dir_all(repo.join(".engram")).expect(".engram");
+        std::fs::write(
+            repo.join(".engram/manifest.json"),
+            "{\"version\":1,\"chunks\":[]}\n",
+        )
+        .expect("local manifest");
+        let head = p.head_of(&repo);
+        assert_eq!(
+            p.receive(None, NOW),
+            Err(ShellErrorCode::MemoryLocalChanges)
+        );
+        assert_eq!(p.head_of(&repo), head);
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".engram/manifest.json")).expect("kept"),
+            "{\"version\":1,\"chunks\":[]}\n",
+            "the local change is kept"
+        );
+        assert!(p.imports().is_empty() && p.ledger_lines().is_empty());
+    }
+
+    /// The refusals run before anything moves or is imported: an Engram
+    /// outside the supported range, a conflicted manifest (D7, before the
+    /// pull and in the pulled one), a branch with no upstream, and the
+    /// workspace's own repository (R10).
+    #[test]
+    fn receiving_refuses_before_anything_is_imported() {
+        let refused = |p: &Published, expected: ShellErrorCode, label: &str| {
+            let repo = p.device.repo();
+            let head = p.head_of(&repo);
+            assert_eq!(p.receive(None, NOW), Err(expected), "{label}");
+            assert_eq!(p.head_of(&repo), head, "{label}: nothing moved");
+            assert!(p.imports().is_empty(), "{label}: nothing imported");
+            assert!(p.ledger_lines().is_empty(), "{label}: nothing recorded");
+        };
+        for mode in ["version=3.8.0", "version-garbage"] {
+            let p = Published::new("receive-version");
+            p.push_from_other(".engram/manifest.json", RECEIVED_MANIFEST);
+            p.device.modes(&[mode, "import-count=1"]);
+            refused(&p, ShellErrorCode::MemoryEngramUnsupported, mode);
+        }
+
+        let p = Published::new("receive-conflicted");
+        p.push_from_other(".engram/manifest.json", RECEIVED_MANIFEST);
+        let repo = p.device.repo();
+        std::fs::create_dir_all(repo.join(".engram")).expect(".engram");
+        std::fs::write(
+            repo.join(".engram/manifest.json"),
+            "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> other\n",
+        )
+        .expect("conflicted manifest");
+        let tracking = p.git(&repo, &["rev-parse", "refs/remotes/origin/main"]);
+        refused(
+            &p,
+            ShellErrorCode::MemoryConflicted,
+            "a conflicted manifest",
+        );
+        assert_eq!(
+            p.git(&repo, &["rev-parse", "refs/remotes/origin/main"]),
+            tracking,
+            "nothing was fetched"
+        );
+
+        let p = Published::new("receive-pulled-conflict");
+        p.push_from_other(
+            ".engram/manifest.json",
+            "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> other\n",
+        );
+        let repo = p.device.repo();
+        assert_eq!(p.receive(None, NOW), Err(ShellErrorCode::MemoryConflicted));
+        assert!(p.imports().is_empty() && p.ledger_lines().is_empty());
+        assert_eq!(
+            p.head_of(&repo),
+            p.upstream_head(),
+            "the pull is a fast-forward"
+        );
+
+        let p = Published::new("receive-no-upstream");
+        p.git(&p.device.repo(), &["branch", "--unset-upstream"]);
+        refused(&p, ShellErrorCode::MemoryNoUpstream, "no upstream");
+
+        let p = Published::new("receive-r10");
+        let workspace = p.workspace(&p.bare());
+        let repo = p.device.repo();
+        let head = p.head_of(&repo);
+        assert_eq!(
+            p.receive(Some(&workspace), NOW),
+            Err(ShellErrorCode::AuthorityConflict)
+        );
+        assert_eq!(p.head_of(&repo), head);
+        assert!(p.imports().is_empty() && p.ledger_lines().is_empty());
+    }
+
+    /// Receive takes the one Publish slot: it never overlaps a publish or a
+    /// status fetch.
+    #[test]
+    fn a_receive_waits_for_the_publish_slot() {
+        let p = Published::new("receive-serialized");
+        let runs = p.device.runs();
+        let slot = p.device.setup.publish_slot();
+        std::thread::scope(|scope| {
+            let receiving = scope.spawn(|| p.receive(None, NOW));
+            // A receive that ignored the slot would have reached Engram by now.
+            std::thread::sleep(Duration::from_millis(1500));
+            assert_eq!(p.device.runs(), runs, "the receive waits for the slot");
+            drop(slot);
+            assert!(receiving.join().expect("joined").is_ok());
+        });
+        assert_eq!(p.imports().len(), 1, "it ran once the slot was free");
+    }
+
+    /// A panic in the receive task says nothing about what was done.
+    #[test]
+    fn a_panicking_receive_task_does_not_say_nothing_happened() {
+        let error: crate::ipc::dto::ShellError = tauri::async_runtime::block_on(
+            super::run_blocking(super::receive_interrupted(), || -> () {
+                panic!("the receive task panics")
+            }),
+        )
+        .expect_err("the task panicked");
+        assert_eq!(error.code, ShellErrorCode::MemoryReceiveInterrupted);
+        let message = error.message.to_lowercase();
+        assert!(message.contains("stopped unexpectedly"), "{message}");
+        assert!(!message.contains("nothing was"), "{message}");
     }
 
     /// A panic in the publish task says nothing about what was done.

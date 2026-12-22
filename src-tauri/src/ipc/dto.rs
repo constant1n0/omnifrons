@@ -2534,6 +2534,10 @@ pub enum ShellErrorCode {
     MemoryDiverged,
     /// `memory_receive`: local changes in the memory repository (for example an unpublished export) would be overwritten by the pull; nothing was changed.
     MemoryLocalChanges,
+    /// `memory_receive`: Engram's import failed, could not run, outlived its deadline or answered something undocumented, or the memory manifest could not be read. Chunks imported before the failure stay imported; receive again once the cause is fixed.
+    MemoryImportFailed,
+    /// `memory_receive`: Engram's import ended, but chunks are still pending import (for example a chunk file missing from the memory repository), or the status could not be read to confirm it. The receive is not complete.
+    MemoryImportIncomplete,
     /// `memory_publish`: the remote is ahead of the memory repository, so the push was refused (non-fast-forward): receive the memory first.
     MemoryReceiveFirst,
     /// `memory_publish`: the memory repository has no branch with an upstream to publish to.
@@ -2558,6 +2562,8 @@ pub enum ShellErrorCode {
     MemoryEngramUnsupported,
     /// `memory_publish`: the publish task stopped unexpectedly (it panicked), so what it did, if anything, is not known. Never states that nothing happened.
     MemoryPublishInterrupted,
+    /// `memory_receive`: the receive task stopped unexpectedly (it panicked), so what it did, if anything, is not known. Never states that nothing happened.
+    MemoryReceiveInterrupted,
     /// `memory_publish`: as `memory-receive-first`, and this device also could not write its ledger entry, so the export is not recorded here.
     MemoryReceiveFirstUnrecorded,
 }
@@ -8900,6 +8906,11 @@ mod tests {
             ),
             (ShellErrorCode::MemoryDiverged, "memory-diverged"),
             (ShellErrorCode::MemoryLocalChanges, "memory-local-changes"),
+            (ShellErrorCode::MemoryImportFailed, "memory-import-failed"),
+            (
+                ShellErrorCode::MemoryImportIncomplete,
+                "memory-import-incomplete",
+            ),
             (ShellErrorCode::MemoryReceiveFirst, "memory-receive-first"),
             (ShellErrorCode::MemoryNoUpstream, "memory-no-upstream"),
             (ShellErrorCode::MemoryOffline, "memory-offline"),
@@ -8920,6 +8931,10 @@ mod tests {
             (
                 ShellErrorCode::MemoryPublishInterrupted,
                 "memory-publish-interrupted",
+            ),
+            (
+                ShellErrorCode::MemoryReceiveInterrupted,
+                "memory-receive-interrupted",
             ),
             (
                 ShellErrorCode::MemoryReceiveFirstUnrecorded,

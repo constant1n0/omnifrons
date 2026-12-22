@@ -47,7 +47,8 @@ use ipc::handoff::{
     handoff_resume_start,
 };
 use ipc::memory::{
-    memory_approve, memory_configure, memory_pick_and_probe, memory_publish, memory_status,
+    memory_approve, memory_configure, memory_pick_and_probe, memory_publish, memory_receive,
+    memory_status,
 };
 use ipc::provider::{
     artifact_hydrate, artifact_retry_upload, provider_approve, provider_pick_and_probe,
@@ -220,6 +221,7 @@ pub fn run() {
             memory_pick_and_probe,
             memory_approve,
             memory_publish,
+            memory_receive,
             guidance_status,
             guidance_preview,
             guidance_apply,
