@@ -557,18 +557,35 @@ fn a_locked_ref_of_a_branch_named_index_is_taken_back() {
 /// would leave the repository.
 #[cfg(unix)]
 fn hanging_merge_git(s: &Sandbox) -> PathBuf {
+    hanging_git(s, "hanging-git", HANGING_PARTIAL)
+}
+
+/// What a merge cut off mid-checkout leaves: part of the pull written, the
+/// index lock it took.
+#[cfg(unix)]
+const HANGING_PARTIAL: &str = "printf '{\"partial\":1}\\n' > .engram/manifest.json\n    \
+     : > .git/index.lock\n    printf 'partial\\n' > added.txt";
+
+/// What a merge cut off after it wrote the index and the working tree, and
+/// before it moved the branch, leaves: the checkout of `commit` complete.
+#[cfg(unix)]
+const HANGING_SWITCHED: &str = "for last; do :; done\n    \
+     \"$REAL\" read-tree -m -u HEAD \"$last\"";
+
+/// A wrapper `git` in `dir_name` that runs `merge_body` for the
+/// fast-forward merge, then hangs until killed.
+#[cfg(unix)]
+fn hanging_git(s: &Sandbox, dir_name: &str, merge_body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
     let real = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
         .map(|dir| dir.join("git"))
         .find(|candidate| candidate.is_file())
         .expect("git on PATH");
-    let dir = s.path("hanging-git");
+    let dir = s.path(dir_name);
     std::fs::create_dir_all(&dir).expect("wrapper dir");
     let script = format!(
-        "#!/bin/sh\ncase \" $* \" in\n  *\" merge \"*\"--ff-only\"*)\n    \
-         printf '{{\"partial\":1}}\\n' > .engram/manifest.json\n    \
-         : > .git/index.lock\n    printf 'partial\\n' > added.txt\n    \
-         exec sleep 60 ;;\nesac\nexec '{}' \"$@\"\n",
+        "#!/bin/sh\nREAL='{}'\ncase \" $* \" in\n  *\" merge \"*\"--ff-only\"*)\n    \
+         {merge_body}\n    exec sleep 60 ;;\nesac\nexec \"$REAL\" \"$@\"\n",
         real.display()
     );
     let wrapper = dir.join("git");
@@ -624,6 +641,80 @@ fn a_fast_forward_cut_off_at_its_deadline_is_taken_back() {
         f.cli().fast_forward(&f.work, &tip),
         Ok(FastForward::Advanced),
         "a later fast-forward completes"
+    );
+}
+
+/// A fast-forward cut off after it wrote the index and the working tree
+/// of `commit`, and before it moved the branch, is taken back by the
+/// reverse switch: nothing moves and the pull reads as interrupted (#306,
+/// review of 5d1a30c).
+#[cfg(unix)]
+#[test]
+fn a_fast_forward_cut_off_after_its_checkout_is_taken_back() {
+    let f = Fixture::new("ff-cut-off-switched");
+    let s = &f.sandbox;
+    publish_manifest(s, &f.work, b"{\"base\":1}\n");
+    let other = f.other();
+    write(&other, "added.txt", b"theirs\n");
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    let hanging = s.cli_with_program_dir_and_timeout(
+        &hanging_git(s, "switched-git", HANGING_SWITCHED),
+        std::time::Duration::from_secs(5),
+    );
+
+    assert_eq!(
+        hanging.fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullInterrupted)
+    );
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(
+        std::fs::read(f.work.join(".engram/manifest.json")).expect("manifest"),
+        b"{\"base\":1}\n"
+    );
+    assert!(!f.work.join("added.txt").exists());
+    assert_eq!(s.git(&f.work, &["status", "--porcelain"]), "");
+}
+
+/// A path the pull adds under a symlinked directory is refused up front,
+/// so neither the pull nor its take-back ever writes or removes anything
+/// through the link, outside the repository (review of 5d1a30c).
+#[cfg(unix)]
+#[test]
+fn an_added_path_under_a_symlinked_directory_is_refused() {
+    let f = Fixture::new("ff-symlinked-parent");
+    let s = &f.sandbox;
+    let other = f.other();
+    write(&other, "linked/x.txt", b"theirs\n");
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    let outside = s.path("outside");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    std::os::unix::fs::symlink(&outside, f.work.join("linked")).expect("symlink");
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    // Were the merge ever run and cut off, a writer would have left a file
+    // at the link's target for the take-back to remove through the link.
+    let writer = format!("printf 'theirs\\n' > '{}/x.txt'", outside.display());
+    let hanging = s.cli_with_program_dir_and_timeout(
+        &hanging_git(s, "outside-writer-git", &writer),
+        std::time::Duration::from_secs(5),
+    );
+    assert_eq!(
+        hanging.fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::LocalChanges)
+    );
+    assert_eq!(head(s, &f.work), before);
+    assert!(
+        std::fs::read_dir(&outside)
+            .expect("outside")
+            .next()
+            .is_none(),
+        "the merge never ran, and nothing outside the repository changed"
     );
 }
 

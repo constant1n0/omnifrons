@@ -129,7 +129,9 @@ impl GitCli {
             &["diff", "--diff-filter=A", head.as_str(), commit.as_str()],
         )?;
         if added.iter().any(|path| {
-            in_tree(repository, path).is_none_or(|on_disk| on_disk.symlink_metadata().is_ok())
+            leading_symlink(repository, path)
+                || in_tree(repository, path)
+                    .is_none_or(|on_disk| on_disk.symlink_metadata().is_ok())
         }) {
             return Err(MemoryRepoError::LocalChanges);
         }
@@ -149,8 +151,51 @@ struct CutOff<'a> {
     commit: &'a ObjectId,
     index_lock: &'a Path,
     lock_before: bool,
+    killed_at: std::time::SystemTime,
     pulled: &'a PathSet,
     added: &'a PathSet,
+}
+
+/// How long a lock found after a merge was cut off must stay, unchanged,
+/// before it is taken as the killed merge's own.
+const LOCK_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether the index lock at `lock` is the killed merge's own: written no
+/// later than the kill, and still there, unchanged, after [`LOCK_GRACE`].
+fn killed_merges_lock(lock: &Path, killed_at: std::time::SystemTime) -> bool {
+    let written = |path: &Path| path.symlink_metadata().and_then(|meta| meta.modified());
+    let Ok(first) = written(lock) else {
+        return false;
+    };
+    if first > killed_at {
+        return false;
+    }
+    std::thread::sleep(LOCK_GRACE);
+    written(lock).is_ok_and(|again| again == first)
+}
+
+/// Whether a directory on the way to `path` under `repository` is a
+/// symbolic link (or cannot be spelled on this platform): a write or a
+/// removal there would reach outside the repository.
+fn leading_symlink(repository: &Path, path: &[u8]) -> bool {
+    let parts: Vec<&[u8]> = path.split(|byte| *byte == b'/').collect();
+    let mut prefix: Vec<u8> = Vec::new();
+    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+        if !prefix.is_empty() {
+            prefix.push(b'/');
+        }
+        prefix.extend_from_slice(part);
+        let Some(dir) = in_tree(repository, &prefix) else {
+            return true;
+        };
+        if dir
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// `path`, as Git printed it, under `repository`; `None` for a name this
@@ -187,8 +232,12 @@ impl GitCli {
     /// unless the merge had finished. The killed merge may have left its
     /// index lock, a renamed index and part of the pulled files.
     ///
-    /// 1. An index lock that was not there before the merge was the killed
-    ///    merge's own, and is removed.
+    /// 1. An index lock that was not there before the merge, was written
+    ///    before the merge was killed, and is still there unchanged after a
+    ///    grace period is taken as the killed merge's own and removed: the
+    ///    killed merge's lock never goes away by itself, and another Git
+    ///    process's brief hold (a `git status` refresh) does. A lock that
+    ///    fails either test is left, and the take-back then stops at it.
     /// 2. A branch already at `commit` means the merge finished: Git moves
     ///    the branch last.
     /// 3. A branch still at `head` is taken back. Every path the pull adds
@@ -199,7 +248,7 @@ impl GitCli {
     ///    this restores what was there.
     fn after_cut_off(&self, cut: &CutOff<'_>) -> Result<port::FastForward, MemoryRepoError> {
         if !cut.lock_before
-            && cut.index_lock.symlink_metadata().is_ok()
+            && killed_merges_lock(cut.index_lock, cut.killed_at)
             && std::fs::remove_file(cut.index_lock).is_err()
         {
             return Err(MemoryRepoError::PullInterrupted);
@@ -216,6 +265,11 @@ impl GitCli {
         // The added paths first: nothing stood there before the merge, and
         // the switch below refuses to remove a file the index does not hold.
         for path in cut.added {
+            // Never through a link: the check before the merge refused one,
+            // so a link here now was made meanwhile.
+            if leading_symlink(cut.repository, path) {
+                return Err(MemoryRepoError::PullInterrupted);
+            }
             if let Some(on_disk) = in_tree(cut.repository, path)
                 && let Err(error) = std::fs::remove_file(on_disk)
                 && error.kind() != std::io::ErrorKind::NotFound
@@ -673,6 +727,7 @@ impl MemoryRepoPort for GitCli {
                     commit: &commit,
                     index_lock: &index_lock,
                     lock_before,
+                    killed_at: std::time::SystemTime::now(),
                     pulled: &pulled,
                     added: &added,
                 });
