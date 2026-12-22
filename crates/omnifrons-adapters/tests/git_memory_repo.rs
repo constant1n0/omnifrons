@@ -612,6 +612,31 @@ fn a_branch_switch_during_the_advance_never_carries_the_commit_over() {
     );
 }
 
+/// The same branch switch when `update-ref` wrote and then reported a
+/// failure: a commit that landed is still `Busy` while another branch is
+/// checked out, as when the call succeeded.
+#[cfg(unix)]
+#[test]
+fn a_branch_switch_with_a_landed_but_failed_advance_is_busy() {
+    let f = Fixture::new("advance-switch-landed");
+    write(&f.work, ".engram/manifest.json", b"{\"mine\":1}\n");
+    let cli = with_update_ref(
+        &f,
+        "switch-landed",
+        "\"$GIT\" checkout -q -b other || exit 1\n\"$GIT\" \"$@\"; exit 1",
+    );
+    assert_eq!(
+        cli.commit_engram_confirmed(&f.work, &|_| true),
+        Err(MemoryRepoError::Busy)
+    );
+    assert_eq!(
+        f.sandbox
+            .git(&f.work, &["log", "-1", "--format=%s", "main"]),
+        "sync engram memories"
+    );
+    assert_eq!(staged_engram(&f.sandbox, &f.work), "");
+}
+
 /// With no `.engram` at all there is nothing to stage: the check still
 /// decides, with no manifest, whether that is what it confirmed.
 #[test]

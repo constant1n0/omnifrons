@@ -590,17 +590,7 @@ impl GitCli {
                 before.map_or(unborn.as_str(), ObjectId::as_str),
             ]));
         match advanced {
-            Ok(finished) if finished.success() => {
-                // Another branch checked out meanwhile: the commit is on the
-                // branch it was built for, but a push now would carry the
-                // other one.
-                if self.checked_out_branch(repository).as_deref() == Some(branch) {
-                    Ok(())
-                } else {
-                    self.unstage_engram(repository, neutralizers);
-                    Err(MemoryRepoError::Busy)
-                }
-            }
+            Ok(finished) if finished.success() => self.still_on(repository, branch, neutralizers),
             failed => {
                 // `HEAD` did not move to this commit (or nothing says it
                 // did): the `.engram` index entries go back to `HEAD` as it
@@ -612,7 +602,7 @@ impl GitCli {
                     .map_err(|error| local_error(&error))?;
                 if head.as_ref() == Some(commit) {
                     // It landed after all (a call ended after writing).
-                    return Ok(());
+                    return self.still_on(repository, branch, neutralizers);
                 }
                 if head.as_ref() != before {
                     // Someone else moved `HEAD`: their commit stays, and
@@ -626,6 +616,24 @@ impl GitCli {
                 })
             }
         }
+    }
+
+    /// After the commit landed on `branch`: `Ok` while `HEAD` still points
+    /// at it. Otherwise another branch was checked out (or `HEAD` was
+    /// detached, or cannot be read) meanwhile, and a push now would carry
+    /// something else. That is `Busy`, with the `.engram` entries back to
+    /// `HEAD`, and the commit stays on `branch`.
+    fn still_on(
+        &self,
+        repository: &Path,
+        branch: &str,
+        neutralizers: &[std::ffi::OsString],
+    ) -> Result<(), MemoryRepoError> {
+        if self.checked_out_branch(repository).as_deref() == Some(branch) {
+            return Ok(());
+        }
+        self.unstage_engram(repository, neutralizers);
+        Err(MemoryRepoError::Busy)
     }
 
     /// The branch `HEAD` points at now, as a full ref name; `None` when it
