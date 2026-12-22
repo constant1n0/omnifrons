@@ -488,8 +488,10 @@ pub trait MemoryRepoPort {
     ///   configuration (autostash, a squash merge option) never applies.
     /// - [`MemoryRepoError::Busy`] when another process holds the index
     ///   lock, `commit` is not the upstream tracking ref's head (it moved
-    ///   since the fetch, or never was), or the branch moved during the
-    ///   fast-forward: fetch again and retry.
+    ///   since the fetch, or never was), the branch moved during the
+    ///   fast-forward, or its ref is locked (what the merge checked out
+    ///   before it failed to move the branch is taken back): fetch again and
+    ///   retry.
     /// - Another [`MemoryRepoError`].
     ///
     /// Whatever the error, nothing moved.
