@@ -1162,7 +1162,9 @@ fn receive_repo_error(error: MemoryRepoError) -> ShellError {
         MemoryRepoError::Busy => ShellError::new(
             ShellErrorCode::MemoryRepoBusy,
             "another Git process is using the memory repository, or the repository changed while \
-             this receive ran; receive again (nothing was changed)",
+             this receive ran; receive again (nothing was changed). If no Git process is running, \
+             one that stopped left a lock file in the repository's .git folder (index.lock, or a \
+             branch's .lock under refs): remove it first",
         ),
         other => repo_error(other),
     }

@@ -542,7 +542,9 @@ impl MemoryRepoPort for GitCli {
                     .args(["read-tree", "-m", "-u", commit.as_str(), head.as_str()]),
             )
             .map_err(|error| local_error(&error))?;
-        if taken_back.success() && merged.stderr.contains(".lock") {
+        // Git's own words for a lock it could not take (LC_ALL=C), never any
+        // path that merely ends in `.lock`.
+        if taken_back.success() && merged.stderr.contains(".lock': File exists") {
             return Err(MemoryRepoError::Busy);
         }
         Err(local_error(&merged.into_failure()))

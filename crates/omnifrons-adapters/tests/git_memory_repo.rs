@@ -436,6 +436,7 @@ fn a_locked_branch_ref_is_busy_and_the_checkout_is_taken_back() {
     let other = f.other();
     publish_manifest(s, &other, b"{\"remote\":1}\n");
     write(&f.work, "unrelated.txt", b"mine\n");
+    write(&f.work, "README.md", b"my edit\n");
     let before = head(s, &f.work);
     let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
         panic!("fetched");
@@ -446,10 +447,18 @@ fn a_locked_branch_ref_is_busy_and_the_checkout_is_taken_back() {
         Err(MemoryRepoError::Busy)
     );
     assert_eq!(head(s, &f.work), before);
+    let status = s.git(&f.work, &["status", "--porcelain"]);
+    let mut lines: Vec<&str> = status.lines().collect();
+    lines.sort_unstable();
     assert_eq!(
-        s.git(&f.work, &["status", "--porcelain"]),
-        "?? unrelated.txt",
-        "nothing staged or changed but the user's own file"
+        lines,
+        [" M README.md", "?? unrelated.txt"],
+        "nothing staged or changed but the user's own files"
+    );
+    assert_eq!(
+        std::fs::read(f.work.join("README.md")).expect("README"),
+        b"my edit\n",
+        "a tracked change of the user's survives the take-back"
     );
     assert!(
         !f.work.join(".engram/manifest.json").exists(),

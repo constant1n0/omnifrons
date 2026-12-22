@@ -483,7 +483,7 @@ const MEMORY_RECEIVE_SENTENCES: Partial<Record<MemoryShellCode, string>> = {
   'memory-offline': 'The memory repository’s remote could not be reached. Nothing was received.',
   'memory-auth-failed': 'The memory repository’s remote refused the credentials Git holds. Nothing was received.',
   'memory-repo-busy':
-    'Another Git process is using the memory repository, or it changed while this receive ran. Receive again in a moment; nothing was changed.',
+    'Another Git process is using the memory repository, or it changed while this receive ran. Receive again in a moment; nothing was changed. If no Git program is running, one that stopped left a lock file in the repository’s .git folder: remove it first.',
   'memory-ledger-unavailable':
     'This device’s record of memory syncs could not be written or read. Check the Memory status to see what was done.',
   'memory-engram-unsupported':
