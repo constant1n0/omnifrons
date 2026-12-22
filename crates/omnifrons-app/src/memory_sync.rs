@@ -69,6 +69,27 @@ pub trait MemorySyncPort {
     /// [`ExportOutcome::Unconfirmed`].
     fn export(&self, repository: &Path, project: &str) -> Result<ExportOutcome, MemorySyncError>;
 
+    /// Import every manifest chunk this device's Engram store has not
+    /// imported yet, from the memory repository at `repository` (`engram
+    /// sync --import --project <project>`), the one write Receive makes
+    /// through Engram. Importing again skips what was imported, so a call
+    /// cut short is completed by the next one. Nothing runs, and the error
+    /// is [`MemorySyncError::Unavailable`] for a `repository` that is not a
+    /// directory, or [`MemorySyncError::Unreadable`] for a conflicted
+    /// manifest (RSP-001 D7) or an invalid `project`.
+    ///
+    /// Engram answers "nothing new" also for a chunk file it cannot find,
+    /// so the caller reads the status afterwards: chunks still pending
+    /// import mean the import did not complete.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemorySyncError`] when the call is refused up front, the
+    /// binary cannot run or outlives its deadline (`Unavailable`), or Engram
+    /// failed or answered something undocumented (`Unreadable`). Chunks
+    /// imported before a failure stay imported.
+    fn import(&self, repository: &Path, project: &str) -> Result<ImportOutcome, MemorySyncError>;
+
     /// The chunk ids of the local manifest at `repository`, in file order;
     /// none for an absent manifest. Engram does not run. Product code
     /// reads no Engram format itself, so a manifest's chunk ids always come
@@ -124,6 +145,18 @@ pub enum ExportOutcome {
         /// The manifest's last chunk read after the call.
         latest: Option<ChunkId>,
     },
+}
+
+/// What one import did to this device's Engram store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportOutcome {
+    /// Engram exited 0 and imported this many new chunks.
+    Imported {
+        /// The new chunks imported.
+        chunks: u64,
+    },
+    /// Engram exited 0 with no new chunk to import.
+    NothingToImport,
 }
 
 /// How a recorded export ended: RSP-001-R12's outcome, recorded in place

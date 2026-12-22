@@ -36,7 +36,15 @@
 //! after this one's own write), `concurrent-first` (with `concurrent`, the
 //! other write lands before this one's) and `concurrent-lost` (with
 //! `concurrent`, the other export wrote last from a manifest read before
-//! this one's write, so this one's entry is gone).
+//! this one's write, so this one's entry is gone), `import-count=<n>` (an
+//! import answers `Imported <n> new chunk(s) from .engram/` and leaves a
+//! marker, `fake/imported`), `import-fail` (an import fails as Engram does on
+//! an unparseable manifest, exit 1), `import-garbage` (an import answers
+//! something no parser accepts, exit 0), `import-hang` (an import sleeps for
+//! a minute), `import-delay-ms=<n>` (an import waits that long before it
+//! answers) and `import-clears-pending` (once an import left its marker,
+//! the status reports nothing pending). Any other import answers `No new
+//! chunks to import.`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -149,12 +157,20 @@ impl Fake {
                 let counts = self.value("counts").unwrap_or("0,0,0");
                 let mut numbers = counts.split(',');
                 let mut next = || numbers.next().unwrap_or("0").trim().to_owned();
+                let (local, remote, pending) = (next(), next(), next());
+                let imported = self.dir.join("imported").exists();
+                let pending = if self.has("import-clears-pending") && imported {
+                    "0".to_owned()
+                } else {
+                    pending
+                };
                 println!("Sync status:");
-                println!("  Local chunks:    {}", next());
-                println!("  Remote chunks:   {}", next());
-                println!("  Pending import:  {}", next());
+                println!("  Local chunks:    {local}");
+                println!("  Remote chunks:   {remote}");
+                println!("  Pending import:  {pending}");
                 ExitCode::SUCCESS
             }
+            ["sync", "--import", "--project", name] if !name.is_empty() => self.import(),
             ["sync", "--project", name] if !name.is_empty() => self.export(name),
             _ => {
                 eprintln!("fake-engram: unknown command");
@@ -182,6 +198,41 @@ impl Fake {
             drop_chunk(id)?;
         }
         Ok(())
+    }
+
+    /// An import: the answer of `engram sync --import`, as Engram 3.7.2
+    /// prints it (`cmd/engram/main.go`, `cmdSync`).
+    fn import(&self) -> ExitCode {
+        if self.has("import-hang") {
+            std::thread::sleep(Duration::from_mins(1));
+            return ExitCode::SUCCESS;
+        }
+        if let Some(delay) = self.value("import-delay-ms").and_then(|ms| ms.parse().ok()) {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        if self.has("import-fail") {
+            eprintln!(
+                "engram: parse manifest: invalid character '<' looking for beginning of value"
+            );
+            return ExitCode::from(1);
+        }
+        if self.has("import-garbage") {
+            println!("imported, probably");
+            return ExitCode::SUCCESS;
+        }
+        if let Some(count) = self.value("import-count") {
+            if let Err(error) = fs::write(self.dir.join("imported"), count) {
+                eprintln!("engram: {error}");
+                return ExitCode::from(1);
+            }
+            println!("Imported {count} new chunk(s) from .engram/");
+            println!("  Sessions:     1");
+            println!("  Observations: 2");
+            println!("  Prompts:      0");
+            return ExitCode::SUCCESS;
+        }
+        println!("No new chunks to import.");
+        ExitCode::SUCCESS
     }
 
     /// An export: the answer of `engram sync --project <name>` and, for a

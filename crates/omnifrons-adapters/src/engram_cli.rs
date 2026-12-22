@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use omnifrons_app::memory_sync::{ExportOutcome, MemorySyncError, MemorySyncPort};
+use omnifrons_app::memory_sync::{ExportOutcome, ImportOutcome, MemorySyncError, MemorySyncPort};
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::memory_sync::{ChunkId, EngramVersion, ManifestState, SyncStatusCounts};
 
@@ -62,6 +62,10 @@ const INHERITED: [&str; 4] = ["HOME", "USERPROFILE", "LOCALAPPDATA", "ENGRAM_DAT
 
 /// The deadline of a call: `version` and `sync --status` answer at once.
 pub const DEADLINE: Duration = Duration::from_secs(10);
+
+/// How many deadlines an import gets: it applies every pending chunk to the
+/// store, where the other calls answer at once (one minute by default).
+const IMPORT_DEADLINE_FACTOR: u32 = 6;
 
 /// The most stdout a call may write: three short lines in practice.
 const STDOUT_LIMIT: usize = 64 * 1024;
@@ -122,7 +126,8 @@ impl EngramCli {
     ) -> Self {
         let limits = CliLimits {
             deadline,
-            transfer_deadline: deadline,
+            // An import applies every pending chunk, so it gets longer.
+            transfer_deadline: deadline.saturating_mul(IMPORT_DEADLINE_FACTOR),
             stdout_limit: STDOUT_LIMIT,
         };
         Self {
@@ -136,14 +141,16 @@ impl EngramCli {
         }
     }
 
-    /// Run `engram` with `args` in `cwd`; a call that did not exit with
-    /// status 0 is [`MemorySyncError::Unreadable`].
+    /// Run `engram` with `args` in `cwd` as a quick call; a call that did
+    /// not exit with status 0 is [`MemorySyncError::Unreadable`].
     fn call(&self, args: &[&str], cwd: &Path) -> Result<Output, MemorySyncError> {
+        self.call_as(args, cwd, Class::Quick)
+    }
+
+    /// [`Self::call`] under the deadline of `class`.
+    fn call_as(&self, args: &[&str], cwd: &Path, class: Class) -> Result<Output, MemorySyncError> {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        let output = self
-            .runner
-            .run(&args, cwd, Class::Quick)
-            .map_err(memory_error)?;
+        let output = self.runner.run(&args, cwd, class).map_err(memory_error)?;
         if output.success() {
             Ok(output)
         } else {
@@ -261,6 +268,30 @@ impl MemorySyncPort for EngramCli {
             Ok(unconfirmed(after))
         } else {
             Err(MemorySyncError::Unreadable)
+        }
+    }
+
+    /// Runs `engram sync --import --project <project>` in `repository`,
+    /// under the transfer deadline (six quick deadlines). Nothing runs, and
+    /// the call is `Unreadable`, for an invalid project or a conflicted
+    /// manifest (RSP-001 D7); `Unavailable` for a repository that is not a
+    /// directory. A failed exit, or an answer that is neither documented
+    /// one, is `Unreadable`.
+    fn import(&self, repository: &Path, project: &str) -> Result<ImportOutcome, MemorySyncError> {
+        if !is_valid_project(project) {
+            return Err(MemorySyncError::Unreadable);
+        }
+        // A conflicted or unparseable manifest refuses here, before Engram.
+        manifest_ids(repository)?;
+        let output = self.call_as(
+            &["sync", "--import", "--project", project],
+            repository,
+            Class::Transfer,
+        )?;
+        match wire::parse_import(&output.stdout) {
+            Some(wire::ImportPrinted::Imported(chunks)) => Ok(ImportOutcome::Imported { chunks }),
+            Some(wire::ImportPrinted::NothingNew) => Ok(ImportOutcome::NothingToImport),
+            None => Err(MemorySyncError::Unreadable),
         }
     }
 

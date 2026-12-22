@@ -73,6 +73,32 @@ fn labelled(line: &str, label: &str) -> Option<u64> {
     digits(count)
 }
 
+/// What an import printed, by the line that answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImportPrinted {
+    /// `Imported <n> new chunk(s) from .engram/`.
+    Imported(u64),
+    /// `No new chunks to import.`
+    NothingNew,
+}
+
+/// The answer of `engram sync --import` (Engram 3.7.2, `cmdSync`): the
+/// first line that is either documented answer. Any other output (an update
+/// banner, a warning) is skipped; no answer at all is `None`.
+pub(super) fn parse_import(stdout: &[u8]) -> Option<ImportPrinted> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    let answer = text
+        .lines()
+        .find(|line| line.starts_with("Imported ") || *line == "No new chunks to import.")?;
+    if answer == "No new chunks to import." {
+        return Some(ImportPrinted::NothingNew);
+    }
+    let count = answer
+        .strip_prefix("Imported ")?
+        .strip_suffix(" new chunk(s) from .engram/")?;
+    digits(count).map(ImportPrinted::Imported)
+}
+
 /// What an export printed, by its first lines of stdout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ExportPrinted {
@@ -199,6 +225,31 @@ mod tests {
             b"engram 3.7.\xff\n",
         ] {
             assert_eq!(parse_version(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_import_answer_is_one_of_the_two_documented() {
+        assert_eq!(
+            parse_import(b"Imported 3 new chunk(s) from .engram/\n  Sessions: 1\n"),
+            Some(ImportPrinted::Imported(3))
+        );
+        assert_eq!(
+            parse_import(b"No new chunks to import.\n"),
+            Some(ImportPrinted::NothingNew)
+        );
+        for bad in [
+            &b""[..],
+            b"\n",
+            b"Imported chunks\n",
+            b"Imported -1 new chunk(s) from .engram/\n",
+            b"Imported 3 new chunk(s)\n",
+            b"Imported 3 new chunk(s) from elsewhere/\n",
+            b"No new chunks to import\n",
+            b"no new chunks to import.\n",
+            b"Imported \xff new chunk(s) from .engram/\n",
+        ] {
+            assert_eq!(parse_import(bad), None, "{bad:?}");
         }
     }
 

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use omnifrons_adapters::EngramCli;
-use omnifrons_app::memory_sync::{ExportOutcome, MemorySyncError, MemorySyncPort};
+use omnifrons_app::memory_sync::{ExportOutcome, ImportOutcome, MemorySyncError, MemorySyncPort};
 use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::memory_sync::{ChunkId, EngramVersion, ManifestState, SyncStatusCounts};
 use serde_json::Value;
@@ -802,6 +802,165 @@ fn an_export_killed_after_writing_is_unconfirmed() {
         Ok(ExportOutcome::Unconfirmed {
             latest: Some(ChunkId::parse("0badcafe").expect("id")),
         })
+    );
+}
+
+/// An import runs `engram sync --import --project <p>` in the memory
+/// repository, under the scrubbed environment, and reports how many chunks
+/// Engram says it imported. The counts Engram prints after the answer are
+/// not read.
+#[test]
+fn an_import_runs_in_the_repository_and_reports_the_chunks_it_imported() {
+    let harness = Harness::new();
+    harness.set_modes(&["import-count=3"]);
+    harness.write_manifest(br#"{"version":1,"chunks":[{"id":"11111111"}]}"#);
+
+    let imported = harness.cli().import(&harness.repo(), "omnifrons");
+
+    assert_eq!(imported, Ok(ImportOutcome::Imported { chunks: 3 }));
+    let calls = harness.calls();
+    assert_eq!(calls.len(), 1, "one call");
+    assert_eq!(
+        argv_of(&calls[0]),
+        ["sync", "--import", "--project", "omnifrons"]
+    );
+    assert_eq!(environment_of(&calls[0]), expected_environment(&harness));
+    let cwd = calls[0]["cwd"].as_str().expect("the recorded cwd");
+    assert_eq!(
+        std::fs::canonicalize(cwd).expect("cwd exists"),
+        std::fs::canonicalize(harness.repo()).expect("repo exists"),
+        "run in the memory repository"
+    );
+    assert!(harness.fake().join("imported").exists(), "Engram imported");
+}
+
+/// Engram's "nothing new" answer is reported as such, with or without a
+/// manifest (Engram answers the same for both).
+#[test]
+fn nothing_to_import_is_reported() {
+    let harness = Harness::new();
+    assert_eq!(
+        harness.cli().import(&harness.repo(), "omnifrons"),
+        Ok(ImportOutcome::NothingToImport),
+        "no manifest"
+    );
+
+    harness.write_manifest(br#"{"version":1,"chunks":[{"id":"11111111"}]}"#);
+    assert_eq!(
+        harness.cli().import(&harness.repo(), "omnifrons"),
+        Ok(ImportOutcome::NothingToImport),
+        "everything already imported"
+    );
+    assert_eq!(harness.calls().len(), 2, "both ran");
+}
+
+/// A failed exit and an answer that is not one of the two documented are
+/// `Unreadable`: never a success, never "nothing new".
+#[test]
+fn a_failed_or_unrecognized_import_is_unreadable() {
+    for mode in ["import-fail", "import-garbage"] {
+        let harness = Harness::new();
+        harness.set_modes(&[mode]);
+        harness.write_manifest(br#"{"version":1,"chunks":[{"id":"11111111"}]}"#);
+        assert_eq!(
+            harness.cli().import(&harness.repo(), "omnifrons"),
+            Err(MemorySyncError::Unreadable),
+            "{mode}"
+        );
+        assert_eq!(harness.calls().len(), 1, "{mode}: it ran");
+    }
+}
+
+/// A conflicted manifest (D7), an invalid project and a repository that is
+/// not a directory each refuse up front: the fake would have recorded a call.
+#[test]
+fn a_refused_import_runs_nothing() {
+    let harness = Harness::new();
+    harness.set_modes(&["import-count=1"]);
+    harness.write_manifest(b"<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> other\n");
+    assert_eq!(
+        harness.cli().import(&harness.repo(), "omnifrons"),
+        Err(MemorySyncError::Unreadable),
+        "a conflicted manifest"
+    );
+
+    harness.write_manifest(br#"{"version":1,"chunks":[]}"#);
+    for project in ["", "  ", "-p", "a\nb", &"p".repeat(257)] {
+        assert_eq!(
+            harness.cli().import(&harness.repo(), project),
+            Err(MemorySyncError::Unreadable),
+            "{project:?}"
+        );
+    }
+
+    assert_eq!(
+        harness
+            .cli()
+            .import(&harness.tmp.0.join("no-such-repo"), "omnifrons"),
+        Err(MemorySyncError::Unavailable),
+        "a missing repository"
+    );
+    let file = harness.tmp.0.join("a-file");
+    std::fs::write(&file, b"not a repository").expect("a regular file");
+    assert_eq!(
+        harness.cli().import(&file, "omnifrons"),
+        Err(MemorySyncError::Unavailable),
+        "a repository that is a file"
+    );
+    assert!(
+        !harness.fake().join("calls.jsonl").exists(),
+        "nothing ran: the fake would have recorded its call"
+    );
+    assert!(
+        !harness.fake().join("imported").exists(),
+        "nothing imported"
+    );
+}
+
+/// A binary under another digest never imports.
+#[test]
+fn an_unapproved_binary_never_imports() {
+    let harness = Harness::new();
+    harness.set_modes(&["import-count=1"]);
+    let cli = harness.cli_with(Sha256Digest([9; 32]), Duration::from_secs(10));
+
+    assert_eq!(
+        cli.import(&harness.repo(), "omnifrons"),
+        Err(MemorySyncError::Unapproved)
+    );
+    assert!(!harness.fake().join("calls.jsonl").exists());
+    assert!(
+        !harness.fake().join("imported").exists(),
+        "nothing imported"
+    );
+}
+
+/// An import gets six deadlines, not one: one that answers after twice the
+/// deadline still completes, and one that hangs is cut off as
+/// `Unavailable`.
+#[test]
+fn an_import_gets_a_longer_deadline_than_a_quick_call() {
+    let harness = Harness::new();
+    harness.set_modes(&["import-count=2", "import-delay-ms=2000"]);
+    let cli = harness.cli_with(harness.approved, Duration::from_secs(1));
+    assert_eq!(
+        cli.import(&harness.repo(), "omnifrons"),
+        Ok(ImportOutcome::Imported { chunks: 2 }),
+        "an import slower than a quick call"
+    );
+
+    let harness = Harness::new();
+    harness.set_modes(&["import-hang"]);
+    let cli = harness.cli_with(harness.approved, Duration::from_millis(300));
+    let started = Instant::now();
+    assert_eq!(
+        cli.import(&harness.repo(), "omnifrons"),
+        Err(MemorySyncError::Unavailable),
+        "a hung import"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "cut off at its deadline, not left to hang"
     );
 }
 
