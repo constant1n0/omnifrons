@@ -15,8 +15,8 @@ mod support;
 use std::path::{Path, PathBuf};
 
 use omnifrons_app::memory_repo::{
-    COMMIT_MESSAGE, CommitOutcome, FetchOutcome, MANIFEST_LIMIT_BYTES, MemoryRepoError,
-    MemoryRepoPort, PushOutcome, UpstreamManifest,
+    COMMIT_MESSAGE, CommitOutcome, ConfirmedCommit, FetchOutcome, MANIFEST_LIMIT_BYTES,
+    MemoryRepoError, MemoryRepoPort, PushOutcome, UpstreamManifest,
 };
 
 use support::{Sandbox, write};
@@ -58,6 +58,13 @@ impl Fixture {
     fn cli(&self) -> &dyn MemoryRepoPort {
         &self.sandbox.cli
     }
+}
+
+/// The outcome of a confirmed commit, without its tip.
+fn outcome(
+    confirmed: Result<ConfirmedCommit, MemoryRepoError>,
+) -> Result<CommitOutcome, MemoryRepoError> {
+    confirmed.map(|confirmed| confirmed.outcome)
 }
 
 fn path_str(path: &Path) -> &str {
@@ -341,9 +348,9 @@ fn a_confirmed_commit_records_only_a_manifest_the_check_accepts() {
         "nothing left staged"
     );
 
-    let accepted = f.cli().commit_engram_confirmed(&f.work, &|staged| {
+    let accepted = outcome(f.cli().commit_engram_confirmed(&f.work, &|staged| {
         staged == Some(b"{\"seen\":true}\n".as_slice())
-    });
+    }));
     assert!(
         matches!(accepted, Ok(CommitOutcome::Committed(_))),
         "{accepted:?}"
@@ -360,11 +367,11 @@ fn a_write_after_the_check_never_reaches_the_commit() {
     let confirmed: &[u8] = b"{\"confirmed\":1}\n";
     write(&f.work, ".engram/manifest.json", confirmed);
     let work = f.work.clone();
-    let committed = f.cli().commit_engram_confirmed(&f.work, &|manifest| {
+    let committed = outcome(f.cli().commit_engram_confirmed(&f.work, &|manifest| {
         let ok = manifest == Some(confirmed);
         write(&work, ".engram/manifest.json", b"{\"LATE\":2}\n");
         ok
-    });
+    }));
     assert!(
         matches!(committed, Ok(CommitOutcome::Committed(_))),
         "{committed:?}"
@@ -404,9 +411,9 @@ fn a_confirmed_commit_with_nothing_new_is_still_checked() {
     assert_eq!(head(&f.sandbox, &f.work), before);
     assert_eq!(staged_engram(&f.sandbox, &f.work), "");
     assert_eq!(
-        f.cli().commit_engram_confirmed(&f.work, &|manifest| {
+        outcome(f.cli().commit_engram_confirmed(&f.work, &|manifest| {
             manifest == Some(b"{\"held\":true}\n".as_slice())
-        }),
+        })),
         Ok(CommitOutcome::NothingToCommit)
     );
 }
@@ -537,7 +544,7 @@ fn an_advance_that_landed_despite_a_failure_is_the_commit() {
     let f = Fixture::new("advance-landed");
     write(&f.work, ".engram/manifest.json", b"{\"mine\":1}\n");
     let cli = with_update_ref(&f, "landed", "\"$GIT\" \"$@\"; exit 1");
-    let landed = cli.commit_engram_confirmed(&f.work, &|_| true);
+    let landed = outcome(cli.commit_engram_confirmed(&f.work, &|_| true));
     let Ok(CommitOutcome::Committed(id)) = landed else {
         panic!("the commit landed: {landed:?}");
     };
@@ -648,8 +655,10 @@ fn a_confirmed_commit_with_no_engram_folder_asks_the_check_too() {
         Err(MemoryRepoError::ManifestUnconfirmed)
     );
     assert_eq!(
-        f.cli()
-            .commit_engram_confirmed(&f.work, &|staged| staged.is_none()),
+        outcome(
+            f.cli()
+                .commit_engram_confirmed(&f.work, &|staged| staged.is_none())
+        ),
         Ok(CommitOutcome::NothingToCommit)
     );
 }

@@ -85,6 +85,18 @@ pub enum CommitOutcome {
     NothingToCommit,
 }
 
+/// What a confirmed commit left to publish: its outcome, and the commit
+/// whose manifest was confirmed, the one a push must carry. That is the new
+/// commit, or, with nothing to commit, the branch tip the check ran on. It
+/// is `None` only on a branch with no commit at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmedCommit {
+    /// Whether a commit was made.
+    pub outcome: CommitOutcome,
+    /// The confirmed commit's full object name.
+    pub tip: Option<String>,
+}
+
 /// The result of pushing the current branch to its upstream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PushOutcome {
@@ -344,6 +356,7 @@ pub trait MemoryRepoPort {
     /// - Another [`MemoryRepoError`].
     fn commit_engram(&self, repository: &Path) -> Result<CommitOutcome, MemoryRepoError> {
         self.commit_engram_confirmed(repository, &|_| true)
+            .map(|confirmed| confirmed.outcome)
     }
 
     /// [`Self::commit_engram`], committing only what `confirm` accepts: the
@@ -364,7 +377,7 @@ pub trait MemoryRepoPort {
         &self,
         repository: &Path,
         confirm: &dyn Fn(Option<&[u8]>) -> bool,
-    ) -> Result<CommitOutcome, MemoryRepoError>;
+    ) -> Result<ConfirmedCommit, MemoryRepoError>;
 
     /// Push the current branch to its upstream, fast-forward only; never
     /// forced.
@@ -374,6 +387,22 @@ pub trait MemoryRepoPort {
     /// [`MemoryRepoError::NonFastForward`] when the remote is ahead, or
     /// another [`MemoryRepoError`].
     fn push_current(&self, repository: &Path) -> Result<PushOutcome, MemoryRepoError>;
+
+    /// Push exactly `commit` (a full object name) to the current branch's
+    /// upstream ref, fast-forward only; never forced. A commit made on the
+    /// branch after it is not carried. Publish pushes the commit it
+    /// confirmed ([`ConfirmedCommit::tip`]), never whatever the branch
+    /// holds by then.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::push_current`]; [`MemoryRepoError::Unreadable`] for a
+    /// `commit` that is not an object name.
+    fn push_confirmed(
+        &self,
+        repository: &Path,
+        commit: &str,
+    ) -> Result<PushOutcome, MemoryRepoError>;
 
     /// Update the remote-tracking ref of the current branch's upstream.
     ///

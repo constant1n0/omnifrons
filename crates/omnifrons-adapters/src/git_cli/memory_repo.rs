@@ -252,7 +252,7 @@ impl MemoryRepoPort for GitCli {
         &self,
         repository: &Path,
         confirm: &dyn Fn(Option<&[u8]>) -> bool,
-    ) -> Result<port::CommitOutcome, MemoryRepoError> {
+    ) -> Result<port::ConfirmedCommit, MemoryRepoError> {
         self.memory_top_level(repository)?;
         if !self.memory_identity_configured(repository)? {
             return Err(MemoryRepoError::NoIdentity);
@@ -288,7 +288,13 @@ impl MemoryRepoPort for GitCli {
         let Some(commit) =
             self.build_engram_commit(repository, before.as_ref(), &neutralizers, confirm)?
         else {
-            return Ok(port::CommitOutcome::NothingToCommit);
+            // Nothing new: the confirmed manifest is the one `before` holds,
+            // and `before` is what a push carries, whatever the branch
+            // holds by then.
+            return Ok(port::ConfirmedCommit {
+                outcome: port::CommitOutcome::NothingToCommit,
+                tip: before.map(|before| before.as_str().to_owned()),
+            });
         };
         self.advance_head(
             repository,
@@ -297,59 +303,23 @@ impl MemoryRepoPort for GitCli {
             before.as_ref(),
             &neutralizers,
         )?;
-        Ok(port::CommitOutcome::Committed(commit.as_str().to_owned()))
+        Ok(port::ConfirmedCommit {
+            outcome: port::CommitOutcome::Committed(commit.as_str().to_owned()),
+            tip: Some(commit.as_str().to_owned()),
+        })
     }
 
     fn push_current(&self, repository: &Path) -> Result<port::PushOutcome, MemoryRepoError> {
-        let Some(upstream) = self.memory_upstream(repository)? else {
-            return Ok(port::PushOutcome::NoUpstream);
-        };
-        let push_urls = self
-            .remote_urls(repository, &upstream.remote)
-            .map_err(|error| local_error(&error))?
-            .push
-            .len();
-        // A plain refspec, never `+`, never `--force`: a remote that is
-        // ahead refuses it.
-        let finished = self
-            .exec
-            .run(self.network("memory push", repository).args([
-                "push",
-                "--porcelain",
-                "--no-verify",
-                "--no-follow-tags",
-                "--recurse-submodules=no",
-                "--no-signed",
-                upstream.remote.as_str(),
-                &format!("{}:{}", upstream.branch_ref, upstream.remote_ref),
-            ]))
-            .map_err(|error| network_error(&error))?;
-        let statuses = every_push_status("memory push", finished, &upstream.remote_ref, push_urls)
-            .map_err(|error| network_error(&error))?;
-        let mut pushed = false;
-        let mut refused = None;
-        for (flag, summary) in statuses {
-            match flag {
-                '*' | ' ' => pushed = true,
-                '=' => {}
-                '!' => {
-                    let error = match rejection(&summary) {
-                        Rejection::NonFastForward => MemoryRepoError::NonFastForward,
-                        _ => MemoryRepoError::Rejected,
-                    };
-                    refused = match refused {
-                        Some(MemoryRepoError::NonFastForward) => refused,
-                        _ => Some(error),
-                    };
-                }
-                _ => return Err(MemoryRepoError::Unreadable),
-            }
-        }
-        match (refused, pushed) {
-            (Some(error), _) => Err(error),
-            (None, true) => Ok(port::PushOutcome::Pushed),
-            (None, false) => Ok(port::PushOutcome::UpToDate),
-        }
+        self.push_to_upstream(repository, None)
+    }
+
+    fn push_confirmed(
+        &self,
+        repository: &Path,
+        commit: &str,
+    ) -> Result<port::PushOutcome, MemoryRepoError> {
+        let commit = ObjectId::parse(commit).ok_or(MemoryRepoError::Unreadable)?;
+        self.push_to_upstream(repository, Some(&commit))
     }
 
     fn fetch_upstream(&self, repository: &Path) -> Result<port::FetchOutcome, MemoryRepoError> {
@@ -453,6 +423,68 @@ impl MemoryRepoPort for GitCli {
 }
 
 impl GitCli {
+    /// Push `commit`, or the current branch when `None`, to the current
+    /// branch's upstream ref.
+    fn push_to_upstream(
+        &self,
+        repository: &Path,
+        commit: Option<&ObjectId>,
+    ) -> Result<port::PushOutcome, MemoryRepoError> {
+        let Some(upstream) = self.memory_upstream(repository)? else {
+            return Ok(port::PushOutcome::NoUpstream);
+        };
+        let push_urls = self
+            .remote_urls(repository, &upstream.remote)
+            .map_err(|error| local_error(&error))?
+            .push
+            .len();
+        // A plain refspec, never `+`, never `--force`: a remote that is
+        // ahead refuses it.
+        let finished = self
+            .exec
+            .run(self.network("memory push", repository).args([
+                "push",
+                "--porcelain",
+                "--no-verify",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                "--no-signed",
+                upstream.remote.as_str(),
+                &format!(
+                    "{}:{}",
+                    commit.map_or(upstream.branch_ref.as_str(), ObjectId::as_str),
+                    upstream.remote_ref
+                ),
+            ]))
+            .map_err(|error| network_error(&error))?;
+        let statuses = every_push_status("memory push", finished, &upstream.remote_ref, push_urls)
+            .map_err(|error| network_error(&error))?;
+        let mut pushed = false;
+        let mut refused = None;
+        for (flag, summary) in statuses {
+            match flag {
+                '*' | ' ' => pushed = true,
+                '=' => {}
+                '!' => {
+                    let error = match rejection(&summary) {
+                        Rejection::NonFastForward => MemoryRepoError::NonFastForward,
+                        _ => MemoryRepoError::Rejected,
+                    };
+                    refused = match refused {
+                        Some(MemoryRepoError::NonFastForward) => refused,
+                        _ => Some(error),
+                    };
+                }
+                _ => return Err(MemoryRepoError::Unreadable),
+            }
+        }
+        match (refused, pushed) {
+            (Some(error), _) => Err(error),
+            (None, true) => Ok(port::PushOutcome::Pushed),
+            (None, false) => Ok(port::PushOutcome::UpToDate),
+        }
+    }
+
     /// The commit of `HEAD` (`before`) plus `.engram` as the working tree
     /// has it, built in a temporary index and on no branch, if `confirm`
     /// accepts that index's manifest; `None` when there is nothing new.

@@ -993,10 +993,21 @@ fn commit_and_push(
         None => confirmed.is_empty(),
         Some(bytes) => cli.chunk_ids_in(bytes).is_ok_and(|ids| ids == confirmed),
     };
-    env.git
+    let committed = env
+        .git
         .commit_engram_confirmed(repository, &confirm)
         .map_err(repo_error)?;
-    match env.git.push_current(repository).map_err(repo_error)? {
+    // The push carries exactly the commit whose manifest was confirmed: a
+    // commit another process makes on the branch meanwhile never travels
+    // with it. A branch with no commit at all has nothing to publish.
+    let Some(tip) = committed.tip else {
+        return Ok(());
+    };
+    match env
+        .git
+        .push_confirmed(repository, &tip)
+        .map_err(repo_error)?
+    {
         PushOutcome::NoUpstream => Err(repo_error(MemoryRepoError::NoUpstream)),
         PushOutcome::Pushed | PushOutcome::UpToDate => Ok(()),
     }
@@ -1956,7 +1967,7 @@ mod tests {
     use omnifrons_adapters::GitCli;
     use omnifrons_adapters::git_cli::{GitCliOptions, GitEnv};
     use omnifrons_app::memory_repo::{
-        CommitOutcome, FetchOutcome as RepoFetch, MemoryRepoError, MemoryRepoPort, PushOutcome,
+        ConfirmedCommit, FetchOutcome as RepoFetch, MemoryRepoError, MemoryRepoPort, PushOutcome,
         RepoRemote, UpstreamManifest,
     };
 
@@ -1992,12 +2003,20 @@ mod tests {
             &self,
             repository: &Path,
             confirm: &dyn Fn(Option<&[u8]>) -> bool,
-        ) -> Result<CommitOutcome, MemoryRepoError> {
+        ) -> Result<ConfirmedCommit, MemoryRepoError> {
             self.git.commit_engram_confirmed(repository, confirm)
         }
 
         fn push_current(&self, repository: &Path) -> Result<PushOutcome, MemoryRepoError> {
             self.git.push_current(repository)
+        }
+
+        fn push_confirmed(
+            &self,
+            repository: &Path,
+            commit: &str,
+        ) -> Result<PushOutcome, MemoryRepoError> {
+            self.git.push_confirmed(repository, commit)
         }
 
         fn fetch_upstream(&self, repository: &Path) -> Result<RepoFetch, MemoryRepoError> {
@@ -2443,7 +2462,7 @@ mod tests {
             &self,
             repository: &Path,
             confirm: &dyn Fn(Option<&[u8]>) -> bool,
-        ) -> Result<CommitOutcome, MemoryRepoError> {
+        ) -> Result<ConfirmedCommit, MemoryRepoError> {
             let path = repository.join(".engram").join("manifest.json");
             let text = std::fs::read_to_string(&path).expect("the export wrote a manifest");
             let late = if self.torn {
@@ -2463,6 +2482,14 @@ mod tests {
 
         fn push_current(&self, repository: &Path) -> Result<PushOutcome, MemoryRepoError> {
             self.git.push_current(repository)
+        }
+
+        fn push_confirmed(
+            &self,
+            repository: &Path,
+            commit: &str,
+        ) -> Result<PushOutcome, MemoryRepoError> {
+            self.git.push_confirmed(repository, commit)
         }
 
         fn fetch_upstream(&self, repository: &Path) -> Result<RepoFetch, MemoryRepoError> {
@@ -2531,6 +2558,125 @@ mod tests {
             assert!(
                 ledger[0].contains("\"created\""),
                 "the export itself was clean"
+            );
+        }
+    }
+
+    /// The real Git port, with another process committing on the branch
+    /// right after Publish's commit step and before its push.
+    struct CommitsAfter<'a> {
+        git: &'a GitCli,
+        after: &'a dyn Fn(),
+    }
+
+    impl MemoryRepoPort for CommitsAfter<'_> {
+        fn commit_engram_confirmed(
+            &self,
+            repository: &Path,
+            confirm: &dyn Fn(Option<&[u8]>) -> bool,
+        ) -> Result<ConfirmedCommit, MemoryRepoError> {
+            let confirmed = self.git.commit_engram_confirmed(repository, confirm);
+            (self.after)();
+            confirmed
+        }
+
+        fn push_current(&self, repository: &Path) -> Result<PushOutcome, MemoryRepoError> {
+            self.git.push_current(repository)
+        }
+
+        fn push_confirmed(
+            &self,
+            repository: &Path,
+            commit: &str,
+        ) -> Result<PushOutcome, MemoryRepoError> {
+            self.git.push_confirmed(repository, commit)
+        }
+
+        fn fetch_upstream(&self, repository: &Path) -> Result<RepoFetch, MemoryRepoError> {
+            self.git.fetch_upstream(repository)
+        }
+
+        fn manifest_at_upstream(
+            &self,
+            repository: &Path,
+        ) -> Result<UpstreamManifest, MemoryRepoError> {
+            self.git.manifest_at_upstream(repository)
+        }
+
+        fn remotes(&self, repository: &Path) -> Result<Vec<RepoRemote>, MemoryRepoError> {
+            self.git.remotes(repository)
+        }
+    }
+
+    /// A commit another process makes on the branch between Publish's
+    /// commit step and its push never travels with the push (#298): Publish
+    /// pushes exactly the commit whose manifest it confirmed, whether it
+    /// made one or had nothing new.
+    #[test]
+    fn a_commit_made_after_the_check_never_travels_with_the_push() {
+        for nothing_new in [false, true] {
+            let p = Published::new(if nothing_new {
+                "after-nothing"
+            } else {
+                "after-created"
+            });
+            let repo = p.device.repo();
+            if nothing_new {
+                p.publish(None, None, NOW).expect("a first publish");
+                p.device.modes(&["nothing-new"]);
+            } else {
+                p.device.modes(&["export-id=0123abcd"]);
+            }
+            let after = || {
+                let path = repo.join(".engram").join("manifest.json");
+                let text = std::fs::read_to_string(&path).expect("the manifest");
+                let mut manifest: serde_json::Value =
+                    serde_json::from_str(&text).expect("manifest json");
+                manifest["chunks"]
+                    .as_array_mut()
+                    .expect("chunks")
+                    .push(serde_json::json!({ "id": "99999999" }));
+                std::fs::write(&path, manifest.to_string()).expect("another manifest");
+                p.git(
+                    &repo,
+                    &[
+                        "commit",
+                        "-q",
+                        "-m",
+                        "someone else",
+                        "--",
+                        ".engram/manifest.json",
+                    ],
+                );
+            };
+            let git = p.git_cli();
+            let env = PublicationEnv {
+                git: &CommitsAfter {
+                    git: &git,
+                    after: &after,
+                },
+                workspace: None,
+                run_end: RunEndSource::Fixed(None),
+            };
+            publish_memory(
+                &p.device.setup,
+                &p.device.executables,
+                &p.device.factory(),
+                &env,
+                NOW + 1,
+            )
+            .expect("published");
+            let upstream = p
+                .upstream_file(".engram/manifest.json")
+                .expect("a manifest upstream");
+            assert!(
+                !upstream.contains("99999999"),
+                "nothing_new {nothing_new}: the other commit was pushed: {upstream}"
+            );
+            assert_eq!(
+                p.git(&repo, &["log", "-1", "--format=%s"]),
+                "someone else",
+                "it stays local"
             );
         }
     }

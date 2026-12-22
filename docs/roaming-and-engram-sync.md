@@ -123,6 +123,7 @@ Profile A is delivered for the pre-alpha, on Linux only, in two deliveries. Deli
   2. The commit object is made from that index.
   3. The user's index entries for `.engram` are set to it.
   4. The checked-out branch, named, advances only by a compare and swap from the commit it was built on.
+  5. The push carries exactly that commit, or, with nothing new, the tip the check ran on, never the branch's tip by then. A commit another process makes on the branch in between stays local.
 
   A refusal leaves no commit and the user's index as it was. A write after the check stays in the working tree. A merge, rebase, cherry-pick or revert in progress, or a conflicted index, is refused first with `memory-operation-in-progress`, as `git commit` would refuse it.
 
