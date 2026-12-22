@@ -257,10 +257,11 @@ impl MemoryRepoPort for GitCli {
         if !self.memory_identity_configured(repository)? {
             return Err(MemoryRepoError::NoIdentity);
         }
-        // A commit that cannot be pushed must never land.
-        if self.memory_upstream(repository)?.is_none() {
+        // A commit that cannot be pushed must never land. The branch is
+        // also the ref the commit lands on, named, never through `HEAD`.
+        let Some(upstream) = self.memory_upstream(repository)? else {
             return Err(MemoryRepoError::NoUpstream);
-        }
+        };
         if self.memory_engram_ignored(repository)? {
             return Err(MemoryRepoError::EngramIgnored);
         }
@@ -289,7 +290,13 @@ impl MemoryRepoPort for GitCli {
         else {
             return Ok(port::CommitOutcome::NothingToCommit);
         };
-        self.advance_head(repository, &commit, before.as_ref(), &neutralizers)?;
+        self.advance_head(
+            repository,
+            &upstream.branch_ref,
+            &commit,
+            before.as_ref(),
+            &neutralizers,
+        )?;
         Ok(port::CommitOutcome::Committed(commit.as_str().to_owned()))
     }
 
@@ -529,12 +536,16 @@ impl GitCli {
     }
 
     /// Set the user's index entries for `.engram` to `commit`, then move
-    /// `HEAD` to it only from `before` (a compare and swap). `Busy` when
-    /// another process holds the index lock (nothing committed) or moved
-    /// `HEAD` (their commit stays; the `.engram` entries go back to `HEAD`).
+    /// `branch` (the checked-out branch, named) to it only from `before` (a
+    /// compare and swap). `Busy` when another process holds the index lock
+    /// (nothing committed), moved the branch (their commit stays), or
+    /// checked out another branch meanwhile (the commit is on `branch`,
+    /// which is not the one a push would carry now). In the last two cases
+    /// the `.engram` entries go back to `HEAD`.
     fn advance_head(
         &self,
         repository: &Path,
+        branch: &str,
         commit: &ObjectId,
         before: Option<&ObjectId>,
         neutralizers: &[std::ffi::OsString],
@@ -574,12 +585,22 @@ impl GitCli {
                 "update-ref",
                 "-m",
                 &format!("commit: {COMMIT_MESSAGE}"),
-                "HEAD",
+                branch,
                 commit.as_str(),
                 before.map_or(unborn.as_str(), ObjectId::as_str),
             ]));
         match advanced {
-            Ok(finished) if finished.success() => Ok(()),
+            Ok(finished) if finished.success() => {
+                // Another branch checked out meanwhile: the commit is on the
+                // branch it was built for, but a push now would carry the
+                // other one.
+                if self.checked_out_branch(repository).as_deref() == Some(branch) {
+                    Ok(())
+                } else {
+                    self.unstage_engram(repository, neutralizers);
+                    Err(MemoryRepoError::Busy)
+                }
+            }
             failed => {
                 // `HEAD` did not move to this commit (or nothing says it
                 // did): the `.engram` index entries go back to `HEAD` as it
@@ -587,7 +608,7 @@ impl GitCli {
                 // a commit that is on no branch.
                 self.unstage_engram(repository, neutralizers);
                 let head = self
-                    .resolve_commit(repository, "HEAD")
+                    .resolve_commit(repository, branch)
                     .map_err(|error| local_error(&error))?;
                 if head.as_ref() == Some(commit) {
                     // It landed after all (a call ended after writing).
@@ -605,6 +626,21 @@ impl GitCli {
                 })
             }
         }
+    }
+
+    /// The branch `HEAD` points at now, as a full ref name; `None` when it
+    /// is detached or cannot be read.
+    fn checked_out_branch(&self, repository: &Path) -> Option<String> {
+        let finished = self
+            .exec
+            .run(
+                self.local("memory head", repository)
+                    .args(["symbolic-ref", "-q", "HEAD"]),
+            )
+            .ok()?;
+        finished
+            .success()
+            .then(|| finished.stdout_text().trim().to_owned())
     }
 
     /// `.engram/manifest.json` as staged in the index, at most

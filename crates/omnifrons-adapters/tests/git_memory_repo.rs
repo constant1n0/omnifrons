@@ -575,6 +575,43 @@ fn a_refused_advance_restores_the_index_and_keeps_its_class() {
     }
 }
 
+/// The user checks out another branch at the same commit right before the
+/// advance: the compare and swap is on the branch the commit was built for,
+/// named, so the commit never lands on the other branch. The result is
+/// `Busy`, since a push now would carry the other branch.
+#[cfg(unix)]
+#[test]
+fn a_branch_switch_during_the_advance_never_carries_the_commit_over() {
+    let f = Fixture::new("advance-switch");
+    write(&f.work, ".engram/manifest.json", b"{\"mine\":1}\n");
+    let before = head(&f.sandbox, &f.work);
+    let cli = with_update_ref(
+        &f,
+        "switch",
+        "\"$GIT\" checkout -q -b other || exit 1\nexec \"$GIT\" \"$@\"",
+    );
+    assert_eq!(
+        cli.commit_engram_confirmed(&f.work, &|_| true),
+        Err(MemoryRepoError::Busy)
+    );
+    assert_eq!(
+        f.sandbox.git(&f.work, &["rev-parse", "other"]),
+        before,
+        "the other branch is untouched"
+    );
+    assert_eq!(
+        f.sandbox
+            .git(&f.work, &["log", "-1", "--format=%s", "main"]),
+        "sync engram memories",
+        "the commit is on the branch it was built for"
+    );
+    assert_eq!(
+        staged_engram(&f.sandbox, &f.work),
+        "",
+        "nothing left staged"
+    );
+}
+
 /// With no `.engram` at all there is nothing to stage: the check still
 /// decides, with no manifest, whether that is what it confirmed.
 #[test]

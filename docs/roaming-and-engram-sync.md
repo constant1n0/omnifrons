@@ -122,13 +122,14 @@ Profile A is delivered for the pre-alpha, on Linux only, in two deliveries. Deli
   1. A temporary index holds `HEAD` plus `.engram` as the working tree has it, and the confirmed manifest is checked on exactly that index.
   2. The commit object is made from that index.
   3. The user's index entries for `.engram` are set to it.
-  4. `HEAD` advances only by a compare and swap from the `HEAD` the commit was built on.
+  4. The checked-out branch, named, advances only by a compare and swap from the commit it was built on.
 
   A refusal leaves no commit and the user's index as it was. A write after the check stays in the working tree. A merge, rebase, cherry-pick or revert in progress, or a conflicted index, is refused first with `memory-operation-in-progress`, as `git commit` would refuse it.
 
   Another Git process can interfere in two ways:
   - It holds the index lock: the result is `memory-repo-busy`, with nothing committed.
   - It moves `HEAD` meanwhile: its commit stays, Publish's commit is on no branch, the `.engram` index entries go back to `HEAD`, and the result is `memory-repo-busy`.
+  - It checks out another branch meanwhile: the commit lands only on the branch it was built for, named rather than through `HEAD`. The result is `memory-repo-busy`, because a push now would carry the other branch.
 
   The check compares chunk ids. Omnifrons' evidence (the watermark behind `current` and the receiver's import check) is defined on chunk ids, and Engram only ever appends a manifest entry. A write that rewrote other fields of existing entries is not an export, and is outside what Publish detects. A chunk file the other export left without a manifest entry can still be committed, unreferenced, until a later publish.
 - The memory repository's visibility is not verified (R10): Publish is refused when a remote of the memory repository equals a remote of the workspace's repository (`authority-conflict`), and otherwise the Memory section warns that visibility is not verified.
