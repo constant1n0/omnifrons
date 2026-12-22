@@ -483,7 +483,9 @@ pub trait MemoryRepoPort {
     ///   cherry-pick or revert in progress.
     /// - [`MemoryRepoError::Diverged`] when the branch and `commit` each hold
     ///   commits the other lacks.
-    /// - [`MemoryRepoError::LocalChanges`] when local changes are in the way.
+    /// - [`MemoryRepoError::LocalChanges`] when local changes are in the way,
+    ///   an ignored file the pull would bring in included. The user's merge
+    ///   configuration (autostash, a squash merge option) never applies.
     /// - [`MemoryRepoError::Busy`] when another process holds the index
     ///   lock, `commit` is not the upstream tracking ref's head (it moved
     ///   since the fetch, or never was), or the branch moved during the
