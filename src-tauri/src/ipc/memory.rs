@@ -1168,6 +1168,16 @@ fn receive_repo_error(error: MemoryRepoError) -> ShellError {
     }
 }
 
+/// The import ran but its R12 entry could not be written: the memory may be
+/// imported, and this device has no record of it.
+fn receive_unrecorded() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::MemoryLedgerUnavailable,
+        "the import ran, but this device could not record it in its ledger; check the Memory \
+         status to see what was imported",
+    )
+}
+
 /// The local manifest could not be read before the pull: nothing ran.
 fn receive_manifest_unreadable() -> ShellError {
     ShellError::new(
@@ -1291,7 +1301,7 @@ fn receive_steps(
         Ok(_) if pending != Some(0) => return Err(import_incomplete()),
         Ok(_) => {}
     }
-    recorded.map_err(|_| ledger_unavailable())
+    recorded.map_err(|_| receive_unrecorded())
 }
 
 /// Receive the memory on the user's click (RSP-001 Receive), and only
@@ -3442,6 +3452,269 @@ mod tests {
             assert!(receiving.join().expect("joined").is_ok());
         });
         assert_eq!(p.imports().len(), 1, "it ran once the slot was free");
+    }
+
+    /// A [`MemoryRepoPort`] over Git that runs `before_pull` first in
+    /// `fast_forward`: where a test acts between a receive's fetch and its
+    /// pull, after its ledger was opened.
+    struct PullHook<'a> {
+        git: &'a GitCli,
+        before_pull: &'a dyn Fn(),
+    }
+
+    impl MemoryRepoPort for PullHook<'_> {
+        fn commit_engram_confirmed(
+            &self,
+            repository: &Path,
+            confirm: &dyn Fn(Option<&[u8]>) -> bool,
+        ) -> Result<ConfirmedCommit, MemoryRepoError> {
+            self.git.commit_engram_confirmed(repository, confirm)
+        }
+
+        fn push_current(&self, repository: &Path) -> Result<PushOutcome, MemoryRepoError> {
+            self.git.push_current(repository)
+        }
+
+        fn push_confirmed(
+            &self,
+            repository: &Path,
+            commit: &str,
+            target: &PushTarget,
+        ) -> Result<PushOutcome, MemoryRepoError> {
+            self.git.push_confirmed(repository, commit, target)
+        }
+
+        fn fetch_upstream(&self, repository: &Path) -> Result<RepoFetch, MemoryRepoError> {
+            self.git.fetch_upstream(repository)
+        }
+
+        fn fast_forward(
+            &self,
+            repository: &Path,
+            commit: &str,
+        ) -> Result<FastForward, MemoryRepoError> {
+            (self.before_pull)();
+            self.git.fast_forward(repository, commit)
+        }
+
+        fn manifest_at_upstream(
+            &self,
+            repository: &Path,
+        ) -> Result<UpstreamManifest, MemoryRepoError> {
+            self.git.manifest_at_upstream(repository)
+        }
+
+        fn remotes(&self, repository: &Path) -> Result<Vec<RepoRemote>, MemoryRepoError> {
+            self.git.remotes(repository)
+        }
+    }
+
+    impl Published {
+        /// [`Self::receive`] through `git`, with Engram's deadline at
+        /// `deadline` (an import gets six).
+        fn receive_through(
+            &self,
+            git: &dyn MemoryRepoPort,
+            deadline: Duration,
+            now: u64,
+        ) -> Result<MemoryStatusDto, ShellErrorCode> {
+            let root = self.root();
+            let factory = move |binary, approved| {
+                let env = [
+                    ("HOME", root.join("home").into_os_string()),
+                    ("ENGRAM_DATA_DIR", root.join("data").into_os_string()),
+                    ("PATH", OsString::from("/usr/bin")),
+                ];
+                EngramCli::with_environment_and_deadline(
+                    binary,
+                    approved,
+                    deadline,
+                    env.into_iter().map(|(k, v)| (OsString::from(k), v)),
+                )
+            };
+            let env = PublicationEnv {
+                git,
+                workspace: None,
+                run_end: RunEndSource::Fixed(None),
+            };
+            receive_memory(
+                &self.device.setup,
+                &self.device.executables,
+                &factory,
+                &env,
+                now,
+            )
+            .map_err(|error| error.code)
+        }
+
+        /// The other device published; this one has not received yet.
+        fn awaiting_receive(label: &str) -> Self {
+            let p = Self::new(label);
+            p.push_from_other(".engram/manifest.json", RECEIVED_MANIFEST);
+            p
+        }
+
+        /// Receive with an import that completes, and check it did.
+        fn completes(&self, now: u64) {
+            self.device
+                .modes(&["import-count=1", "counts=0,1,1", "import-clears-pending"]);
+            let status = self.receive(None, now).expect("the next receive completes");
+            assert_eq!(self.head_of(&self.device.repo()), self.upstream_head());
+            assert_eq!(
+                status.counts.as_ref().map(|counts| counts.pending_import),
+                Some(0)
+            );
+            let ledger = self.ledger_entries();
+            assert_eq!(ledger.last().expect("recorded")["outcome"], "imported");
+        }
+    }
+
+    /// VP-S17, import row: a receive cut off at its fetch (the network
+    /// lost) changes nothing, records nothing, and the next one completes.
+    #[test]
+    fn vp_s17_a_receive_cut_off_at_the_fetch_changes_nothing() {
+        let p = Published::awaiting_receive("vp-s17-fetch");
+        let repo = p.device.repo();
+        let head = p.head_of(&repo);
+        p.device.modes(&["import-count=1", "counts=0,1,1"]);
+        p.git(
+            &repo,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "/nonexistent/omnifrons/remote.git",
+            ],
+        );
+        assert_eq!(p.receive(None, NOW), Err(ShellErrorCode::MemoryOffline));
+        assert_eq!(p.head_of(&repo), head);
+        assert!(p.imports().is_empty() && p.ledger_lines().is_empty());
+
+        p.git(&repo, &["remote", "set-url", "origin", &p.bare()]);
+        p.completes(NOW + 1);
+    }
+
+    /// VP-S17, import row: a receive stopped after its fetch, or after its
+    /// pull, leaves the memory `stale` (chunks pending import), never
+    /// `current`, and the next receive completes it.
+    #[test]
+    fn vp_s17_a_receive_stopped_after_its_fetch_or_its_pull_reads_stale() {
+        for (label, stopped_after) in [
+            ("vp-s17-fetched", ["fetch", "-q", "origin"]),
+            ("vp-s17-pulled", ["pull", "--ff-only", "-q"]),
+        ] {
+            let p = Published::awaiting_receive(label);
+            let repo = p.device.repo();
+            p.device.modes(&["counts=0,1,1"]);
+            p.git(&repo, &stopped_after);
+            let status = p.status(None, None, NOW);
+            assert_eq!(status.state, "stale", "{label}: {status:?}");
+            assert!(p.imports().is_empty(), "{label}");
+            p.completes(NOW + 1);
+        }
+    }
+
+    /// VP-S17, import row: an import cut off at its deadline (killed, or
+    /// hung) is `memory-import-failed` and a failed entry; the pull stays,
+    /// the memory reads `stale`, and the next receive completes it.
+    #[test]
+    fn vp_s17_an_import_cut_off_at_its_deadline_is_failed_and_stale() {
+        let p = Published::awaiting_receive("vp-s17-import");
+        let repo = p.device.repo();
+        p.device.modes(&["import-hang", "counts=0,1,1"]);
+        let git = p.git_cli();
+        let started = std::time::Instant::now();
+        assert_eq!(
+            p.receive_through(&git, Duration::from_millis(300), NOW),
+            Err(ShellErrorCode::MemoryImportFailed)
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "cut off, not waited out"
+        );
+        assert_eq!(p.head_of(&repo), p.upstream_head(), "the pull stays");
+        assert_eq!(p.ledger_entries()[0]["outcome"], "failed");
+        assert_eq!(p.status(None, None, NOW + 1).state, "stale");
+        p.completes(NOW + 2);
+    }
+
+    /// VP-S17, import row: an import whose status read fails afterwards is
+    /// not confirmed, so it is `memory-import-incomplete` and a failed
+    /// entry, never a success; the next receive completes it.
+    #[test]
+    fn vp_s17_an_import_with_no_status_after_it_is_incomplete() {
+        let p = Published::awaiting_receive("vp-s17-status");
+        p.device
+            .modes(&["import-count=1", "counts=0,1,1", "status-fail-after-import"]);
+        assert_eq!(
+            p.receive(None, NOW),
+            Err(ShellErrorCode::MemoryImportIncomplete)
+        );
+        assert_eq!(p.ledger_entries()[0]["outcome"], "failed");
+        p.completes(NOW + 1);
+    }
+
+    /// VP-S17, import row, R12: a ledger that cannot be opened stops the
+    /// receive before anything runs; one lost after the import ran says so
+    /// (`memory-ledger-unavailable`, never a plain success), and the memory
+    /// it imported reads as imported.
+    #[test]
+    fn vp_s17_a_receive_that_cannot_record_says_so() {
+        let p = Published::awaiting_receive("vp-s17-ledger-before");
+        let repo = p.device.repo();
+        let head = p.head_of(&repo);
+        let ledger = p.root().join("memory-ledger.jsonl");
+        std::fs::create_dir(&ledger).expect("a directory in the ledger's place");
+        p.device
+            .modes(&["import-count=1", "counts=0,1,1", "import-clears-pending"]);
+        assert_eq!(
+            p.receive(None, NOW),
+            Err(ShellErrorCode::MemoryLedgerUnavailable)
+        );
+        assert_eq!(p.head_of(&repo), head, "nothing pulled");
+        assert!(p.imports().is_empty(), "nothing imported");
+
+        let p = Published::awaiting_receive("vp-s17-ledger-after");
+        let ledger = p.root().join("memory-ledger.jsonl");
+        p.device
+            .modes(&["import-count=1", "counts=0,1,1", "import-clears-pending"]);
+        let git = p.git_cli();
+        let lose_the_ledger = || {
+            std::fs::remove_file(&ledger).expect("the opened ledger");
+            std::fs::create_dir(&ledger).expect("a directory in its place");
+        };
+        let hooked = PullHook {
+            git: &git,
+            before_pull: &lose_the_ledger,
+        };
+        assert_eq!(
+            p.receive_through(&hooked, Duration::from_secs(10), NOW),
+            Err(ShellErrorCode::MemoryLedgerUnavailable)
+        );
+        assert_eq!(p.imports().len(), 1, "the import ran");
+        let status = p.status(None, None, NOW + 1);
+        assert_eq!(
+            status.counts.as_ref().map(|counts| counts.pending_import),
+            Some(0),
+            "{status:?}"
+        );
+    }
+
+    /// VP-S17, import row: a Git process killed mid-pull leaves its index
+    /// lock; the next receive is refused as busy and moves nothing, and
+    /// once the lock is gone it completes.
+    #[test]
+    fn vp_s17_a_pull_killed_with_its_lock_held_is_busy_until_released() {
+        let p = Published::awaiting_receive("vp-s17-lock");
+        let repo = p.device.repo();
+        let head = p.head_of(&repo);
+        std::fs::write(repo.join(".git/index.lock"), b"").expect("a stale lock");
+        p.device.modes(&["import-count=1", "counts=0,1,1"]);
+        assert_eq!(p.receive(None, NOW), Err(ShellErrorCode::MemoryRepoBusy));
+        assert_eq!(p.head_of(&repo), head);
+        assert!(p.imports().is_empty() && p.ledger_lines().is_empty());
+        std::fs::remove_file(repo.join(".git/index.lock")).expect("lock released");
+        p.completes(NOW + 1);
     }
 
     /// A panic in the receive task says nothing about what was done.

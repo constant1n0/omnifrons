@@ -1018,6 +1018,12 @@ fn smoke_against_the_real_engram() {
         Ok(ExportOutcome::NothingNew { latest: None }),
         "an empty store exports nothing"
     );
+    // And an import of an empty repository has nothing to import.
+    assert_eq!(
+        cli.import(&repo, "omnifrons-smoke"),
+        Ok(ImportOutcome::NothingToImport),
+        "an empty repository imports nothing"
+    );
 
     // A conflicted manifest: Engram exits 1 reading it, and the manifest
     // check sees the markers without running Engram.
@@ -1036,5 +1042,10 @@ fn smoke_against_the_real_engram() {
         cli.export(&repo, "omnifrons-smoke"),
         Err(MemorySyncError::Unreadable),
         "an export of a conflicted manifest is refused"
+    );
+    assert_eq!(
+        cli.import(&repo, "omnifrons-smoke"),
+        Err(MemorySyncError::Unreadable),
+        "an import of a conflicted manifest is refused"
     );
 }

@@ -42,7 +42,8 @@
 //! an unparseable manifest, exit 1), `import-garbage` (an import answers
 //! something no parser accepts, exit 0), `import-hang` (an import sleeps for
 //! a minute), `import-delay-ms=<n>` (an import waits that long before it
-//! answers) and `import-clears-pending` (once an import left its marker,
+//! answers), `status-fail-after-import` (once an import left its marker,
+//! the status fails, exit 1) and `import-clears-pending` (once an import left its marker,
 //! the status reports nothing pending). Any other import answers `No new
 //! chunks to import.`.
 
@@ -150,6 +151,10 @@ impl Fake {
                 ExitCode::SUCCESS
             }
             ["sync", "--status", "--project", name] if !name.is_empty() => {
+                if self.has("status-fail-after-import") && self.dir.join("imported").exists() {
+                    eprintln!("engram: open store: database is locked");
+                    return ExitCode::from(1);
+                }
                 if self.has("status-garbage") {
                     println!("everything is fine");
                     return ExitCode::SUCCESS;
