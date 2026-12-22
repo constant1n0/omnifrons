@@ -59,6 +59,33 @@ fn local_error(error: &GitError) -> MemoryRepoError {
     }
 }
 
+/// The paths `git <args> --name-only -z --no-renames` prints, with the
+/// repository filters off (a diff against the working tree runs clean
+/// filters). Pathspecs are never given, so no path is read as a pattern.
+impl GitCli {
+    fn names(
+        &self,
+        repository: &Path,
+        neutralizers: &[std::ffi::OsString],
+        args: &[&str],
+    ) -> Result<std::collections::HashSet<Vec<u8>>, MemoryRepoError> {
+        let stdout = self
+            .exec
+            .run_ok(
+                self.local("memory pull paths", repository)
+                    .args(neutralizers)
+                    .args(args)
+                    .args(["--name-only", "-z", "--no-renames"]),
+            )
+            .map_err(|error| local_error(&error))?;
+        Ok(stdout
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect())
+    }
+}
+
 /// An error of a call that reaches the remote.
 fn network_error(error: &GitError) -> MemoryRepoError {
     match error {
@@ -426,6 +453,29 @@ impl MemoryRepoPort for GitCli {
         let neutralizers = self
             .filter_neutralizers(repository)
             .map_err(|error| local_error(&error))?;
+        // A local change on a path the pull changes is refused, even one
+        // that already holds the incoming content (Git would accept it): the
+        // merge then writes only paths that match `head` in the index and
+        // the working tree, so the take-back below restores them exactly.
+        let pulled = self.names(
+            repository,
+            &neutralizers,
+            &["diff", head.as_str(), commit.as_str()],
+        )?;
+        if !pulled.is_empty() {
+            let staged = self.names(
+                repository,
+                &neutralizers,
+                &["diff", "--cached", head.as_str()],
+            )?;
+            let unstaged = self.names(repository, &neutralizers, &["diff"])?;
+            if pulled
+                .iter()
+                .any(|path| staged.contains(path) || unstaged.contains(path))
+            {
+                return Err(MemoryRepoError::LocalChanges);
+            }
+        }
         let merged = self
             .exec
             .run(

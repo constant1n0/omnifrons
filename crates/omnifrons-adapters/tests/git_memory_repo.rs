@@ -467,6 +467,53 @@ fn a_locked_branch_ref_is_busy_and_the_checkout_is_taken_back() {
     );
 }
 
+/// A local change on a path the pull changes is refused even when it
+/// already holds the incoming content, staged or not, with the branch ref
+/// free or locked: the take-back after a failed branch update could not
+/// tell it from what the merge wrote, so it is never at stake (Codex review
+/// of #300).
+#[test]
+fn a_local_change_matching_the_pull_is_refused_and_kept() {
+    for (label, stage, lock) in [
+        ("staged", true, false),
+        ("staged-locked", true, true),
+        ("unstaged", false, false),
+    ] {
+        let f = Fixture::new(&format!("ff-matching-{label}"));
+        let s = &f.sandbox;
+        publish_manifest(s, &f.work, b"{\"base\":1}\n");
+        let other = f.other();
+        publish_manifest(s, &other, b"{\"remote\":1}\n");
+        let before = head(s, &f.work);
+        write(&f.work, ".engram/manifest.json", b"{\"remote\":1}\n");
+        if stage {
+            s.git(&f.work, &["add", ".engram/manifest.json"]);
+        }
+        let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+            panic!("fetched");
+        };
+        if lock {
+            write(&f.work, ".git/refs/heads/main.lock", b"");
+        }
+        assert_eq!(
+            f.cli().fast_forward(&f.work, &tip),
+            Err(MemoryRepoError::LocalChanges),
+            "{label}"
+        );
+        assert_eq!(head(s, &f.work), before, "{label}");
+        let expected = if stage {
+            "M  .engram/manifest.json"
+        } else {
+            " M .engram/manifest.json"
+        };
+        assert_eq!(
+            s.git(&f.work, &["status", "--porcelain"]),
+            expected,
+            "{label}: the user's change is kept as it was"
+        );
+    }
+}
+
 /// Local changes the fast-forward would overwrite are refused and kept.
 #[test]
 fn local_changes_in_the_way_are_refused_and_kept() {
