@@ -1156,13 +1156,35 @@ fn receive_repo_error(error: MemoryRepoError) -> ShellError {
             "a merge, rebase, cherry-pick or revert is in progress in the memory repository; \
              finish or abort it, then receive again (nothing was changed)",
         ),
+        // A held index lock, or a repository that changed while Receive ran:
+        // the tracking ref moved since the fetch, or the branch moved during
+        // the fast-forward. Nothing moved in any case.
+        MemoryRepoError::Busy => ShellError::new(
+            ShellErrorCode::MemoryRepoBusy,
+            "another Git process is using the memory repository, or the repository changed while \
+             this receive ran; receive again (nothing was changed)",
+        ),
         other => repo_error(other),
     }
 }
 
+/// The local manifest could not be read before the pull: nothing ran.
+fn receive_manifest_unreadable() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::MemoryImportFailed,
+        "the memory manifest could not be read, so nothing was fetched or imported. Check the \
+         memory repository, then receive again",
+    )
+}
+
 /// RSP-001 D7 for Receive: a conflicted manifest blocks until a person
-/// resolves it.
-fn refuse_conflicted_receive(cli: &EngramCli, repository: &Path) -> Result<(), ShellError> {
+/// resolves it. `unreadable` is the answer for a manifest that cannot be
+/// read: before the pull nothing has run, after it the pull stays.
+fn refuse_conflicted_receive(
+    cli: &EngramCli,
+    repository: &Path,
+    unreadable: fn() -> ShellError,
+) -> Result<(), ShellError> {
     match cli.manifest(repository) {
         Ok(ManifestState::Conflicted) => Err(ShellError::new(
             ShellErrorCode::MemoryConflicted,
@@ -1171,7 +1193,7 @@ fn refuse_conflicted_receive(cli: &EngramCli, repository: &Path) -> Result<(), S
         Ok(_) => Ok(()),
         Err(MemorySyncError::Unapproved) => Err(not_approved()),
         Err(MemorySyncError::Unavailable) => Err(repo_error(MemoryRepoError::Unavailable)),
-        Err(MemorySyncError::Unreadable) => Err(import_failed()),
+        Err(MemorySyncError::Unreadable) => Err(unreadable()),
     }
 }
 
@@ -1203,7 +1225,7 @@ fn receive_steps(
         Err(MemorySyncError::Unapproved) => return Err(not_approved()),
         Ok(_) | Err(_) => return Err(receive_refusal_for_version()),
     }
-    refuse_conflicted_receive(&cli, &target.repository)?;
+    refuse_conflicted_receive(&cli, &target.repository, receive_manifest_unreadable)?;
     // RSP-001-R10: the memory must not travel with the product.
     let (_, equal) = remote_facts(env, &target.repository).map_err(repo_error)?;
     if equal {
@@ -1217,7 +1239,7 @@ fn receive_steps(
         .map_err(|_| ledger_unavailable())?;
     let before = cli
         .chunk_ids(&target.repository)
-        .map_err(|_| import_failed())?
+        .map_err(|_| receive_manifest_unreadable())?
         .last()
         .cloned();
     let fetched = match env
@@ -1232,7 +1254,10 @@ fn receive_steps(
         .fast_forward(&target.repository, &fetched)
         .map_err(receive_repo_error)?;
     // D7 again: the pulled manifest may hold a conflict someone pushed.
-    refuse_conflicted_receive(&cli, &target.repository)?;
+    refuse_conflicted_receive(&cli, &target.repository, import_failed)?;
+    // The pulled manifest was just read, so this read only fails if it
+    // changed meanwhile; the entry then records no watermark after, and the
+    // import and the status read still decide the outcome.
     let after = cli
         .chunk_ids(&target.repository)
         .ok()
@@ -3269,8 +3294,9 @@ mod tests {
         assert_eq!(ledger[1]["watermarkBefore"], "e5f6a7b8");
     }
 
-    /// A failed import, an undocumented answer and one that could not run
-    /// in time are each `memory-import-failed` and a failed ledger entry.
+    /// A failed import and an undocumented answer are each
+    /// `memory-import-failed` and a failed ledger entry. (An import cut off
+    /// at its deadline is VP-S17's import row.)
     #[test]
     fn a_failed_import_is_reported_and_recorded() {
         for mode in ["import-fail", "import-garbage"] {
