@@ -73,8 +73,13 @@ impl Sandbox {
     /// Unix-only tests (shell-script wrappers) need it.
     #[cfg(unix)]
     pub fn cli_with_program_dir(&self, dir: &Path) -> GitCli {
+        self.cli_with_program_dir_and_timeout(dir, Duration::from_secs(30))
+    }
+
+    /// [`Self::cli_with_program_dir`] with `timeout` as both deadlines.
+    #[cfg(unix)]
+    pub fn cli_with_program_dir_and_timeout(&self, dir: &Path, timeout: Duration) -> GitCli {
         let scratch = self.root.join("scratch");
-        let timeout = Duration::from_secs(30);
         cli(
             &self.home,
             &self.xdg,

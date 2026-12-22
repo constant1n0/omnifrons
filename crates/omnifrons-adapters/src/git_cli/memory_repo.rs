@@ -68,7 +68,7 @@ impl GitCli {
         repository: &Path,
         neutralizers: &[std::ffi::OsString],
         args: &[&str],
-    ) -> Result<std::collections::HashSet<Vec<u8>>, MemoryRepoError> {
+    ) -> Result<PathSet, MemoryRepoError> {
         let stdout = self
             .exec
             .run_ok(
@@ -83,6 +83,178 @@ impl GitCli {
             .filter(|name| !name.is_empty())
             .map(<[u8]>::to_vec)
             .collect())
+    }
+}
+
+impl GitCli {
+    /// The paths the pull from `head` to `commit` changes, and those it
+    /// adds, once no local change stands on any of them.
+    ///
+    /// A local change on a path the pull changes is refused, even one that
+    /// already holds the incoming content (Git would accept it): the merge
+    /// then writes only paths that match `head` in the index and the
+    /// working tree, so a take-back restores them exactly. Nothing may stand
+    /// where the pull adds a file (Git refuses it too, but only once the
+    /// merge runs): a file found there after a merge cut off at its deadline
+    /// is then the merge's own.
+    fn pulled_paths_clear(
+        &self,
+        repository: &Path,
+        neutralizers: &[std::ffi::OsString],
+        head: &ObjectId,
+        commit: &ObjectId,
+    ) -> Result<(PathSet, PathSet), MemoryRepoError> {
+        let pulled = self.names(
+            repository,
+            neutralizers,
+            &["diff", head.as_str(), commit.as_str()],
+        )?;
+        if !pulled.is_empty() {
+            let staged = self.names(
+                repository,
+                neutralizers,
+                &["diff", "--cached", head.as_str()],
+            )?;
+            let unstaged = self.names(repository, neutralizers, &["diff"])?;
+            if pulled
+                .iter()
+                .any(|path| staged.contains(path) || unstaged.contains(path))
+            {
+                return Err(MemoryRepoError::LocalChanges);
+            }
+        }
+        let added = self.names(
+            repository,
+            neutralizers,
+            &["diff", "--diff-filter=A", head.as_str(), commit.as_str()],
+        )?;
+        if added.iter().any(|path| {
+            in_tree(repository, path).is_none_or(|on_disk| on_disk.symlink_metadata().is_ok())
+        }) {
+            return Err(MemoryRepoError::LocalChanges);
+        }
+        Ok((pulled, added))
+    }
+}
+
+/// Paths as Git prints them (`-z`), one entry each.
+type PathSet = std::collections::HashSet<Vec<u8>>;
+
+/// A fast-forward merge cut off at its deadline, and what was known before
+/// it ran.
+struct CutOff<'a> {
+    repository: &'a Path,
+    neutralizers: &'a [std::ffi::OsString],
+    head: &'a ObjectId,
+    commit: &'a ObjectId,
+    index_lock: &'a Path,
+    lock_before: bool,
+    pulled: &'a PathSet,
+    added: &'a PathSet,
+}
+
+/// `path`, as Git printed it, under `repository`; `None` for a name this
+/// platform cannot spell (never taken as absent).
+fn in_tree(repository: &Path, path: &[u8]) -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    let name = Some(std::ffi::OsStr::from_bytes(path));
+    #[cfg(not(unix))]
+    let name = std::str::from_utf8(path).ok().map(std::ffi::OsStr::new);
+    name.map(|name| repository.join(name))
+}
+
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt as _;
+
+impl GitCli {
+    /// Where the index lock of `repository` is (`git rev-parse --git-path
+    /// index.lock`, which follows worktrees).
+    fn index_lock(&self, repository: &Path) -> Result<std::path::PathBuf, MemoryRepoError> {
+        let stdout = self
+            .exec
+            .run_ok(self.local("memory index lock", repository).args([
+                "rev-parse",
+                "--git-path",
+                "index.lock",
+            ]))
+            .map_err(|error| local_error(&error))?;
+        let text = String::from_utf8(stdout).map_err(|_| MemoryRepoError::Unreadable)?;
+        Ok(repository.join(text.trim_end_matches(['\n', '\r'])))
+    }
+
+    /// Recover from a fast-forward merge cut off at its deadline (#306),
+    /// as far as it can be done safely, and answer `PullInterrupted`
+    /// unless the merge had finished. The killed merge may have left its
+    /// index lock, a renamed index and part of the pulled files.
+    ///
+    /// 1. An index lock that was not there before the merge was the killed
+    ///    merge's own, and is removed.
+    /// 2. A branch already at `commit` means the merge finished: Git moves
+    ///    the branch last.
+    /// 3. A branch still at `head` is taken back. Every path the pull adds
+    ///    is removed first. The two-tree switch from `commit` to `head` then
+    ///    restores an index the merge had renamed, and every pulled path in
+    ///    `head` is rewritten from that index. The pull touched only paths
+    ///    that matched `head` and added only paths where nothing stood, so
+    ///    this restores what was there.
+    fn after_cut_off(&self, cut: &CutOff<'_>) -> Result<port::FastForward, MemoryRepoError> {
+        if !cut.lock_before
+            && cut.index_lock.symlink_metadata().is_ok()
+            && std::fs::remove_file(cut.index_lock).is_err()
+        {
+            return Err(MemoryRepoError::PullInterrupted);
+        }
+        let Ok(now) = self.resolve_commit(cut.repository, "HEAD") else {
+            return Err(MemoryRepoError::PullInterrupted);
+        };
+        if now.as_ref() == Some(cut.commit) {
+            return Ok(port::FastForward::Advanced);
+        }
+        if now.as_ref() != Some(cut.head) {
+            return Err(MemoryRepoError::PullInterrupted);
+        }
+        // The added paths first: nothing stood there before the merge, and
+        // the switch below refuses to remove a file the index does not hold.
+        for path in cut.added {
+            if let Some(on_disk) = in_tree(cut.repository, path)
+                && let Err(error) = std::fs::remove_file(on_disk)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(MemoryRepoError::PullInterrupted);
+            }
+        }
+        let switched = self.exec.run(
+            self.local("memory cut-off take-back", cut.repository)
+                .args(cut.neutralizers)
+                .args([
+                    "read-tree",
+                    "-m",
+                    "-u",
+                    cut.commit.as_str(),
+                    cut.head.as_str(),
+                ]),
+        );
+        if !switched.is_ok_and(|finished| finished.success()) {
+            return Err(MemoryRepoError::PullInterrupted);
+        }
+        let restore: Vec<u8> = cut
+            .pulled
+            .iter()
+            .filter(|path| !cut.added.contains(*path))
+            .flat_map(|path| path.iter().copied().chain(std::iter::once(0)))
+            .collect();
+        if !restore.is_empty() {
+            let rewritten = self.exec.run(
+                self.local("memory cut-off restore", cut.repository)
+                    .args(cut.neutralizers)
+                    .args(["checkout-index", "-f", "-q", "-z", "--stdin"])
+                    .stdin(restore),
+            );
+            if !rewritten.is_ok_and(|finished| finished.success()) {
+                return Err(MemoryRepoError::PullInterrupted);
+            }
+        }
+        Err(MemoryRepoError::PullInterrupted)
     }
 }
 
@@ -467,53 +639,46 @@ impl MemoryRepoPort for GitCli {
         let neutralizers = self
             .filter_neutralizers(repository)
             .map_err(|error| local_error(&error))?;
-        // A local change on a path the pull changes is refused, even one
-        // that already holds the incoming content (Git would accept it): the
-        // merge then writes only paths that match `head` in the index and
-        // the working tree, so the take-back below restores them exactly.
-        let pulled = self.names(
-            repository,
-            &neutralizers,
-            &["diff", head.as_str(), commit.as_str()],
-        )?;
-        if !pulled.is_empty() {
-            let staged = self.names(
-                repository,
-                &neutralizers,
-                &["diff", "--cached", head.as_str()],
-            )?;
-            let unstaged = self.names(repository, &neutralizers, &["diff"])?;
-            if pulled
-                .iter()
-                .any(|path| staged.contains(path) || unstaged.contains(path))
-            {
-                return Err(MemoryRepoError::LocalChanges);
+        let (pulled, added) = self.pulled_paths_clear(repository, &neutralizers, &head, &commit)?;
+        let index_lock = self.index_lock(repository)?;
+        let lock_before = index_lock.symlink_metadata().is_ok();
+        let ran = self.exec.run(
+            self.local("memory fast-forward", repository)
+                .args(&neutralizers)
+                .args([
+                    "merge",
+                    "--ff-only",
+                    // The user's configuration never changes what the
+                    // pull does: no autostash (it would reapply local
+                    // changes with conflicts and still succeed), no
+                    // squash (the working tree would move without the
+                    // branch), and an ignored file in the way is
+                    // refused, never overwritten.
+                    "--no-autostash",
+                    "--no-squash",
+                    "--no-overwrite-ignore",
+                    "--quiet",
+                    "--no-edit",
+                    "--no-verify",
+                    commit.as_str(),
+                ]),
+        );
+        let merged = match ran {
+            Ok(merged) => merged,
+            Err(GitError::TimedOut { .. }) => {
+                return self.after_cut_off(&CutOff {
+                    repository,
+                    neutralizers: &neutralizers,
+                    head: &head,
+                    commit: &commit,
+                    index_lock: &index_lock,
+                    lock_before,
+                    pulled: &pulled,
+                    added: &added,
+                });
             }
-        }
-        let merged = self
-            .exec
-            .run(
-                self.local("memory fast-forward", repository)
-                    .args(&neutralizers)
-                    .args([
-                        "merge",
-                        "--ff-only",
-                        // The user's configuration never changes what the
-                        // pull does: no autostash (it would reapply local
-                        // changes with conflicts and still succeed), no
-                        // squash (the working tree would move without the
-                        // branch), and an ignored file in the way is
-                        // refused, never overwritten.
-                        "--no-autostash",
-                        "--no-squash",
-                        "--no-overwrite-ignore",
-                        "--quiet",
-                        "--no-edit",
-                        "--no-verify",
-                        commit.as_str(),
-                    ]),
-            )
-            .map_err(|error| local_error(&error))?;
+            Err(error) => return Err(local_error(&error)),
+        };
         if merged.success() {
             return Ok(port::FastForward::Advanced);
         }

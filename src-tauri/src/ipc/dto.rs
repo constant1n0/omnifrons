@@ -2538,6 +2538,8 @@ pub enum ShellErrorCode {
     MemoryImportFailed,
     /// `memory_receive`: Engram's import ended, but chunks are still pending import (for example a chunk file missing from the memory repository), or the status could not be read to confirm it. The receive is not complete.
     MemoryImportIncomplete,
+    /// `memory_receive`: the pull of the memory repository did not finish in time and was stopped. What it had written was taken back where it could be; the repository may need attention before the next receive.
+    MemoryPullInterrupted,
     /// `memory_publish`: the remote is ahead of the memory repository, so the push was refused (non-fast-forward): receive the memory first.
     MemoryReceiveFirst,
     /// `memory_publish`: the memory repository has no branch with an upstream to publish to.
@@ -8879,6 +8881,19 @@ mod tests {
                 "observation-unavailable",
             ),
             (ShellErrorCode::TransferInFlight, "transfer-in-flight"),
+        ] {
+            assert_eq!(
+                json(&ShellError::new(code, "m")),
+                serde_json::json!({"code": token, "message": "m"})
+            );
+        }
+    }
+
+    /// Each code of the Engram Git Sync profile has its own kebab-case
+    /// token on the wire.
+    #[test]
+    fn the_memory_codes_have_their_own_wire_tokens() {
+        for (code, token) in [
             (
                 ShellErrorCode::MemoryRepositoryInvalid,
                 "memory-repository-invalid",
@@ -8910,6 +8925,10 @@ mod tests {
             (
                 ShellErrorCode::MemoryImportIncomplete,
                 "memory-import-incomplete",
+            ),
+            (
+                ShellErrorCode::MemoryPullInterrupted,
+                "memory-pull-interrupted",
             ),
             (ShellErrorCode::MemoryReceiveFirst, "memory-receive-first"),
             (ShellErrorCode::MemoryNoUpstream, "memory-no-upstream"),

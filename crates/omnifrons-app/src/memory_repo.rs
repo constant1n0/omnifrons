@@ -83,6 +83,11 @@ pub enum MemoryRepoError {
     /// not yet published): nothing moved, and the changes are kept.
     #[error("local changes in the memory repository are in the way")]
     LocalChanges,
+    /// The fast-forward was cut off at its deadline (Git killed mid-way).
+    /// What it wrote was taken back as far as it could be; the repository
+    /// may need attention before the next pull.
+    #[error("the pull of the memory repository was cut off")]
+    PullInterrupted,
 }
 
 /// The result of committing `.engram/`.
@@ -494,9 +499,13 @@ pub trait MemoryRepoPort {
     ///   fast-forward, or its ref is locked (what the merge checked out
     ///   before it failed to move the branch is taken back): fetch again and
     ///   retry.
+    /// - [`MemoryRepoError::PullInterrupted`] when the merge was cut off at
+    ///   its deadline: the index lock only it held is removed and what it
+    ///   wrote is taken back as far as it can be, but the repository may
+    ///   need attention.
     /// - Another [`MemoryRepoError`].
     ///
-    /// Whatever the error, nothing moved.
+    /// Whatever the error but `PullInterrupted`, nothing moved.
     fn fast_forward(&self, repository: &Path, commit: &str)
     -> Result<FastForward, MemoryRepoError>;
 

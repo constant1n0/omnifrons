@@ -1898,6 +1898,7 @@ describe('slice 5b closed sets', () => {
         case 'memory-local-changes':
         case 'memory-import-failed':
         case 'memory-import-incomplete':
+        case 'memory-pull-interrupted':
         case 'memory-receive-interrupted':
         case 'memory-receive-first':
         case 'memory-no-upstream':
@@ -2059,6 +2060,7 @@ describe('slice 5b closed sets', () => {
       'memory-local-changes',
       'memory-import-failed',
       'memory-import-incomplete',
+      'memory-pull-interrupted',
       'memory-receive-interrupted',
       'memory-receive-first',
       'memory-no-upstream',
@@ -2074,7 +2076,7 @@ describe('slice 5b closed sets', () => {
       'memory-publish-interrupted',
       'memory-receive-first-unrecorded',
     ]
-    expect(new Set(codes).size).toBe(152)
+    expect(new Set(codes).size).toBe(153)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -4174,6 +4176,7 @@ const SHELL_ERROR_CODES = [
   'memory-local-changes',
   'memory-import-failed',
   'memory-import-incomplete',
+  'memory-pull-interrupted',
   'memory-receive-interrupted',
   'memory-receive-first',
   'memory-no-upstream',

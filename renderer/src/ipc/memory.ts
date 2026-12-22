@@ -37,6 +37,8 @@ export const MEMORY_SHELL_CODES = [
   // `memory_receive`'s import failed, or left chunks pending import.
   'memory-import-failed',
   'memory-import-incomplete',
+  // `memory_receive`'s pull was cut off at its deadline.
+  'memory-pull-interrupted',
   'memory-receive-first',
   'memory-no-upstream',
   'memory-offline',
@@ -450,6 +452,8 @@ export const MEMORY_FAILURE_SENTENCES: Record<MemoryShellCode, string> = {
     'Engram could not import the memory, or the memory manifest could not be read. Anything imported before the failure stays imported. Check the memory repository, then receive again.',
   'memory-import-incomplete':
     'Engram finished, but some memory is still waiting to be imported, so the receive is not complete. A chunk may be missing from the memory repository: receive again after the sender publishes.',
+  'memory-pull-interrupted':
+    'The pull of the memory repository did not finish in time and was stopped. What it had written was taken back where it could be. Check the memory repository in Git before you receive again.',
   'memory-receive-first':
     'The remote has memory this device has not received. Receive the memory first, then publish again. Your export is recorded on this device.',
   'memory-no-upstream': 'The memory repository needs a branch with an upstream before it can be published.',

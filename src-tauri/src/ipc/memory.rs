@@ -858,6 +858,12 @@ fn repo_error(error: MemoryRepoError) -> ShellError {
             "the memory repository has local changes the remote's would overwrite; publish or \
              set them aside first (nothing was changed)",
         ),
+        E::PullInterrupted => (
+            C::MemoryPullInterrupted,
+            "the pull of the memory repository did not finish in time and was stopped; what it \
+             had written was taken back where it could be. Check the memory repository (git \
+             status) before you receive again",
+        ),
         E::OperationInProgress => (
             C::MemoryOperationInProgress,
             "a merge, rebase, cherry-pick or revert is in progress in the memory repository; \
@@ -3717,6 +3723,16 @@ mod tests {
         assert!(p.imports().is_empty() && p.ledger_lines().is_empty());
         std::fs::remove_file(repo.join(".git/index.lock")).expect("lock released");
         p.completes(NOW + 1);
+    }
+
+    /// A pull cut off at its deadline says the repository may need
+    /// attention, never that nothing changed (#306).
+    #[test]
+    fn a_cut_off_pull_says_the_repository_may_need_attention() {
+        let error = super::repo_error(MemoryRepoError::PullInterrupted);
+        assert_eq!(error.code, ShellErrorCode::MemoryPullInterrupted);
+        assert!(error.message.contains("git"), "{}", error.message);
+        assert!(!error.message.contains("nothing was"), "{}", error.message);
     }
 
     /// A panic in the receive task says nothing about what was done.

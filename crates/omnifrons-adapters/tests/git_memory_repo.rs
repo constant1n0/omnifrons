@@ -551,6 +551,108 @@ fn a_locked_ref_of_a_branch_named_index_is_taken_back() {
     assert!(!f.work.join(".engram/manifest.json").exists());
 }
 
+/// A `git` first on `PATH` that runs the real one, except for the
+/// fast-forward merge: that writes part of the pull, takes the index lock
+/// and hangs until its deadline kills it, as a merge cut off mid-checkout
+/// would leave the repository.
+#[cfg(unix)]
+fn hanging_merge_git(s: &Sandbox) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let real = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .map(|dir| dir.join("git"))
+        .find(|candidate| candidate.is_file())
+        .expect("git on PATH");
+    let dir = s.path("hanging-git");
+    std::fs::create_dir_all(&dir).expect("wrapper dir");
+    let script = format!(
+        "#!/bin/sh\ncase \" $* \" in\n  *\" merge \"*\"--ff-only\"*)\n    \
+         printf '{{\"partial\":1}}\\n' > .engram/manifest.json\n    \
+         : > .git/index.lock\n    printf 'partial\\n' > added.txt\n    \
+         exec sleep 60 ;;\nesac\nexec '{}' \"$@\"\n",
+        real.display()
+    );
+    let wrapper = dir.join("git");
+    std::fs::write(&wrapper, script).expect("wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    dir
+}
+
+/// A fast-forward cut off at its deadline, killed mid-checkout with the
+/// index lock it took and part of the pull written, is taken back: the lock
+/// only the killed merge held is removed, what it wrote goes back to `head`
+/// (a pulled file restored, an added one removed), the user's own file is
+/// kept, nothing moves, and the answer says the pull was interrupted. A
+/// later fast-forward completes (#306).
+#[cfg(unix)]
+#[test]
+fn a_fast_forward_cut_off_at_its_deadline_is_taken_back() {
+    let f = Fixture::new("ff-cut-off");
+    let s = &f.sandbox;
+    publish_manifest(s, &f.work, b"{\"base\":1}\n");
+    let other = f.other();
+    write(&other, "added.txt", b"theirs\n");
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    write(&f.work, "unrelated.txt", b"mine\n");
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    let hanging = s
+        .cli_with_program_dir_and_timeout(&hanging_merge_git(s), std::time::Duration::from_secs(5));
+
+    assert_eq!(
+        hanging.fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullInterrupted)
+    );
+    assert_eq!(head(s, &f.work), before);
+    assert!(
+        !f.work.join(".git/index.lock").exists(),
+        "the killed merge's lock is gone"
+    );
+    assert_eq!(
+        std::fs::read(f.work.join(".engram/manifest.json")).expect("manifest"),
+        b"{\"base\":1}\n",
+        "the pulled file is back at head"
+    );
+    assert!(!f.work.join("added.txt").exists(), "the added file is gone");
+    assert_eq!(
+        s.git(&f.work, &["status", "--porcelain"]),
+        "?? unrelated.txt"
+    );
+
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Ok(FastForward::Advanced),
+        "a later fast-forward completes"
+    );
+}
+
+/// A file already on disk at a path the pull adds is refused up front, as
+/// Git would refuse it, so a file found there after a cut-off pull can only
+/// be the merge's (#306).
+#[test]
+fn a_file_at_a_path_the_pull_adds_is_refused_up_front() {
+    let f = Fixture::new("ff-added-exists");
+    let s = &f.sandbox;
+    let other = f.other();
+    write(&other, "added.txt", b"theirs\n");
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    write(&f.work, "added.txt", b"mine\n");
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::LocalChanges)
+    );
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(
+        std::fs::read(f.work.join("added.txt")).expect("kept"),
+        b"mine\n"
+    );
+}
+
 /// Local changes the fast-forward would overwrite are refused and kept.
 #[test]
 fn local_changes_in_the_way_are_refused_and_kept() {
