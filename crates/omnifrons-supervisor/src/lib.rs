@@ -5535,21 +5535,40 @@ mod self_exit_tests {
                 );
             }
         }
+        /// Removes the go file when dropped, even on a failed assert.
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
         // A helper the census records and that ignores SIGTERM, then (past
-        // the census) a second one it cannot have seen, then the exit.
+        // the census) a second one it cannot have seen, then the exit. The
+        // exit waits for the go file, which the test creates only once the
+        // hold is in place, so a slow machine can never reap the child
+        // before the hold.
         let script = "(trap '' TERM; exec sleep 5) >/dev/null 2>&1 </dev/null & \
                       exec 1>&- 2>&-; sleep 0.4; \
+                      while [ ! -e \"$1\" ]; do sleep 0.01; done; \
                       (exec sleep 3) >/dev/null 2>&1 </dev/null & \
                       exit 0";
+        let go = RemoveOnDrop(std::env::temp_dir().join(format!(
+            "omnifrons-297-go-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos())
+        )));
+        let go_arg = go.0.to_str().expect("a UTF-8 temporary path").to_owned();
         let mut supervisor = TokioProcessSupervisor::new();
         let stopping = std::sync::Arc::clone(&supervisor.inner.stopping);
         let id = supervisor
-            .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", script]))
+            .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", script, "sh", go_arg.as_str()]))
             .expect("spawning sh must succeed");
-        // The child exits 0.4 s after its spawn: the hold is in place first.
         let _group = KillGroupOnDrop(id.0);
         let hold = HeldReap::new(id.0);
         let frames = supervisor.subscribe(id).expect("subscribe must succeed");
+        std::fs::write(&go.0, b"").expect("the go file");
         hold.wait_until_reached();
 
         let state = std::thread::scope(|scope| {
