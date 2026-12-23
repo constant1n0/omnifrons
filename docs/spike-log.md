@@ -2078,7 +2078,12 @@ Three commands and eight error codes. No payload carries a device path: the seal
 
 `inventoryGap` says why the inventory is incomplete: the first gap the walk met. `kind` is one of `directory-unreadable` (a directory could not be listed, or its listing failed partway; `path` is the directory), `entry-unreadable` (an entry could not be classified, opened or read; `path` is the entry), `name-not-utf8` and `name-refused` (a name that is not UTF-8, or that a root-relative path refuses: a backslash, a control character, a drive prefix; `path` is the name's directory, never the name), `entry-cap-reached`, `byte-budget-reached` and `examined-bound-reached` (a bound, no `path`). `path` is root-relative, never absolute, and is absent for the workspace root; a secret-shaped one comes under the opaque `redacted/<sha256>` name the checkpoint gives it. The gap is reported, never stored: the checkpoint still records `capped` for every cause, and its encoding is unchanged, so a reopened checkpoint's cause is unknown. The field is absent for a complete inventory. The renderer names the cause beside `inventory-incomplete` in the prepare's reasons; without the field, or for a kind it does not know, it keeps the reason's own sentence.
 
-A reason is one of the domain's tokens `run-not-terminal`, `descendants-unproven` and `inventory-incomplete`, plus `workspace-changed` at restart. `switch_restart` verifies the checkpoint's seal, re-inventories the workspace, compares it with the checkpoint's inventory and renders the startup brief; it never restores an approval: `approval` is the target's own.
+A reason is one of the domain's tokens `run-not-terminal`, `descendants-unproven` and `inventory-incomplete`, plus two at restart:
+
+- `workspace-changed`;
+- `previously-started`: an earlier restart may already have started the target. The checkpoint's durable started mark, written before every spawn, is there with no outcome.
+
+The same mark makes a cancel record `uncertain`, never `aborted`. `switch_restart` verifies the checkpoint's seal, re-inventories the workspace, compares it with the checkpoint's inventory and renders the startup brief; it never restores an approval: `approval` is the target's own.
 
 ```jsonc
 {
