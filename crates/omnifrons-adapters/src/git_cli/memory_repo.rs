@@ -128,10 +128,15 @@ impl GitCli {
             neutralizers,
             &["diff", "--diff-filter=A", head.as_str(), commit.as_str()],
         )?;
+        let deleted = self.names(
+            repository,
+            neutralizers,
+            &["diff", "--diff-filter=D", head.as_str(), commit.as_str()],
+        )?;
         if added.iter().any(|path| {
             leading_symlink(repository, path)
                 || in_tree(repository, path)
-                    .is_none_or(|on_disk| on_disk.symlink_metadata().is_ok())
+                    .is_none_or(|on_disk| obstructs(&on_disk, path, &deleted))
         }) {
             return Err(MemoryRepoError::LocalChanges);
         }
@@ -172,6 +177,57 @@ fn killed_merges_lock(lock: &Path, killed_at: std::time::SystemTime) -> bool {
     }
     std::thread::sleep(LOCK_GRACE);
     written(lock).is_ok_and(|again| again == first)
+}
+
+/// Whether `on_disk`, standing where the pull adds `path`, is in its way.
+/// Nothing there is not. A real directory holding nothing but tracked files
+/// the pull deletes is a tracked directory the pull replaces with a file,
+/// and is not either (Codex review of #308). Anything else is.
+fn obstructs(on_disk: &Path, path: &[u8], deleted: &PathSet) -> bool {
+    let Ok(meta) = on_disk.symlink_metadata() else {
+        return false;
+    };
+    !(meta.is_dir() && only_deleted_files(on_disk, path, deleted))
+}
+
+/// Whether every file under `dir` (named `prefix` in the repository), at any
+/// depth and never through a link, is one of `deleted`.
+fn only_deleted_files(dir: &Path, prefix: &[u8], deleted: &PathSet) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Some(name) = os_bytes(&entry.file_name()) else {
+            return false;
+        };
+        let mut named = prefix.to_vec();
+        named.push(b'/');
+        named.extend_from_slice(&name);
+        let Ok(kind) = entry.file_type() else {
+            return false;
+        };
+        let clear = if kind.is_dir() {
+            only_deleted_files(&entry.path(), &named, deleted)
+        } else {
+            deleted.contains(&named)
+        };
+        if !clear {
+            return false;
+        }
+    }
+    true
+}
+
+/// `name`'s bytes as Git spells a path; `None` when this platform cannot.
+fn os_bytes(name: &std::ffi::OsStr) -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    let bytes = Some(name.as_bytes().to_vec());
+    #[cfg(not(unix))]
+    let bytes = name.to_str().map(|text| text.as_bytes().to_vec());
+    bytes
 }
 
 /// Whether a directory on the way to `path` under `repository` is a
@@ -270,7 +326,11 @@ impl GitCli {
             if leading_symlink(cut.repository, path) {
                 return Err(MemoryRepoError::PullInterrupted);
             }
+            // A directory still there is one the merge never replaced (a
+            // tracked directory the pull turns into a file): it stays, and
+            // its files are rewritten below with the other pulled paths.
             if let Some(on_disk) = in_tree(cut.repository, path)
+                && !on_disk.symlink_metadata().is_ok_and(|meta| meta.is_dir())
                 && let Err(error) = std::fs::remove_file(on_disk)
                 && error.kind() != std::io::ErrorKind::NotFound
             {

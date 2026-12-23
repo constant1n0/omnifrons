@@ -718,6 +718,56 @@ fn an_added_path_under_a_symlinked_directory_is_refused() {
     );
 }
 
+/// A pull that replaces a clean tracked directory with a file advances: the
+/// directory standing at the added path holds only tracked files the pull
+/// deletes. An untracked file inside it is still in the way, and is kept
+/// (Codex review of #308).
+#[test]
+fn a_clean_tracked_directory_the_pull_replaces_with_a_file_advances() {
+    for untracked in [false, true] {
+        let f = Fixture::new(&format!("ff-dir-to-file-{untracked}"));
+        let s = &f.sandbox;
+        write(&f.work, "notes/a.txt", b"old\n");
+        s.git(&f.work, &["add", "notes/a.txt"]);
+        s.git(&f.work, &["commit", "-q", "-m", "notes"]);
+        s.git(&f.work, &["push", "-q", "origin", "main"]);
+        let other = f.other();
+        s.git(&other, &["rm", "-q", "-r", "notes"]);
+        write(&other, "notes", b"a file now\n");
+        s.git(&other, &["add", "notes"]);
+        s.git(&other, &["commit", "-q", "-m", "notes as a file"]);
+        s.git(&other, &["push", "-q", "origin", "main"]);
+        if untracked {
+            write(&f.work, "notes/mine.txt", b"mine\n");
+        }
+        let before = head(s, &f.work);
+        let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+            panic!("fetched");
+        };
+        if untracked {
+            assert_eq!(
+                f.cli().fast_forward(&f.work, &tip),
+                Err(MemoryRepoError::LocalChanges)
+            );
+            assert_eq!(head(s, &f.work), before);
+            assert_eq!(
+                std::fs::read(f.work.join("notes/mine.txt")).expect("kept"),
+                b"mine\n"
+            );
+        } else {
+            assert_eq!(
+                f.cli().fast_forward(&f.work, &tip),
+                Ok(FastForward::Advanced)
+            );
+            assert_eq!(head(s, &f.work), tip);
+            assert_eq!(
+                std::fs::read(f.work.join("notes")).expect("the file"),
+                b"a file now\n"
+            );
+        }
+    }
+}
+
 /// A file already on disk at a path the pull adds is refused up front, as
 /// Git would refuse it, so a file found there after a cut-off pull can only
 /// be the merge's (#306).
