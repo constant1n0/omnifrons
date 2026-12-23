@@ -768,6 +768,68 @@ fn a_clean_tracked_directory_the_pull_replaces_with_a_file_advances() {
     }
 }
 
+/// An empty directory at a path the pull adds is not in its way, as Git
+/// accepts it (review of 44aafc6).
+#[test]
+fn an_empty_directory_at_a_path_the_pull_adds_is_not_in_the_way() {
+    let f = Fixture::new("ff-empty-dir");
+    let s = &f.sandbox;
+    let other = f.other();
+    write(&other, "notes", b"a file\n");
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    std::fs::create_dir_all(f.work.join("notes")).expect("empty dir");
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Ok(FastForward::Advanced)
+    );
+    assert_eq!(
+        std::fs::read(f.work.join("notes")).expect("the file"),
+        b"a file\n"
+    );
+}
+
+/// A pull that replaces a tracked directory with a file, cut off once the
+/// file stands where the directory was, is taken back: the file goes and
+/// the directory's tracked files come back (review of 44aafc6).
+#[cfg(unix)]
+#[test]
+fn a_cut_off_directory_to_file_pull_is_taken_back() {
+    let f = Fixture::new("ff-cut-off-dir");
+    let s = &f.sandbox;
+    write(&f.work, "notes/a.txt", b"old\n");
+    s.git(&f.work, &["add", "notes/a.txt"]);
+    s.git(&f.work, &["commit", "-q", "-m", "notes"]);
+    s.git(&f.work, &["push", "-q", "origin", "main"]);
+    let other = f.other();
+    s.git(&other, &["rm", "-q", "-r", "notes"]);
+    write(&other, "notes", b"a file now\n");
+    s.git(&other, &["add", "notes"]);
+    s.git(&other, &["commit", "-q", "-m", "notes as a file"]);
+    s.git(&other, &["push", "-q", "origin", "main"]);
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    let replaced = "rm -r notes\n    printf 'partial\\n' > notes\n    : > .git/index.lock";
+    let hanging = s.cli_with_program_dir_and_timeout(
+        &hanging_git(s, "dir-to-file-git", replaced),
+        std::time::Duration::from_secs(5),
+    );
+    assert_eq!(
+        hanging.fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullInterrupted)
+    );
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(
+        std::fs::read(f.work.join("notes/a.txt")).expect("restored"),
+        b"old\n"
+    );
+    assert_eq!(s.git(&f.work, &["status", "--porcelain"]), "");
+}
+
 /// A file already on disk at a path the pull adds is refused up front, as
 /// Git would refuse it, so a file found there after a cut-off pull can only
 /// be the merge's (#306).
