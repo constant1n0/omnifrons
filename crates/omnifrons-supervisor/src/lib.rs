@@ -619,6 +619,18 @@ impl Drop for StoppingGuard<'_> {
 /// How often `stop` re-checks whether a settle is still in flight.
 const SETTLE_POLL: Duration = Duration::from_millis(5);
 
+/// Whether a self-exit verdict is still owed for `id`. Takes `children`
+/// and then `settling`, the only nesting of the two, and releases both
+/// before returning, so the caller can sleep between checks.
+fn settle_owed(
+    children: &Mutex<HashMap<ProcessId, Tracked>>,
+    settling: &Mutex<HashMap<ProcessId, std::time::Instant>>,
+    id: ProcessId,
+) -> bool {
+    let _children = lock_recovery::lock(children, "children");
+    lock_recovery::lock(settling, "settling").contains_key(&id)
+}
+
 /// Gives the self-exit reaper's claim on `id` back when its task ends, on
 /// every path: a return, a panic, or the runtime dropping the task at
 /// shutdown. A reaper that ends without having reaped the child thus never
@@ -964,6 +976,11 @@ impl SelfExitReaper {
             // state it is about to prove.
             if lock_recovery::lock(&self.stopping, "stopping").contains(&self.id) {
                 return ReapAttempt::Pending;
+            }
+            // Only at a read exit: the polls before it cannot reap.
+            #[cfg(test)]
+            if matches!(exit, ExitCensus::Exited(_)) {
+                hold_reaper_before_reap(self.id);
             }
             match reap_after_exit_census(child, exit) {
                 Ok(Some((status, members))) => {
@@ -1951,6 +1968,40 @@ async fn hold_reaper_at_exit(id: ProcessId) {
         .push(id.0);
     while held() {
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Pids whose reaper a unit test holds inside its `children` critical
+/// section, after the `stopping` check passed and before it reaps, for as
+/// long as the pid stays here; each hold is recorded in [`REACHED_REAPS`]
+/// as it begins.
+#[cfg(test)]
+static HELD_REAPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Pids whose reaper has begun a hold of [`HELD_REAPS`].
+#[cfg(test)]
+static REACHED_REAPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Hold `id`'s reaper, with `children` locked and the exit read, while a unit test keeps `id`
+/// in [`HELD_REAPS`]. Synchronous: the caller holds a `std` lock, so the
+/// wait is a thread sleep, not an await.
+#[cfg(test)]
+fn hold_reaper_before_reap(id: ProcessId) {
+    let held = || {
+        HELD_REAPS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&id.0)
+    };
+    if !held() {
+        return;
+    }
+    REACHED_REAPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(id.0);
+    while held() {
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -3251,8 +3302,17 @@ impl ProcessSupervisor for TokioProcessSupervisor {
         // With the guard registered no new self-exit reap can start, so a
         // settle in flight is the only one there will be: wait for its
         // verdict instead of reporting (and recording) the bare reap.
+        // The check holds `children` (then `settling`, the only nesting of
+        // the two): the reaper's `stopping` check, its reap and its
+        // `settling` insert are one `children` critical section, so a Stop
+        // registered by now finds either the insert already made (and waits
+        // for the verdict), or the reaper not yet at its check (which then
+        // sees `stopping` and leaves the child to this Stop). Without
+        // `children` it could look between the reap and the insert, find
+        // nothing owed, and take the bare reap. Neither lock is held across
+        // the sleep.
         let waited = std::time::Instant::now();
-        while lock_recovery::lock(&self.inner.settling, "settling").contains_key(&id) {
+        while settle_owed(&self.inner.children, &self.inner.settling, id) {
             if waited.elapsed() >= self.inner.reap_pacing.settle_wait {
                 tracing::warn!(
                     pid = id.0,
@@ -5404,6 +5464,123 @@ mod self_exit_tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|held| *held != self.0);
         }
+    }
+
+    /// Holds `pid`'s reaper inside its `children` critical section
+    /// ([`super::HELD_REAPS`]) until dropped, even on a failed assert.
+    #[cfg(target_os = "linux")]
+    struct HeldReap(u32);
+
+    #[cfg(target_os = "linux")]
+    impl HeldReap {
+        /// Called before the child can exit: forgets any hold an earlier
+        /// test's child with the same pid began.
+        fn new(pid: u32) -> Self {
+            super::REACHED_REAPS
+                .lock()
+                .expect("reached reaps poisoned")
+                .retain(|reached| *reached != pid);
+            super::HELD_REAPS
+                .lock()
+                .expect("held reaps poisoned")
+                .push(pid);
+            Self(pid)
+        }
+
+        /// Wait, at most 10 s, until the reaper is held before its reap.
+        fn wait_until_reached(&self) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !super::REACHED_REAPS
+                .lock()
+                .expect("reached reaps poisoned")
+                .contains(&self.0)
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the reaper must reach its reap"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for HeldReap {
+        fn drop(&mut self) {
+            super::HELD_REAPS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|held| *held != self.0);
+        }
+    }
+
+    /// #297: a Stop that registers while the self-exit reaper is inside
+    /// its critical section, past its `stopping` check and before the reap,
+    /// must wait for the verdict the reaper then owes. The child exits by
+    /// itself with a helper left in its group, so the settled verdict is
+    /// orphan-risk/uncertain, not the bare reap's `Exited`. Before, `stop`
+    /// looked at `settling` without `children`, found it empty, and took
+    /// the reap-derived state the moment the reaper let go of `children`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_registered_inside_the_reapers_critical_section_waits_for_the_verdict() {
+        /// Kills the child's process group when dropped, even on a failed
+        /// assert, so none of its helpers outlives the test.
+        struct KillGroupOnDrop(u32);
+        impl Drop for KillGroupOnDrop {
+            fn drop(&mut self) {
+                let _ = nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(i32::try_from(self.0).unwrap_or(i32::MAX)),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
+        // A helper the census records and that ignores SIGTERM, then (past
+        // the census) a second one it cannot have seen, then the exit.
+        let script = "(trap '' TERM; exec sleep 5) >/dev/null 2>&1 </dev/null & \
+                      exec 1>&- 2>&-; sleep 0.4; \
+                      (exec sleep 3) >/dev/null 2>&1 </dev/null & \
+                      exit 0";
+        let mut supervisor = TokioProcessSupervisor::new();
+        let stopping = std::sync::Arc::clone(&supervisor.inner.stopping);
+        let id = supervisor
+            .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", script]))
+            .expect("spawning sh must succeed");
+        // The child exits 0.4 s after its spawn: the hold is in place first.
+        let _group = KillGroupOnDrop(id.0);
+        let hold = HeldReap::new(id.0);
+        let frames = supervisor.subscribe(id).expect("subscribe must succeed");
+        hold.wait_until_reached();
+
+        let state = std::thread::scope(|scope| {
+            let stopper = scope.spawn(|| {
+                supervisor
+                    .stop(id, Duration::from_secs(5))
+                    .expect("stop must return a result")
+            });
+            // The Stop has registered once it is in `stopping`. A longer
+            // pause only gives it time to reach its settle check, which
+            // can turn a failure into a pass, never the reverse.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !stopping.lock().expect("stopping poisoned").contains(&id) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the stop must register"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            drop(hold);
+            stopper.join().expect("the stop must not panic")
+        });
+
+        assert_eq!(
+            state,
+            ProcessTerminalState::OrphanRiskUncertain,
+            "stop must report the settled verdict, not the bare reap"
+        );
+        assert_eq!(supervisor.observe(id), Some(ProcessStatus::Terminal(state)));
+        drop(frames);
     }
 
     /// #199: a Stop that lands after the child exited on its own, before
