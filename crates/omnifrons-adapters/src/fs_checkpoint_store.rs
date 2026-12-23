@@ -344,26 +344,21 @@ impl FsCheckpointStore {
     }
 }
 
-/// Whether the file at `path` holds the started token: `false` with no file
-/// there.
+/// Whether a started mark is at `path`: `false` with nothing there.
+///
+/// Any mark counts, the token or not: a mark cut short by a crash mid-write
+/// (on a filesystem without hard links it is created, then written) was
+/// still begun before the spawn it guards, so reading it as started costs
+/// at worst an `uncertain` restart, never a checkpoint stuck unreadable.
 ///
 /// # Errors
 ///
-/// `Unavailable` when it cannot be read, or holds anything but the token.
+/// `Unavailable` when whether anything is there cannot be told.
 fn read_started(path: &Path) -> Result<bool, CheckpointStoreError> {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(_) => return Err(CheckpointStoreError::Unavailable),
-    };
-    let mut token = Vec::new();
-    file.take(MAX_OUTCOME_BYTES)
-        .read_to_end(&mut token)
-        .map_err(|_| CheckpointStoreError::Unavailable)?;
-    if token == STARTED_TOKEN {
-        Ok(true)
-    } else {
-        Err(CheckpointStoreError::Unavailable)
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(CheckpointStoreError::Unavailable),
     }
 }
 
@@ -773,6 +768,27 @@ mod tests {
             assert_eq!(std::fs::read_to_string(file).expect("mark"), "started");
             assert_eq!(names(&store).len(), 2, "{label}: no temporary file remains");
         }
+    }
+
+    /// A sync that fails after the whole token was written keeps the mark
+    /// but tells the caller `Unavailable`, so it spawns nothing, and a later
+    /// restart reads the mark (review of 99a3fbd).
+    #[test]
+    fn a_mark_sync_that_fails_after_a_whole_write_keeps_the_mark() {
+        let temp = TempDir::new("mark-sync-fails");
+        let store = temp.store();
+        let id = store.save("sealed").expect("save");
+        let steps = OutcomeSteps {
+            sync: failing_sync,
+            ..linking(permission_denied)
+        };
+
+        assert_eq!(
+            store.mark_started_with(&id, steps),
+            Err(CheckpointStoreError::Unavailable),
+            "the caller does not know its mark is durable"
+        );
+        assert_eq!(store.is_started(&id), Ok(true));
     }
 
     /// A write that fails part way leaves no mark, so nothing is marked and

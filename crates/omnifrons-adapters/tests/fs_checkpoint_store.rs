@@ -874,8 +874,13 @@ fn an_unknown_id_is_not_found_for_a_mark_and_leaves_no_file() {
     assert!(!started_file(&temp.store_dir(), &unknown).exists());
 }
 
+/// A mark cut short (a crash mid-write on a filesystem without hard links
+/// leaves it empty or partial) still counts as started, and marking again
+/// acknowledges it: the mark is written before the spawn, so the worst it
+/// can cost is an `uncertain` restart, never a checkpoint stuck unreadable
+/// (review of 99a3fbd).
 #[test]
-fn a_mark_that_is_not_the_token_is_unavailable_and_stays() {
+fn a_mark_cut_short_still_counts_as_started_and_stays() {
     let temp = TempDir::new("mark-partial");
     let store = temp.store();
     for partial in [
@@ -891,15 +896,11 @@ fn a_mark_that_is_not_the_token_is_unavailable_and_stays() {
         let file = started_file(&temp.store_dir(), &id);
         std::fs::write(&file, partial).expect("seed");
 
-        assert_eq!(
-            store.is_started(&id),
-            Err(CheckpointStoreError::Unavailable),
-            "{partial:?}"
-        );
+        assert_eq!(store.is_started(&id), Ok(true), "{partial:?}");
         assert_eq!(
             store.mark_started(&id),
-            Err(CheckpointStoreError::Unavailable),
-            "{partial:?}: marking never trusts what is not a whole token"
+            Ok(()),
+            "{partial:?}: marking again acknowledges the mark there"
         );
         assert_eq!(std::fs::read_to_string(&file).expect("mark"), partial);
     }

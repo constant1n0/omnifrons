@@ -2081,7 +2081,7 @@ Three commands and eight error codes. No payload carries a device path: the seal
 A reason is one of the domain's tokens `run-not-terminal`, `descendants-unproven` and `inventory-incomplete`, plus two at restart:
 
 - `workspace-changed`;
-- `previously-started`: an earlier restart may already have started the target. The checkpoint's durable started mark, written before every spawn, is there with no outcome.
+- `previously-started`: an earlier restart may already have started the target. The checkpoint's durable started mark, written before every spawn, is there with no outcome. Any mark counts, even one a crash cut short.
 
 The same mark makes a cancel record `uncertain`, never `aborted`. `switch_restart` verifies the checkpoint's seal, re-inventories the workspace, compares it with the checkpoint's inventory and renders the startup brief; it never restores an approval: `approval` is the target's own.
 
