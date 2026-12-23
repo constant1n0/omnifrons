@@ -1105,3 +1105,64 @@ describe('SwitchSection errors', () => {
     expect(alert.textContent).toBe('unknown-adapter: the requested adapter is not recognized')
   })
 })
+
+describe('SwitchSection interrupted switches (VP-S17 switch row)', () => {
+  /** What the outcome line says for a restart answered with `result`, after Restart on a prepared checkpoint. */
+  async function outcomeLineFor(result: SwitchRestart['result']): Promise<string> {
+    await ready((cmd) => (cmd === 'switch_prepare' ? PREPARED : cmd === 'switch_restart' ? restartAnswer(result) : null))
+    await prepare()
+    restartWith('Restart')
+    const outcome = await screen.findByRole('region', { name: 'Switch outcome' })
+    return within(outcome).getByLabelText('Outcome').textContent ?? ''
+  }
+
+  const FAILURE: ShellError = { code: 'unapproved', message: 'no approval is on record' }
+
+  it.each([
+    [{ kind: 'started', outcome: 'claimed', process: 9 } as const, true],
+    [{ kind: 'started', outcome: 'uncertain', process: 9 } as const, false],
+    [{ kind: 'started', outcome: 'aborted', process: 9 } as const, false],
+    [{ kind: 'spawn-failed', outcome: 'uncertain', error: FAILURE } as const, false],
+  ])('reads %j as switched only when the outcome is claimed', async (result, switched) => {
+    const line = await outcomeLineFor(result)
+
+    expect(/switched/i.test(line)).toBe(switched)
+    expect(line.startsWith(`Outcome: ${result.outcome} — `)).toBe(true)
+  })
+
+  it('holds a restart of a checkpoint a restart may already have started: its reason, Restart held, start-anyway and cancel offered', async () => {
+    const answer = restartAnswer({ kind: 'needs-review' }, { reasons: ['previously-started'] })
+    const calls = await ready((cmd) => (cmd === 'switch_prepare' ? PREPARED : cmd === 'switch_restart' ? answer : null))
+    await prepare()
+
+    restartWith('Restart')
+
+    const review = await screen.findByRole('region', { name: 'Restart review' })
+    expect(review.textContent).toContain('Not started: the restart plan is uncertain.')
+    expect(within(review).getByRole('list', { name: 'Uncertain reasons' }).textContent).toBe(
+      'previously-started: A restart of this checkpoint may already have started its target, so another start could run it twice.',
+    )
+    expect(screen.queryByRole('region', { name: 'Switch outcome' })).toBeNull()
+    expect(button('Restart').disabled).toBe(true)
+    expect(button('Start anyway (uncertain)').disabled).toBe(false)
+    expect(button('Cancel switch').disabled).toBe(false)
+    expect(switchCalls(calls, 'switch_restart').map((args) => args.startAnyway)).toEqual([false])
+  })
+
+  it('reads a cancel the shell recorded uncertain as uncertain, never as nothing started or switched', async () => {
+    const cancelled: SwitchCancel = { ...CANCELLED, outcome: 'uncertain' }
+    await ready((cmd) => (cmd === 'switch_prepare' ? PREPARED : cmd === 'switch_cancel' ? cancelled : null))
+    await prepare()
+
+    fireEvent.click(button('Cancel switch'))
+
+    const outcome = await screen.findByRole('region', { name: 'Switch outcome' })
+    const line = within(outcome).getByLabelText('Outcome')
+    expect(line.querySelector('strong')?.textContent).toBe('uncertain')
+    expect(line.textContent).toBe(
+      'Outcome: uncertain — the switch was cancelled, but an earlier restart may already have started its target. Review the workspace before relying on it.',
+    )
+    expect(line.textContent).not.toMatch(/nothing was started/i)
+    expect(line.textContent).not.toMatch(/switched/i)
+  })
+})

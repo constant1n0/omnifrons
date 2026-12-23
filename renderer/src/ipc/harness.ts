@@ -2745,7 +2745,12 @@ export async function definitionHosts(): Promise<DefinitionHost[]> {
 // -- Checkpoint-and-restart switching (same device) --
 
 /** `dto.rs`'s `SwitchReasonTag`: one reason a switch is `uncertain`. */
-export type SwitchReason = 'run-not-terminal' | 'descendants-unproven' | 'inventory-incomplete' | 'workspace-changed'
+export type SwitchReason =
+  | 'run-not-terminal'
+  | 'descendants-unproven'
+  | 'inventory-incomplete'
+  | 'workspace-changed'
+  | 'previously-started'
 
 /** `dto.rs`'s `SwitchCheckpointStateTag`: a checkpoint's HTP-001-R1 handoff state. */
 export type SwitchCheckpointState = 'prepared' | 'uncertain'
@@ -2829,7 +2834,11 @@ export interface SwitchRestart {
   result: SwitchRestartResult
 }
 
-/** `switchCancel`'s payload, schema `"omnifrons.switch-cancel/1"`: the outcome recorded, always `aborted`. */
+/**
+ * `switchCancel`'s payload, schema `"omnifrons.switch-cancel/1"`: the outcome
+ * recorded, `aborted`, or `uncertain` for a switch an interrupted restart may
+ * already have started.
+ */
 export interface SwitchCancel {
   schema: string
   checkpointId: string

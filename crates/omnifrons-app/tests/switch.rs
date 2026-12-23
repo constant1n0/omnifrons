@@ -20,7 +20,7 @@ use omnifrons_app::contract::publication::FakeHasher;
 use omnifrons_app::switch::{
     CheckpointId, CheckpointIdError, CheckpointStore, CheckpointStoreError, PrepareRequest,
     PreparedSwitch, RestartEnd, RestartPlan, RestartRequest, SwitchError, SwitchOutcome,
-    SwitchPorts, SwitchReason, SwitchState, prepare, record_outcome, restart,
+    SwitchPorts, SwitchReason, SwitchState, mark_started, prepare, record_outcome, restart,
 };
 use omnifrons_app::switch_checkpoint::open;
 use omnifrons_app::workspace_inventory::{WorkspaceInventory, WorkspaceInventoryError};
@@ -46,6 +46,17 @@ const GOAL: &str = "Fix the failing test.";
 struct MemoryStore {
     texts: RefCell<Vec<String>>,
     outcomes: RefCell<Vec<(CheckpointId, SwitchOutcome)>>,
+    /// The ids marked started, in order, each at most once.
+    started: RefCell<Vec<CheckpointId>>,
+    /// Failures to inject, each on every call until cleared.
+    faults: RefCell<Faults>,
+}
+
+/// Which store calls fail, with `Unavailable`.
+#[derive(Default, Clone, Copy)]
+struct Faults {
+    mark: bool,
+    started: bool,
 }
 
 impl MemoryStore {
@@ -96,6 +107,26 @@ impl CheckpointStore for MemoryStore {
             Some(existing) if existing == outcome => Ok(()),
             Some(existing) => Err(CheckpointStoreError::Concluded(existing)),
         }
+    }
+
+    fn mark_started(&self, id: &CheckpointId) -> Result<(), CheckpointStoreError> {
+        self.load(id)?;
+        if self.faults.borrow().mark {
+            return Err(CheckpointStoreError::Unavailable);
+        }
+        let mut started = self.started.borrow_mut();
+        if !started.contains(id) {
+            started.push(id.clone());
+        }
+        Ok(())
+    }
+
+    fn is_started(&self, id: &CheckpointId) -> Result<bool, CheckpointStoreError> {
+        self.load(id)?;
+        if self.faults.borrow().started {
+            return Err(CheckpointStoreError::Unavailable);
+        }
+        Ok(self.started.borrow().contains(id))
     }
 }
 
@@ -812,4 +843,160 @@ fn a_secret_shaped_gap_path_is_reported_by_its_opaque_name() {
     );
     let stored = fixture.store.texts.borrow()[0].clone();
     assert!(!stored.contains("sk-ant"), "{stored}");
+}
+
+// -- The started mark (D1): an interruption after the spawn --
+
+/// A switch whose shell marked it started, spawned the target and was
+/// killed before it recorded any outcome.
+struct Interrupted {
+    fixture: Fixture,
+    id: CheckpointId,
+}
+
+/// Prepare a switch, plan and mark its first restart, and stop there:
+/// `takes` is the inventories the later restarts of the test may take.
+fn interrupted_after_spawn(later_takes: usize) -> Interrupted {
+    let fixture = Fixture::new(unchanged(2 + later_takes));
+    let prepared = fixture.prepare(stopped());
+    let first = fixture.restart(&prepared.id, "Go.").expect("first restart");
+    assert_eq!(first.state(), &SwitchState::Ready);
+    mark_started(&fixture.ports(), &first).expect("the shell marks the start");
+    assert_eq!(fixture.store.outcome(&prepared.id), Ok(None));
+    Interrupted {
+        id: prepared.id,
+        fixture,
+    }
+}
+
+/// Test 1 of the VP-S17 switch row: a restart after a spawn with no
+/// outcome plans `previously-started`, which is never `claimed`.
+#[test]
+fn a_restart_after_a_spawn_with_no_outcome_is_uncertain_and_never_claimed() {
+    let Interrupted { fixture, id } = interrupted_after_spawn(1);
+    let ports = fixture.ports();
+
+    let retry = fixture
+        .restart(&id, "Go again.")
+        .expect("a retry is still planned, so the shell can ask for review");
+    assert_eq!(
+        retry.state(),
+        &SwitchState::Uncertain(vec![SwitchReason::PreviouslyStarted])
+    );
+    assert_eq!(tokens(retry.state()), ["previously-started"]);
+    assert_eq!(
+        fixture.store.outcome(&id),
+        Ok(None),
+        "planning records nothing"
+    );
+
+    // Started anyway: the target spawns again, and the switch is `uncertain`.
+    assert_eq!(
+        record_outcome(&ports, RestartEnd::Spawned(&retry)),
+        Ok(SwitchOutcome::Uncertain)
+    );
+    assert_eq!(
+        *fixture.store.outcomes.borrow(),
+        vec![(id.clone(), SwitchOutcome::Uncertain)]
+    );
+    assert_eq!(
+        fixture.restart(&id, "Once more."),
+        Err(SwitchError::CheckpointConcluded(SwitchOutcome::Uncertain)),
+        "the outcome is terminal"
+    );
+}
+
+/// The started mark is one more reason, listed after the others and once.
+#[test]
+fn previously_started_comes_after_the_other_reasons() {
+    let Interrupted { fixture, id } = interrupted_after_spawn(0);
+    fixture
+        .inventory
+        .0
+        .borrow_mut()
+        .push_back(Ok(inventory(&[("src/lib.rs", 2)], false)));
+
+    let retry = fixture.restart(&id, "Go again.").expect("planned");
+
+    assert_eq!(
+        tokens(retry.state()),
+        ["inventory-incomplete", "previously-started"]
+    );
+}
+
+/// Test 2: a cancel after a spawn with no outcome is `uncertain`, not
+/// `aborted`: the target may be running.
+#[test]
+fn a_cancel_after_a_spawn_with_no_outcome_is_uncertain_never_aborted() {
+    let Interrupted { fixture, id } = interrupted_after_spawn(0);
+    let ports = fixture.ports();
+
+    assert_eq!(
+        record_outcome(&ports, RestartEnd::Cancelled(&id)),
+        Ok(SwitchOutcome::Uncertain)
+    );
+    assert_eq!(
+        *fixture.store.outcomes.borrow(),
+        vec![(id.clone(), SwitchOutcome::Uncertain)]
+    );
+    assert_eq!(
+        record_outcome(&ports, RestartEnd::Cancelled(&id)),
+        Ok(SwitchOutcome::Uncertain),
+        "a retried cancel is acknowledged with the stored outcome"
+    );
+    assert_eq!(
+        fixture.restart(&id, "Go."),
+        Err(SwitchError::CheckpointConcluded(SwitchOutcome::Uncertain))
+    );
+}
+
+/// A cancel of a switch that was never marked is still `aborted`.
+#[test]
+fn a_cancel_of_a_switch_never_started_is_still_aborted() {
+    let fixture = Fixture::new(unchanged(1));
+    let prepared = fixture.prepare(stopped());
+
+    assert_eq!(
+        record_outcome(&fixture.ports(), RestartEnd::Cancelled(&prepared.id)),
+        Ok(SwitchOutcome::Aborted)
+    );
+    assert_eq!(fixture.store.is_started(&prepared.id), Ok(false));
+}
+
+/// A mark that cannot be made durable is an error and leaves no mark, so
+/// the shell spawns nothing; the checkpoint stays plannable.
+#[test]
+fn a_mark_that_cannot_be_written_is_a_store_error_and_leaves_no_mark() {
+    let fixture = Fixture::new(unchanged(3));
+    let prepared = fixture.prepare(stopped());
+    let plan = fixture.restart(&prepared.id, "Go.").expect("restart");
+    fixture.store.faults.borrow_mut().mark = true;
+
+    assert_eq!(
+        mark_started(&fixture.ports(), &plan),
+        Err(SwitchError::Store(CheckpointStoreError::Unavailable))
+    );
+    assert!(fixture.store.started.borrow().is_empty());
+    assert_eq!(fixture.store.outcome(&prepared.id), Ok(None));
+    fixture.store.faults.borrow_mut().mark = false;
+    let again = fixture.restart(&prepared.id, "Go.").expect("restart");
+    assert_eq!(again.state(), &SwitchState::Ready);
+}
+
+/// A mark that cannot be read fails a restart and a cancel closed: neither
+/// plans a spawn nor records an outcome it cannot justify.
+#[test]
+fn an_unreadable_mark_fails_a_restart_and_a_cancel_closed() {
+    let Interrupted { fixture, id } = interrupted_after_spawn(1);
+    fixture.store.faults.borrow_mut().started = true;
+
+    assert_eq!(
+        fixture.restart(&id, "Go."),
+        Err(SwitchError::Store(CheckpointStoreError::Unavailable))
+    );
+    assert_eq!(
+        record_outcome(&fixture.ports(), RestartEnd::Cancelled(&id)),
+        Err(SwitchError::Store(CheckpointStoreError::Unavailable))
+    );
+    assert!(fixture.store.outcomes.borrow().is_empty());
 }

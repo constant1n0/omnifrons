@@ -37,12 +37,22 @@
 //! linked, created or refused; a crash before that leaves it, and a later
 //! save reclaims it once stale, as it does every temporary file.
 //!
+//! **A started mark.** Before the shell spawns a target it marks the switch
+//! started (`CheckpointStore::mark_started`): the token `started` in the
+//! sibling `<id>.started`, written exactly as an outcome is (a synced
+//! temporary file hard-linked to the final name, the same fallback without
+//! hard links), so a reader sees the whole token or no file, and marking
+//! again is acknowledged. The mark is never removed but with its
+//! checkpoint, so an interruption after the spawn and before the outcome
+//! leaves it behind, and `is_started` then says the target may have run. A
+//! file that is not the token reads as `Unavailable`, failing closed.
+//!
 //! **Owner-only.** The directory is `0700` and every file `0600` on unix
 //! (Windows keeps the default ACLs of the user's data directory).
 //!
 //! **Bounded.** Only the newest [`FsCheckpointStore::RETAINED`]
-//! checkpoints are kept: each save prunes the oldest, with their outcome
-//! files, but never the checkpoint it has just written. Oldest is by the
+//! checkpoints are kept: each save prunes the oldest, with their outcome and
+//! started files, but never the checkpoint it has just written. Oldest is by the
 //! numbers of the id, seconds then counter, except that an id dated more
 //! than five minutes after the time now (written while the clock ran
 //! ahead, before it was set back) counts as older than every other id: a
@@ -94,6 +104,9 @@ const MAX_SCANNED_ENTRIES: usize = 4096;
 /// longer file is seen as not a token rather than cut to one.
 const MAX_OUTCOME_BYTES: u64 = 16;
 
+/// The token a started mark holds.
+const STARTED_TOKEN: &[u8] = b"started";
+
 /// Every outcome, so its token can be read back.
 const OUTCOMES: [SwitchOutcome; 3] = [
     SwitchOutcome::Claimed,
@@ -116,6 +129,8 @@ impl FsCheckpointStore {
     pub const EXTENSION: &'static str = "checkpoint";
     /// An outcome file's extension.
     pub const OUTCOME_EXTENSION: &'static str = "outcome";
+    /// A started mark's extension.
+    pub const STARTED_EXTENSION: &'static str = "started";
     /// The most checkpoints kept.
     pub const RETAINED: usize = 16;
     /// The most bytes a load reads.
@@ -203,6 +218,8 @@ impl FsCheckpointStore {
             let _ = std::fs::remove_file(self.dir.join(format!("{stem}.{}", Self::EXTENSION)));
             let _ =
                 std::fs::remove_file(self.dir.join(format!("{stem}.{}", Self::OUTCOME_EXTENSION)));
+            let _ =
+                std::fs::remove_file(self.dir.join(format!("{stem}.{}", Self::STARTED_EXTENSION)));
         }
     }
 }
@@ -237,6 +254,15 @@ impl CheckpointStore for FsCheckpointStore {
         outcome: SwitchOutcome,
     ) -> Result<(), CheckpointStoreError> {
         self.record_outcome_with(id, outcome, OutcomeSteps::REAL)
+    }
+
+    fn mark_started(&self, id: &CheckpointId) -> Result<(), CheckpointStoreError> {
+        self.mark_started_with(id, OutcomeSteps::REAL)
+    }
+
+    fn is_started(&self, id: &CheckpointId) -> Result<bool, CheckpointStoreError> {
+        std::fs::metadata(self.file(id, Self::EXTENSION)).map_err(|error| not_found_or(&error))?;
+        read_started(&self.file(id, Self::STARTED_EXTENSION))
     }
 }
 
@@ -288,6 +314,56 @@ impl FsCheckpointStore {
             // held is unknown.
             None => Err(CheckpointStoreError::Unavailable),
         }
+    }
+}
+
+impl FsCheckpointStore {
+    /// [`CheckpointStore::mark_started`] through `steps`: the same atomic
+    /// link as an outcome, whose result is the mark either way (linked now,
+    /// or already there), once what is there reads as the token.
+    fn mark_started_with(
+        &self,
+        id: &CheckpointId,
+        steps: OutcomeSteps,
+    ) -> Result<(), CheckpointStoreError> {
+        std::fs::metadata(self.file(id, Self::EXTENSION)).map_err(|error| not_found_or(&error))?;
+        let target = self.file(id, Self::STARTED_EXTENSION);
+        let linked = link_owner_only(&self.dir, &target, STARTED_TOKEN, steps)
+            .map_err(|_| CheckpointStoreError::Unavailable)?;
+        if linked {
+            sync_dir(&self.dir);
+            return Ok(());
+        }
+        // Taken when linked, gone since, or not a token: never a mark that
+        // is not whole.
+        if read_started(&target)? {
+            Ok(())
+        } else {
+            Err(CheckpointStoreError::Unavailable)
+        }
+    }
+}
+
+/// Whether the file at `path` holds the started token: `false` with no file
+/// there.
+///
+/// # Errors
+///
+/// `Unavailable` when it cannot be read, or holds anything but the token.
+fn read_started(path: &Path) -> Result<bool, CheckpointStoreError> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(CheckpointStoreError::Unavailable),
+    };
+    let mut token = Vec::new();
+    file.take(MAX_OUTCOME_BYTES)
+        .read_to_end(&mut token)
+        .map_err(|_| CheckpointStoreError::Unavailable)?;
+    if token == STARTED_TOKEN {
+        Ok(true)
+    } else {
+        Err(CheckpointStoreError::Unavailable)
     }
 }
 
@@ -670,6 +746,62 @@ mod tests {
             );
             assert_eq!(names(&store).len(), 2, "{label}: no temporary file remains");
         }
+    }
+
+    /// The mark takes the outcome's route: without hard links it is
+    /// created exclusively and still reads back, marking again is
+    /// acknowledged, and no temporary file remains.
+    #[test]
+    fn without_hard_links_the_mark_is_created_exclusively_and_still_reads_back() {
+        for (label, link) in FAILING_LINKS {
+            let temp = TempDir::new(&format!("mark-{label}"));
+            let store = temp.store();
+            let id = store.save("sealed").expect("save");
+
+            assert_eq!(
+                store.mark_started_with(&id, linking(link)),
+                Ok(()),
+                "{label}"
+            );
+            assert_eq!(store.is_started(&id), Ok(true), "{label}");
+            assert_eq!(
+                store.mark_started_with(&id, linking(link)),
+                Ok(()),
+                "{label}: marking again is acknowledged"
+            );
+            let file = store.file(&id, FsCheckpointStore::STARTED_EXTENSION);
+            assert_eq!(std::fs::read_to_string(file).expect("mark"), "started");
+            assert_eq!(names(&store).len(), 2, "{label}: no temporary file remains");
+        }
+    }
+
+    /// A write that fails part way leaves no mark, so nothing is marked and
+    /// a later attempt is the first.
+    #[test]
+    fn a_mark_write_that_fails_part_way_removes_the_file_and_marks_nothing() {
+        let temp = TempDir::new("mark-write-fails");
+        let store = temp.store();
+        let id = store.save("sealed").expect("save");
+        let steps = OutcomeSteps {
+            write: failing_write,
+            ..linking(permission_denied)
+        };
+
+        assert_eq!(
+            store.mark_started_with(&id, steps),
+            Err(CheckpointStoreError::Unavailable)
+        );
+        assert_eq!(
+            names(&store),
+            [format!("{id}.{}", FsCheckpointStore::EXTENSION)],
+            "no mark file and no temporary file remain"
+        );
+        assert_eq!(store.is_started(&id), Ok(false));
+        assert_eq!(
+            store.mark_started_with(&id, linking(permission_denied)),
+            Ok(())
+        );
+        assert_eq!(store.is_started(&id), Ok(true));
     }
 
     /// A sync that fails after the whole token was written.

@@ -15,7 +15,9 @@
 //!    inventory (step 5), renders the startup brief, composes the target's
 //!    prompt and says whether the switch is [`SwitchState::Ready`] or
 //!    [`SwitchState::Uncertain`].
-//! 3. [`record_outcome`], once the shell has spawned the target, failed
+//! 3. [`mark_started`], once the restart is cleared to spawn and before the
+//!    shell spawns the target: the durable started mark.
+//! 4. [`record_outcome`], once the shell has spawned the target, failed
 //!    to, or the user cancelled: derives the HTP-001-R1 outcome and
 //!    records it.
 //!
@@ -29,9 +31,13 @@
 //! private, so no caller can forge a ready one, and the plan carries the
 //! id it was made for, so its outcome cannot land on another checkpoint.
 //!
-//! An interruption anywhere before [`record_outcome`] leaves the sealed
-//! checkpoint stored with no outcome, which [`restart`] can reopen: a
-//! recoverable state.
+//! An interruption before the spawn leaves the sealed checkpoint stored
+//! with no outcome, which [`restart`] can reopen: a recoverable state. One
+//! after the spawn and before [`record_outcome`] would leave the same, and
+//! a second restart could run a second target, so the shell marks the
+//! switch started ([`mark_started`]) before it spawns: a checkpoint with a
+//! mark and no outcome plans [`SwitchReason::PreviouslyStarted`], which is
+//! uncertain, and a cancel of it records `uncertain`, not `aborted`.
 //!
 //! # A terminal outcome
 //!
@@ -75,6 +81,11 @@ use crate::workspace_inventory::{WorkspaceInventory, WorkspaceInventoryError};
 /// (`omnifrons_domain::switch_brief`, which keeps it private); the switch
 /// tests pin that the two agree.
 pub const WORKSPACE_CHANGED: &str = "workspace-changed";
+
+/// The reason token for a checkpoint whose target may already have been
+/// spawned by an earlier, interrupted restart (a started mark with no
+/// outcome). The shell's wire carries it as is.
+pub const PREVIOUSLY_STARTED: &str = "previously-started";
 
 /// The domain tag of the switch's project identity: the checkpoint's
 /// `project` is `sha256(SWITCH_PROJECT_DOMAIN ‖ the canonical root's
@@ -233,6 +244,28 @@ pub trait CheckpointStore {
         id: &CheckpointId,
         outcome: SwitchOutcome,
     ) -> Result<(), CheckpointStoreError>;
+
+    /// Durably mark that the target of the switch `id` is about to be
+    /// spawned. Idempotent: marking again changes nothing. The mark is
+    /// never removed while its checkpoint is stored, and it is written
+    /// before the spawn, so a crash after the spawn and before an outcome
+    /// leaves it behind: [`Self::is_started`] then tells that the target may
+    /// have started although no outcome says so.
+    ///
+    /// # Errors
+    ///
+    /// [`CheckpointStoreError::NotFound`] for an id this store never issued
+    /// or no longer holds; [`CheckpointStoreError::Unavailable`] when the
+    /// mark cannot be made durable.
+    fn mark_started(&self, id: &CheckpointId) -> Result<(), CheckpointStoreError>;
+
+    /// Whether [`Self::mark_started`] was called for the switch `id`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load`]; [`CheckpointStoreError::Unavailable`] as well for
+    /// a mark that cannot be read as one.
+    fn is_started(&self, id: &CheckpointId) -> Result<bool, CheckpointStoreError>;
 }
 
 /// The ports one switch runs over.
@@ -320,15 +353,22 @@ pub enum SwitchReason {
     Unproven(Unproven),
     /// Files changed between the stop and the restart.
     WorkspaceChanged,
+    /// The target of this checkpoint may already have been spawned: a
+    /// durable started mark exists ([`CheckpointStore::mark_started`]) but
+    /// no outcome, so an earlier restart was interrupted between its spawn
+    /// and its record. Spawning again could run a second target.
+    PreviouslyStarted,
 }
 
 impl SwitchReason {
-    /// The stable token: [`Unproven::as_str`], or [`WORKSPACE_CHANGED`].
+    /// The stable token: [`Unproven::as_str`], [`WORKSPACE_CHANGED`], or
+    /// [`PREVIOUSLY_STARTED`].
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Unproven(reason) => reason.as_str(),
             Self::WorkspaceChanged => WORKSPACE_CHANGED,
+            Self::PreviouslyStarted => PREVIOUSLY_STARTED,
         }
     }
 }
@@ -405,6 +445,11 @@ pub enum RestartEnd<'a> {
     /// The user cancelled the switch before any spawn, with or without a
     /// plan.
     Cancelled(&'a CheckpointId),
+    /// The user cancelled a switch whose target may already have been
+    /// spawned: its checkpoint holds a started mark and no outcome.
+    /// [`record_outcome`] turns a [`Self::Cancelled`] into this one when it
+    /// finds the mark, so a shell reports a plain cancel either way.
+    CancelledStarted(&'a CheckpointId),
 }
 
 impl<'a> RestartEnd<'a> {
@@ -413,17 +458,20 @@ impl<'a> RestartEnd<'a> {
     pub const fn id(&self) -> &'a CheckpointId {
         match *self {
             Self::Spawned(plan) | Self::SpawnFailed(plan) => &plan.id,
-            Self::Cancelled(id) => id,
+            Self::Cancelled(id) | Self::CancelledStarted(id) => id,
         }
     }
 
     /// `claimed` for a [`SwitchState::Ready`] plan that spawned, `aborted`
-    /// for a cancel, `uncertain` for anything else (HTP-001-R15).
+    /// for a cancel before any spawn, `uncertain` for anything else, a
+    /// cancel of a switch that may have spawned included (HTP-001-R15).
     #[must_use]
     pub fn outcome(&self) -> SwitchOutcome {
         match self {
             Self::Spawned(plan) if plan.state == SwitchState::Ready => SwitchOutcome::Claimed,
-            Self::Spawned(_) | Self::SpawnFailed(_) => SwitchOutcome::Uncertain,
+            Self::Spawned(_) | Self::SpawnFailed(_) | Self::CancelledStarted(_) => {
+                SwitchOutcome::Uncertain
+            }
             Self::Cancelled(_) => SwitchOutcome::Aborted,
         }
     }
@@ -546,12 +594,17 @@ pub fn prepare(
 /// prompt from the startup brief and the user's prompt. Spawns nothing.
 ///
 /// The plan is [`SwitchState::Ready`] only when the checkpoint is
-/// `prepared` and the workspace is [`Consistency::Consistent`] with it;
-/// otherwise it is [`SwitchState::Uncertain`] with every reason once.
+/// `prepared`, the workspace is [`Consistency::Consistent`] with it and no
+/// earlier restart marked it started ([`mark_started`]); otherwise it is
+/// [`SwitchState::Uncertain`] with every reason once. A started mark with
+/// no outcome means an earlier restart may have spawned the target and
+/// been interrupted before it recorded anything: that is
+/// [`SwitchReason::PreviouslyStarted`].
 ///
 /// # Errors
 ///
-/// [`SwitchError::Store`] when the id or its outcome cannot be read,
+/// [`SwitchError::Store`] when the id, its outcome or its started mark
+/// cannot be read,
 /// [`SwitchError::CheckpointConcluded`] for a switch that already has an
 /// outcome, checked first, so a concluded switch is never planned, and so
 /// never spawned, again; [`SwitchError::CheckpointUnverified`] when the
@@ -575,6 +628,7 @@ pub fn restart(
     if let Some(outcome) = ports.store.outcome(&id).map_err(SwitchError::Store)? {
         return Err(SwitchError::CheckpointConcluded(outcome));
     }
+    let started = ports.store.is_started(&id).map_err(SwitchError::Store)?;
     let text = ports.store.load(&id).map_err(SwitchError::Store)?;
     let checkpoint = open(&text, ports.hasher).map_err(|error| match error {
         OpenError::IntegrityMismatch => SwitchError::CheckpointUnverified,
@@ -601,7 +655,7 @@ pub fn restart(
         PromptError::TooLarge => SwitchError::PromptTooLarge,
         PromptError::ContainsNul => SwitchError::PromptContainsNul,
     })?;
-    let state = switch_state(&checkpoint.state(), &consistency);
+    let state = switch_state(&checkpoint.state(), &consistency, started);
     Ok(RestartPlan {
         id,
         prompt,
@@ -620,17 +674,26 @@ pub fn restart(
 /// succeeded, so Omnifrons cannot render false completion (HTP-001-R15).
 ///
 /// The outcome is terminal: reporting the one already recorded again is
-/// acknowledged with it, and nothing is recorded twice.
+/// acknowledged with it, and nothing is recorded twice. A cancel of a
+/// switch whose checkpoint holds a started mark ([`mark_started`]) is
+/// recorded `uncertain`, not `aborted`: the target may be running.
 ///
 /// # Errors
 ///
 /// [`SwitchError::CheckpointConcluded`] with the outcome already recorded
 /// when it is another one, which stays; [`SwitchError::Store`] when the
-/// store cannot record it, an unknown id included.
+/// store cannot record it, an unknown id included, or cannot say whether
+/// a cancelled switch was marked.
 pub fn record_outcome(
     ports: &SwitchPorts<'_>,
     end: RestartEnd<'_>,
 ) -> Result<SwitchOutcome, SwitchError> {
+    let end = match end {
+        RestartEnd::Cancelled(id) if ports.store.is_started(id).map_err(SwitchError::Store)? => {
+            RestartEnd::CancelledStarted(id)
+        }
+        other => other,
+    };
     let outcome = end.outcome();
     match ports.store.record_outcome(end.id(), outcome) {
         Ok(()) => Ok(outcome),
@@ -640,6 +703,26 @@ pub fn record_outcome(
         }
         Err(error) => Err(SwitchError::Store(error)),
     }
+}
+
+/// Durably mark that the shell is about to spawn the target of `plan`.
+///
+/// The shell calls this once the restart is cleared to spawn (a ready plan,
+/// or an uncertain one the user chose to start anyway) and before the
+/// spawn, and spawns nothing when it fails. A crash after the spawn and
+/// before [`record_outcome`] then leaves the mark with no outcome, which
+/// [`restart`] reads as [`SwitchReason::PreviouslyStarted`] and a cancel
+/// records as `uncertain`, never `aborted` or a second `claimed`.
+///
+/// # Errors
+///
+/// [`SwitchError::Store`] when the mark cannot be made durable, an unknown
+/// id included.
+pub fn mark_started(ports: &SwitchPorts<'_>, plan: &RestartPlan) -> Result<(), SwitchError> {
+    ports
+        .store
+        .mark_started(plan.id())
+        .map_err(SwitchError::Store)
 }
 
 /// The switch's project identity of `workspace`:
@@ -654,8 +737,14 @@ fn switch_project_identity(hasher: &dyn ContentHasher, workspace: &WorkspaceRoot
 
 /// The checkpoint's reasons, `inventory-incomplete` for an unproven
 /// re-check unless already there, then `workspace-changed`: the order
-/// `omnifrons_domain::switch_brief` lists the brief's risks in.
-fn switch_state(checkpoint: &CheckpointState, consistency: &Consistency) -> SwitchState {
+/// `omnifrons_domain::switch_brief` lists the brief's risks in. Then
+/// `previously-started` for a checkpoint with a started mark, which the
+/// brief, a domain text built before the mark, does not list.
+fn switch_state(
+    checkpoint: &CheckpointState,
+    consistency: &Consistency,
+    started: bool,
+) -> SwitchState {
     let mut reasons: Vec<SwitchReason> = match checkpoint {
         CheckpointState::Prepared => Vec::new(),
         CheckpointState::Uncertain(reasons) => reasons
@@ -670,6 +759,9 @@ fn switch_state(checkpoint: &CheckpointState, consistency: &Consistency) -> Swit
     }
     if matches!(consistency, Consistency::Changed(_)) {
         reasons.push(SwitchReason::WorkspaceChanged);
+    }
+    if started {
+        reasons.push(SwitchReason::PreviouslyStarted);
     }
     if reasons.is_empty() {
         SwitchState::Ready

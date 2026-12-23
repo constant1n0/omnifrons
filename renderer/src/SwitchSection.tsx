@@ -116,6 +116,8 @@ const REASON_SENTENCES: Record<SwitchReason, string> = {
   'descendants-unproven': 'Processes the outgoing run started may still be running.',
   'inventory-incomplete': 'The workspace was too large to inventory in full, so changes cannot be ruled out.',
   'workspace-changed': 'The workspace changed after the checkpoint was taken.',
+  'previously-started':
+    'A restart of this checkpoint may already have started its target, so another start could run it twice.',
 }
 
 /**
@@ -221,6 +223,25 @@ function outcomeSentence(result: ConcludedRestart['result']): string {
       return startedSentence(result.outcome)
     default:
       return unknownToken(result)
+  }
+}
+
+/**
+ * The sentence after a cancel's outcome token. `aborted` says nothing was
+ * started; `uncertain` is a cancel of a switch whose target an interrupted
+ * restart may already have spawned, so it never says nothing started.
+ */
+function cancelSentence(outcome: SwitchOutcome): string {
+  switch (outcome) {
+    case 'aborted':
+      return 'the switch was cancelled; nothing was started.'
+    case 'uncertain':
+      return 'the switch was cancelled, but an earlier restart may already have started its target. Review the workspace before relying on it.'
+    case 'claimed':
+      // The shell never records `claimed` for a cancel.
+      return NOT_CARRIED_THROUGH
+    default:
+      return unknownToken(outcome)
   }
 }
 
@@ -342,7 +363,7 @@ function OutcomeView({ concluded }: { concluded: Concluded }) {
     return (
       <section aria-label="Switch outcome">
         <p aria-label="Outcome">
-          Outcome: <strong>{concluded.cancel.outcome}</strong> — the switch was cancelled; nothing was started.
+          Outcome: <strong>{concluded.cancel.outcome}</strong> — {cancelSentence(concluded.cancel.outcome)}
         </p>
       </section>
     )

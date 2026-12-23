@@ -70,6 +70,10 @@ fn outcome_file(dir: &Path, id: &CheckpointId) -> PathBuf {
     dir.join(format!("{id}.{}", FsCheckpointStore::OUTCOME_EXTENSION))
 }
 
+fn started_file(dir: &Path, id: &CheckpointId) -> PathBuf {
+    dir.join(format!("{id}.{}", FsCheckpointStore::STARTED_EXTENSION))
+}
+
 /// Whether `id` is `checkpoint-<digits>-<digits>`.
 fn has_id_shape(id: &CheckpointId) -> bool {
     let Some(rest) = id.as_str().strip_prefix("checkpoint-") else {
@@ -764,6 +768,7 @@ fn the_directory_is_owner_only_and_each_file_is_0600() {
     store
         .record_outcome(&id, SwitchOutcome::Claimed)
         .expect("outcome");
+    store.mark_started(&id).expect("mark");
     let mode = |path: &Path| {
         std::fs::metadata(path)
             .expect("metadata")
@@ -775,6 +780,7 @@ fn the_directory_is_owner_only_and_each_file_is_0600() {
     assert_eq!(mode(&temp.store_dir()), 0o700);
     assert_eq!(mode(&checkpoint_file(&temp.store_dir(), &id)), 0o600);
     assert_eq!(mode(&outcome_file(&temp.store_dir(), &id)), 0o600);
+    assert_eq!(mode(&started_file(&temp.store_dir(), &id)), 0o600);
 }
 
 #[test]
@@ -785,4 +791,141 @@ fn a_store_that_cannot_create_its_directory_is_unavailable() {
     let store = temp.store();
 
     assert_eq!(store.save("sealed"), Err(CheckpointStoreError::Unavailable));
+}
+
+// -- The started mark --
+
+#[test]
+fn a_mark_is_the_started_token_in_a_sibling_and_touches_nothing_else() {
+    let temp = TempDir::new("mark");
+    let store = temp.store();
+    let id = store.save("sealed text").expect("save");
+    assert_eq!(store.is_started(&id), Ok(false), "no mark before one");
+
+    store.mark_started(&id).expect("mark");
+
+    assert_eq!(store.is_started(&id), Ok(true));
+    assert_eq!(
+        std::fs::read_to_string(started_file(&temp.store_dir(), &id)).expect("mark"),
+        "started"
+    );
+    assert_eq!(store.load(&id).expect("load"), "sealed text");
+    assert_eq!(
+        store.outcome(&id),
+        Ok(None),
+        "a mark is not an outcome: the switch is still open"
+    );
+    assert_eq!(
+        names(&temp.store_dir()),
+        [
+            format!("{id}.{}", FsCheckpointStore::EXTENSION),
+            format!("{id}.{}", FsCheckpointStore::STARTED_EXTENSION),
+        ],
+        "no temporary file remains"
+    );
+}
+
+#[test]
+fn marking_again_is_acknowledged_and_an_outcome_does_not_remove_the_mark() {
+    let temp = TempDir::new("mark-twice");
+    let store = temp.store();
+    let id = store.save("sealed").expect("save");
+
+    store.mark_started(&id).expect("mark");
+    store.mark_started(&id).expect("marking again");
+    store
+        .record_outcome(&id, SwitchOutcome::Uncertain)
+        .expect("outcome");
+    store.mark_started(&id).expect("marking after the outcome");
+
+    assert_eq!(store.is_started(&id), Ok(true));
+    assert_eq!(store.outcome(&id), Ok(Some(SwitchOutcome::Uncertain)));
+    assert_eq!(names(&temp.store_dir()).len(), 3);
+}
+
+#[test]
+fn a_mark_on_one_checkpoint_is_not_a_mark_on_another() {
+    let temp = TempDir::new("mark-isolated");
+    let store = temp.store();
+    let marked = store.save("one").expect("save");
+    let other = store.save("two").expect("save");
+
+    store.mark_started(&marked).expect("mark");
+
+    assert_eq!(store.is_started(&marked), Ok(true));
+    assert_eq!(store.is_started(&other), Ok(false));
+}
+
+#[test]
+fn an_unknown_id_is_not_found_for_a_mark_and_leaves_no_file() {
+    let temp = TempDir::new("mark-unknown");
+    let store = temp.store();
+    store.save("kept").expect("save");
+    let unknown = CheckpointId::new("checkpoint-1-999").expect("id");
+
+    assert_eq!(
+        store.mark_started(&unknown),
+        Err(CheckpointStoreError::NotFound)
+    );
+    assert_eq!(
+        store.is_started(&unknown),
+        Err(CheckpointStoreError::NotFound)
+    );
+    assert!(!started_file(&temp.store_dir(), &unknown).exists());
+}
+
+#[test]
+fn a_mark_that_is_not_the_token_is_unavailable_and_stays() {
+    let temp = TempDir::new("mark-partial");
+    let store = temp.store();
+    for partial in [
+        "",
+        "s",
+        "start",
+        "starte",
+        "startedX",
+        "Started",
+        "started\n",
+    ] {
+        let id = store.save("sealed").expect("save");
+        let file = started_file(&temp.store_dir(), &id);
+        std::fs::write(&file, partial).expect("seed");
+
+        assert_eq!(
+            store.is_started(&id),
+            Err(CheckpointStoreError::Unavailable),
+            "{partial:?}"
+        );
+        assert_eq!(
+            store.mark_started(&id),
+            Err(CheckpointStoreError::Unavailable),
+            "{partial:?}: marking never trusts what is not a whole token"
+        );
+        assert_eq!(std::fs::read_to_string(&file).expect("mark"), partial);
+    }
+}
+
+#[test]
+fn a_mark_survives_a_new_store_over_the_same_directory() {
+    let temp = TempDir::new("mark-reopen");
+    let id = temp.store().save("sealed").expect("save");
+    temp.store().mark_started(&id).expect("mark");
+
+    assert_eq!(temp.store().is_started(&id), Ok(true));
+}
+
+#[test]
+fn saving_past_the_retention_prunes_the_mark_with_its_checkpoint() {
+    let temp = TempDir::new("retain-mark");
+    let store = temp.store();
+    let first = store.save("first").expect("first");
+    store.mark_started(&first).expect("mark");
+    let mut kept = Vec::new();
+    for n in 0..FsCheckpointStore::RETAINED {
+        kept.push(store.save(&format!("text {n}")).expect("save"));
+    }
+
+    assert_eq!(store.load(&first), Err(CheckpointStoreError::NotFound));
+    assert!(!started_file(&temp.store_dir(), &first).exists());
+    assert_eq!(names(&temp.store_dir()).len(), FsCheckpointStore::RETAINED);
 }

@@ -39,9 +39,10 @@
 //! `run-active` if a process runs; `omnifrons_app::switch::restart`
 //! (integrity, the re-inventory, the brief); an `uncertain` plan without
 //! `startAnyway` answers `needs-review` with nothing spawned or recorded;
-//! otherwise spawn the target through `harness_spawn`'s own launch path
-//! (gate, probe, watchdog, harness log, the caller's event channel) with
-//! the composed prompt, recording the user's prompt alone as the new
+//! otherwise durably mark the switch started (`checkpoint-store-unavailable`
+//! with nothing spawned when that fails), then spawn the target through
+//! `harness_spawn`'s own launch path (gate, probe, watchdog, harness log,
+//! the caller's event channel) with the composed prompt, recording the user's prompt alone as the new
 //! run's goal, then `record_outcome`. The slot is freed once both the
 //! step and the target's launch task have ended: the launch owns a share
 //! of the step's ticket, so one the watchdog answered `launch-timed-out`
@@ -49,7 +50,13 @@
 //! nothing can start, pick or switch beside it. Since no pick can happen
 //! while the slot is held, the target starts in the workspace the plan
 //! was checked against. `switch_cancel` takes the slot and records
-//! `aborted`.
+//! `aborted`, or `uncertain` for a switch marked started with no outcome.
+//!
+//! The started mark is what an interruption after the spawn and before the
+//! outcome leaves behind (a kill, a power loss): the next restart of that
+//! checkpoint plans `previously-started`, so it answers `needs-review` and
+//! spawns again only with `startAnyway`, recording `uncertain`, never a
+//! second `claimed`; a cancel of it records `uncertain`.
 //!
 //! An outcome is terminal (`omnifrons_app::switch`): a restart of a switch
 //! that already has one is refused with `checkpoint-concluded` before it
@@ -70,7 +77,8 @@ use omnifrons_adapters::{FsCheckpointStore, FsDefinitionTree, FsWorkspaceInvento
 use omnifrons_app::outbox_policy::OutboxPolicyStore as _;
 use omnifrons_app::switch::{
     CheckpointId, CheckpointStoreError, PrepareRequest, RestartEnd, RestartPlan, RestartRequest,
-    SwitchError, SwitchOutcome, SwitchPorts, SwitchState, prepare, record_outcome, restart,
+    SwitchError, SwitchOutcome, SwitchPorts, SwitchState, mark_started, prepare, record_outcome,
+    restart,
 };
 use omnifrons_app::{ProcessId, ProcessSupervisor, WorkspaceRoot};
 use omnifrons_domain::adapter::{AdapterId, AgentPrompt};
@@ -407,7 +415,8 @@ pub(crate) fn plan_restart(
 
 /// Spawn the target of `plan`, unless it is uncertain and `start_anyway`
 /// is false, and record what became of the switch, within the launch slot
-/// `slot` holds.
+/// `slot` holds. `mark` runs first, once the restart is cleared to spawn,
+/// and durably marks the switch started ([`mark_spawn`]).
 ///
 /// `spawn` is handed the target, the composed prompt and the launch's
 /// origin, which carries `goal` (the user's prompt) and a share of
@@ -419,15 +428,24 @@ pub(crate) fn plan_restart(
 /// outcome ([`record_spawn`]): a timed-out launch is a failed spawn, so
 /// `uncertain`. An outcome that cannot be recorded is reported
 /// `uncertain`, never `claimed`: the switch then needs review.
-pub(crate) async fn conclude_restart<Spawn, SpawnFut, Record, RecordFut>(
+///
+/// # Errors
+///
+/// `mark`'s own error, with nothing spawned and the slot freed, when the
+/// started mark cannot be written: the restart is refused and can be
+/// retried.
+pub(crate) async fn conclude_restart<Mark, MarkFut, Spawn, SpawnFut, Record, RecordFut>(
     plan: RestartPlan,
     start_anyway: bool,
     slot: SwitchTicket,
     goal: AgentPrompt,
+    mark: Mark,
     spawn: Spawn,
     record: Record,
-) -> SwitchRestartDto
+) -> Result<SwitchRestartDto, ShellError>
 where
+    Mark: FnOnce(RestartPlan) -> MarkFut,
+    MarkFut: Future<Output = Result<(), ShellError>>,
     Spawn: FnOnce(AdapterId, AgentPrompt, LaunchOrigin) -> SpawnFut,
     SpawnFut: Future<Output = Result<ProcessIdDto, ShellError>>,
     Record: FnOnce(RestartPlan, bool) -> RecordFut,
@@ -437,8 +455,15 @@ where
     // function returns, early return and unwinding included.
     let slot = Arc::new(slot);
     if matches!(plan.state(), SwitchState::Uncertain(_)) && !start_anyway {
-        return SwitchRestartDto::from_plan(&plan, SwitchRestartResultDto::NeedsReview);
+        return Ok(SwitchRestartDto::from_plan(
+            &plan,
+            SwitchRestartResultDto::NeedsReview,
+        ));
     }
+    // Before the spawn: a kill after it leaves the mark with no outcome,
+    // which a later restart reads as `previously-started`. A mark that
+    // cannot be written spawns nothing.
+    mark(plan.clone()).await?;
     let origin = slot.origin(goal);
     let spawned = spawn(plan.target().clone(), plan.prompt().clone(), origin).await;
     let outcome = match record(plan.clone(), spawned.is_ok()).await {
@@ -455,7 +480,38 @@ where
         Ok(process) => SwitchRestartResultDto::Started { outcome, process },
         Err(error) => SwitchRestartResultDto::SpawnFailed { outcome, error },
     };
-    SwitchRestartDto::from_plan(&plan, result)
+    Ok(SwitchRestartDto::from_plan(&plan, result))
+}
+
+/// Durably mark that the target of `plan` is about to be spawned
+/// ([`mark_started`]).
+///
+/// # Errors
+///
+/// The mapped store error, `checkpoint-store-unavailable` for a mark that
+/// cannot be made durable.
+pub(crate) fn mark_spawn(ports: &SwitchPorts<'_>, plan: &RestartPlan) -> Result<(), ShellError> {
+    mark_started(ports, plan).map_err(switch_error)
+}
+
+/// Run `mark` on the blocking pool, as `switch_restart` marks the start.
+///
+/// # Errors
+///
+/// `mark`'s own errors; `checkpoint-store-unavailable` when its task
+/// panicked or was cancelled. [`conclude_restart`] then spawns nothing.
+async fn mark_off_thread<Mark>(mark: Mark) -> Result<(), ShellError>
+where
+    Mark: FnOnce() -> Result<(), ShellError> + Send + 'static,
+{
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::CheckpointStoreUnavailable,
+            "the switch start could not be marked",
+        ),
+        mark,
+    )
+    .await?
 }
 
 /// Record the outcome of a spawn attempt for `plan`: `Spawned` when
@@ -503,7 +559,8 @@ where
 }
 
 /// Cancel the switch `id` before any spawn: take the slot and record
-/// `aborted`.
+/// `aborted`, or `uncertain` when the switch was marked started and has no
+/// outcome, since its target may be running.
 ///
 /// # Errors
 ///
@@ -627,7 +684,8 @@ pub async fn switch_prepare(
 /// the slot is taken or a process runs; [`plan_restart`]'s errors,
 /// `checkpoint-concluded` among them, with nothing spawned;
 /// `checkpoint-store-unavailable` when the plan's blocking task panicked,
-/// with nothing spawned. A spawn that fails is not an error: the payload
+/// or when the started mark cannot be written or its task panicked, with
+/// nothing spawned. A spawn that fails is not an error: the payload
 /// carries it, `uncertain`.
 #[tauri::command]
 pub async fn switch_restart(
@@ -645,6 +703,7 @@ pub async fn switch_restart(
     let (_tracker, slot) = take_slot(&app)?;
     let (workspace, outbox, store) = switch_context(&app)?;
     let (plan_outbox, plan_store) = (outbox.clone(), store.clone());
+    let (mark_outbox, mark_store) = (outbox.clone(), store.clone());
     let plan = with_supervisor(
         app.clone(),
         task_panicked(
@@ -662,11 +721,17 @@ pub async fn switch_restart(
         },
     )
     .await??;
-    let dto = conclude_restart(
+    conclude_restart(
         plan,
         start_anyway,
         slot,
         goal,
+        |plan| {
+            mark_off_thread(move || {
+                let real = RealPorts::new(mark_outbox, mark_store);
+                mark_spawn(&real.ports(), &plan)
+            })
+        },
         |adapter, prompt, origin| {
             let kind = HarnessKindDto::Adapter {
                 adapter_id: adapter.as_str().to_string(),
@@ -684,11 +749,11 @@ pub async fn switch_restart(
             })
         },
     )
-    .await;
-    Ok(dto)
+    .await
 }
 
-/// Cancel a prepared switch before any spawn: records `aborted`. Needs no
+/// Cancel a prepared switch before any spawn: records `aborted` (`uncertain`
+/// for a switch marked started with no outcome). Needs no
 /// active workspace: only the store is written.
 ///
 /// # Errors
@@ -744,7 +809,7 @@ mod tests {
     };
     use omnifrons_app::switch::{
         CheckpointId, CheckpointStore, CheckpointStoreError, RestartRequest, SwitchOutcome,
-        SwitchPorts,
+        SwitchPorts, SwitchReason, SwitchState,
     };
     use omnifrons_app::workspace_inventory::{
         InventoryBounds, WorkspaceInventory, WorkspaceInventoryError,
@@ -759,8 +824,8 @@ mod tests {
 
     use super::{
         RunningProcesses, SlotClaim, SwitchBounds, SwitchRequest, begin_step, cancel_off_thread,
-        cancel_switch, conclude_restart, parse_checkpoint_id, plan_restart, prepare_switch,
-        record_off_thread, record_spawn, slot_refused, switch_error,
+        cancel_switch, conclude_restart, mark_spawn, parse_checkpoint_id, plan_restart,
+        prepare_switch, record_off_thread, record_spawn, slot_refused, switch_error,
     };
     use crate::adapter_state::{LaunchOrigin, RunTracker, SlotRefusal, TrackedRun};
     use crate::ipc::dto::{
@@ -908,6 +973,9 @@ mod tests {
         observed: Forwarder,
         running: Vec<ProcessId>,
         stop_leaves_running: bool,
+        /// The stop answers an error, as for a process the supervisor no
+        /// longer knows, after doing what it does.
+        stop_errors: bool,
         finisher: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -921,6 +989,7 @@ mod tests {
                 observed: Forwarder::Finishes(Some(ProcessTerminalState::Killed)),
                 running: Vec::new(),
                 stop_leaves_running: false,
+                stop_errors: false,
                 finisher: None,
             }
         }
@@ -966,6 +1035,9 @@ mod tests {
                     log.lock().expect("log").push("finished");
                     tracker.record_finished(&live.run_id, terminal);
                 }));
+            }
+            if self.stop_errors {
+                return Err(SupervisorError::UnknownProcess);
             }
             Ok(ProcessTerminalState::Killed)
         }
@@ -1550,6 +1622,7 @@ mod tests {
             start_anyway,
             slot,
             AgentPrompt::new("now add tests").expect("prompt"),
+            |plan| std::future::ready(mark_spawn(&ports, &plan)),
             |adapter, prompt, origin| {
                 assert!(
                     tracker.begin_launch(&origin).is_ok(),
@@ -1559,7 +1632,8 @@ mod tests {
                 std::future::ready(answer)
             },
             |plan, started| std::future::ready(record_spawn(&ports, &plan, started)),
-        ));
+        ))
+        .expect("the restart is cleared to spawn");
         Restarted {
             dto,
             spawned: spawned.into_inner(),
@@ -1643,6 +1717,7 @@ mod tests {
             false,
             step,
             user_prompt,
+            |plan| std::future::ready(mark_spawn(&ports, &plan)),
             |adapter, prompt, origin| {
                 let _launch = tracker.begin_launch(&origin).expect("its own launch");
                 tracker.record_live(TrackedRun::launched(
@@ -1656,7 +1731,8 @@ mod tests {
                 std::future::ready(Ok(ProcessIdDto(77)))
             },
             |plan, started| std::future::ready(record_spawn(&ports, &plan, started)),
-        ));
+        ))
+        .expect("the restart is cleared to spawn");
         assert!(matches!(
             dto.result,
             SwitchRestartResultDto::Started {
@@ -1785,6 +1861,7 @@ mod tests {
             false,
             slot,
             AgentPrompt::new("now add tests").expect("prompt"),
+            |plan| std::future::ready(mark_spawn(&ports, &plan)),
             |_adapter, _prompt, origin| {
                 late = Some(std::thread::spawn(move || {
                     let _origin = origin;
@@ -1793,7 +1870,8 @@ mod tests {
                 std::future::ready(Err(timed_out.clone()))
             },
             |plan, started| std::future::ready(record_spawn(&ports, &plan, started)),
-        ));
+        ))
+        .expect("the restart is cleared to spawn");
 
         assert_eq!(
             dto.result,
@@ -1846,6 +1924,7 @@ mod tests {
                 false,
                 slot,
                 AgentPrompt::new("go").expect("prompt"),
+                |plan| std::future::ready(mark_spawn(&ports, &plan)),
                 |_adapter, _prompt, _origin| std::future::ready(Ok(ProcessIdDto(7))),
                 |_plan, _started| -> std::future::Ready<Result<SwitchOutcome, ShellError>> {
                     panic!("the outcome write panicked")
@@ -1884,6 +1963,14 @@ mod tests {
         ) -> Result<(), CheckpointStoreError> {
             panic!("the outcome write panicked")
         }
+
+        fn mark_started(&self, id: &CheckpointId) -> Result<(), CheckpointStoreError> {
+            self.0.mark_started(id)
+        }
+
+        fn is_started(&self, id: &CheckpointId) -> Result<bool, CheckpointStoreError> {
+            self.0.is_started(id)
+        }
     }
 
     /// A panic in `switch_restart`'s outcome-recording task, after the
@@ -1905,12 +1992,14 @@ mod tests {
         let tracker = RunTracker::default();
         let slot = begin_step(&tracker).expect("slot");
         let store = PanicsOnRecord(fixture.store.clone());
+        let ports = fixture.ports(&inventory);
 
         let dto = tauri::async_runtime::block_on(conclude_restart(
             plan,
             false,
             slot,
             AgentPrompt::new("go").expect("prompt"),
+            |plan| std::future::ready(mark_spawn(&ports, &plan)),
             |_adapter, _prompt, _origin| std::future::ready(Ok(ProcessIdDto(7))),
             |plan, started| {
                 record_off_thread(move || {
@@ -1927,7 +2016,8 @@ mod tests {
                     record_spawn(&ports, &plan, started)
                 })
             },
-        ));
+        ))
+        .expect("the restart is cleared to spawn");
 
         assert_eq!(
             dto.result,
@@ -2279,5 +2369,564 @@ mod tests {
         assert_eq!(busy.code, ShellErrorCode::RunActive);
         assert_eq!(fixture.outcome(&id), None);
         drop(held);
+    }
+
+    /// The VP-S17 switch row: a switch interrupted at each of its steps
+    /// ends recoverable or explicitly `uncertain`, never completed
+    /// falsely. The tests pin the shell's half of each step over the real
+    /// store; the application's half is in `omnifrons-app`'s switch tests.
+    mod interruption {
+        use super::*;
+        use crate::ipc::commands::{run_blocking, task_panicked};
+
+        /// The one call a [`Faulty`] store fails.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Fault {
+            Save,
+            SavePanics,
+            Mark,
+            Record,
+        }
+
+        /// The real store with one failure injected.
+        struct Faulty {
+            inner: FsCheckpointStore,
+            fault: Fault,
+        }
+
+        impl Faulty {
+            fn over(store: &FsCheckpointStore, fault: Fault) -> Self {
+                Self {
+                    inner: store.clone(),
+                    fault,
+                }
+            }
+
+            fn inner(&self) -> &FsCheckpointStore {
+                &self.inner
+            }
+        }
+
+        impl CheckpointStore for Faulty {
+            fn save(&self, sealed: &str) -> Result<CheckpointId, CheckpointStoreError> {
+                assert!(self.fault != Fault::SavePanics, "the save panicked");
+                if self.fault == Fault::Save {
+                    return Err(CheckpointStoreError::Unavailable);
+                }
+                self.inner().save(sealed)
+            }
+
+            fn load(&self, id: &CheckpointId) -> Result<String, CheckpointStoreError> {
+                self.inner().load(id)
+            }
+
+            fn outcome(
+                &self,
+                id: &CheckpointId,
+            ) -> Result<Option<SwitchOutcome>, CheckpointStoreError> {
+                self.inner().outcome(id)
+            }
+
+            fn record_outcome(
+                &self,
+                id: &CheckpointId,
+                outcome: SwitchOutcome,
+            ) -> Result<(), CheckpointStoreError> {
+                if self.fault == Fault::Record {
+                    return Err(CheckpointStoreError::Unavailable);
+                }
+                self.inner().record_outcome(id, outcome)
+            }
+
+            fn mark_started(&self, id: &CheckpointId) -> Result<(), CheckpointStoreError> {
+                if self.fault == Fault::Mark {
+                    return Err(CheckpointStoreError::Unavailable);
+                }
+                self.inner().mark_started(id)
+            }
+
+            fn is_started(&self, id: &CheckpointId) -> Result<bool, CheckpointStoreError> {
+                self.inner().is_started(id)
+            }
+        }
+
+        fn ports_over<'a>(
+            fixture: &'a Fixture,
+            inventory: &'a dyn WorkspaceInventory,
+            store: &'a dyn CheckpointStore,
+        ) -> SwitchPorts<'a> {
+            SwitchPorts {
+                tree: &fixture.tree,
+                hasher: &fixture.hasher,
+                inventory,
+                clock: &fixture.clock,
+                store,
+            }
+        }
+
+        fn mark_file(fixture: &Fixture, id: &str) -> PathBuf {
+            fixture
+                .store
+                .dir()
+                .join(format!("{id}.{}", FsCheckpointStore::STARTED_EXTENSION))
+        }
+
+        /// A restart through `store`, from the plan to the end, whose
+        /// target spawns (`answer`) and whose outcome is recorded through
+        /// `store` too. The mark goes through `store` as well.
+        fn conclude_over(
+            fixture: &Fixture,
+            store: &dyn CheckpointStore,
+            id: &str,
+            start_anyway: bool,
+            answer: Result<ProcessIdDto, ShellError>,
+        ) -> (Result<crate::ipc::dto::SwitchRestartDto, ShellError>, usize) {
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+            let ports = ports_over(fixture, &inventory, store);
+            let plan =
+                plan_restart(&Idle, &ports, restart_request(fixture, id, "go")).expect("plan");
+            let spawns = RefCell::new(0_usize);
+            let tracker = RunTracker::default();
+            let slot = begin_step(&tracker).expect("slot");
+            let result = tauri::async_runtime::block_on(conclude_restart(
+                plan,
+                start_anyway,
+                slot,
+                AgentPrompt::new("go").expect("prompt"),
+                |plan| std::future::ready(mark_spawn(&ports, &plan)),
+                |_adapter, _prompt, _origin| {
+                    *spawns.borrow_mut() += 1;
+                    std::future::ready(answer)
+                },
+                |plan, started| std::future::ready(record_spawn(&ports, &plan, started)),
+            ));
+            assert!(tracker.begin_switch().is_ok(), "the slot is free");
+            (result, spawns.into_inner())
+        }
+
+        /// A checkpoint whose first restart marked it, spawned the target
+        /// and lost its outcome: the state a kill after the spawn leaves.
+        fn interrupted_after_spawn(fixture: &Fixture) -> String {
+            let id = prepare_from_finished(fixture);
+            let store = Faulty::over(&fixture.store, Fault::Record);
+            let (result, spawns) = conclude_over(fixture, &store, &id, false, Ok(ProcessIdDto(7)));
+            assert_eq!(spawns, 1);
+            assert!(
+                matches!(
+                    result.expect("concluded").result,
+                    SwitchRestartResultDto::Started {
+                        outcome: SwitchOutcomeTag::Uncertain,
+                        ..
+                    }
+                ),
+                "an outcome that cannot be recorded is reported uncertain"
+            );
+            assert_eq!(fixture.outcome(&id), None);
+            assert!(mark_file(fixture, &id).exists(), "the mark stays");
+            id
+        }
+
+        /// D1: the mark is durable before the target spawns, and a mark
+        /// that cannot be written refuses the restart with nothing spawned.
+        #[test]
+        fn the_started_mark_is_written_before_the_spawn() {
+            let fixture = Fixture::new("mark-first");
+            let id = prepare_from_finished(&fixture);
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+            let ports = fixture.ports(&inventory);
+            let plan =
+                plan_restart(&Idle, &ports, restart_request(&fixture, &id, "go")).expect("plan");
+            let tracker = RunTracker::default();
+            let slot = begin_step(&tracker).expect("slot");
+            let marked_at_spawn = RefCell::new(None);
+
+            tauri::async_runtime::block_on(conclude_restart(
+                plan,
+                false,
+                slot,
+                AgentPrompt::new("go").expect("prompt"),
+                |plan| std::future::ready(mark_spawn(&ports, &plan)),
+                |_adapter, _prompt, _origin| {
+                    *marked_at_spawn.borrow_mut() = Some(mark_file(&fixture, &id).exists());
+                    std::future::ready(Ok(ProcessIdDto(7)))
+                },
+                |plan, started| std::future::ready(record_spawn(&ports, &plan, started)),
+            ))
+            .expect("concluded");
+
+            assert_eq!(marked_at_spawn.into_inner(), Some(true));
+            assert_eq!(fixture.outcome(&id).as_deref(), Some("claimed"));
+        }
+
+        #[test]
+        fn a_mark_that_cannot_be_written_spawns_nothing_and_refuses_the_restart() {
+            let fixture = Fixture::new("mark-fails");
+            let id = prepare_from_finished(&fixture);
+            let store = Faulty::over(&fixture.store, Fault::Mark);
+
+            let (result, spawns) = conclude_over(&fixture, &store, &id, false, Ok(ProcessIdDto(7)));
+
+            let error = result.expect_err("refused");
+            assert_eq!(error.code, ShellErrorCode::CheckpointStoreUnavailable);
+            assert_eq!(spawns, 0, "nothing was spawned");
+            assert_eq!(fixture.outcome(&id), None, "no outcome was recorded");
+            assert!(!mark_file(&fixture, &id).exists());
+            // The restart stays possible once the store works again.
+            let retried = restart(&fixture, &id, false, Ok(ProcessIdDto(8)));
+            assert_eq!(retried.spawned.len(), 1);
+            assert_eq!(fixture.outcome(&id).as_deref(), Some("claimed"));
+        }
+
+        /// A mark that panics in its blocking task refuses the restart
+        /// the same way: nothing is spawned.
+        #[test]
+        fn a_panic_while_marking_refuses_the_restart_and_spawns_nothing() {
+            let fixture = Fixture::new("mark-panics");
+            let id = prepare_from_finished(&fixture);
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+            let ports = fixture.ports(&inventory);
+            let plan =
+                plan_restart(&Idle, &ports, restart_request(&fixture, &id, "go")).expect("plan");
+            let tracker = RunTracker::default();
+            let slot = begin_step(&tracker).expect("slot");
+            let spawns = RefCell::new(0_usize);
+
+            let error = tauri::async_runtime::block_on(conclude_restart(
+                plan,
+                false,
+                slot,
+                AgentPrompt::new("go").expect("prompt"),
+                |_plan| async {
+                    run_blocking(
+                        task_panicked(
+                            ShellErrorCode::CheckpointStoreUnavailable,
+                            "the switch start could not be marked",
+                        ),
+                        || -> Result<(), ShellError> { panic!("the mark panicked") },
+                    )
+                    .await?
+                },
+                |_adapter, _prompt, _origin| {
+                    *spawns.borrow_mut() += 1;
+                    std::future::ready(Ok(ProcessIdDto(7)))
+                },
+                |plan, started| std::future::ready(record_spawn(&ports, &plan, started)),
+            ))
+            .expect_err("refused");
+
+            assert_eq!(error.code, ShellErrorCode::CheckpointStoreUnavailable);
+            assert_eq!(spawns.into_inner(), 0);
+            assert!(tracker.begin_switch().is_ok(), "the slot is free");
+        }
+
+        /// Test 1 of the row: a restart of a checkpoint whose target may
+        /// have been spawned asks for review, and spawns again only when the
+        /// user starts it anyway, then recording `uncertain`.
+        #[test]
+        fn a_restart_after_a_spawn_with_no_outcome_needs_review_and_never_claims() {
+            let fixture = Fixture::new("restart-after-spawn");
+            let id = interrupted_after_spawn(&fixture);
+
+            let reviewed = restart(&fixture, &id, false, Ok(ProcessIdDto(8)));
+            assert_eq!(reviewed.dto.result, SwitchRestartResultDto::NeedsReview);
+            assert_eq!(reviewed.dto.reasons, [SwitchReasonTag::PreviouslyStarted]);
+            assert!(reviewed.spawned.is_empty(), "nothing is spawned unasked");
+            assert_eq!(fixture.outcome(&id), None, "nothing is recorded");
+
+            let anyway = restart(&fixture, &id, true, Ok(ProcessIdDto(9)));
+            assert_eq!(
+                anyway.dto.result,
+                SwitchRestartResultDto::Started {
+                    outcome: SwitchOutcomeTag::Uncertain,
+                    process: ProcessIdDto(9),
+                }
+            );
+            assert_eq!(anyway.spawned.len(), 1);
+            assert_eq!(fixture.outcome(&id).as_deref(), Some("uncertain"));
+            assert!(anyway.slot_free_after);
+        }
+
+        /// Test 2: a cancel after a spawn with no outcome records
+        /// `uncertain`, never `aborted`; the switch then stays concluded.
+        #[test]
+        fn a_cancel_after_a_spawn_with_no_outcome_records_uncertain() {
+            let fixture = Fixture::new("cancel-after-spawn");
+            let id = interrupted_after_spawn(&fixture);
+            let tracker = RunTracker::default();
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+            let ports = fixture.ports(&inventory);
+
+            let cancelled = cancel_switch(&tracker, &ports, &id).expect("cancelled");
+
+            assert_eq!(cancelled.outcome, SwitchOutcomeTag::Uncertain);
+            assert_eq!(fixture.outcome(&id).as_deref(), Some("uncertain"));
+            let error = plan_restart(&Idle, &ports, restart_request(&fixture, &id, "go"))
+                .expect_err("concluded");
+            assert_eq!(error.code, ShellErrorCode::CheckpointConcluded);
+            assert_eq!(
+                error.detail,
+                Some(ShellErrorDetail::CheckpointConcluded {
+                    outcome: SwitchOutcomeTag::Uncertain
+                })
+            );
+        }
+
+        /// Test 7: the checkpoint, its mark and its outcome are on disk, so
+        /// a new tracker and a new store over the same directory (the app
+        /// restarted) reopen them: an unmarked checkpoint is still ready, a
+        /// marked one still needs review.
+        #[test]
+        fn an_app_restart_reopens_the_checkpoint_and_its_mark() {
+            let fixture = Fixture::new("app-restart");
+            let unmarked = prepare_from_finished(&fixture);
+            let marked = interrupted_after_spawn(&fixture);
+
+            let reopened = FsCheckpointStore::under(&fixture.root.join("data"));
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+            let ports = ports_over(&fixture, &inventory, &reopened);
+            let ready = plan_restart(&Idle, &ports, restart_request(&fixture, &unmarked, "go"))
+                .expect("plan");
+            let review = plan_restart(&Idle, &ports, restart_request(&fixture, &marked, "go"))
+                .expect("plan");
+
+            assert_eq!(ready.state(), &SwitchState::Ready);
+            assert_eq!(
+                review.state(),
+                &SwitchState::Uncertain(vec![SwitchReason::PreviouslyStarted])
+            );
+            let tracker = RunTracker::default();
+            assert_eq!(
+                cancel_switch(&tracker, &ports, &marked)
+                    .expect("cancelled")
+                    .outcome,
+                SwitchOutcomeTag::Uncertain
+            );
+            assert_eq!(
+                cancel_switch(&tracker, &ports, &unmarked)
+                    .expect("cancelled")
+                    .outcome,
+                SwitchOutcomeTag::Aborted
+            );
+        }
+
+        /// Test 8: an outcome the store cannot link is reported
+        /// `uncertain`, never `claimed`, and the mark stays, so the next
+        /// restart asks for review.
+        #[test]
+        fn an_outcome_that_cannot_be_recorded_leaves_the_mark_and_is_reported_uncertain() {
+            let fixture = Fixture::new("record-fails");
+            let id = interrupted_after_spawn(&fixture);
+            let tracker = RunTracker::default();
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+            let store = Faulty::over(&fixture.store, Fault::Record);
+            let ports = ports_over(&fixture, &inventory, &store);
+
+            let error = cancel_switch(&tracker, &ports, &id).expect_err("not recorded");
+
+            assert_eq!(error.code, ShellErrorCode::CheckpointStoreUnavailable);
+            assert_eq!(fixture.outcome(&id), None);
+            assert!(mark_file(&fixture, &id).exists());
+        }
+
+        /// Test 9: a cancel that won the record before the restart's own
+        /// outcome (the store's first-wins) leaves `aborted`; the restart
+        /// reports `uncertain` for the target it spawned, never `claimed`.
+        #[test]
+        fn a_restart_whose_record_loses_to_a_cancel_reports_uncertain() {
+            let fixture = Fixture::new("racing-cancel");
+            let id = prepare_from_finished(&fixture);
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+            let ports = fixture.ports(&inventory);
+            let plan =
+                plan_restart(&Idle, &ports, restart_request(&fixture, &id, "go")).expect("plan");
+            let tracker = RunTracker::default();
+            cancel_switch(&tracker, &ports, &id).expect("the cancel wins");
+            let slot = begin_step(&tracker).expect("slot");
+
+            let dto = tauri::async_runtime::block_on(conclude_restart(
+                plan,
+                false,
+                slot,
+                AgentPrompt::new("go").expect("prompt"),
+                |plan| std::future::ready(mark_spawn(&ports, &plan)),
+                |_adapter, _prompt, _origin| std::future::ready(Ok(ProcessIdDto(7))),
+                |plan, started| std::future::ready(record_spawn(&ports, &plan, started)),
+            ))
+            .expect("concluded");
+
+            assert_eq!(
+                dto.result,
+                SwitchRestartResultDto::Started {
+                    outcome: SwitchOutcomeTag::Uncertain,
+                    process: ProcessIdDto(7),
+                }
+            );
+            assert_eq!(fixture.outcome(&id).as_deref(), Some("aborted"));
+        }
+
+        /// Test 10: a changed workspace started anyway whose spawn fails is
+        /// `uncertain`, with the workspace reason, and the mark was written
+        /// before the attempt.
+        #[test]
+        fn a_changed_workspace_started_anyway_with_a_failed_spawn_is_uncertain() {
+            let fixture = Fixture::new("changed-failed");
+            let id = prepare_from_finished(&fixture);
+            std::fs::write(fixture.workspace_path().join("new.txt"), "added").expect("change");
+            let refusal = ShellError::new(ShellErrorCode::Unapproved, "no approval is on record");
+
+            let restarted = restart(&fixture, &id, true, Err(refusal.clone()));
+
+            assert_eq!(
+                restarted.dto.result,
+                SwitchRestartResultDto::SpawnFailed {
+                    outcome: SwitchOutcomeTag::Uncertain,
+                    error: refusal,
+                }
+            );
+            assert_eq!(restarted.dto.reasons, [SwitchReasonTag::WorkspaceChanged]);
+            assert_eq!(restarted.spawned.len(), 1, "the spawn was attempted");
+            assert_eq!(fixture.outcome(&id).as_deref(), Some("uncertain"));
+            assert!(mark_file(&fixture, &id).exists());
+        }
+
+        /// A live run for `tracker`, with a supervisor that plays its stop.
+        fn live_supervisor(fixture: &Fixture, log: &Log, tracker: &RunTracker) -> FakeSupervisor {
+            tracker.record_live(outgoing_run(fixture));
+            FakeSupervisor::live(log, tracker, fixture)
+        }
+
+        /// Test 3: a save that fails after the stop leaves the run stopped
+        /// and no checkpoint; the refusal is `checkpoint-store-unavailable`.
+        #[test]
+        fn a_save_that_fails_after_the_stop_leaves_no_checkpoint() {
+            let fixture = Fixture::new("save-fails");
+            let log: Log = Log::default();
+            let tracker = RunTracker::default();
+            let mut supervisor = live_supervisor(&fixture, &log, &tracker);
+            let inventory = RecordingInventory::new(&log, || {});
+            let store = Faulty::over(&fixture.store, Fault::Save);
+
+            let error = prepare(
+                &mut supervisor,
+                &tracker,
+                &ports_over(&fixture, &inventory, &store),
+                request(&fixture),
+                BOUNDS,
+            )
+            .expect_err("the save fails");
+            supervisor.join();
+
+            assert_eq!(error.code, ShellErrorCode::CheckpointStoreUnavailable);
+            assert_eq!(events(&log), ["stop", "finished", "inventory"]);
+            assert_eq!(fixture.checkpoint_files(), 0, "no checkpoint is left");
+            assert_eq!(tracker.latest_live_in(&fixture.workspace()), None);
+            assert!(tracker.begin_switch().is_ok(), "the slot is free");
+        }
+
+        /// Test 4: a panic in `switch_prepare`'s blocking task (here, while
+        /// saving) settles the command with `checkpoint-store-unavailable`,
+        /// saves nothing and frees the slot it held, through the same
+        /// `run_blocking` and wording the command uses.
+        #[test]
+        fn a_panic_in_the_prepare_task_settles_with_a_store_error() {
+            let fixture = Fixture::new("prepare-panics");
+            let log: Log = Log::default();
+            let tracker = RunTracker::default();
+            tracker.record_live(outgoing_run(&fixture));
+            tracker.record_finished(
+                &outgoing_run(&fixture).run_id,
+                Some(ProcessTerminalState::Killed),
+            );
+            let mut supervisor = FakeSupervisor::new(&log, &tracker, &fixture);
+            let slot = begin_step(&tracker).expect("slot");
+            let (task_tracker, task_request) = (tracker.clone(), request(&fixture));
+            let store = Faulty::over(&fixture.store, Fault::SavePanics);
+
+            let error = tauri::async_runtime::block_on(run_blocking(
+                task_panicked(
+                    ShellErrorCode::CheckpointStoreUnavailable,
+                    "the switch could not be prepared",
+                ),
+                move || {
+                    let tree = FsDefinitionTree::new(None);
+                    let hasher = Sha2Hasher::new();
+                    let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+                    let ports = SwitchPorts {
+                        tree: &tree,
+                        hasher: &hasher,
+                        inventory: &inventory,
+                        clock: &FixedClock,
+                        store: &store,
+                    };
+                    prepare_switch(
+                        &mut supervisor,
+                        &slot,
+                        &task_tracker,
+                        &ports,
+                        task_request,
+                        BOUNDS,
+                    )
+                },
+            ))
+            .expect_err("a panicked prepare is an error");
+
+            assert_eq!(error.code, ShellErrorCode::CheckpointStoreUnavailable);
+            assert_eq!(fixture.checkpoint_files(), 0);
+            assert!(tracker.begin_switch().is_ok(), "the slot is free");
+        }
+
+        /// Test 5, first half: a stop that answers an error, for a run that
+        /// does end, still gives a checkpoint, from what the forwarder
+        /// observed, which here is no end: `uncertain`.
+        #[test]
+        fn a_stop_error_for_a_run_that_ends_gives_the_observed_state() {
+            let fixture = Fixture::new("stop-errors-ends");
+            let log: Log = Log::default();
+            let tracker = RunTracker::default();
+            let mut supervisor = live_supervisor(&fixture, &log, &tracker);
+            supervisor.stop_errors = true;
+            supervisor.observed = Forwarder::Finishes(None);
+            let inventory = RecordingInventory::new(&log, || {});
+
+            let prepared = prepare(
+                &mut supervisor,
+                &tracker,
+                &fixture.ports(&inventory),
+                request(&fixture),
+                BOUNDS,
+            )
+            .expect("a checkpoint is saved");
+            supervisor.join();
+
+            assert_eq!(prepared.state, SwitchCheckpointStateTag::Uncertain);
+            assert_eq!(prepared.reasons, [SwitchReasonTag::RunNotTerminal]);
+            assert_eq!(fixture.checkpoint_files(), 1);
+        }
+
+        /// Test 5, second half: a stop that answers an error for a run that
+        /// still runs is `run-active`, saving nothing.
+        #[test]
+        fn a_stop_error_for_a_run_that_still_runs_is_run_active() {
+            let fixture = Fixture::new("stop-errors-runs");
+            let log: Log = Log::default();
+            let tracker = RunTracker::default();
+            let mut supervisor = live_supervisor(&fixture, &log, &tracker);
+            supervisor.stop_errors = true;
+            supervisor.stop_leaves_running = true;
+            let inventory = RecordingInventory::new(&log, || {});
+
+            let error = prepare(
+                &mut supervisor,
+                &tracker,
+                &fixture.ports(&inventory),
+                request(&fixture),
+                BOUNDS,
+            )
+            .expect_err("refused");
+            supervisor.join();
+
+            assert_eq!(error.code, ShellErrorCode::RunActive);
+            assert_eq!(fixture.checkpoint_files(), 0);
+        }
     }
 }

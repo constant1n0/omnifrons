@@ -4032,7 +4032,8 @@ impl DefinitionCreateApplyDto {
 
 /// One reason a switch is `uncertain`: a condition its checkpoint could not
 /// prove (`omnifrons_domain::switch_checkpoint::Unproven`), or a workspace
-/// that changed between the stop and the restart.
+/// that changed between the stop and the restart, or a target an earlier,
+/// interrupted restart may already have spawned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SwitchReasonTag {
@@ -4040,6 +4041,7 @@ pub enum SwitchReasonTag {
     DescendantsUnproven,
     InventoryIncomplete,
     WorkspaceChanged,
+    PreviouslyStarted,
 }
 
 impl From<omnifrons_domain::switch_checkpoint::Unproven> for SwitchReasonTag {
@@ -4059,6 +4061,7 @@ impl From<omnifrons_app::switch::SwitchReason> for SwitchReasonTag {
         match reason {
             SwitchReason::Unproven(reason) => reason.into(),
             SwitchReason::WorkspaceChanged => Self::WorkspaceChanged,
+            SwitchReason::PreviouslyStarted => Self::PreviouslyStarted,
         }
     }
 }
@@ -8605,12 +8608,14 @@ mod tests {
                 SwitchReasonTag::DescendantsUnproven,
                 SwitchReasonTag::InventoryIncomplete,
                 SwitchReasonTag::WorkspaceChanged,
+                SwitchReasonTag::PreviouslyStarted,
             ]),
             serde_json::json!([
                 "run-not-terminal",
                 "descendants-unproven",
                 "inventory-incomplete",
-                "workspace-changed"
+                "workspace-changed",
+                "previously-started"
             ])
         );
         assert_eq!(
@@ -8650,6 +8655,10 @@ mod tests {
         assert_eq!(
             json(&SwitchReasonTag::from(SwitchReason::WorkspaceChanged)),
             serde_json::json!(omnifrons_app::switch::WORKSPACE_CHANGED)
+        );
+        assert_eq!(
+            json(&SwitchReasonTag::from(SwitchReason::PreviouslyStarted)),
+            serde_json::json!(omnifrons_app::switch::PREVIOUSLY_STARTED)
         );
     }
 

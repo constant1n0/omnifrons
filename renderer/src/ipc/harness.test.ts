@@ -4320,7 +4320,13 @@ const DEFINITION_SWITCH_VERDICT_KINDS = ['reaches', 'unreached', 'uncertain'] as
 /** Every token {@link DefinitionSwitchUncertainReason} declares. */
 const DEFINITION_SWITCH_UNCERTAIN_REASONS = ['unknown-host', 'no-host-chosen'] as const
 /** Every token {@link SwitchReason} declares. */
-const SWITCH_REASONS = ['run-not-terminal', 'descendants-unproven', 'inventory-incomplete', 'workspace-changed'] as const
+const SWITCH_REASONS = [
+  'run-not-terminal',
+  'descendants-unproven',
+  'inventory-incomplete',
+  'workspace-changed',
+  'previously-started',
+] as const
 /** Every token {@link SwitchCheckpointState} declares. */
 const SWITCH_CHECKPOINT_STATES = ['prepared', 'uncertain'] as const
 /** Every token {@link SwitchOutcome} declares. */
@@ -4748,5 +4754,15 @@ describe('switchCancel (checkpoint-and-restart switching)', () => {
 
     expect(await switchCancel('checkpoint-1790000000-0')).toEqual(cancelled)
     expect(mock.args()).toEqual({ checkpointId: 'checkpoint-1790000000-0' })
+  })
+  it('returns an uncertain outcome verbatim for a switch an interrupted restart may have started', async () => {
+    const cancelled = {
+      schema: 'omnifrons.switch-cancel/1',
+      checkpointId: 'checkpoint-1790000000-0',
+      outcome: 'uncertain',
+    }
+    mockCommand('switch_cancel', () => cancelled)
+
+    expect(await switchCancel('checkpoint-1790000000-0')).toEqual(cancelled)
   })
 })
