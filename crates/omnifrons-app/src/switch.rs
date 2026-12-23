@@ -266,6 +266,18 @@ pub trait CheckpointStore {
     /// As [`Self::load`]; [`CheckpointStoreError::Unavailable`] as well for
     /// a mark that cannot be read as one.
     fn is_started(&self, id: &CheckpointId) -> Result<bool, CheckpointStoreError>;
+
+    /// The ids of the checkpoints the store holds, newest first, whether
+    /// or not each has an outcome. A store that holds none, or whose
+    /// storage does not exist yet, lists none. The store bounds its scan,
+    /// and a name that is not a checkpoint the store wrote is not listed.
+    /// Read-only: it records and removes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`CheckpointStoreError::Unavailable`] when the storage cannot be
+    /// read at all.
+    fn list(&self) -> Result<Vec<CheckpointId>, CheckpointStoreError>;
 }
 
 /// The ports one switch runs over.
@@ -630,10 +642,7 @@ pub fn restart(
     }
     let started = ports.store.is_started(&id).map_err(SwitchError::Store)?;
     let text = ports.store.load(&id).map_err(SwitchError::Store)?;
-    let checkpoint = open(&text, ports.hasher).map_err(|error| match error {
-        OpenError::IntegrityMismatch => SwitchError::CheckpointUnverified,
-        OpenError::Malformed(error) => SwitchError::CheckpointMalformed(error),
-    })?;
+    let checkpoint = open(&text, ports.hasher).map_err(open_failure)?;
     // `open` has checked this digest against the integrity record; it is
     // re-derived over the body, as the brief's provenance names it.
     let (body, _) = split_sealed(&text).map_err(SwitchError::CheckpointMalformed)?;
@@ -734,6 +743,128 @@ pub fn mark_started(ports: &SwitchPorts<'_>, plan: &RestartPlan) -> Result<(), S
         .store
         .mark_started(plan.id())
         .map_err(SwitchError::Store)
+}
+
+/// `result`, or `None` for a checkpoint pruned since it was listed, which
+/// leaves nothing to offer; any other store failure is the error.
+fn read<T>(result: Result<T, CheckpointStoreError>) -> Result<Option<T>, SwitchError> {
+    match result {
+        Err(CheckpointStoreError::NotFound) => Ok(None),
+        other => other.map(Some).map_err(SwitchError::Store),
+    }
+}
+
+/// The step error of a checkpoint that did not open.
+fn open_failure(error: OpenError) -> SwitchError {
+    match error {
+        OpenError::IntegrityMismatch => SwitchError::CheckpointUnverified,
+        OpenError::Malformed(error) => SwitchError::CheckpointMalformed(error),
+    }
+}
+
+/// A switch with no outcome yet, as the Switch section lists it. Only what
+/// the section shows: no goal, no inventory, no path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSwitch {
+    /// The checkpoint, which [`restart`] and [`record_outcome`] take.
+    pub id: CheckpointId,
+    /// When the checkpoint was taken, in seconds since the Unix epoch.
+    pub created_unix_seconds: u64,
+    /// The adapter of the run the switch stopped.
+    pub outgoing: AdapterId,
+    /// The adapter the switch restarts into.
+    pub target: AdapterId,
+    /// [`SwitchState::Ready`] for a prepared checkpoint, else its reasons
+    /// (the workspace is not compared here, so no `workspace-changed` and
+    /// no re-check reason), with [`SwitchReason::PreviouslyStarted`] when
+    /// [`Self::started`].
+    pub state: SwitchState,
+    /// Whether a started mark exists: an earlier restart may have spawned
+    /// the target and been interrupted before it recorded an outcome.
+    pub started: bool,
+}
+
+/// One checkpoint [`list_pending`] found with no outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingEntry {
+    /// A checkpoint of the active project that opened.
+    Readable(PendingSwitch),
+    /// A checkpoint that could not be read or verified: it can be
+    /// cancelled but never restarted. Its project is unknown, so it is
+    /// listed whatever the workspace. `error` is the one [`restart`] gives
+    /// for it ([`SwitchError::Store`], [`SwitchError::CheckpointUnverified`]
+    /// or [`SwitchError::CheckpointMalformed`]).
+    Unreadable {
+        /// The checkpoint.
+        id: CheckpointId,
+        /// Why it did not open.
+        error: SwitchError,
+    },
+}
+
+/// The switches with no outcome yet, which the Switch section offers to
+/// restart or cancel after an app restart, newest first, as the store
+/// lists them.
+///
+/// Read-only: it takes no inventory, spawns nothing and records neither an
+/// outcome nor a mark. A concluded switch is skipped, as is a checkpoint of
+/// another project than `workspace`'s (by the switch's project identity,
+/// as [`restart`] refuses it) and one the store no longer holds. A
+/// checkpoint with a started mark and no outcome is
+/// [`SwitchReason::PreviouslyStarted`], as [`restart`] plans it: uncertain,
+/// never claimed. One that cannot be read is an
+/// [`PendingEntry::Unreadable`] row, and never fails the others.
+///
+/// # Errors
+///
+/// [`SwitchError::Store`] when the store cannot enumerate its checkpoints.
+pub fn list_pending(
+    ports: &SwitchPorts<'_>,
+    workspace: &WorkspaceRoot,
+) -> Result<Vec<PendingEntry>, SwitchError> {
+    let ids = ports.store.list().map_err(SwitchError::Store)?;
+    let project = switch_project_identity(ports.hasher, workspace);
+    let mut pending = Vec::new();
+    for id in ids {
+        match pending_entry(ports, &project, &id) {
+            Ok(Some(entry)) => pending.push(entry),
+            Ok(None) => {}
+            Err(error) => pending.push(PendingEntry::Unreadable { id, error }),
+        }
+    }
+    Ok(pending)
+}
+
+/// The entry for `id`, or `None` when it is not pending for `project`; an
+/// error for a checkpoint that cannot be read, in the order [`restart`]
+/// reads it: outcome, mark, text.
+fn pending_entry(
+    ports: &SwitchPorts<'_>,
+    project: &Sha256Digest,
+    id: &CheckpointId,
+) -> Result<Option<PendingEntry>, SwitchError> {
+    if read(ports.store.outcome(id))?.is_none_or(|outcome| outcome.is_some()) {
+        return Ok(None);
+    }
+    let Some(started) = read(ports.store.is_started(id))? else {
+        return Ok(None);
+    };
+    let Some(text) = read(ports.store.load(id))? else {
+        return Ok(None);
+    };
+    let checkpoint = open(&text, ports.hasher).map_err(open_failure)?;
+    let facts = checkpoint.facts();
+    if facts.project != *project {
+        return Ok(None);
+    }
+    Ok(Some(PendingEntry::Readable(PendingSwitch {
+        id: id.clone(),
+        created_unix_seconds: facts.created_unix_seconds,
+        outgoing: facts.outgoing.adapter.clone(),
+        target: facts.target.clone(),
+        state: switch_state(&checkpoint.state(), &Consistency::Consistent, started),
+        started,
+    })))
 }
 
 /// The switch's project identity of `workspace`:

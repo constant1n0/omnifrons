@@ -4329,6 +4329,93 @@ pub struct SwitchCancelDto {
     pub outcome: SwitchOutcomeTag,
 }
 
+/// `switch_list_pending`'s payload: the switches with no outcome yet, newest
+/// first, for the Switch section to offer to restart or cancel. A row
+/// carries ids, adapters, the state and its reasons only: no path, no goal
+/// text and no inventory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchPendingDto {
+    pub schema: String,
+    pub switches: Vec<SwitchPendingRowDto>,
+}
+
+impl SwitchPendingDto {
+    /// The payload for `switches`.
+    #[must_use]
+    pub fn new(switches: Vec<SwitchPendingRowDto>) -> Self {
+        Self {
+            schema: "omnifrons.switch-pending/1".to_string(),
+            switches,
+        }
+    }
+}
+
+/// One pending switch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum SwitchPendingRowDto {
+    /// A checkpoint of the active project that opened. It can be restarted
+    /// or cancelled.
+    Readable {
+        checkpoint_id: String,
+        created_unix_seconds: u64,
+        outgoing_adapter: String,
+        target_adapter: String,
+        state: SwitchCheckpointStateTag,
+        /// Why the switch is uncertain; empty when `state` is `prepared`.
+        /// `previously-started` is one of them, with `started` true.
+        reasons: Vec<SwitchReasonTag>,
+        /// Whether a started mark exists: the target may have run.
+        started: bool,
+    },
+    /// A checkpoint that could not be read or verified: it can be cancelled
+    /// but never restarted. `code` is the error a restart of it answers
+    /// (`checkpoint-store-unavailable`, `checkpoint-malformed` or
+    /// `checkpoint-unverified`).
+    Unreadable {
+        checkpoint_id: String,
+        code: ShellErrorCode,
+    },
+}
+
+impl SwitchPendingRowDto {
+    /// The row for a checkpoint that opened.
+    #[must_use]
+    pub fn readable(pending: &omnifrons_app::switch::PendingSwitch) -> Self {
+        use omnifrons_app::switch::SwitchState;
+        let (state, reasons) = match &pending.state {
+            SwitchState::Ready => (SwitchCheckpointStateTag::Prepared, Vec::new()),
+            SwitchState::Uncertain(reasons) => (
+                SwitchCheckpointStateTag::Uncertain,
+                reasons.iter().copied().map(SwitchReasonTag::from).collect(),
+            ),
+        };
+        Self::Readable {
+            checkpoint_id: pending.id.as_str().to_string(),
+            created_unix_seconds: pending.created_unix_seconds,
+            outgoing_adapter: pending.outgoing.as_str().to_string(),
+            target_adapter: pending.target.as_str().to_string(),
+            state,
+            reasons,
+            started: pending.started,
+        }
+    }
+
+    /// The row for the checkpoint `checkpoint_id`, which failed with `code`.
+    #[must_use]
+    pub fn unreadable(checkpoint_id: &str, code: ShellErrorCode) -> Self {
+        Self::Unreadable {
+            checkpoint_id: checkpoint_id.to_string(),
+            code,
+        }
+    }
+}
+
 // The portable-work handoff (`crate::ipc::handoff`). Every token is the
 // domain's or the application's own `as_str`, so the wire and the
 // manifest never disagree; the only paths are repository-relative ones
@@ -8573,6 +8660,83 @@ mod tests {
             let error = ShellError::new(code, "message");
             assert_eq!(json(&error)["code"], serde_json::json!(token));
         }
+    }
+
+    /// A pending switch row, for the pinned shapes below.
+    fn pending_switch(
+        state: omnifrons_app::switch::SwitchState,
+        started: bool,
+    ) -> omnifrons_app::switch::PendingSwitch {
+        omnifrons_app::switch::PendingSwitch {
+            id: omnifrons_app::switch::CheckpointId::new("checkpoint-1795770799-0")
+                .expect("valid id"),
+            created_unix_seconds: 1_795_770_799,
+            outgoing: omnifrons_domain::adapter::AdapterId::claude_code(),
+            target: omnifrons_domain::adapter::AdapterId::stream_json_cli(),
+            state,
+            started,
+        }
+    }
+
+    /// `switch_list_pending`'s payload: the exact camelCase wire shape of a
+    /// prepared row, an interrupted one and an unreadable one. No path, no
+    /// goal text and no inventory cross the wire.
+    #[test]
+    fn switch_pending_json_literal() {
+        use super::{SwitchPendingDto, SwitchPendingRowDto};
+        use omnifrons_app::switch::{SwitchReason, SwitchState};
+
+        let dto = SwitchPendingDto::new(vec![
+            SwitchPendingRowDto::readable(&pending_switch(SwitchState::Ready, false)),
+            SwitchPendingRowDto::readable(&pending_switch(
+                SwitchState::Uncertain(vec![SwitchReason::PreviouslyStarted]),
+                true,
+            )),
+            SwitchPendingRowDto::unreadable("checkpoint-5-1", ShellErrorCode::CheckpointUnverified),
+        ]);
+
+        assert_eq!(
+            json(&dto),
+            serde_json::json!({
+                "schema": "omnifrons.switch-pending/1",
+                "switches": [
+                    {
+                        "kind": "readable",
+                        "checkpointId": "checkpoint-1795770799-0",
+                        "createdUnixSeconds": 1_795_770_799_u64,
+                        "outgoingAdapter": "claude-code",
+                        "targetAdapter": "stream-json-cli",
+                        "state": "prepared",
+                        "reasons": [],
+                        "started": false
+                    },
+                    {
+                        "kind": "readable",
+                        "checkpointId": "checkpoint-1795770799-0",
+                        "createdUnixSeconds": 1_795_770_799_u64,
+                        "outgoingAdapter": "claude-code",
+                        "targetAdapter": "stream-json-cli",
+                        "state": "uncertain",
+                        "reasons": ["previously-started"],
+                        "started": true
+                    },
+                    {
+                        "kind": "unreadable",
+                        "checkpointId": "checkpoint-5-1",
+                        "code": "checkpoint-unverified"
+                    }
+                ]
+            })
+        );
+    }
+
+    /// No row, no switch: the empty list is `[]`, never omitted.
+    #[test]
+    fn switch_pending_with_no_row_serializes_an_empty_list() {
+        assert_eq!(
+            json(&super::SwitchPendingDto::new(Vec::new())),
+            serde_json::json!({"schema": "omnifrons.switch-pending/1", "switches": []})
+        );
     }
 
     /// `checkpoint-concluded` carries the outcome the switch already came

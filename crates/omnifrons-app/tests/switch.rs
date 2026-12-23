@@ -18,9 +18,10 @@ use omnifrons_app::contract::approval_store::FixedClock;
 use omnifrons_app::contract::definition::{InMemoryDefinitionTree, TreeSnapshotBuilder};
 use omnifrons_app::contract::publication::FakeHasher;
 use omnifrons_app::switch::{
-    CheckpointId, CheckpointIdError, CheckpointStore, CheckpointStoreError, PrepareRequest,
-    PreparedSwitch, RestartEnd, RestartPlan, RestartRequest, SwitchError, SwitchOutcome,
-    SwitchPorts, SwitchReason, SwitchState, mark_started, prepare, record_outcome, restart,
+    CheckpointId, CheckpointIdError, CheckpointStore, CheckpointStoreError, PendingEntry,
+    PendingSwitch, PrepareRequest, PreparedSwitch, RestartEnd, RestartPlan, RestartRequest,
+    SwitchError, SwitchOutcome, SwitchPorts, SwitchReason, SwitchState, list_pending, mark_started,
+    prepare, record_outcome, restart,
 };
 use omnifrons_app::switch_checkpoint::open;
 use omnifrons_app::workspace_inventory::{WorkspaceInventory, WorkspaceInventoryError};
@@ -57,6 +58,8 @@ struct MemoryStore {
 struct Faults {
     mark: bool,
     started: bool,
+    /// The enumeration of the stored checkpoints.
+    list: bool,
 }
 
 impl MemoryStore {
@@ -127,6 +130,16 @@ impl CheckpointStore for MemoryStore {
             return Err(CheckpointStoreError::Unavailable);
         }
         Ok(self.started.borrow().contains(id))
+    }
+
+    fn list(&self) -> Result<Vec<CheckpointId>, CheckpointStoreError> {
+        if self.faults.borrow().list {
+            return Err(CheckpointStoreError::Unavailable);
+        }
+        Ok((0..self.texts.borrow().len())
+            .rev()
+            .map(|at| CheckpointId::new(format!("checkpoint-{at}")).expect("valid id"))
+            .collect())
     }
 }
 
@@ -1021,4 +1034,262 @@ fn an_unreadable_mark_fails_a_restart_and_a_cancel_closed() {
         Err(SwitchError::Store(CheckpointStoreError::Unavailable))
     );
     assert!(fixture.store.outcomes.borrow().is_empty());
+}
+
+// -- The pending list (#310): the checkpoints with no outcome yet --
+
+/// The readable rows of `entries`, and nothing else.
+fn readable(entries: &[PendingEntry]) -> Vec<&PendingSwitch> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            PendingEntry::Readable(row) => Some(row),
+            PendingEntry::Unreadable { .. } => None,
+        })
+        .collect()
+}
+
+/// A prepared switch is listed with what the Switch section shows of it.
+#[test]
+fn a_prepared_switch_is_listed_with_its_facts() {
+    let fixture = Fixture::new(unchanged(1));
+    let prepared = fixture.prepare(stopped());
+
+    let entries = list_pending(&fixture.ports(), &workspace()).expect("list");
+
+    assert_eq!(
+        entries,
+        vec![PendingEntry::Readable(PendingSwitch {
+            id: prepared.id,
+            created_unix_seconds: CREATED,
+            outgoing: stopped().adapter,
+            target: AdapterId::stream_json_cli(),
+            state: SwitchState::Ready,
+            started: false,
+        })]
+    );
+}
+
+/// A switch that concluded, whatever the outcome, is not pending.
+#[test]
+fn a_concluded_switch_is_not_listed() {
+    let fixture = Fixture::new(unchanged(3));
+    let ports = fixture.ports();
+    let pending = fixture.prepare(stopped());
+    let cancelled = fixture.prepare(stopped());
+    record_outcome(&ports, RestartEnd::Cancelled(&cancelled.id)).expect("cancelled");
+    let started = fixture.prepare(stopped());
+    fixture.store.mark_started(&started.id).expect("mark");
+    assert_eq!(
+        record_outcome(&ports, RestartEnd::Cancelled(&started.id)),
+        Ok(SwitchOutcome::Uncertain)
+    );
+
+    let entries = list_pending(&ports, &workspace()).expect("list");
+
+    assert_eq!(
+        readable(&entries)
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>(),
+        vec![pending.id]
+    );
+    assert_eq!(entries.len(), 1);
+}
+
+/// A switch whose restart marked the start and recorded nothing is listed
+/// as the restart plans it: uncertain, `previously-started`, never claimed.
+#[test]
+fn a_started_switch_with_no_outcome_is_listed_as_previously_started() {
+    let Interrupted { fixture, id } = interrupted_after_spawn(1);
+
+    let entries = list_pending(&fixture.ports(), &workspace()).expect("list");
+
+    let [row] = readable(&entries)[..] else {
+        panic!("one readable row: {entries:?}");
+    };
+    assert_eq!(row.id, id);
+    assert!(row.started);
+    assert_eq!(
+        row.state,
+        SwitchState::Uncertain(vec![SwitchReason::PreviouslyStarted])
+    );
+    assert_eq!(
+        Some(&row.state),
+        fixture
+            .restart(&id, "Go.")
+            .ok()
+            .as_ref()
+            .map(RestartPlan::state),
+        "the same state a restart plans"
+    );
+    assert!(
+        fixture.store.outcomes.borrow().is_empty(),
+        "nothing claimed"
+    );
+}
+
+/// A checkpoint that could not prove everything is listed uncertain with
+/// the checkpoint's own reasons.
+#[test]
+fn a_run_not_seen_to_end_is_listed_uncertain_with_its_reasons() {
+    let fixture = Fixture::new(unchanged(1));
+    fixture.prepare(not_seen_to_end());
+
+    let entries = list_pending(&fixture.ports(), &workspace()).expect("list");
+
+    let [row] = readable(&entries)[..] else {
+        panic!("one readable row: {entries:?}");
+    };
+    assert!(matches!(&row.state, SwitchState::Uncertain(reasons) if !reasons.is_empty()));
+    assert!(!row.started);
+}
+
+/// The listing is of the active project: a checkpoint of another one is
+/// skipped, as `restart` refuses it with `project-mismatch`.
+#[test]
+fn a_checkpoint_of_another_project_is_not_listed() {
+    let elsewhere = WorkspaceRoot::new(env!("CARGO_MANIFEST_DIR")).expect("valid workspace");
+    assert_ne!(elsewhere, workspace());
+    let fixture = Fixture::in_workspace(&elsewhere, unchanged(1));
+    let prepared = fixture
+        .try_prepare_in(elsewhere.clone(), stopped())
+        .expect("prepare there");
+
+    assert_eq!(list_pending(&fixture.ports(), &workspace()), Ok(Vec::new()));
+    assert_eq!(
+        readable(&list_pending(&fixture.ports(), &elsewhere).expect("list"))
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>(),
+        vec![prepared.id]
+    );
+}
+
+/// A checkpoint that cannot be opened is listed with why, whatever the
+/// workspace, and never fails the listing or hides the readable ones.
+#[test]
+fn an_unreadable_checkpoint_is_listed_with_its_error_and_the_rest_still_are() {
+    let fixture = Fixture::new(unchanged(3));
+    let tampered = fixture.prepare(stopped());
+    let malformed = fixture.prepare(stopped());
+    let good = fixture.prepare(stopped());
+    let text = fixture.store.load(&tampered.id).expect("saved");
+    fixture.store.replace(
+        &tampered.id,
+        text.replacen("created=10:1795770799", "created=10:1795770800", 1),
+    );
+    fixture
+        .store
+        .replace(&malformed.id, "not a checkpoint".to_string());
+    let elsewhere = WorkspaceRoot::new(env!("CARGO_MANIFEST_DIR")).expect("valid workspace");
+
+    for root in [workspace(), elsewhere] {
+        let entries = list_pending(&fixture.ports(), &root).expect("list");
+        let ids: Vec<&CheckpointId> = entries
+            .iter()
+            .map(|entry| match entry {
+                PendingEntry::Readable(row) => &row.id,
+                PendingEntry::Unreadable { id, .. } => id,
+            })
+            .collect();
+        assert_eq!(
+            ids.len(),
+            if readable(&entries).is_empty() { 2 } else { 3 },
+            "{entries:?}"
+        );
+        assert!(entries.contains(&PendingEntry::Unreadable {
+            id: tampered.id.clone(),
+            error: SwitchError::CheckpointUnverified,
+        }));
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            PendingEntry::Unreadable { id, error: SwitchError::CheckpointMalformed(_) }
+                if *id == malformed.id
+        )));
+        assert_eq!(
+            readable(&entries).iter().any(|row| row.id == good.id),
+            root == workspace(),
+            "the readable one is listed only for its own project"
+        );
+    }
+}
+
+/// A mark that cannot be read leaves the switch unreadable, not hidden:
+/// the user can still cancel it, which fails closed.
+#[test]
+fn a_switch_whose_store_cannot_be_read_is_listed_unreadable() {
+    let fixture = Fixture::new(unchanged(1));
+    let prepared = fixture.prepare(stopped());
+    fixture.store.faults.borrow_mut().started = true;
+
+    assert_eq!(
+        list_pending(&fixture.ports(), &workspace()),
+        Ok(vec![PendingEntry::Unreadable {
+            id: prepared.id,
+            error: SwitchError::Store(CheckpointStoreError::Unavailable),
+        }])
+    );
+}
+
+/// Only the enumeration itself failing fails the listing.
+#[test]
+fn a_store_that_cannot_enumerate_fails_the_listing() {
+    let fixture = Fixture::new(unchanged(1));
+    fixture.prepare(stopped());
+    fixture.store.faults.borrow_mut().list = true;
+
+    assert_eq!(
+        list_pending(&fixture.ports(), &workspace()),
+        Err(SwitchError::Store(CheckpointStoreError::Unavailable))
+    );
+}
+
+/// Rows come in the order the store lists them: newest first.
+#[test]
+fn the_rows_keep_the_stores_newest_first_order() {
+    let fixture = Fixture::new(unchanged(3));
+    let first = fixture.prepare(stopped());
+    let second = fixture.prepare(stopped());
+    let third = fixture.prepare(stopped());
+
+    let entries = list_pending(&fixture.ports(), &workspace()).expect("list");
+
+    assert_eq!(
+        readable(&entries)
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>(),
+        vec![third.id, second.id, first.id]
+    );
+}
+
+/// A listing reads the checkpoints and nothing else: it takes no
+/// inventory (the script keeps the one take the restart below needs), and it
+/// records no outcome and no mark.
+#[test]
+fn listing_is_read_only() {
+    let fixture = Fixture::new(unchanged(3));
+    let first = fixture.prepare(stopped());
+    fixture.prepare(stopped());
+    let texts = fixture.store.texts.borrow().clone();
+
+    list_pending(&fixture.ports(), &workspace()).expect("list");
+    list_pending(&fixture.ports(), &workspace()).expect("list again");
+
+    assert_eq!(*fixture.store.texts.borrow(), texts);
+    assert!(fixture.store.outcomes.borrow().is_empty());
+    assert!(fixture.store.started.borrow().is_empty());
+    assert_eq!(
+        fixture.inventory.0.borrow().len(),
+        1,
+        "the listing took none"
+    );
+    // A listed switch restarts as it did before the listing existed.
+    assert_eq!(
+        fixture
+            .restart(&first.id, "Go.")
+            .map(|plan| plan.state().clone()),
+        Ok(SwitchState::Ready)
+    );
 }

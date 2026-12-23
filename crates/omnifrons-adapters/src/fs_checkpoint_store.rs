@@ -67,6 +67,12 @@
 //! `0` itself, within `u64`). A name of another shape is not ours and is
 //! left alone. A load reads at most [`FsCheckpointStore::MAX_BYTES`].
 //!
+//! **Listing.** [`CheckpointStore::list`] gives the checkpoints newest first,
+//! in the reverse of the order prune deletes in. Only a regular file
+//! (`symlink_metadata`, so no symlink) named as the store writes it is
+//! listed, within the same scan cap; a directory that does not exist yet
+//! lists none. It reads nothing but the directory's entries.
+//!
 //! No error carries a path: the port's errors are `NotFound`,
 //! `Unavailable` and `Concluded`.
 
@@ -263,6 +269,36 @@ impl CheckpointStore for FsCheckpointStore {
     fn is_started(&self, id: &CheckpointId) -> Result<bool, CheckpointStoreError> {
         std::fs::metadata(self.file(id, Self::EXTENSION)).map_err(|error| not_found_or(&error))?;
         read_started(&self.file(id, Self::STARTED_EXTENSION))
+    }
+
+    fn list(&self) -> Result<Vec<CheckpointId>, CheckpointStoreError> {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(CheckpointStoreError::Unavailable),
+        };
+        let suffix = format!(".{}", Self::EXTENSION);
+        let mut checkpoints: Vec<((u64, u64), CheckpointId)> = entries
+            .take(MAX_SCANNED_ENTRIES)
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                // A regular file only: `symlink_metadata` does not follow a
+                // link, and a directory or a link is never a checkpoint.
+                std::fs::symlink_metadata(entry.path())
+                    .is_ok_and(|metadata| metadata.file_type().is_file())
+            })
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter_map(|name| {
+                let stem = name.strip_suffix(&suffix)?;
+                // Only a name the store writes, as prune counts it: one
+                // that has a place in the order.
+                let key = order_key(stem)?;
+                Some((key, CheckpointId::new(stem).ok()?))
+            })
+            .collect();
+        let now = unix_seconds();
+        checkpoints.sort_by_key(|&(key, _)| std::cmp::Reverse(retention_order(key, now)));
+        Ok(checkpoints.into_iter().map(|(_, id)| id).collect())
     }
 }
 

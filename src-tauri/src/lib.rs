@@ -56,7 +56,9 @@ use ipc::provider::{
 };
 use ipc::publication::{artifact_approve, artifact_publish, publications_list};
 use ipc::recovery::{recovery_approve, recovery_list};
-use ipc::switch::{SwitchCheckpoints, switch_cancel, switch_prepare, switch_restart};
+use ipc::switch::{
+    SwitchCheckpoints, switch_cancel, switch_list_pending, switch_prepare, switch_restart,
+};
 use ipc::vault::{vault_check, vault_pick, vault_status};
 use ipc::wrong_root::{misplaced_list, misplaced_remedy, wrongroot_scan, wrongroot_status};
 use memory_state::{MemorySetup, RunEndClock};
@@ -249,6 +251,7 @@ pub fn run() {
             switch_prepare,
             switch_restart,
             switch_cancel,
+            switch_list_pending,
             handoff_prepare,
             handoff_approve,
             handoff_consent_check,

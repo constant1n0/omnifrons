@@ -2051,13 +2051,14 @@ Domain, application, shell and renderer: `crates/omnifrons-domain/src/{switch_ch
 
 ### IPC shapes
 
-Three commands and eight error codes. No payload carries a device path: the sealed checkpoint stays in `<app local data dir>/switch-checkpoints` and crosses the wire only as its opaque id (1 to 64 characters of `[A-Za-z0-9_-]`; any other token is `invalid-request`).
+Four commands and eight error codes. No payload carries a device path: the sealed checkpoint stays in `<app local data dir>/switch-checkpoints` and crosses the wire only as its opaque id (1 to 64 characters of `[A-Za-z0-9_-]`; any other token is `invalid-request`).
 
 | Command | Params | Returns |
 | --- | --- | --- |
 | `switch_prepare` | `targetAdapter: string`, `chosenHost: string \| null` | `SwitchPrepareDto` |
 | `switch_restart` | `checkpointId: string`, `prompt: string`, `approval: ApprovalIdDto`, `startAnyway: boolean`, `onFrame: Channel<HarnessFrame>` | `SwitchRestartDto` |
 | `switch_cancel` | `checkpointId: string` | `SwitchCancelDto` |
+| `switch_list_pending` | none | `SwitchPendingDto` |
 
 `switch_prepare` stops first: the active workspace's latest live adapter run is stopped through the supervisor exactly as `harness_stop` stops one, and its forwarder's end is awaited for a bounded time; with no live run, the workspace's last finished run of this app instance is the outgoing run. It then inventories the workspace (bounded), runs the switch check for the target (`chosenHost` names the loader-table host for a target bound to none, as `definition_switch_check`'s `host` does) and seals the checkpoint:
 
@@ -2097,6 +2098,37 @@ The same mark makes a cancel record `uncertain`, never `aborted`. `switch_restar
 ```
 
 `brief` is the brief exactly as the target receives it ahead of the prompt, untrusted context naming the definition by root-relative path and digest: the VP-S29 "startup brief capture". `result` is `{ "kind": "needs-review" }` when the plan is `uncertain` and `startAnyway` is false (nothing spawned, no outcome recorded, so the switch can still be started anyway or cancelled); `{ "kind": "started", outcome, process }` when the target was spawned through `harness_spawn`'s own launch path, its frames streaming over `onFrame` like any run and its goal the user's prompt alone; or `{ "kind": "spawn-failed", outcome, error }`, recorded `uncertain`. The outcome is an HTP-001-R1 state: `claimed` only when the plan was ready and the spawn succeeded, `uncertain` otherwise. `switch_cancel` records `aborted` and answers `{ "schema": "omnifrons.switch-cancel/1", "checkpointId", "outcome": "aborted" }`. An outcome is terminal: a later restart or cancel of the same switch is refused with `checkpoint-concluded`, except a cancel of an `aborted` switch, which is acknowledged.
+
+`switch_list_pending` lists the switches that have no outcome yet, so a prepared or interrupted switch can be restarted or cancelled after an app restart or a renderer reload (#310). It is read-only: it takes no launch slot (it answers while a run is active or a switch step holds the slot), spawns nothing and writes no outcome, no mark and no file. It reads the active workspace and, with none, answers `workspace-unavailable` as `switch_prepare` does. It needs no outbox policy: an unreadable policy cannot hide a switch.
+
+```jsonc
+{
+  "schema": "omnifrons.switch-pending/1",
+  "switches": [                              // newest first; [] when none is pending
+    {
+      "kind": "readable",
+      "checkpointId": "…",
+      "createdUnixSeconds": 1795770799,
+      "outgoingAdapter": "claude-code",
+      "targetAdapter": "stream-json-cli",
+      "state": "uncertain",                  // or "prepared"
+      "reasons": ["previously-started"],     // empty when "prepared"
+      "started": true                        // a started mark exists
+    },
+    { "kind": "unreadable", "checkpointId": "…", "code": "checkpoint-unverified" }
+  ]
+}
+```
+
+The rules:
+
+- **No outcome.** A switch whose `<id>.outcome` exists, whatever it says, is never listed.
+- **Current project.** A readable checkpoint is listed only when it is of the active workspace's project, by the same project identity `switch_restart` checks; another project's is skipped, as a restart of it is `project-mismatch`.
+- **State.** `state` and `reasons` are the checkpoint's own, plus `previously-started` (with `started: true`) for a started mark with no outcome, by the same rule `switch_restart` plans with: uncertain, never `claimed`. The workspace is not compared, so the listing never has `workspace-changed` and takes no inventory; a restart still compares it and can add reasons.
+- **Unreadable rows.** A checkpoint that cannot be read or verified is a row with its `checkpointId` and the `code` a restart of it answers (`checkpoint-store-unavailable`, `checkpoint-malformed` or `checkpoint-unverified`). Its project is unknown, so it is listed whatever the workspace. It can be cancelled but never restarted. One bad checkpoint never fails the list; only a store that cannot enumerate its checkpoints is an error (`checkpoint-store-unavailable`).
+- **Order and bounds.** Newest first, by the numbers of the id in the order retention prunes by. The store lists only regular files named `checkpoint-<seconds>-<counter>.checkpoint` (no symlink, no other name), scans at most 4096 directory entries, and lists none for a directory that does not exist yet.
+- **Retention.** The store keeps the newest 16 checkpoints, so a pending switch is pruned, with its outcome and mark files, once 16 newer ones are saved. The listing does not change that limit.
+- **Wire.** No path, no goal text and no inventory: ids, adapter ids, the creation time, the state, its reasons and `started`. Resuming reuses `switch_restart` and `switch_cancel` with their own guards (`run-active`, `project-mismatch`, `checkpoint-concluded`).
 
 ```jsonc
 {"code": "no-run-to-switch", "message": "no run to switch from"}

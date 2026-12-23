@@ -76,9 +76,9 @@ use std::time::Duration;
 use omnifrons_adapters::{FsCheckpointStore, FsDefinitionTree, FsWorkspaceInventory, Sha2Hasher};
 use omnifrons_app::outbox_policy::OutboxPolicyStore as _;
 use omnifrons_app::switch::{
-    CheckpointId, CheckpointStoreError, PrepareRequest, RestartEnd, RestartPlan, RestartRequest,
-    SwitchError, SwitchOutcome, SwitchPorts, SwitchState, mark_started, prepare, record_outcome,
-    restart,
+    CheckpointId, CheckpointStoreError, PendingEntry, PrepareRequest, RestartEnd, RestartPlan,
+    RestartRequest, SwitchError, SwitchOutcome, SwitchPorts, SwitchState, list_pending,
+    mark_started, prepare, record_outcome, restart,
 };
 use omnifrons_app::{ProcessId, ProcessSupervisor, WorkspaceRoot};
 use omnifrons_domain::adapter::{AdapterId, AgentPrompt};
@@ -98,8 +98,8 @@ use crate::ipc::commands::{
 };
 use crate::ipc::dto::{
     ApprovalIdDto, HarnessFrame, HarnessKindDto, ProcessIdDto, ShellError, ShellErrorCode,
-    ShellErrorDetail, SwitchCancelDto, SwitchOutcomeTag, SwitchPrepareDto, SwitchRestartDto,
-    SwitchRestartResultDto,
+    ShellErrorDetail, SwitchCancelDto, SwitchOutcomeTag, SwitchPendingDto, SwitchPendingRowDto,
+    SwitchPrepareDto, SwitchRestartDto, SwitchRestartResultDto,
 };
 use crate::ipc::publication::RunActivity;
 use crate::outbox_state::OutboxState;
@@ -796,6 +796,77 @@ where
     .await?
 }
 
+/// The switches of `workspace` with no outcome yet, as the wire shows
+/// them: newest first, an unreadable checkpoint as a row with the code a
+/// restart of it answers. Read-only and slot-free by construction: it
+/// takes no tracker and writes nothing.
+///
+/// # Errors
+///
+/// The mapped [`SwitchError`] when the store cannot enumerate its
+/// checkpoints (`checkpoint-store-unavailable`); a checkpoint that cannot
+/// be read is a row, never an error.
+pub(crate) fn list_pending_switches(
+    ports: &SwitchPorts<'_>,
+    workspace: &WorkspaceRoot,
+) -> Result<SwitchPendingDto, ShellError> {
+    let rows = list_pending(ports, workspace)
+        .map_err(switch_error)?
+        .into_iter()
+        .map(|entry| match entry {
+            PendingEntry::Readable(pending) => SwitchPendingRowDto::readable(&pending),
+            PendingEntry::Unreadable { id, error } => {
+                SwitchPendingRowDto::unreadable(id.as_str(), switch_error(error).code)
+            }
+        })
+        .collect();
+    Ok(SwitchPendingDto::new(rows))
+}
+
+/// The switches of the active workspace that have no outcome yet: what the
+/// Switch section offers to restart or cancel after an app restart or a
+/// reload (#310). Read-only: it takes no launch slot, spawns nothing and
+/// writes nothing, so it answers while a run is active or a switch step
+/// holds the slot. An unreadable checkpoint is a row, not an error.
+///
+/// # Errors
+///
+/// `workspace-unavailable` with no active workspace, as `switch_prepare`
+/// answers it; [`list_pending_switches`]'s errors;
+/// `checkpoint-store-unavailable` when its blocking task panicked.
+#[tauri::command]
+pub async fn switch_list_pending(app: AppHandle) -> Result<SwitchPendingDto, ShellError> {
+    let workspace = active_workspace(&app)?;
+    let store = app.state::<SwitchCheckpoints>().0.clone();
+    list_off_thread(move || {
+        // Listing reads no inventory, so the outbox it would exclude does
+        // not matter, and an unreadable outbox policy cannot hide a switch.
+        let real = RealPorts::new(OutboxPath::default_path(), store);
+        list_pending_switches(&real.ports(), &workspace)
+    })
+    .await
+}
+
+/// Run `list` on the blocking pool, as `switch_list_pending` lists.
+///
+/// # Errors
+///
+/// `list`'s own errors; `checkpoint-store-unavailable` when its task
+/// panicked or was cancelled.
+async fn list_off_thread<List>(list: List) -> Result<SwitchPendingDto, ShellError>
+where
+    List: FnOnce() -> Result<SwitchPendingDto, ShellError> + Send + 'static,
+{
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::CheckpointStoreUnavailable,
+            "the pending switches could not be listed",
+        ),
+        list,
+    )
+    .await?
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -824,8 +895,9 @@ mod tests {
 
     use super::{
         RunningProcesses, SlotClaim, SwitchBounds, SwitchRequest, begin_step, cancel_off_thread,
-        cancel_switch, conclude_restart, mark_spawn, parse_checkpoint_id, plan_restart,
-        prepare_switch, record_off_thread, record_spawn, slot_refused, switch_error,
+        cancel_switch, conclude_restart, list_off_thread, list_pending_switches, mark_spawn,
+        parse_checkpoint_id, plan_restart, prepare_switch, record_off_thread, record_spawn,
+        slot_refused, switch_error,
     };
     use crate::adapter_state::{LaunchOrigin, RunTracker, SlotRefusal, TrackedRun};
     use crate::ipc::dto::{
@@ -1971,6 +2043,10 @@ mod tests {
         fn is_started(&self, id: &CheckpointId) -> Result<bool, CheckpointStoreError> {
             self.0.is_started(id)
         }
+
+        fn list(&self) -> Result<Vec<CheckpointId>, CheckpointStoreError> {
+            self.0.list()
+        }
     }
 
     /// A panic in `switch_restart`'s outcome-recording task, after the
@@ -2381,21 +2457,22 @@ mod tests {
 
         /// The one call a [`Faulty`] store fails.
         #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Fault {
+        pub(super) enum Fault {
             Save,
             SavePanics,
             Mark,
             Record,
+            List,
         }
 
         /// The real store with one failure injected.
-        struct Faulty {
+        pub(super) struct Faulty {
             inner: FsCheckpointStore,
             fault: Fault,
         }
 
         impl Faulty {
-            fn over(store: &FsCheckpointStore, fault: Fault) -> Self {
+            pub(super) fn over(store: &FsCheckpointStore, fault: Fault) -> Self {
                 Self {
                     inner: store.clone(),
                     fault,
@@ -2448,9 +2525,16 @@ mod tests {
             fn is_started(&self, id: &CheckpointId) -> Result<bool, CheckpointStoreError> {
                 self.inner().is_started(id)
             }
+
+            fn list(&self) -> Result<Vec<CheckpointId>, CheckpointStoreError> {
+                if self.fault == Fault::List {
+                    return Err(CheckpointStoreError::Unavailable);
+                }
+                self.inner().list()
+            }
         }
 
-        fn ports_over<'a>(
+        pub(super) fn ports_over<'a>(
             fixture: &'a Fixture,
             inventory: &'a dyn WorkspaceInventory,
             store: &'a dyn CheckpointStore,
@@ -2506,7 +2590,7 @@ mod tests {
 
         /// A checkpoint whose first restart marked it, spawned the target
         /// and lost its outcome: the state a kill after the spawn leaves.
-        fn interrupted_after_spawn(fixture: &Fixture) -> String {
+        pub(super) fn interrupted_after_spawn(fixture: &Fixture) -> String {
             let id = prepare_from_finished(fixture);
             let store = Faulty::over(&fixture.store, Fault::Record);
             let (result, spawns) = conclude_over(fixture, &store, &id, false, Ok(ProcessIdDto(7)));
@@ -2927,6 +3011,242 @@ mod tests {
 
             assert_eq!(error.code, ShellErrorCode::RunActive);
             assert_eq!(fixture.checkpoint_files(), 0);
+        }
+    }
+
+    // -- switch_list_pending (#310) --
+
+    mod pending {
+        use super::interruption::{Fault, Faulty, interrupted_after_spawn, ports_over};
+        use super::*;
+
+        /// The wire JSON of the listing over the real store.
+        fn listed(fixture: &Fixture) -> serde_json::Value {
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+            let dto = list_pending_switches(&fixture.ports(&inventory), &fixture.workspace())
+                .expect("listed");
+            serde_json::to_value(dto).expect("serializes")
+        }
+
+        fn ids(listing: &serde_json::Value) -> Vec<String> {
+            listing["switches"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .map(|row| row["checkpointId"].as_str().expect("an id").to_string())
+                .collect()
+        }
+
+        /// A prepared switch is listed in its wire shape, with no path.
+        #[test]
+        fn a_prepared_switch_is_listed_in_its_wire_shape_without_a_path() {
+            let fixture = Fixture::new("pending-prepared");
+            let id = prepare_from_finished(&fixture);
+
+            let listing = listed(&fixture);
+
+            let row = &listing["switches"][0];
+            assert_eq!(listing["schema"], "omnifrons.switch-pending/1");
+            assert_eq!(row["kind"], "readable");
+            assert_eq!(row["checkpointId"], id.as_str());
+            assert_eq!(row["outgoingAdapter"], "stream-json-cli");
+            assert_eq!(row["targetAdapter"], "claude-code");
+            assert_eq!(row["state"], "prepared");
+            assert_eq!(row["reasons"], serde_json::json!([]));
+            assert_eq!(row["started"], false);
+            assert!(row["createdUnixSeconds"].as_u64().is_some());
+            let text = listing.to_string();
+            let root = fixture.root.to_string_lossy().into_owned();
+            assert!(!text.contains(&root), "no path on the wire: {text}");
+            assert!(!text.contains("notes.txt"), "no inventory: {text}");
+        }
+
+        /// A concluded switch is not pending.
+        #[test]
+        fn a_concluded_switch_is_not_listed() {
+            let fixture = Fixture::new("pending-concluded");
+            let id = prepare_from_finished(&fixture);
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+            cancel_switch(&RunTracker::default(), &fixture.ports(&inventory), &id)
+                .expect("cancelled");
+
+            assert_eq!(ids(&listed(&fixture)), Vec::<String>::new());
+        }
+
+        /// A switch started and never concluded is listed uncertain with
+        /// `previously-started`: a restart would plan the same.
+        #[test]
+        fn a_started_switch_with_no_outcome_is_listed_previously_started() {
+            let fixture = Fixture::new("pending-started");
+            let id = interrupted_after_spawn(&fixture);
+
+            let listing = listed(&fixture);
+
+            let row = &listing["switches"][0];
+            assert_eq!(row["checkpointId"], id.as_str());
+            assert_eq!(row["state"], "uncertain");
+            assert_eq!(row["reasons"], serde_json::json!(["previously-started"]));
+            assert_eq!(row["started"], true);
+        }
+
+        /// A checkpoint of another project is not listed.
+        #[test]
+        fn a_checkpoint_of_another_project_is_not_listed() {
+            let fixture = Fixture::new("pending-project");
+            prepare_from_finished(&fixture);
+            let elsewhere =
+                WorkspaceRoot::new(env!("CARGO_MANIFEST_DIR")).expect("valid workspace");
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+
+            let dto =
+                list_pending_switches(&fixture.ports(&inventory), &elsewhere).expect("listed");
+
+            assert!(dto.switches.is_empty());
+        }
+
+        /// A tampered and a malformed checkpoint are listed with the code a
+        /// restart answers, and the readable one still is.
+        #[test]
+        fn unreadable_checkpoints_are_listed_with_their_code_and_do_not_fail_the_list() {
+            let fixture = Fixture::new("pending-unreadable");
+            let tampered = prepare_from_finished(&fixture);
+            let malformed = prepare_from_finished(&fixture);
+            let good = prepare_from_finished(&fixture);
+            let file = |id: &str| {
+                fixture
+                    .store
+                    .dir()
+                    .join(format!("{id}.{}", FsCheckpointStore::EXTENSION))
+            };
+            let text = std::fs::read_to_string(file(&tampered)).expect("text");
+            // One digit of the creation time, so the length is unchanged and
+            // only the integrity digest no longer matches.
+            let at = text.find("created=10:").expect("the creation time") + "created=10:".len();
+            let digit = if text.as_bytes()[at] == b'9' {
+                "8"
+            } else {
+                "9"
+            };
+            let mut changed = text.clone();
+            changed.replace_range(at..=at, digit);
+            assert_ne!(changed, text, "the tamper changed the text");
+            std::fs::write(file(&tampered), changed).expect("tamper");
+            std::fs::write(file(&malformed), "not a checkpoint").expect("corrupt");
+
+            let listing = listed(&fixture);
+
+            let by_id = |id: &str| {
+                listing["switches"]
+                    .as_array()
+                    .expect("a list")
+                    .iter()
+                    .find(|row| row["checkpointId"] == id)
+                    .cloned()
+                    .expect("listed")
+            };
+            assert_eq!(
+                by_id(&tampered),
+                serde_json::json!({
+                    "kind": "unreadable",
+                    "checkpointId": tampered,
+                    "code": "checkpoint-unverified"
+                })
+            );
+            assert_eq!(
+                by_id(&malformed),
+                serde_json::json!({
+                    "kind": "unreadable",
+                    "checkpointId": malformed,
+                    "code": "checkpoint-malformed"
+                })
+            );
+            assert_eq!(by_id(&good)["kind"], "readable");
+            assert_eq!(ids(&listing).len(), 3);
+        }
+
+        /// Only the enumeration failing fails the listing, mapped as every
+        /// switch command maps a store error, with no path.
+        #[test]
+        fn a_store_that_cannot_enumerate_answers_checkpoint_store_unavailable() {
+            let fixture = Fixture::new("pending-enumerate");
+            prepare_from_finished(&fixture);
+            let store = Faulty::over(&fixture.store, Fault::List);
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+
+            let error = list_pending_switches(
+                &ports_over(&fixture, &inventory, &store),
+                &fixture.workspace(),
+            )
+            .expect_err("enumeration failed");
+
+            assert_eq!(error.code, ShellErrorCode::CheckpointStoreUnavailable);
+            assert!(
+                !error
+                    .message
+                    .contains(&fixture.root.to_string_lossy().into_owned())
+            );
+        }
+
+        /// The listing takes no launch slot: with a switch step holding it
+        /// and a run live, it still answers, and leaves the slot as it was.
+        #[test]
+        fn listing_takes_no_slot_and_answers_while_a_step_holds_it() {
+            let fixture = Fixture::new("pending-slot");
+            let id = prepare_from_finished(&fixture);
+            let tracker = RunTracker::default();
+            tracker.record_live(outgoing_run(&fixture));
+            let held = begin_step(&tracker).expect("a step holds the slot");
+
+            assert_eq!(ids(&listed(&fixture)), [id]);
+
+            assert_eq!(
+                tracker.begin_switch().err(),
+                Some(SlotRefusal::SwitchInProgress),
+                "still held by the step"
+            );
+            drop(held);
+            assert!(tracker.begin_switch().is_ok(), "released when it ends");
+        }
+
+        /// The listing writes nothing: the store directory is as it was,
+        /// byte for byte, and no outcome or mark appears.
+        #[test]
+        fn listing_writes_nothing() {
+            let fixture = Fixture::new("pending-readonly");
+            prepare_from_finished(&fixture);
+            interrupted_after_spawn(&fixture);
+            let snapshot = |fixture: &Fixture| {
+                let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(fixture.store.dir())
+                    .expect("store dir")
+                    .map(|entry| {
+                        let entry = entry.expect("entry");
+                        (
+                            entry.file_name().to_string_lossy().into_owned(),
+                            std::fs::read(entry.path()).expect("bytes"),
+                        )
+                    })
+                    .collect();
+                files.sort();
+                files
+            };
+            let before = snapshot(&fixture);
+
+            listed(&fixture);
+            listed(&fixture);
+
+            assert_eq!(snapshot(&fixture), before);
+        }
+
+        /// A panic in the listing's blocking task settles the command with
+        /// `checkpoint-store-unavailable`, as the other switch commands do.
+        #[test]
+        fn a_panic_in_the_listing_task_settles_with_a_store_error() {
+            let error =
+                tauri::async_runtime::block_on(list_off_thread(|| panic!("the listing panicked")))
+                    .expect_err("a panicked listing is an error");
+
+            assert_eq!(error.code, ShellErrorCode::CheckpointStoreUnavailable);
+            assert_eq!(error.message, "the pending switches could not be listed");
         }
     }
 }

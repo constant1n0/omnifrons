@@ -930,3 +930,134 @@ fn saving_past_the_retention_prunes_the_mark_with_its_checkpoint() {
     assert!(!started_file(&temp.store_dir(), &first).exists());
     assert_eq!(names(&temp.store_dir()).len(), FsCheckpointStore::RETAINED);
 }
+
+/// The ids `list` gave, as text.
+fn listed(store: &FsCheckpointStore) -> Vec<String> {
+    store
+        .list()
+        .expect("list")
+        .iter()
+        .map(|id| id.as_str().to_string())
+        .collect()
+}
+
+#[test]
+fn a_store_whose_directory_does_not_exist_yet_lists_nothing() {
+    let temp = TempDir::new("list-missing");
+
+    assert_eq!(temp.store().list(), Ok(Vec::new()));
+    assert!(!temp.store_dir().exists(), "listing creates nothing");
+}
+
+#[test]
+fn list_gives_the_newest_first_by_the_numbers_of_the_id() {
+    let temp = TempDir::new("list-order");
+    let dir = temp.store_dir();
+    std::fs::create_dir_all(&dir).expect("store dir");
+    // As text, "checkpoint-10-0" sorts before "checkpoint-9-0"; by number
+    // it is the newer. A future-dated id counts as the oldest, as prune
+    // orders it.
+    let future = format!("checkpoint-{}-0", unix_now() + 100_000);
+    for stem in [
+        "checkpoint-9-0",
+        "checkpoint-10-0",
+        "checkpoint-10-2",
+        "checkpoint-10-1",
+        future.as_str(),
+    ] {
+        seed(&dir, stem, "sealed");
+    }
+
+    assert_eq!(
+        listed(&temp.store()),
+        [
+            "checkpoint-10-2",
+            "checkpoint-10-1",
+            "checkpoint-10-0",
+            "checkpoint-9-0",
+            future.as_str()
+        ]
+    );
+}
+
+#[test]
+fn list_gives_only_regular_checkpoint_files_with_a_valid_id() {
+    let temp = TempDir::new("list-filter");
+    let dir = temp.store_dir();
+    std::fs::create_dir_all(&dir).expect("store dir");
+    seed(&dir, "checkpoint-5-0", "sealed");
+    // Not checkpoints: the sibling files, a foreign name, an id the store
+    // never writes (a sign, a leading zero, a stem no id can be), a
+    // directory named as a checkpoint.
+    std::fs::write(dir.join("checkpoint-6-0.outcome"), "claimed").expect("outcome");
+    std::fs::write(dir.join("checkpoint-6-0.started"), "started").expect("mark");
+    std::fs::write(dir.join("notes.txt"), "not ours").expect("foreign");
+    std::fs::write(dir.join("checkpoint-+7-0.checkpoint"), "x").expect("sign");
+    std::fs::write(dir.join("checkpoint-07-0.checkpoint"), "x").expect("zero");
+    std::fs::write(dir.join("a b.checkpoint"), "x").expect("space");
+    std::fs::write(dir.join(".checkpoint"), "x").expect("empty stem");
+    std::fs::create_dir(dir.join("checkpoint-8-0.checkpoint")).expect("directory");
+
+    assert_eq!(listed(&temp.store()), ["checkpoint-5-0"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn list_skips_a_symlink_and_a_name_that_is_not_utf_8() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let temp = TempDir::new("list-links");
+    let dir = temp.store_dir();
+    std::fs::create_dir_all(&dir).expect("store dir");
+    seed(&dir, "checkpoint-5-0", "sealed");
+    let outside = temp.path().join("elsewhere");
+    std::fs::write(&outside, "sealed").expect("target");
+    std::os::unix::fs::symlink(&outside, dir.join("checkpoint-6-0.checkpoint")).expect("link");
+    let mut raw = b"checkpoint-7-0-".to_vec();
+    raw.push(0xff);
+    raw.extend_from_slice(b".checkpoint");
+    std::fs::write(dir.join(std::ffi::OsStr::from_bytes(&raw)), "x").expect("non-utf-8");
+
+    assert_eq!(listed(&temp.store()), ["checkpoint-5-0"]);
+}
+
+#[test]
+fn list_changes_nothing_in_the_store() {
+    let temp = TempDir::new("list-readonly");
+    let store = temp.store();
+    let first = store.save("one").expect("save");
+    store.save("two").expect("save");
+    store.mark_started(&first).expect("mark");
+    store
+        .record_outcome(&first, SwitchOutcome::Uncertain)
+        .expect("outcome");
+    let before = names(&temp.store_dir());
+    let text = std::fs::read(checkpoint_file(&temp.store_dir(), &first)).expect("text");
+
+    assert_eq!(store.list().expect("list").len(), 2, "a concluded one too");
+
+    assert_eq!(names(&temp.store_dir()), before);
+    assert_eq!(
+        std::fs::read(checkpoint_file(&temp.store_dir(), &first)).expect("text"),
+        text
+    );
+}
+
+#[test]
+fn the_retention_still_prunes_the_oldest_checkpoint_and_list_gives_the_newest_sixteen() {
+    let temp = TempDir::new("list-retain");
+    let store = temp.store();
+    let first = store.save("first").expect("first");
+    let mut saved = vec![first.clone()];
+    for n in 0..FsCheckpointStore::RETAINED {
+        saved.push(store.save(&format!("text {n}")).expect("save"));
+    }
+
+    let ids = store.list().expect("list");
+
+    assert_eq!(ids.len(), FsCheckpointStore::RETAINED);
+    assert!(!ids.contains(&first), "the oldest was pruned");
+    let mut expected: Vec<CheckpointId> = saved.into_iter().skip(1).collect();
+    expected.reverse();
+    assert_eq!(ids, expected, "newest first");
+}
