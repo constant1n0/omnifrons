@@ -55,11 +55,15 @@ struct MemoryStore {
 
 /// Which store calls fail, with `Unavailable`.
 #[derive(Default, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)] // independent fault switches, each set by its own test
 struct Faults {
     mark: bool,
     started: bool,
     /// The enumeration of the stored checkpoints.
     list: bool,
+    /// The read of a checkpoint's outcome, as an outcome file that exists
+    /// but cannot be read would answer.
+    outcome: bool,
 }
 
 impl MemoryStore {
@@ -89,6 +93,9 @@ impl CheckpointStore for MemoryStore {
 
     fn outcome(&self, id: &CheckpointId) -> Result<Option<SwitchOutcome>, CheckpointStoreError> {
         self.load(id)?;
+        if self.faults.borrow().outcome {
+            return Err(CheckpointStoreError::Unavailable);
+        }
         Ok(self
             .outcomes
             .borrow()
@@ -1229,6 +1236,28 @@ fn a_switch_whose_store_cannot_be_read_is_listed_unreadable() {
             id: prepared.id,
             error: SwitchError::Store(CheckpointStoreError::Unavailable),
         }])
+    );
+}
+
+/// An outcome that cannot be read may hide a concluded switch, so the
+/// switch is neither hidden nor offered to restart: it is an unreadable
+/// row with the error a restart of it answers.
+#[test]
+fn an_unreadable_outcome_is_listed_unreadable_as_a_restart_answers() {
+    let fixture = Fixture::new(unchanged(1));
+    let prepared = fixture.prepare(stopped());
+    fixture.store.faults.borrow_mut().outcome = true;
+
+    assert_eq!(
+        list_pending(&fixture.ports(), &workspace()),
+        Ok(vec![PendingEntry::Unreadable {
+            id: prepared.id.clone(),
+            error: SwitchError::Store(CheckpointStoreError::Unavailable),
+        }])
+    );
+    assert_eq!(
+        fixture.restart(&prepared.id, "go on").map(|_| ()),
+        Err(SwitchError::Store(CheckpointStoreError::Unavailable))
     );
 }
 

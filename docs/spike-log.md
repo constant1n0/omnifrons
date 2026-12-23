@@ -2122,7 +2122,7 @@ The same mark makes a cancel record `uncertain`, never `aborted`. `switch_restar
 
 The rules:
 
-- **No outcome.** A switch whose `<id>.outcome` exists, whatever it says, is never listed.
+- **No outcome.** A switch with a recorded outcome is never listed. One whose `<id>.outcome` exists but cannot be read may be concluded, so it is neither hidden nor offered to restart: it is an unreadable row with `checkpoint-store-unavailable`, the code a restart of it answers.
 - **Current project.** A readable checkpoint is listed only when it is of the active workspace's project, by the same project identity `switch_restart` checks; another project's is skipped, as a restart of it is `project-mismatch`.
 - **State.** `state` and `reasons` are the checkpoint's own, plus `previously-started` (with `started: true`) for a started mark with no outcome, by the same rule `switch_restart` plans with: uncertain, never `claimed`. The workspace is not compared, so the listing never has `workspace-changed` and takes no inventory; a restart still compares it and can add reasons.
 - **Unreadable rows.** A checkpoint that cannot be read or verified is a row with its `checkpointId` and the `code` a restart of it answers (`checkpoint-store-unavailable`, `checkpoint-malformed` or `checkpoint-unverified`). Its project is unknown, so it is listed whatever the workspace. It can be cancelled but never restarted. One bad checkpoint never fails the list; only a store that cannot enumerate its checkpoints is an error (`checkpoint-store-unavailable`).

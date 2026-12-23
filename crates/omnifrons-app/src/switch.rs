@@ -276,7 +276,8 @@ pub trait CheckpointStore {
     /// # Errors
     ///
     /// [`CheckpointStoreError::Unavailable`] when the storage cannot be
-    /// read at all.
+    /// read, or its read fails part way: a list is complete or an error,
+    /// never silently shorter.
     fn list(&self) -> Result<Vec<CheckpointId>, CheckpointStoreError>;
 }
 

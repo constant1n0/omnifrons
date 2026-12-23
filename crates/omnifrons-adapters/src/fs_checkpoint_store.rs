@@ -71,7 +71,9 @@
 //! in the reverse of the order prune deletes in. Only a regular file
 //! (`symlink_metadata`, so no symlink) named as the store writes it is
 //! listed, within the same scan cap; a directory that does not exist yet
-//! lists none. It reads nothing but the directory's entries.
+//! lists none. It reads nothing but the directory's entries, and an entry
+//! the directory read cannot give fails the listing as `Unavailable`
+//! rather than shortening it.
 //!
 //! No error carries a path: the port's errors are `NotFound`,
 //! `Unavailable` and `Concluded`.
@@ -278,24 +280,31 @@ impl CheckpointStore for FsCheckpointStore {
             Err(_) => return Err(CheckpointStoreError::Unavailable),
         };
         let suffix = format!(".{}", Self::EXTENSION);
-        let mut checkpoints: Vec<((u64, u64), CheckpointId)> = entries
-            .take(MAX_SCANNED_ENTRIES)
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                // A regular file only: `symlink_metadata` does not follow a
-                // link, and a directory or a link is never a checkpoint.
-                std::fs::symlink_metadata(entry.path())
-                    .is_ok_and(|metadata| metadata.file_type().is_file())
-            })
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter_map(|name| {
-                let stem = name.strip_suffix(&suffix)?;
-                // Only a name the store writes, as prune counts it: one
-                // that has a place in the order.
-                let key = order_key(stem)?;
-                Some((key, CheckpointId::new(stem).ok()?))
-            })
-            .collect();
+        let mut checkpoints: Vec<((u64, u64), CheckpointId)> = Vec::new();
+        for entry in entries.take(MAX_SCANNED_ENTRIES) {
+            // An entry the directory read could not give is a read that
+            // failed part way: an error, never a silently shorter list.
+            let entry = entry.map_err(|_| CheckpointStoreError::Unavailable)?;
+            // A regular file only: `symlink_metadata` does not follow a
+            // link, and a directory or a link is never a checkpoint.
+            if !std::fs::symlink_metadata(entry.path())
+                .is_ok_and(|metadata| metadata.file_type().is_file())
+            {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(&suffix) else {
+                continue;
+            };
+            // Only a name the store writes, as prune counts it: one that
+            // has a place in the order.
+            let (Some(key), Ok(id)) = (order_key(stem), CheckpointId::new(stem)) else {
+                continue;
+            };
+            checkpoints.push((key, id));
+        }
         let now = unix_seconds();
         checkpoints.sort_by_key(|&(key, _)| std::cmp::Reverse(retention_order(key, now)));
         Ok(checkpoints.into_iter().map(|(_, id)| id).collect())
