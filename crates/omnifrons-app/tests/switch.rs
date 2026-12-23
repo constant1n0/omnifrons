@@ -941,12 +941,34 @@ fn a_cancel_after_a_spawn_with_no_outcome_is_uncertain_never_aborted() {
     );
     assert_eq!(
         record_outcome(&ports, RestartEnd::Cancelled(&id)),
-        Ok(SwitchOutcome::Uncertain),
-        "a retried cancel is acknowledged with the stored outcome"
+        Err(SwitchError::CheckpointConcluded(SwitchOutcome::Uncertain)),
+        "a retried cancel is told the switch already concluded, as for any outcome but `aborted`"
     );
     assert_eq!(
         fixture.restart(&id, "Go."),
         Err(SwitchError::CheckpointConcluded(SwitchOutcome::Uncertain))
+    );
+}
+
+/// A cancel of a marked switch that already concluded (a restart recorded
+/// `uncertain`) is refused with the recorded outcome, as before the mark:
+/// the mark makes only an unconcluded cancel `uncertain` (verifier B1).
+#[test]
+fn a_cancel_of_a_concluded_marked_switch_is_refused() {
+    let Interrupted { fixture, id } = interrupted_after_spawn(0);
+    fixture
+        .store
+        .record_outcome(&id, SwitchOutcome::Uncertain)
+        .expect("the restart's outcome is recorded");
+
+    assert_eq!(
+        record_outcome(&fixture.ports(), RestartEnd::Cancelled(&id)),
+        Err(SwitchError::CheckpointConcluded(SwitchOutcome::Uncertain))
+    );
+    assert_eq!(
+        *fixture.store.outcomes.borrow(),
+        vec![(id.clone(), SwitchOutcome::Uncertain)],
+        "the recorded outcome stays"
     );
 }
 

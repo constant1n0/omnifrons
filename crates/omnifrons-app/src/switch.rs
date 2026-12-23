@@ -688,8 +688,19 @@ pub fn record_outcome(
     ports: &SwitchPorts<'_>,
     end: RestartEnd<'_>,
 ) -> Result<SwitchOutcome, SwitchError> {
+    // Only an unconcluded cancel reads the mark: a switch that already has
+    // an outcome keeps it, and its cancel is refused with it, as before the
+    // mark (a restart that recorded `uncertain` is never acknowledged as a
+    // cancel).
     let end = match end {
-        RestartEnd::Cancelled(id) if ports.store.is_started(id).map_err(SwitchError::Store)? => {
+        RestartEnd::Cancelled(id)
+            if ports
+                .store
+                .outcome(id)
+                .map_err(SwitchError::Store)?
+                .is_none()
+                && ports.store.is_started(id).map_err(SwitchError::Store)? =>
+        {
             RestartEnd::CancelledStarted(id)
         }
         other => other,
