@@ -285,7 +285,9 @@ describe('AgentPanel', () => {
       approvalId: '42',
       prompt: 'do the thing',
     })
-    expect(commands.filter((cmd) => cmd.startsWith('switch_'))).toEqual([])
+    // Only the Switch section's read-only listing on mount: Start sends no
+    // switch step.
+    expect(commands.filter((cmd) => cmd.startsWith('switch_'))).toEqual(['switch_list_pending'])
     expect((screen.getByRole('button', { name: 'Stop' }) as HTMLButtonElement).disabled).toBe(false)
     expect((screen.getByRole('button', { name: 'Start' }) as HTMLButtonElement).disabled).toBe(true)
     expect(screen.getByLabelText('Agent transcript').textContent).toContain('do the thing')

@@ -2903,3 +2903,49 @@ export async function switchRestart(
 export async function switchCancel(checkpointId: string): Promise<SwitchCancel> {
   return invoke('switch_cancel', { checkpointId })
 }
+
+/**
+ * One pending switch, from `switch_list_pending`: `dto.rs`'s
+ * `SwitchPendingRowDto`. No path, goal text or inventory crosses the wire.
+ */
+export type SwitchPendingRow =
+  /** A checkpoint of the active project that opened: it can be restarted or cancelled. */
+  | {
+      kind: 'readable'
+      checkpointId: string
+      createdUnixSeconds: number
+      outgoingAdapter: string
+      targetAdapter: string
+      state: SwitchCheckpointState
+      /** Why the switch is uncertain; empty when `state` is `prepared`. */
+      reasons: SwitchReason[]
+      /** A restart of it was started and has no outcome: its target may have run, so a restart is `uncertain`. */
+      started: boolean
+    }
+  /**
+   * A checkpoint that could not be read or verified: it can be cancelled but
+   * never restarted. `code` is the error a restart of it answers
+   * (`checkpoint-store-unavailable`, `checkpoint-malformed` or
+   * `checkpoint-unverified`).
+   */
+  | { kind: 'unreadable'; checkpointId: string; code: ShellErrorCode }
+
+/** `switchListPending`'s payload, schema `"omnifrons.switch-pending/1"`: newest first, empty when none. */
+export interface SwitchPending {
+  schema: string
+  switches: SwitchPendingRow[]
+}
+
+/**
+ * The switches of the active workspace that have no outcome yet, so a
+ * prepared or interrupted one can be restarted or cancelled after an app
+ * restart or a renderer reload. Read-only: it takes no launch slot and
+ * writes nothing. Invokes `switch_list_pending` with no arguments.
+ *
+ * # Errors
+ * `workspace-unavailable` with no workspace picked;
+ * `checkpoint-store-unavailable` when the store cannot be enumerated.
+ */
+export async function switchListPending(): Promise<SwitchPending> {
+  return invoke('switch_list_pending')
+}

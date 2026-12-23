@@ -7,6 +7,7 @@ import { PROMPT_MAX_BYTES, promptByteLength } from './promptLimits'
 import {
   isShellError,
   switchCancel,
+  switchListPending,
   switchPrepare,
   type ApprovalId,
   type DefinitionSwitchCheck,
@@ -16,6 +17,7 @@ import {
   type SwitchConsistency,
   type SwitchInventoryGap,
   type SwitchOutcome,
+  type SwitchPendingRow,
   type SwitchPrepare,
   type SwitchReason,
   type SwitchRestart,
@@ -60,9 +62,18 @@ interface SwitchSectionProps {
   restart: (request: SwitchRestartRequest) => Promise<SwitchRestartAnswer>
 }
 
-/** The checkpoint `switchPrepare` sealed, while it can still be restarted or cancelled. */
+/**
+ * What the open switch shows of its checkpoint. A prepare answers all of it;
+ * a row resumed from the pending list carries only the id, the state and the
+ * reasons, so the sealed switch check, the brief size and the inventory gap
+ * are absent, and nothing renders or counts on them.
+ */
+type OpenCheckpoint = Pick<SwitchPrepare, 'checkpointId' | 'state' | 'reasons'> &
+  Partial<Pick<SwitchPrepare, 'switchCheck' | 'briefBytes' | 'inventoryGap'>>
+
+/** The checkpoint a switch step can still restart or cancel: one `switchPrepare` sealed, or a pending row resumed. */
 interface OpenSwitch {
-  prepared: SwitchPrepare
+  prepared: OpenCheckpoint
   target: string
   /** A run was live when Prepare was clicked, so the shell stopped it first. */
   stoppedRun: boolean
@@ -82,7 +93,10 @@ interface ConcludedRestart extends SwitchRestart {
 }
 
 /** How the last switch ended. */
-type Concluded = { kind: 'restarted'; restart: ConcludedRestart } | { kind: 'cancelled'; cancel: SwitchCancel }
+type Concluded =
+  | { kind: 'restarted'; restart: ConcludedRestart }
+  /** `listed` names a checkpoint cancelled from the pending list, which may not be the open switch. */
+  | { kind: 'cancelled'; cancel: SwitchCancel; listed?: string }
 
 type Step = 'idle' | 'preparing' | 'restarting' | 'cancelling'
 
@@ -171,6 +185,11 @@ function gapCause(gap: SwitchInventoryGap): ReactNode {
 function unknownGapKind(kind: never): undefined {
   void kind
   return undefined
+}
+
+/** When a pending checkpoint was taken, in UTC to the minute, so the line reads the same everywhere. */
+function formatTaken(unixSeconds: number): string {
+  return `${new Date(unixSeconds * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC`
 }
 
 function toError(error: unknown): DefinitionSectionError {
@@ -357,11 +376,98 @@ function BriefBlock({ brief }: { brief: string }) {
   )
 }
 
+/**
+ * The pending switches (checkpoints with no outcome yet), each with its
+ * actions. A readable row can be resumed, which makes it the open switch,
+ * or cancelled; an unreadable one can only be cancelled, because nothing may
+ * start from a checkpoint that cannot be verified. No path is shown.
+ */
+function PendingList({
+  rows,
+  actionsDisabled,
+  resumeNeeds,
+  onResume,
+  onCancel,
+}: {
+  rows: SwitchPendingRow[]
+  actionsDisabled: boolean
+  /** Why no row can be resumed right now; empty when one can. */
+  resumeNeeds: string[]
+  onResume: (row: Extract<SwitchPendingRow, { kind: 'readable' }>) => void
+  onCancel: (checkpointId: string) => void
+}) {
+  return (
+    <>
+      <p>Pending switches: these checkpoints have no outcome yet.</p>
+      <ul aria-label="Pending switches">
+        {rows.map((row) => {
+          const id = stripControlCharacters(row.checkpointId)
+          return (
+            <li key={row.checkpointId}>
+              {row.kind === 'readable' ? (
+                <>
+                  Taken {formatTaken(row.createdUnixSeconds)}: <PlainTextLine text={row.outgoingAdapter} /> to{' '}
+                  <PlainTextLine text={row.targetAdapter} />, <strong>{row.state}</strong>
+                  {row.reasons.length > 0 && (
+                    <>
+                      {' ('}
+                      <PlainTextLine text={row.reasons.join(', ')} />
+                      {')'}
+                    </>
+                  )}
+                  .
+                  {row.started &&
+                    ' An earlier restart was interrupted: its target may already have started, so a restart can only be uncertain.'}{' '}
+                  <button
+                    type="button"
+                    aria-label={`Resume switch ${id}`}
+                    aria-describedby={!actionsDisabled && resumeNeeds.length > 0 ? 'agent-switch-resume-needs' : undefined}
+                    disabled={actionsDisabled || resumeNeeds.length > 0}
+                    onClick={() => onResume(row)}
+                  >
+                    Resume
+                  </button>
+                </>
+              ) : (
+                <>
+                  <code>
+                    <PlainTextLine text={row.checkpointId} />
+                  </code>
+                  {': '}
+                  <strong>
+                    <PlainTextLine text={row.code} />
+                  </strong>
+                  {': '}
+                  {ERROR_SENTENCES[row.code] ?? 'this checkpoint could not be read.'}{' '}
+                </>
+              )}
+              <button
+                type="button"
+                aria-label={`Cancel pending switch ${id}`}
+                disabled={actionsDisabled}
+                onClick={() => onCancel(row.checkpointId)}
+              >
+                Cancel
+              </button>
+            </li>
+          )
+        })}
+      </ul>
+      {!actionsDisabled && resumeNeeds.length > 0 && (
+        <p id="agent-switch-resume-needs">{`Resume needs: ${resumeNeeds.join(', ')}.`}</p>
+      )}
+    </>
+  )
+}
+
 /** How the last switch ended: its outcome token, never read as switched unless it is `claimed` (S6). */
 function OutcomeView({ concluded }: { concluded: Concluded }) {
   if (concluded.kind === 'cancelled') {
     return (
       <section aria-label="Switch outcome">
+        {concluded.listed !== undefined && (
+          <p aria-label="Cancelled checkpoint">{`Cancelled from the pending list: ${concluded.listed}`}</p>
+        )}
         <p aria-label="Outcome">
           Outcome: <strong>{concluded.cancel.outcome}</strong> — {cancelSentence(concluded.cancel.outcome)}
         </p>
@@ -410,6 +516,10 @@ export function SwitchSection({
   const [concluded, setConcluded] = useState<Concluded | null>(null)
   const [error, setError] = useState<DefinitionSectionError | null>(null)
   const [continuePrompt, setContinuePrompt] = useState('')
+  /** The switches with no outcome yet, read from the store: they outlive the panel, so a resume is offered after a restart. */
+  const [pending, setPending] = useState<SwitchPendingRow[]>([])
+  /** The last listing's failure, or `null`: it only marks the list and never blocks a prepare. */
+  const [pendingFailure, setPendingFailure] = useState<DefinitionSectionError | null>(null)
 
   /** One switch step at a time, readable in the tick a second click lands in. */
   const busyRef = useRef(false)
@@ -421,11 +531,43 @@ export function SwitchSection({
     }
   }, [])
 
+  /** The last pending-list read that was asked for: an older answer never replaces a newer one. */
+  const pendingReadRef = useRef(0)
+
+  /** Reads the pending list again, quietly: it is not a step, so a failure only marks the list. */
+  function refreshPending() {
+    const read = ++pendingReadRef.current
+    switchListPending().then(
+      (list) => {
+        if (!mountedRef.current || read !== pendingReadRef.current) return
+        // An answer that is not a listing is a failed listing, not an empty one.
+        const rows: unknown = (list as { switches?: unknown } | null)?.switches
+        if (!Array.isArray(rows)) {
+          setPendingFailure('unexpected')
+          return
+        }
+        setPending(rows as SwitchPendingRow[])
+        setPendingFailure(null)
+      },
+      (listError: unknown) => {
+        if (!mountedRef.current || read !== pendingReadRef.current) return
+        setPendingFailure(toError(listError))
+      },
+    )
+  }
+
+  useEffect(() => {
+    refreshPending()
+    // The list is read once when the section mounts; every later read follows a conclusion.
+  }, [])
+
   /** The error a refused step returned; a closing code also closes the open checkpoint for starting. */
   function refuse(failure: DefinitionSectionError, current: OpenSwitch | null) {
     setError(failure)
     if (current !== null && failure !== 'unexpected' && CLOSING_CODES.has(failure.code)) {
       setOpen({ ...current, closed: true })
+      // The checkpoint is gone or concluded: the list must stop offering it.
+      refreshPending()
     }
   }
 
@@ -480,6 +622,7 @@ export function SwitchSection({
         } else {
           setOpen(null)
           setConcluded({ kind: 'restarted', restart: { ...answer.value, result } })
+          refreshPending()
         }
       }
     } finally {
@@ -499,9 +642,46 @@ export function SwitchSection({
       if (!mountedRef.current) return
       setOpen(null)
       setConcluded({ kind: 'cancelled', cancel })
+      refreshPending()
     } catch (cancelError: unknown) {
       if (!mountedRef.current) return
       refuse(toError(cancelError), current)
+    } finally {
+      busyRef.current = false
+      if (mountedRef.current) setStep('idle')
+    }
+  }
+
+  /** Makes a listed row the open switch: Restart and Cancel then go through the same steps as a prepared one's. */
+  function handleResume(row: Extract<SwitchPendingRow, { kind: 'readable' }>) {
+    if (busyRef.current || (open !== null && !open.closed)) return
+    setError(null)
+    setConcluded(null)
+    setOpen({
+      prepared: { checkpointId: row.checkpointId, state: row.state, reasons: row.reasons },
+      target: row.targetAdapter,
+      stoppedRun: false,
+      review: null,
+      closed: false,
+    })
+  }
+
+  /** Cancels a listed row directly, without opening it. */
+  async function handleCancelListed(checkpointId: string) {
+    if (busyRef.current) return
+    busyRef.current = true
+    setStep('cancelling')
+    setError(null)
+    try {
+      const cancel = await switchCancel(checkpointId)
+      if (!mountedRef.current) return
+      setConcluded({ kind: 'cancelled', cancel, listed: checkpointId })
+      refreshPending()
+    } catch (cancelError: unknown) {
+      if (!mountedRef.current) return
+      const failure = toError(cancelError)
+      setError(failure)
+      if (failure !== 'unexpected' && CLOSING_CODES.has(failure.code)) refreshPending()
     } finally {
       busyRef.current = false
       if (mountedRef.current) setStep('idle')
@@ -544,6 +724,9 @@ export function SwitchSection({
       : open.closed
         ? ['a new checkpoint']
         : [...(planUncertain ? ['a checkpoint with every condition proven'] : []), ...startNeeds]
+  /** The listed rows without the open switch's own: it is shown in the preview, never twice. */
+  const listed = open === null ? pending : pending.filter((row) => row.checkpointId !== open.prepared.checkpointId)
+  const resumeNeeds = open !== null && !open.closed ? ['the open switch to be restarted or cancelled'] : []
   const offerStartAnyway = open !== null && planUncertain && !open.closed
 
   return (
@@ -569,6 +752,22 @@ export function SwitchSection({
         </p>
       )}
 
+      {pendingFailure !== null && (
+        <p aria-label="Pending switches error">
+          {'Could not list the pending switches. '}
+          <SwitchErrorLine error={pendingFailure} />
+        </p>
+      )}
+      {listed.length > 0 && (
+        <PendingList
+          rows={listed}
+          actionsDisabled={busy}
+          resumeNeeds={resumeNeeds}
+          onResume={handleResume}
+          onCancel={(checkpointId) => void handleCancelListed(checkpointId)}
+        />
+      )}
+
       {open !== null && (
         <section aria-label="Switch preview">
           <p>
@@ -582,7 +781,11 @@ export function SwitchSection({
               : 'not every condition could be proven:'}
           </p>
           <ReasonList reasons={open.prepared.reasons} inventoryGap={open.prepared.inventoryGap} />
-          <SealedCheck check={open.prepared.switchCheck} />
+          {open.prepared.switchCheck === undefined ? (
+            <p>Resumed from the pending list: its switch check is not shown here.</p>
+          ) : (
+            <SealedCheck check={open.prepared.switchCheck} />
+          )}
 
           {open.review !== null && (
             <section aria-label="Restart review">

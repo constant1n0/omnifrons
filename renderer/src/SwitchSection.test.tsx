@@ -5,8 +5,8 @@
 // display, so the section is never tested apart from the panel it feeds.
 
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AgentPanel } from './AgentPanel'
 import type {
@@ -19,6 +19,8 @@ import type {
   ShellError,
   SwitchCancel,
   SwitchInventoryGap,
+  SwitchPending,
+  SwitchPendingRow,
   SwitchPrepare,
   SwitchRestart,
 } from './ipc/harness'
@@ -1164,5 +1166,410 @@ describe('SwitchSection interrupted switches (VP-S17 switch row)', () => {
     )
     expect(line.textContent).not.toMatch(/nothing was started/i)
     expect(line.textContent).not.toMatch(/switched/i)
+  })
+})
+
+describe('SwitchSection pending list', () => {
+  const PENDING_PREPARED: SwitchPendingRow = {
+    kind: 'readable',
+    checkpointId: 'checkpoint-1795770799-0',
+    createdUnixSeconds: 1795770799,
+    outgoingAdapter: 'claude-code',
+    targetAdapter: 'stream-json-cli',
+    state: 'prepared',
+    reasons: [],
+    started: false,
+  }
+  const PENDING_STARTED: SwitchPendingRow = {
+    ...PENDING_PREPARED,
+    checkpointId: 'checkpoint-1795770700-1',
+    createdUnixSeconds: 1795770700,
+    state: 'uncertain',
+    reasons: ['previously-started'],
+    started: true,
+  }
+  const PENDING_UNREADABLE: SwitchPendingRow = {
+    kind: 'unreadable',
+    checkpointId: 'checkpoint-5-1',
+    code: 'checkpoint-unverified',
+  }
+
+  function pendingList(...switches: SwitchPendingRow[]): SwitchPending {
+    return { schema: 'omnifrons.switch-pending/1', switches }
+  }
+
+  /** A deferred answer the test settles when it chooses. */
+  function held<T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void } {
+    let resolve!: (value: T) => void
+    let reject!: (error: unknown) => void
+    const promise = new Promise<T>((done, fail) => {
+      resolve = done
+      reject = fail
+    })
+    return { promise, resolve, reject }
+  }
+
+  /** The pending list's rows, once the list is shown. */
+  async function rows(): Promise<HTMLElement[]> {
+    const list = await screen.findByRole('list', { name: 'Pending switches' })
+    return within(list).getAllByRole('listitem')
+  }
+
+  it('loads the list once on mount and shows a prepared row, a started row with its interrupted note, and an unreadable row', async () => {
+    const calls = await ready((cmd) =>
+      cmd === 'switch_list_pending' ? pendingList(PENDING_PREPARED, PENDING_STARTED, PENDING_UNREADABLE) : null,
+    )
+
+    const [prepared, started, unreadable] = await rows()
+
+    expect(switchCalls(calls, 'switch_list_pending')).toEqual([{}])
+    expect(prepared.textContent).toContain('2026-11-27 09:13 UTC')
+    expect(prepared.textContent).toContain('claude-code')
+    expect(prepared.textContent).toContain('stream-json-cli')
+    expect(prepared.querySelector('strong')?.textContent).toBe('prepared')
+    expect(prepared.textContent).not.toContain('interrupted')
+    expect(started.querySelector('strong')?.textContent).toBe('uncertain')
+    expect(started.textContent).toContain(
+      'An earlier restart was interrupted: its target may already have started, so a restart can only be uncertain.',
+    )
+    expect(unreadable.textContent).toContain('checkpoint-5-1')
+    expect(unreadable.textContent).toContain(
+      'checkpoint-unverified: This checkpoint failed its integrity check. Do not start from it: it needs human review.',
+    )
+  })
+
+  it('resumes a prepared row into the open switch: Restart sends its checkpoint id once the picker names its target adapter', async () => {
+    const calls = await ready((cmd) => {
+      if (cmd === 'switch_list_pending') return pendingList(PENDING_PREPARED)
+      if (cmd === 'switch_restart') return restartAnswer({ kind: 'started', outcome: 'claimed', process: 9 })
+      return null
+    })
+    await selectOption('Adapter', 'claude-code')
+    await rows()
+
+    fireEvent.click(button('Resume switch checkpoint-1795770799-0'))
+
+    const preview = await screen.findByRole('region', { name: 'Switch preview' })
+    expect(preview.textContent).toContain('Target: stream-json-cli')
+    expect(within(preview).getByLabelText('Checkpoint state').textContent).toBe(
+      'Checkpoint: prepared — every condition was proven.',
+    )
+    // The listing carries no sealed switch check: none is shown, and none is invented.
+    expect(within(preview).queryByLabelText('Checkpoint switch check')).toBeNull()
+    expect(within(preview).queryByLabelText('Definition reference')).toBeNull()
+    fireEvent.change(screen.getByLabelText('Prompt to continue with'), { target: { value: 'carry on' } })
+    expect(button('Restart').disabled).toBe(true)
+    expect(screen.getByText('Restart needs: the adapter set to stream-json-cli.')).toBeTruthy()
+
+    await selectOption('Adapter', 'stream-json-cli')
+    fireEvent.click(button('Restart'))
+
+    await screen.findByRole('region', { name: 'Switch outcome' })
+    const sent = switchCalls(calls, 'switch_restart')
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toMatchObject({
+      checkpointId: 'checkpoint-1795770799-0',
+      prompt: 'carry on',
+      approval: '42',
+      startAnyway: false,
+    })
+  })
+
+  it('resumes a started row as uncertain: Restart is held, its reason is shown and start-anyway sends startAnyway', async () => {
+    const calls = await ready((cmd) => {
+      if (cmd === 'switch_list_pending') return pendingList(PENDING_STARTED)
+      if (cmd === 'switch_restart') return restartAnswer({ kind: 'started', outcome: 'uncertain', process: 9 })
+      return null
+    })
+    await rows()
+
+    fireEvent.click(button('Resume switch checkpoint-1795770700-1'))
+
+    const preview = await screen.findByRole('region', { name: 'Switch preview' })
+    expect(within(preview).getByLabelText('Checkpoint state').textContent).toBe(
+      'Checkpoint: uncertain — not every condition could be proven:',
+    )
+    expect(within(preview).getByRole('list', { name: 'Uncertain reasons' }).textContent).toContain('previously-started')
+    fireEvent.change(screen.getByLabelText('Prompt to continue with'), { target: { value: 'carry on' } })
+    expect(button('Restart').disabled).toBe(true)
+    fireEvent.click(button('Start anyway (uncertain)'))
+
+    const outcome = await screen.findByRole('region', { name: 'Switch outcome' })
+    expect(within(outcome).getByLabelText('Outcome').querySelector('strong')?.textContent).toBe('uncertain')
+    const sent = switchCalls(calls, 'switch_restart')
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toMatchObject({ checkpointId: 'checkpoint-1795770700-1', startAnyway: true })
+  })
+
+  it('holds a resumed prepared row whose restart needs review, then starts it anyway', async () => {
+    let restarts = 0
+    const calls = await ready((cmd) => {
+      if (cmd === 'switch_list_pending') return pendingList(PENDING_PREPARED)
+      if (cmd === 'switch_restart') {
+        restarts += 1
+        return restarts === 1 ? NEEDS_REVIEW : restartAnswer({ kind: 'started', outcome: 'uncertain', process: 9 })
+      }
+      return null
+    })
+    await rows()
+    fireEvent.click(button('Resume switch checkpoint-1795770799-0'))
+    await screen.findByRole('region', { name: 'Switch preview' })
+
+    restartWith('Restart')
+
+    const review = await screen.findByRole('region', { name: 'Restart review' })
+    expect(review.textContent).toContain('Not started: the restart plan is uncertain.')
+    expect(button('Restart').disabled).toBe(true)
+    fireEvent.click(button('Start anyway (uncertain)'))
+    await screen.findByRole('region', { name: 'Switch outcome' })
+    expect(switchCalls(calls, 'switch_restart').map((args) => args.startAnyway)).toEqual([false, true])
+  })
+
+  it('cancels a listed row directly with its id, shows the outcome and reloads the list', async () => {
+    let lists = 0
+    const calls = await ready((cmd) => {
+      if (cmd === 'switch_list_pending') {
+        lists += 1
+        return lists === 1 ? pendingList(PENDING_PREPARED, PENDING_STARTED) : pendingList(PENDING_STARTED)
+      }
+      if (cmd === 'switch_cancel') {
+        return { schema: 'omnifrons.switch-cancel/1', checkpointId: 'checkpoint-1795770799-0', outcome: 'aborted' }
+      }
+      return null
+    })
+    expect(await rows()).toHaveLength(2)
+
+    fireEvent.click(button('Cancel pending switch checkpoint-1795770799-0'))
+
+    const outcome = await screen.findByRole('region', { name: 'Switch outcome' })
+    expect(within(outcome).getByLabelText('Outcome').textContent).toBe(
+      'Outcome: aborted — the switch was cancelled; nothing was started.',
+    )
+    expect(switchCalls(calls, 'switch_cancel')).toEqual([{ checkpointId: 'checkpoint-1795770799-0' }])
+    await waitFor(async () => {
+      expect(await rows()).toHaveLength(1)
+    })
+    expect(switchCalls(calls, 'switch_list_pending')).toHaveLength(2)
+    expect(screen.queryByRole('region', { name: 'Switch preview' })).toBeNull()
+  })
+
+  it('offers an unreadable row Cancel only, never Resume or Restart, and cancels it by id', async () => {
+    const calls = await ready((cmd) => {
+      if (cmd === 'switch_list_pending') return pendingList(PENDING_UNREADABLE)
+      if (cmd === 'switch_cancel') {
+        return { schema: 'omnifrons.switch-cancel/1', checkpointId: 'checkpoint-5-1', outcome: 'aborted' }
+      }
+      return null
+    })
+    const [row] = await rows()
+
+    expect(within(row).queryByRole('button', { name: /resume/i })).toBeNull()
+    expect(within(row).queryByRole('button', { name: /restart/i })).toBeNull()
+    expect(within(row).getAllByRole('button').map((item) => item.textContent)).toEqual(['Cancel'])
+    fireEvent.click(button('Cancel pending switch checkpoint-5-1'))
+
+    await screen.findByRole('region', { name: 'Switch outcome' })
+    expect(switchCalls(calls, 'switch_cancel')).toEqual([{ checkpointId: 'checkpoint-5-1' }])
+    expect(switchCalls(calls, 'switch_restart')).toEqual([])
+  })
+
+  it('closes on a concluded answer to a row cancel and reloads the list', async () => {
+    let lists = 0
+    await ready((cmd) => {
+      if (cmd === 'switch_list_pending') {
+        lists += 1
+        return lists === 1 ? pendingList(PENDING_PREPARED) : pendingList()
+      }
+      if (cmd === 'switch_cancel') {
+        return Promise.reject({
+          code: 'checkpoint-concluded',
+          message: 'this switch already ended',
+          detail: { outcome: 'claimed' },
+        })
+      }
+      return null
+    })
+    await rows()
+
+    fireEvent.click(button('Cancel pending switch checkpoint-1795770799-0'))
+
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      'checkpoint-concluded: This switch already ended (claimed). Prepare a new switch to continue.',
+    )
+    await waitFor(() => {
+      expect(screen.queryByRole('list', { name: 'Pending switches' })).toBeNull()
+    })
+    expect(lists).toBe(2)
+  })
+
+  it.each([
+    ['a restart', 'started'],
+    ['a cancel', 'cancelled'],
+  ])('reloads the list after %s concludes the open switch', async (_name, how) => {
+    let lists = 0
+    const calls = await ready((cmd) => {
+      if (cmd === 'switch_list_pending') {
+        lists += 1
+        return pendingList()
+      }
+      if (cmd === 'switch_prepare') return PREPARED
+      if (cmd === 'switch_restart') return restartAnswer({ kind: 'started', outcome: 'claimed', process: 9 })
+      if (cmd === 'switch_cancel') return CANCELLED
+      return null
+    })
+    await waitFor(() => expect(lists).toBe(1))
+    await prepare()
+    expect(lists).toBe(1)
+
+    if (how === 'started') restartWith('Restart')
+    else fireEvent.click(button('Cancel switch'))
+
+    await screen.findByRole('region', { name: 'Switch outcome' })
+    await waitFor(() => expect(lists).toBe(2))
+    expect(switchCalls(calls, 'switch_list_pending')).toEqual([{}, {}])
+  })
+
+  it('marks a failed listing with its line and never blocks preparing a switch', async () => {
+    await ready((cmd) => {
+      if (cmd === 'switch_list_pending') {
+        return Promise.reject({ code: 'checkpoint-store-unavailable', message: 'the store could not be read' })
+      }
+      if (cmd === 'switch_prepare') return PREPARED
+      return null
+    })
+
+    const line = await screen.findByLabelText('Pending switches error')
+
+    expect(line.textContent).toBe(
+      'Could not list the pending switches. checkpoint-store-unavailable: The checkpoint store could not be read or written. Try again.',
+    )
+    expect(screen.queryByRole('list', { name: 'Pending switches' })).toBeNull()
+    expect(button('Prepare switch').disabled).toBe(false)
+    const preview = await prepare()
+    expect(preview.textContent).toContain('Target: stream-json-cli')
+  })
+
+  it('never lets an older listing answer replace a newer one', async () => {
+    const first = held<SwitchPending>()
+    let lists = 0
+    await ready((cmd) => {
+      if (cmd === 'switch_list_pending') {
+        lists += 1
+        return lists === 1 ? first.promise : pendingList(PENDING_STARTED)
+      }
+      if (cmd === 'switch_prepare') return PREPARED
+      if (cmd === 'switch_cancel') return CANCELLED
+      return null
+    })
+    await prepare()
+    fireEvent.click(button('Cancel switch'))
+    await screen.findByRole('region', { name: 'Switch outcome' })
+    expect(await rows()).toHaveLength(1)
+
+    await act(async () => {
+      first.resolve(pendingList(PENDING_PREPARED, PENDING_UNREADABLE))
+      await first.promise
+    })
+
+    const [only] = await rows()
+    expect(only.textContent).toContain('uncertain')
+    expect(screen.getByRole('list', { name: 'Pending switches' }).children).toHaveLength(1)
+  })
+
+  it('ignores a listing answer that arrives after the section unmounted', async () => {
+    const late = held<SwitchPending>()
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    await ready((cmd) => (cmd === 'switch_list_pending' ? late.promise : null))
+
+    cleanup()
+    await act(async () => {
+      late.resolve(pendingList(PENDING_PREPARED))
+      await late.promise
+    })
+
+    expect(errors).not.toHaveBeenCalled()
+    expect(screen.queryByRole('list', { name: 'Pending switches' })).toBeNull()
+    errors.mockRestore()
+  })
+
+  it('disables every row action while a step runs, and a second click sends nothing', async () => {
+    const cancel = held<SwitchCancel>()
+    const calls = await ready((cmd) => {
+      if (cmd === 'switch_list_pending') return pendingList(PENDING_PREPARED, PENDING_UNREADABLE)
+      if (cmd === 'switch_cancel') return cancel.promise
+      return null
+    })
+    await rows()
+
+    fireEvent.click(button('Cancel pending switch checkpoint-1795770799-0'))
+    await screen.findByText('cancelling')
+
+    expect(button('Resume switch checkpoint-1795770799-0').disabled).toBe(true)
+    expect(button('Cancel pending switch checkpoint-1795770799-0').disabled).toBe(true)
+    expect(button('Cancel pending switch checkpoint-5-1').disabled).toBe(true)
+    fireEvent.click(button('Cancel pending switch checkpoint-5-1'))
+    await act(async () => {
+      cancel.resolve({ ...CANCELLED, checkpointId: 'checkpoint-1795770799-0' })
+      await cancel.promise
+    })
+    await screen.findByRole('region', { name: 'Switch outcome' })
+    expect(switchCalls(calls, 'switch_cancel')).toEqual([{ checkpointId: 'checkpoint-1795770799-0' }])
+  })
+
+  it('does not list the open switch twice, and holds Resume while a switch is open', async () => {
+    const own: SwitchPendingRow = { ...PENDING_PREPARED, checkpointId: 'cp-1' }
+    await ready((cmd) => {
+      if (cmd === 'switch_list_pending') return pendingList(own, PENDING_STARTED)
+      if (cmd === 'switch_prepare') return PREPARED
+      return null
+    })
+    expect(await rows()).toHaveLength(2)
+
+    await prepare()
+
+    const remaining = await rows()
+    expect(remaining).toHaveLength(1)
+    expect(remaining[0].textContent).toContain('uncertain')
+    expect(button('Resume switch checkpoint-1795770700-1').disabled).toBe(true)
+    expect(screen.getByText('Resume needs: the open switch to be restarted or cancelled.')).toBeTruthy()
+    expect(button('Cancel pending switch checkpoint-1795770700-1').disabled).toBe(false)
+  })
+
+  it('names the listed checkpoint a row cancel concluded, and leaves the open switch open', async () => {
+    await ready((cmd) => {
+      if (cmd === 'switch_list_pending') return pendingList(PENDING_STARTED)
+      if (cmd === 'switch_prepare') return PREPARED
+      if (cmd === 'switch_cancel') {
+        return { schema: 'omnifrons.switch-cancel/1', checkpointId: 'checkpoint-1795770700-1', outcome: 'uncertain' }
+      }
+      return null
+    })
+    expect(await rows()).toHaveLength(1)
+    await prepare()
+
+    fireEvent.click(button('Cancel pending switch checkpoint-1795770700-1'))
+
+    const outcome = await screen.findByRole('region', { name: 'Switch outcome' })
+    expect(within(outcome).getByLabelText('Cancelled checkpoint').textContent).toBe(
+      'Cancelled from the pending list: checkpoint-1795770700-1',
+    )
+    expect(screen.getByRole('region', { name: 'Switch preview' })).toBeTruthy()
+  })
+
+  it('still opens a fresh Prepare with its sealed switch-check line while rows are listed', async () => {
+    await ready((cmd) => {
+      if (cmd === 'switch_list_pending') return pendingList(PENDING_PREPARED)
+      if (cmd === 'switch_prepare') return PREPARED
+      return null
+    })
+    await rows()
+
+    const preview = await prepare()
+
+    const verdict = within(preview).getByLabelText('Checkpoint switch check')
+    expect(verdict.querySelector('strong')?.textContent).toBe('reaches')
+    expect(within(preview).getByLabelText('Definition reference').textContent).toBe(
+      `definition AGENTS.md, sha256 ${'ab'.repeat(32)}`,
+    )
   })
 })

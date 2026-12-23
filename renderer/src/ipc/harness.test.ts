@@ -46,6 +46,7 @@ import {
   recoveryApprove,
   recoveryList,
   switchCancel,
+  switchListPending,
   switchPrepare,
   switchRestart,
   workspaceCurrent,
@@ -4764,5 +4765,36 @@ describe('switchCancel (checkpoint-and-restart switching)', () => {
     mockCommand('switch_cancel', () => cancelled)
 
     expect(await switchCancel('checkpoint-1790000000-0')).toEqual(cancelled)
+  })
+})
+
+describe('switchListPending (switch pending list)', () => {
+  it('invokes switch_list_pending with no arguments and returns a readable, an interrupted and an unreadable row verbatim', async () => {
+    const pending = {
+      schema: 'omnifrons.switch-pending/1',
+      switches: [
+        {
+          kind: 'readable',
+          checkpointId: 'checkpoint-1795770799-0',
+          createdUnixSeconds: 1795770799,
+          outgoingAdapter: 'claude-code',
+          targetAdapter: 'stream-json-cli',
+          state: 'uncertain',
+          reasons: ['previously-started'],
+          started: true,
+        },
+        { kind: 'unreadable', checkpointId: 'checkpoint-5-1', code: 'checkpoint-unverified' },
+      ],
+    }
+    const mock = mockCommand('switch_list_pending', () => pending)
+
+    expect(await switchListPending()).toEqual(pending)
+    expect(mock.args()).toEqual({})
+  })
+  it('rejects with the shell error the command answers, such as workspace-unavailable', async () => {
+    const error = { code: 'workspace-unavailable', message: 'no workspace has been picked yet' }
+    mockCommand('switch_list_pending', () => Promise.reject(error))
+
+    await expect(switchListPending()).rejects.toMatchObject(error)
   })
 })
