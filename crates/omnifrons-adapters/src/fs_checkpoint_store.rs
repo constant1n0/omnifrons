@@ -280,13 +280,19 @@ struct OutcomeSteps {
     link: Link,
     write: WriteStep,
     sync: SyncStep,
+    /// The directory sync that makes a started mark's entry durable.
+    sync_dir: DirSyncStep,
 }
+
+/// The step that syncs the store's directory.
+type DirSyncStep = fn(&Path) -> std::io::Result<()>;
 
 impl OutcomeSteps {
     const REAL: Self = Self {
         link: |original, link| std::fs::hard_link(original, link),
         write: |file, bytes| file.write_all(bytes),
         sync: |file| file.sync_all(),
+        sync_dir: try_sync_dir,
     };
 }
 
@@ -330,17 +336,15 @@ impl FsCheckpointStore {
         let target = self.file(id, Self::STARTED_EXTENSION);
         let linked = link_owner_only(&self.dir, &target, STARTED_TOKEN, steps)
             .map_err(|_| CheckpointStoreError::Unavailable)?;
-        if linked {
-            sync_dir(&self.dir);
-            return Ok(());
+        // Taken when linked, or gone since.
+        if !linked && !read_started(&target)? {
+            return Err(CheckpointStoreError::Unavailable);
         }
-        // Taken when linked, gone since, or not a token: never a mark that
-        // is not whole.
-        if read_started(&target)? {
-            Ok(())
-        } else {
-            Err(CheckpointStoreError::Unavailable)
-        }
+        // The spawn this mark guards waits for its entry to be durable: a
+        // directory that cannot be synced answers `Unavailable`, so nothing
+        // is spawned on a mark a power loss could take away (Codex review of
+        // #311). A mark already there is synced again for the same reason.
+        (steps.sync_dir)(&self.dir).map_err(|_| CheckpointStoreError::Unavailable)
     }
 }
 
@@ -552,6 +556,22 @@ fn reclaim_stale_temporaries(dir: &Path) {
 
 /// Sync `dir` so a rename survives a crash. Best effort: not every
 /// platform can open a directory.
+/// Sync `dir` so the entries just linked in it are durable; on platforms
+/// without a directory sync there is nothing to do.
+///
+/// # Errors
+///
+/// The directory cannot be opened or synced.
+// The step's signature is fixed by [`DirSyncStep`]; off Unix it cannot fail.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
+fn try_sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 fn sync_dir(dir: &Path) {
     #[cfg(unix)]
     if let Ok(handle) = std::fs::File::open(dir) {
@@ -789,6 +809,38 @@ mod tests {
             "the caller does not know its mark is durable"
         );
         assert_eq!(store.is_started(&id), Ok(true));
+    }
+
+    /// A directory sync that fails once the mark is linked answers
+    /// `Unavailable`, so the caller spawns nothing: the mark's entry may not
+    /// survive a power loss. Acknowledging a mark already there syncs too
+    /// (Codex review of #311).
+    #[test]
+    fn a_mark_whose_directory_sync_fails_is_unavailable() {
+        let temp = TempDir::new("mark-dir-sync-fails");
+        let store = temp.store();
+        let id = store.save("sealed").expect("save");
+        let steps = OutcomeSteps {
+            sync_dir: failing_dir_sync,
+            ..OutcomeSteps::REAL
+        };
+
+        assert_eq!(
+            store.mark_started_with(&id, steps),
+            Err(CheckpointStoreError::Unavailable),
+            "a linked mark whose directory is not synced"
+        );
+        assert_eq!(
+            store.mark_started_with(&id, steps),
+            Err(CheckpointStoreError::Unavailable),
+            "an existing mark whose directory is not synced"
+        );
+        assert_eq!(store.mark_started(&id), Ok(()), "a working sync");
+    }
+
+    /// A directory sync that fails.
+    fn failing_dir_sync(_: &Path) -> std::io::Result<()> {
+        Err(ErrorKind::Other.into())
     }
 
     /// A write that fails part way leaves no mark, so nothing is marked and
