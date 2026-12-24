@@ -483,6 +483,14 @@ type LingeringGroups = Arc<Mutex<HashMap<ProcessId, Vec<GroupMember>>>>;
 /// its sweep is; see [`Inner::sweeping`].
 type SweepingSet = Mutex<HashMap<ProcessId, SweepPhase>>;
 
+/// The census each in-flight `stop` of an id took before it signalled, keyed
+/// by a per-stop token, so the stop that sweeps covers every concurrent
+/// stop's sightings (#337). A stop removes its own entry when it ends
+/// (`unix::Contribution`), so nothing outlives the stops that made it. Taken
+/// alone, never nested in another lock.
+#[cfg(unix)]
+type CensusShare = Mutex<HashMap<ProcessId, Vec<(u64, Census)>>>;
+
 /// How far the stop that reaped a child has got.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[cfg_attr(
@@ -1287,6 +1295,18 @@ impl Census {
     #[cfg_attr(not(unix), allow(dead_code))]
     fn take_at_stop<P, R>(_child: P, _recorded: R, _bound: usize) -> Self {
         Self
+    }
+
+    // Nothing is recorded here, so there is nothing to merge or to cover.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn merge(self, _fresh: Self, _bound: usize) -> Self {
+        self
+    }
+
+    #[allow(clippy::unused_self)]
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn sweep_survivors(&self) -> bool {
+        true
     }
 
     // Takes `&self` it does not read, so this stub keeps the exact shape
@@ -2166,6 +2186,55 @@ fn gate_stop_before_signal(id: ProcessId) {
     }
 }
 
+/// What a unit test does to the census of the `stop` running on a named
+/// thread ([`CENSUS_SEAMS`]).
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Clone, Copy)]
+enum CensusSeam {
+    /// The census sighted nothing, as one taken after a helper was
+    /// reparented.
+    Blind,
+    /// The census is kept out of the shared store.
+    Unshared,
+    /// An adopting stop does not sweep its own sightings, so a test can
+    /// tell what the sweeping stop covered from what the adopter would.
+    Uncovered,
+}
+
+/// Thread name to [`CensusSeam`], consulted by `unix::Contribution::share`.
+#[cfg(all(test, target_os = "linux"))]
+static CENSUS_SEAMS: Mutex<Vec<(String, CensusSeam)>> = Mutex::new(Vec::new());
+
+/// The seam registered for the current thread, if any.
+#[cfg(all(test, target_os = "linux"))]
+fn census_seam() -> Option<CensusSeam> {
+    let name = std::thread::current().name().map(str::to_owned);
+    CENSUS_SEAMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(thread, _)| Some(thread) == name.as_ref())
+        .map(|(_, seam)| *seam)
+}
+
+/// Apply the seam registered for the current thread: the census to use and
+/// whether it stays out of the shared store.
+#[cfg(all(test, unix))]
+fn apply_census_seam(census: Census) -> (Census, bool) {
+    #[cfg(target_os = "linux")]
+    {
+        match census_seam() {
+            Some(CensusSeam::Blind) => (Census::Snapshot(Vec::new()), false),
+            Some(CensusSeam::Unshared) => (census, true),
+            _ => (census, false),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (census, false)
+    }
+}
+
 /// Pids whose next `unix::settled` a unit test makes panic, once: a stop
 /// that unwinds in its sweep.
 #[cfg(all(test, unix))]
@@ -2652,6 +2721,9 @@ struct Inner {
     /// already `Terminal` never sets it. Nested only `children` then
     /// `sweeping`.
     sweeping: SweepingSet,
+    /// What each in-flight `stop` of an id recorded, see [`CensusShare`].
+    #[cfg(unix)]
+    censuses: CensusShare,
     /// Ids whose self-exit reap is done but whose descendant sweep is not.
     /// Their `Tracked::Terminal` carries only the reap-derived state, so
     /// until the settle records the verdict `observe` reports the child as
@@ -2786,6 +2858,8 @@ impl TokioProcessSupervisor {
                 terminal_order: Arc::new(Mutex::new(VecDeque::new())),
                 stopping: Arc::new(Mutex::new(HashSet::new())),
                 sweeping: Mutex::new(HashMap::new()),
+                #[cfg(unix)]
+                censuses: Mutex::new(HashMap::new()),
                 settling: Arc::new(Mutex::new(HashMap::new())),
                 lingering: Arc::new(Mutex::new(HashMap::new())),
                 exit_members: Arc::new(Mutex::new(HashMap::new())),
@@ -3525,7 +3599,11 @@ impl ProcessSupervisor for TokioProcessSupervisor {
             unix::stop(
                 &self.inner.children,
                 &self.inner.terminal_order,
-                (&self.inner.lingering, &self.inner.sweeping),
+                (
+                    &self.inner.lingering,
+                    &self.inner.sweeping,
+                    &self.inner.censuses,
+                ),
                 &self.inner.outputs,
                 id,
                 deadline,
@@ -3894,9 +3972,10 @@ mod unix {
     pub(crate) fn stop(
         children: &Mutex<HashMap<ProcessId, Tracked>>,
         terminal_order: &Mutex<VecDeque<ProcessId>>,
-        (lingering, sweeping): (
+        (lingering, sweeping, shared): (
             &Mutex<HashMap<ProcessId, Vec<GroupMember>>>,
             &crate::SweepingSet,
+            &crate::CensusShare,
         ),
         outputs: &OutputTable,
         id: ProcessId,
@@ -3909,6 +3988,8 @@ mod unix {
             outputs,
             id,
             settle_wait,
+            census_bound,
+            shared,
         };
         let (recorded, members, kept) = entry_at_stop(children, lingering, id)?;
         // Already confirmed terminal: report the same recorded state again.
@@ -3963,6 +4044,9 @@ mod unix {
             },
             census_bound,
         );
+        // Before anything is signalled, so the stop that sweeps covers what
+        // this one sighted (#337).
+        let (census, _contribution) = Contribution::share(shared, id, census);
 
         // Best-effort: a group that has already exited yields ESRCH here,
         // which is not itself a failure -- the loop below confirms the
@@ -4087,6 +4171,72 @@ mod unix {
         outputs: &'a OutputTable,
         id: ProcessId,
         settle_wait: Duration,
+        census_bound: usize,
+        shared: &'a crate::CensusShare,
+    }
+
+    /// A stop's entry in [`crate::CensusShare`], removed when the stop ends
+    /// on every path, so the store never outlives the stops that fed it.
+    struct Contribution<'a> {
+        shared: &'a crate::CensusShare,
+        id: ProcessId,
+        token: u64,
+    }
+
+    impl<'a> Contribution<'a> {
+        /// Record `census` for this stop and hand it back with the guard.
+        /// Test seams (`CENSUS_SEAMS`) can blind a named thread's census or
+        /// keep it out of the store.
+        fn share(shared: &'a crate::CensusShare, id: ProcessId, census: Census) -> (Census, Self) {
+            static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let guard = Self { shared, id, token };
+            #[cfg(test)]
+            let (census, unshared) = crate::apply_census_seam(census);
+            #[cfg(not(test))]
+            let unshared = false;
+            if !unshared {
+                crate::lock_recovery::lock(shared, "censuses")
+                    .entry(id)
+                    .or_default()
+                    .push((token, census.clone()));
+            }
+            (census, guard)
+        }
+    }
+
+    impl Drop for Contribution<'_> {
+        fn drop(&mut self) {
+            // Poison-tolerant: this runs during unwinding as readily as not.
+            let mut guard = crate::lock_recovery::lock(self.shared, "censuses");
+            if let Some(entries) = guard.get_mut(&self.id) {
+                entries.retain(|(token, _)| *token != self.token);
+                if entries.is_empty() {
+                    guard.remove(&self.id);
+                }
+            }
+        }
+    }
+
+    impl SweepCtx<'_> {
+        /// `own` merged with every in-flight stop's census of this id, read
+        /// now, when more than one stop contributed; `None` for a lone stop,
+        /// whose census stands as it is. Takes only the `censuses` lock.
+        fn union_with(&self, own: &Census) -> Option<Census> {
+            let others: Vec<Census> = {
+                let guard = crate::lock_recovery::lock(self.shared, "censuses");
+                let entries = guard.get(&self.id)?;
+                if entries.len() < 2 {
+                    return None;
+                }
+                entries.iter().map(|(_, census)| census.clone()).collect()
+            };
+            Some(
+                others
+                    .into_iter()
+                    .fold(own.clone(), |all, one| all.merge(one, self.census_bound)),
+            )
+        }
     }
 
     /// The state `stop` returns once `poll_until_reaped` reported the child
@@ -4108,9 +4258,26 @@ mod unix {
         if sweep.is_none()
             && let Some(state) = settled_by_sweeper(ctx)
         {
-            return state;
+            // The owner swept what it had read when it settled; what this
+            // stop sighted and the owner may not have is swept here (#337).
+            #[cfg(all(test, target_os = "linux"))]
+            let uncovered = matches!(crate::census_seam(), Some(crate::CensusSeam::Uncovered));
+            #[cfg(not(all(test, target_os = "linux")))]
+            let uncovered = false;
+            return if uncovered || census.sweep_survivors() {
+                state
+            } else {
+                ProcessTerminalState::OrphanRiskUncertain
+            };
         }
-        let state = settled(census, pgid, reaped, walk_unfinished);
+        // The union of every concurrent stop's sightings, read now (#337).
+        let union = ctx.union_with(census);
+        let state = settled(
+            union.as_ref().unwrap_or(census),
+            pgid,
+            reaped,
+            walk_unfinished,
+        );
         record_settled_state(
             ctx.children,
             ctx.sweeping,
@@ -6397,6 +6564,163 @@ mod self_exit_tests {
             Some(ProcessStatus::Terminal(reaping))
         );
         assert_eq!(drain_states(&frames), vec![reaping]);
+    }
+
+    /// Registers a [`super::CensusSeam`] for a thread name until dropped.
+    #[cfg(target_os = "linux")]
+    struct CensusSeamGuard(String);
+
+    #[cfg(target_os = "linux")]
+    impl CensusSeamGuard {
+        fn new(thread: &str, seam: super::CensusSeam) -> Self {
+            super::CENSUS_SEAMS
+                .lock()
+                .expect("census seams poisoned")
+                .push((thread.to_owned(), seam));
+            Self(thread.to_owned())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for CensusSeamGuard {
+        fn drop(&mut self) {
+            super::CENSUS_SEAMS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(thread, _)| *thread != self.0);
+        }
+    }
+
+    /// Kills a helper by pid when dropped, even on a failed assert.
+    #[cfg(target_os = "linux")]
+    struct KillHelper(u32);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for KillHelper {
+        fn drop(&mut self) {
+            if let Ok(pid) = i32::try_from(self.0) {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
+    }
+
+    /// Whether `/proc/<pid>` is gone or a zombie (nothing left running).
+    #[cfg(target_os = "linux")]
+    fn not_running(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+            stat.rsplit(')')
+                .next()
+                .is_some_and(|rest| rest.trim_start().starts_with('Z'))
+        })
+    }
+
+    /// Two concurrent stops of one child that has a `setsid` helper (which
+    /// no `killpg` reaches). Stop A sights the helper, then pauses before
+    /// signalling; stop B's census misses it (`b_seam`), reaps the child and
+    /// sweeps while A waits. Returns once both stops have returned, with the
+    /// helper's pid and the supervisor.
+    #[cfg(target_os = "linux")]
+    fn two_stops_one_of_which_sighted_a_helper(
+        a_seam: super::CensusSeam,
+    ) -> (TokioProcessSupervisor, u32, [ProcessTerminalState; 2]) {
+        let file = std::env::temp_dir().join(format!(
+            "sso3-helper-{}-{}",
+            std::process::id(),
+            std::thread::current()
+                .name()
+                .unwrap_or("t")
+                .replace("::", "-")
+        ));
+        let script = format!(
+            "setsid sleep 30 & echo $! > {}; exec sleep 30",
+            file.display()
+        );
+        let mut supervisor = TokioProcessSupervisor::new();
+        let id = supervisor
+            .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", &script]))
+            .expect("spawning sh must succeed");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let helper = loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the helper never wrote its pid"
+            );
+            if let Some(pid) = std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let _ = std::fs::remove_file(&file);
+        let _kill = KillHelper(helper);
+        // The helper is a child of the stopped one, in a session of its own.
+        let hold = HeldReap::new(id.0).once();
+        let gate = GatedStop::new(id.0);
+        let _blind = CensusSeamGuard::new("sso3-b", super::CensusSeam::Blind);
+        let _a = CensusSeamGuard::new("sso3-a", a_seam);
+        let spawn_stop = |name: &str| {
+            let mut handle = supervisor.clone();
+            std::thread::Builder::new()
+                .name(name.to_owned())
+                .spawn(move || handle.stop(id, Duration::from_secs(5)))
+                .expect("spawn the stop thread")
+        };
+        let a = spawn_stop("sso3-a");
+        gate.wait_until_reached();
+        let b = spawn_stop("sso3-b");
+        hold.wait_until_reached();
+        gate.open();
+        drop(hold);
+        let states = [a, b].map(|stop| {
+            stop.join()
+                .expect("a stop must not panic")
+                .expect("a stop must return a result")
+        });
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !not_running(helper) && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let survived = !not_running(helper);
+        assert!(
+            !survived,
+            "the helper outlived both stops, which reported {states:?}"
+        );
+        (supervisor, helper, states)
+    }
+
+    /// #337 (Codex P1): stop A sights a session-escaped helper, stop B's
+    /// census misses it and B reaps first. B's sweep covers the union of
+    /// both stops' sightings, so A adopting B's verdict leaves nothing
+    /// running behind it. Before, B swept only its own snapshot and A
+    /// adopted a clean verdict while the helper lived on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_reaping_stops_sweep_covers_the_census_of_a_concurrent_stop() {
+        let (supervisor, _helper, _states) =
+            two_stops_one_of_which_sighted_a_helper(super::CensusSeam::Uncovered);
+        assert!(
+            supervisor
+                .inner
+                .censuses
+                .lock()
+                .expect("censuses poisoned")
+                .is_empty(),
+            "no contribution outlives the stops that made it"
+        );
+    }
+
+    /// #337: a stop whose census the owner never read (it was taken after
+    /// the owner's union) covers its own sightings after adopting the
+    /// owner's verdict.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_adopting_a_verdict_sweeps_the_sightings_the_owner_never_read() {
+        let _ = two_stops_one_of_which_sighted_a_helper(super::CensusSeam::Unshared);
     }
 
     /// #314 verifier B1: a stop of a child that is already terminal only

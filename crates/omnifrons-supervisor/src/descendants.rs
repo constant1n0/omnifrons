@@ -519,6 +519,17 @@ impl Census {
         }
     }
 
+    /// Terminate whatever this census recorded that is still running, as
+    /// [`Self::settle`] does, without the group check: `true` only when
+    /// every recorded process is proven gone. For a stop that adopted
+    /// another stop's verdict and must still cover its own sightings.
+    pub(crate) fn sweep_survivors(&self) -> bool {
+        match self {
+            Self::Snapshot(recorded) => sweep(Path::new(PROC_ROOT), recorded).is_ok(),
+            Self::Unavailable(_) => false,
+        }
+    }
+
     fn prove(&self, proc_root: &Path, pgid: Pid) -> Result<(), Unproven> {
         let recorded = match self {
             Self::Snapshot(recorded) => recorded,
