@@ -454,8 +454,12 @@ fn memory_plane(fields: &Fields<'_>) -> Result<MemoryPlane, RecordError> {
 
 impl ReceivedRecord {
     /// The record's text.
-    #[must_use]
-    pub fn encode(&self) -> String {
+    ///
+    /// # Errors
+    /// [`RecordError`] when the worktree path is not valid UTF-8: the
+    /// format holds text, and a lossy copy would name a path that was never
+    /// created, so nothing is written for it.
+    pub fn encode(&self) -> Result<String, RecordError> {
         let mut out = String::new();
         push(&mut out, "schema", RECEIVED_SCHEMA);
         push(&mut out, "handoff", self.handoff.as_str());
@@ -470,7 +474,7 @@ impl ReceivedRecord {
         push(&mut out, "commit", self.commit.as_str());
         push(&mut out, "manifest-digest", &self.manifest.to_hex());
         if let Some(worktree) = &self.worktree {
-            push(&mut out, "worktree", &worktree.to_string_lossy());
+            push(&mut out, "worktree", worktree.to_str().ok_or(RecordError)?);
         }
         push(&mut out, "remote-deleted", flag(self.remote_deleted));
         if let Some(resume) = self.resume {
@@ -486,7 +490,7 @@ impl ReceivedRecord {
                 push(&mut out, "sender-watermark", chunk.as_str());
             }
         }
-        out
+        Ok(out)
     }
 
     /// The project a received record's text names, read without decoding

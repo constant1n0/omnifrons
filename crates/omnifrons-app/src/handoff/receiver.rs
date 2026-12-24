@@ -17,6 +17,7 @@ use super::candidate::{is_binary, manifest_entries};
 use super::git_port::{FetchResult, RefDeleted, RefMoved, RemoteDeleted, RemoteRejection};
 use super::message::{self, Decoded, MessageError};
 use super::record::{ReceivedRecord, SenderWatermark, UncertainReason};
+use super::resume::UnreadableReason;
 use super::store::{Role, Terminal};
 use super::{
     CLEANUP_AFTER, CheckedUrls, HandoffError, HandoffPorts, InvalidHandoff, RECEIVED_PREFIX,
@@ -37,6 +38,11 @@ pub struct RemoteHandoff {
     pub stale: bool,
     /// This device's state for it, when previewed here.
     pub received: Option<HandoffState>,
+    /// Why this device's record of it cannot be used, when it holds one
+    /// that cannot be loaded, decoded or classified (the row is still
+    /// listed, with `received` empty); it can be set aside with
+    /// [`super::discard_unreadable`].
+    pub unreadable: Option<UnreadableReason>,
 }
 
 /// The remote's handoff refs.
@@ -89,7 +95,7 @@ pub struct ClaimRequest {
     pub repo: PathBuf,
     /// The previewed handoff's ref.
     pub managed_ref: ManagedRef,
-    /// Where to create the worktree: an absolute path outside the
+    /// Where to create the worktree: an absolute UTF-8 path outside the
     /// repository and inside none of its other worktrees (the main
     /// checkout when `repo` is a linked one), also once its existing
     /// ancestors are resolved (a link into one is refused); `None` for
@@ -137,10 +143,10 @@ pub fn list_remote(ports: &HandoffPorts<'_>, repo: &Path) -> Result<RemoteListin
             continue;
         };
         let created = managed_ref.handoff().unix_seconds();
-        let received = match ports.store.load(Role::Receiver, managed_ref.handoff()) {
-            Ok(text) => Some(state_of(ports, &ReceivedRecord::decode(&text)?)?),
-            Err(super::HandoffStoreError::NotFound) => None,
-            Err(error) => return Err(error.into()),
+        let (received, unreadable) = match read_received(ports, managed_ref.handoff()) {
+            Received::Absent => (None, None),
+            Received::State(state) => (Some(state), None),
+            Received::Unreadable(reason) => (None, Some(reason)),
         };
         listing.handoffs.push(RemoteHandoff {
             stale: now.saturating_sub(created) > CLEANUP_AFTER.as_secs(),
@@ -148,6 +154,7 @@ pub fn list_remote(ports: &HandoffPorts<'_>, repo: &Path) -> Result<RemoteListin
             commit,
             created_unix_seconds: created,
             received,
+            unreadable,
         });
     }
     listing
@@ -364,6 +371,12 @@ pub fn claim(ports: &HandoffPorts<'_>, request: ClaimRequest) -> Result<Claim, H
         (None, Some(path)) => path,
         (None, None) => default_worktree(&facts.top_level, handoff),
     };
+    // The record holds the path as text: one that is not valid UTF-8 would
+    // be stored mangled while the worktree is created at the real path, so
+    // it is refused before any Git step or the remote ref's deletion.
+    if path.to_str().is_none() {
+        return Err(HandoffError::WorktreePathRefused);
+    }
     let roots = ports.git.worktree_roots(repo)?;
     if !worktree_path_outside(&path, &facts.top_level, &roots) {
         return Err(HandoffError::WorktreePathRefused);
@@ -637,6 +650,40 @@ pub(super) fn received_ref(managed_ref: &ManagedRef) -> String {
 }
 
 /// The record's state, or the terminal one the store holds.
+/// What this device's stored record of a received handoff comes to.
+pub(super) enum Received {
+    /// No record is stored: the handoff was never previewed here.
+    Absent,
+    /// A record this version reads, and the state it stands in.
+    State(HandoffState),
+    /// A record that cannot be loaded, decoded or classified.
+    Unreadable(UnreadableReason),
+}
+
+/// Read the received record of `handoff` and its terminal marker. A
+/// failure of either is a row's own state, never the caller's error: the
+/// store failing to answer is [`UnreadableReason::StoreUnavailable`], and
+/// content this version cannot use (a file that does not load, decode or
+/// classify) is [`UnreadableReason::RecordUnreadable`]. Reads the store only.
+pub(super) fn read_received(ports: &HandoffPorts<'_>, handoff: &HandoffId) -> Received {
+    use super::HandoffStoreError::{NotFound, Unavailable};
+    let text = match ports.store.load(Role::Receiver, handoff) {
+        Ok(text) => text,
+        Err(NotFound) => return Received::Absent,
+        Err(Unavailable) => return Received::Unreadable(UnreadableReason::StoreUnavailable),
+        Err(_) => return Received::Unreadable(UnreadableReason::RecordUnreadable),
+    };
+    let Ok(record) = ReceivedRecord::decode(&text) else {
+        return Received::Unreadable(UnreadableReason::RecordUnreadable);
+    };
+    match ports.store.terminal(Role::Receiver, handoff) {
+        Ok(terminal) => Received::State(terminal.map_or(record.state, Terminal::state)),
+        Err(NotFound) => Received::State(record.state),
+        Err(Unavailable) => Received::Unreadable(UnreadableReason::StoreUnavailable),
+        Err(_) => Received::Unreadable(UnreadableReason::RecordUnreadable),
+    }
+}
+
 fn state_of(
     ports: &HandoffPorts<'_>,
     record: &ReceivedRecord,
@@ -648,7 +695,7 @@ fn state_of(
 fn save(ports: &HandoffPorts<'_>, record: &ReceivedRecord) -> Result<(), HandoffError> {
     Ok(ports
         .store
-        .save(Role::Receiver, &record.handoff, &record.encode())?)
+        .save(Role::Receiver, &record.handoff, &record.encode()?)?)
 }
 
 fn now_seconds(ports: &HandoffPorts<'_>) -> u64 {

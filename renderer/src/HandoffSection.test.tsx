@@ -660,6 +660,57 @@ async function listRemote(): Promise<HTMLElement> {
   return screen.findByRole('region', { name: 'Remote handoffs' })
 }
 
+describe('an unreadable received record on the remote list', () => {
+  const BAD = '20261201T130000Z-00000000000000aa'
+  const BAD_REF = `refs/omnifrons/handoffs/claude-code/${BAD}`
+  const BUSY = '20261201T140000Z-00000000000000bb'
+  const BUSY_REF = `refs/omnifrons/handoffs/claude-code/${BUSY}`
+  const row = (handoffId: string, managedRef: string, seconds: number, unreadable: 'record-unreadable' | 'store-unavailable') => ({
+    managedRef,
+    agent: 'claude-code',
+    handoffId,
+    commit: COMMIT,
+    createdUnixSeconds: seconds,
+    stale: false,
+    unreadable,
+  })
+  const WITH_BAD: HandoffRemoteList = {
+    ...REMOTE_LIST,
+    handoffs: [...REMOTE_LIST.handoffs, row(BAD, BAD_REF, 1_796_130_000, 'record-unreadable'), row(BUSY, BUSY_REF, 1_796_133_600, 'store-unavailable')],
+  }
+  const DISCARDED = { schema: 'omnifrons.handoff-discard/1', handoffId: BAD }
+
+  it('shows the row with its reason and only a Discard action, and the healthy rows keep theirs', async () => {
+    mount(answers({ handoff_list_remote: WITH_BAD }))
+
+    const remote = await listRemote()
+
+    expect(items('Remote handoff list', remote)).toEqual([
+      `${OLD_HID} (claude-code, 2026-11-20T09:00:00Z, commit ${COMMIT.slice(0, 12)}): older than 7 days, unclaimedPreviewClean up`,
+      `${HID} (claude-code, 2026-12-01T12:00:00Z, commit ${COMMIT.slice(0, 12)})Preview`,
+      `${BAD} (claude-code, 2026-12-01T13:00:00Z, commit ${COMMIT.slice(0, 12)}): this record cannot be read by this version.Discard`,
+      `${BUSY} (claude-code, 2026-12-01T14:00:00Z, commit ${COMMIT.slice(0, 12)}): this record could not be read right now; list the handoffs again to retry.`,
+    ])
+    expect(within(remote).queryByRole('button', { name: `Preview ${BAD}` })).toBeNull()
+    expect(within(remote).queryByRole('button', { name: `Discard ${BUSY}` })).toBeNull()
+  })
+
+  it('discards it through the existing command, after the confirmation, and the row comes back unseen', async () => {
+    const calls = mount(answers({ handoff_list_remote: WITH_BAD, handoff_discard_unreadable: DISCARDED }))
+    const remote = await listRemote()
+
+    fireEvent.click(within(remote).getByRole('button', { name: `Discard ${BAD}` }))
+    const confirmation = await screen.findByRole('region', { name: 'Discard unreadable handoff' })
+    expect(argsOf(calls, 'handoff_discard_unreadable')).toEqual([])
+    fireEvent.click(within(confirmation).getByRole('button', { name: `Confirm discard of ${BAD}` }))
+
+    await waitFor(() => expect(argsOf(calls, 'handoff_discard_unreadable')).toEqual([{ handoffId: BAD }]))
+    await waitFor(() => expect(screen.queryByRole('button', { name: `Discard ${BAD}` })).toBeNull())
+    expect(items('Remote handoff list', remote)[2]).toBe(`${BAD} (claude-code, 2026-12-01T13:00:00Z, commit ${COMMIT.slice(0, 12)})Preview`)
+    expect(screen.queryByRole('region', { name: 'Discard unreadable handoff' })).toBeNull()
+  })
+})
+
 describe('HandoffSection receiving (S7, S8, S9)', () => {
   it('lists the remote handoffs, offers stale ones for cleanup, and counts what is not a handoff', async () => {
     mount(answers({ handoff_list_remote: REMOTE_LIST }))
@@ -1157,14 +1208,14 @@ const SENTENCES: [string, string][] = [
   ['worktree-changed', 'The worktree changed while the candidate was built. Prepare again.'],
   ['handoff-not-on-remote', 'The handoff is no longer on the remote.'],
   ['handoff-invalid', 'The handoff failed validation. Nothing was previewed or claimed.'],
-  ['worktree-path-refused', 'The worktree path must be absolute and outside the repository.'],
+  ['worktree-path-refused', 'The worktree path must be absolute, outside the repository, and valid UTF-8 (a folder name with other bytes cannot be recorded).'],
   ['worktree-path-taken', 'Another checkout is already at that worktree path.'],
   ['handoff-not-previewed', 'Preview the handoff before claiming it.'],
   ['handoff-not-stale', 'The handoff is not old enough to clean up.'],
   ['handoff-not-claimed', 'This handoff is not claimed on this device. Claim it before resuming.'],
   ['handoff-not-resumable', 'This handoff carries no state vector, so it cannot be resumed.'],
   ['handoff-worktree-missing', 'The claimed worktree is missing or cannot be used as a workspace.'],
-  ['handoff-not-discardable', 'Only an unreadable claimed handoff can be discarded; the list is out of date.'],
+  ['handoff-not-discardable', 'Only an unreadable handoff record can be discarded; the list is out of date.'],
   ['handoff-not-releasable', 'Only a resume that is uncertain or unfinished can be released.'],
   ['handoff-release-unconfirmed', 'Releasing a resume needs your explicit confirmation.'],
   ['handoff-release-drifted', 'The worktree changed since the release preview; preview it again.'],
@@ -1787,7 +1838,7 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
         fireEvent.click(await screen.findByRole('button', { name: `Confirm discard of ${BAD}` }))
 
         expect(await alertText()).toBe(
-          'handoff-not-discardable: Only an unreadable claimed handoff can be discarded; the list is out of date.',
+          'handoff-not-discardable: Only an unreadable handoff record can be discarded; the list is out of date.',
         )
         await waitFor(() => expect(argsOf(calls, 'handoff_list_claimed')).toHaveLength(2))
         expect(screen.queryByRole('region', { name: 'Discard unreadable handoff' })).toBeNull()

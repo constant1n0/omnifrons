@@ -546,7 +546,7 @@ pub(crate) fn handoff_error(error: HandoffError) -> ShellError {
         ),
         HandoffError::WorktreePathRefused => ShellError::new(
             Code::WorktreePathRefused,
-            "the worktree must be an absolute path outside the repository",
+            "the worktree must be an absolute path outside the repository, and valid UTF-8",
         ),
         HandoffError::WorktreePathTaken => ShellError::new(
             Code::WorktreePathTaken,
@@ -599,7 +599,7 @@ fn resume_refusal(refusal: ResumeRefusal) -> ShellError {
         ),
         ResumeRefusal::NotDiscardable => ShellError::new(
             Code::HandoffNotDiscardable,
-            "only an unreadable claimed handoff can be discarded; the list is out of date",
+            "only an unreadable handoff record can be discarded; the list is out of date",
         ),
         ResumeRefusal::NotReleasable => ShellError::new(
             Code::HandoffNotReleasable,
@@ -1330,7 +1330,7 @@ pub(crate) fn resume_release_for(
         .map_err(handoff_error)
 }
 
-/// Set the unreadable claimed row `handoff` aside, judged again under the
+/// Set the unreadable received row `handoff` aside (claimed, or previewed and flagged by the remote list), judged again under the
 /// locks: its record and marker move to the store's `discarded` folder.
 /// The worktree and the received ref are never touched.
 pub(crate) fn discard_unreadable_for(
@@ -2202,7 +2202,8 @@ pub async fn handoff_resume_release(
     .await?
 }
 
-/// Set an unreadable claimed row aside after the user confirmed it: its
+/// Set an unreadable received record aside (a claimed row, or a previewed
+/// handoff the remote list flags) after the user confirmed it: its
 /// record and terminal marker move to the app data's `discarded` folder,
 /// where they can be recovered by hand. Takes the launch slot and the step
 /// lock like a release, and judges the row again under them. Never touches
@@ -2212,7 +2213,7 @@ pub async fn handoff_resume_release(
 ///
 /// `invalid-request`, `run-active` while the slot is taken,
 /// `workspace-unavailable`, `handoff-not-discardable` when the row is no
-/// longer an unreadable claimed one, `git-unavailable`,
+/// longer an unreadable received record, `git-unavailable`,
 /// `handoff-store-unavailable`.
 #[tauri::command]
 pub async fn handoff_discard_unreadable(
@@ -3702,6 +3703,66 @@ mod tests {
         );
     }
 
+    /// A handoff whose received record this version cannot use is still a
+    /// row of the remote listing: no `received` state, its `unreadable`
+    /// reason, and nothing that carries a path.
+    #[test]
+    fn an_unreadable_remote_row_carries_its_reason_and_no_received_state() {
+        use omnifrons_app::handoff::{RemoteHandoff, RemoteListing, UnreadableReason};
+        use omnifrons_domain::handoff::ids::{LogicalAgentId, ManagedRef};
+
+        use crate::ipc::dto::HandoffRemoteListDto;
+
+        let managed = ManagedRef::new(
+            LogicalAgentId::new("claude-code").expect("agent"),
+            handoff_id(),
+        );
+        let row = |unreadable| RemoteHandoff {
+            managed_ref: managed.clone(),
+            commit: oid('c'),
+            created_unix_seconds: 1_790_000_000,
+            stale: false,
+            received: None,
+            unreadable,
+        };
+        let listing = RemoteListing {
+            remote: "origin".to_string(),
+            handoffs: vec![
+                row(Some(UnreadableReason::RecordUnreadable)),
+                row(Some(UnreadableReason::StoreUnavailable)),
+                row(None),
+            ],
+            unrecognized: 0,
+        };
+        let wire = |reason: Option<&str>| {
+            let mut object = json!({
+                "managedRef": managed.to_string(),
+                "agent": "claude-code",
+                "handoffId": handoff_id().as_str(),
+                "commit": "c".repeat(40),
+                "createdUnixSeconds": 1_790_000_000,
+                "stale": false,
+            });
+            if let Some(reason) = reason {
+                object["unreadable"] = json!(reason);
+            }
+            object
+        };
+        assert_eq!(
+            json_of(&HandoffRemoteListDto::from_listing(&listing)),
+            json!({
+                "schema": "omnifrons.handoff-remote/1",
+                "remote": "origin",
+                "handoffs": [
+                    wire(Some("record-unreadable")),
+                    wire(Some("store-unavailable")),
+                    wire(None),
+                ],
+                "unrecognized": 0,
+            })
+        );
+    }
+
     /// The receiver's preview and the listings carry every field the
     /// renderer shows, with the HTP-001-R1 state tokens.
     #[test]
@@ -3804,6 +3865,7 @@ mod tests {
                 created_unix_seconds: 1_790_000_000,
                 stale: true,
                 received: Some(HandoffState::Claimed),
+                unreadable: None,
             }],
             unrecognized: 1,
         };
@@ -4595,6 +4657,31 @@ mod tests {
         }
 
         #[test]
+        fn discarding_an_unreadable_record_of_a_handoff_never_claimed_moves_it_too() {
+            let scratch = super::Scratch::new("discard-unclaimed");
+            scratch.init(&[("a.txt", "a\n")]);
+            let real = scratch.ports();
+            let id = super::handoff_id();
+            // Previewed, never claimed: a record and no terminal marker.
+            real.store
+                .save(Role::Receiver, &id, "not a record")
+                .expect("save");
+
+            let answer =
+                super::super::discard_unreadable_for(&real.ports(), &scratch.workspace(), &id)
+                    .expect("an unreadable previewed record is set aside");
+
+            assert_eq!(
+                json_of(&answer),
+                serde_json::json!({
+                    "schema": HANDOFF_DISCARD_SCHEMA,
+                    "handoffId": id.as_str(),
+                })
+            );
+            assert_eq!(real.store.list(Role::Receiver), Ok(Vec::new()));
+        }
+
+        #[test]
         fn the_discard_answer_is_the_fixed_wire_shape() {
             assert_eq!(
                 json_of(&HandoffDiscardDto {
@@ -5022,7 +5109,11 @@ mod tests {
                 sender_watermark: SenderWatermark::Absent,
             };
             real.store
-                .save(Role::Receiver, &handoff_id(), &record.encode())
+                .save(
+                    Role::Receiver,
+                    &handoff_id(),
+                    &record.encode().expect("encode"),
+                )
                 .expect("record");
             real.store
                 .record_terminal(Role::Receiver, &handoff_id(), Terminal::Claimed)
@@ -5465,7 +5556,11 @@ mod tests {
             scratch
                 .ports()
                 .store
-                .save(Role::Receiver, &handoff_id(), &record.encode())
+                .save(
+                    Role::Receiver,
+                    &handoff_id(),
+                    &record.encode().expect("encode"),
+                )
                 .expect("record");
         }
 

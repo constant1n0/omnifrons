@@ -2402,7 +2402,7 @@ pub enum ShellErrorCode {
     /// [`ShellErrorDetail::CheckpointConcluded`] with the outcome. Nothing
     /// was started.
     HandoffResumeConcluded,
-    /// Only an unreadable claimed handoff can be discarded; the row is not
+    /// Only an unreadable handoff record can be discarded; the row is not
     /// one any more (or never was). Nothing was moved.
     HandoffNotDiscardable,
     /// Only a resume marked `uncertain` or still `starting` can be
@@ -4982,6 +4982,11 @@ impl HandoffSentListDto {
 /// One handoff ref the upstream remote advertises: its managed ref and
 /// components, its commit, when it was prepared, whether it is past the
 /// 7-day cleanup age (S8), and this device's state for it once previewed.
+/// A handoff whose received record this version cannot use has no `received`
+/// and an `unreadable` reason (`record-unreadable`, or `store-unavailable`:
+/// the store failed to read it right now); the only action on the record is
+/// `handoff_discard_unreadable`, which the store refuses for
+/// `store-unavailable`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HandoffRemoteDto {
@@ -4993,6 +4998,8 @@ pub struct HandoffRemoteDto {
     pub stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub received: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<&'static str>,
 }
 
 /// `handoff_list_remote`'s payload: the remote listed, its handoff refs
@@ -5026,6 +5033,9 @@ impl HandoffRemoteListDto {
                     received: handoff
                         .received
                         .map(omnifrons_domain::handoff::state::HandoffState::as_str),
+                    unreadable: handoff
+                        .unreadable
+                        .map(omnifrons_app::handoff::UnreadableReason::as_str),
                 })
                 .collect(),
             unrecognized: listing.unrecognized,

@@ -282,7 +282,7 @@ export interface HandoffSent {
   createdUnixSeconds: number
 }
 
-/** Why a sent record cannot be used: it is not valid, or the store could not read it right now. */
+/** Why a sent or received record cannot be used: it is not valid, or the store could not read it right now. */
 export const HANDOFF_SENT_UNREADABLE_REASONS = ['record-unreadable', 'store-unavailable'] as const
 
 /** A sent record this version cannot use: it is shown with its id and reason, and offers no action. */
@@ -358,6 +358,8 @@ export interface HandoffRemote {
   stale: boolean
   /** This device's state for it, once previewed. */
   received?: HandoffState
+  /** Why this device's record of it cannot be used; it has no `received` then, and the only action on it is a discard. */
+  unreadable?: (typeof HANDOFF_SENT_UNREADABLE_REASONS)[number]
 }
 
 export interface HandoffRemoteList {
@@ -1195,6 +1197,7 @@ export async function handoffListRemote(): Promise<HandoffRemoteList> {
           createdUnixSeconds: r.count(remote.createdUnixSeconds, at(field, 'createdUnixSeconds')),
           stale: r.flag(remote.stale, at(field, 'stale')),
           received: r.optional(remote.received, () => r.token(remote.received, at(field, 'received'), HANDOFF_STATES)),
+          unreadable: r.optional(remote.unreadable, () => r.token(remote.unreadable, at(field, 'unreadable'), HANDOFF_SENT_UNREADABLE_REASONS)),
         })
       }),
       unrecognized: r.count(body.unrecognized, 'unrecognized'),

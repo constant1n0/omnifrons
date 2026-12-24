@@ -413,7 +413,7 @@ fn the_outcome_is_recorded_like_the_switchs_and_is_terminal() {
 #[test]
 fn a_record_from_before_decodes_with_no_resume_and_encodes_none() {
     let pair = Pair::new(None);
-    let text = pair.record().encode();
+    let text = pair.record().encode().expect("encode");
     assert!(!text.contains("\nresume="), "{text}");
     assert_eq!(ReceivedRecord::decode(&text).expect("decode").resume, None);
 }
@@ -583,7 +583,7 @@ fn the_starting_token_round_trips_and_an_unknown_one_is_refused() {
     let pair = Pair::new(None);
     let mut record = pair.record();
     record.resume = Some(ResumeMark::Starting);
-    let text = record.encode();
+    let text = record.encode().expect("encode");
     assert!(text.contains("resume=8:starting\n"), "{text}");
     assert_eq!(ReceivedRecord::decode(&text), Ok(record));
     assert!(ReceivedRecord::decode(&text.replace("starting", "started!")).is_err());
@@ -893,12 +893,12 @@ fn the_released_token_round_trips_and_a_record_from_before_has_none() {
     let pair = Pair::new(None);
     let mut record = pair.record();
     assert_eq!(record.released, None);
-    assert!(!record.encode().contains("\nreleased="));
+    assert!(!record.encode().expect("encode").contains("\nreleased="));
     record.released = Some(ResumeRelease {
         previous: ReleasedMark::Starting,
         count: 3,
     });
-    let text = record.encode();
+    let text = record.encode().expect("encode");
     assert!(text.contains("released=10:starting:3\n"), "{text}");
     assert_eq!(ReceivedRecord::decode(&text), Ok(record));
     for bad in [
@@ -960,7 +960,7 @@ fn a_worktree_dirty_at_the_preview_whose_changes_then_differ_is_refused() {
 
 fn corrupt_record(pair: &Pair, id: &str, edit: impl Fn(String) -> String) -> HandoffId {
     let other = HandoffId::parse(id).expect("id");
-    let text = edit(pair.record().encode());
+    let text = edit(pair.record().encode().expect("encode"));
     pair.receiver
         .store
         .save(Role::Receiver, &other, &text)
@@ -1022,6 +1022,7 @@ fn another_projects_corrupt_record_never_affects_this_projects_list() {
         record.project = other_project.clone();
         record
             .encode()
+            .expect("encode")
             .replace("remote-deleted=4:true", "remote-deleted=7:unknown")
     });
     let listed = list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list");
@@ -1034,7 +1035,7 @@ fn a_claimed_record_without_a_worktree_is_a_row_not_an_error() {
     let id = corrupt_record(&pair, "20261201T130000Z-0000000000000004", |text| {
         let mut record = ReceivedRecord::decode(&text).expect("decode");
         record.worktree = None;
-        record.encode()
+        record.encode().expect("encode")
     });
     let listed = list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list");
     assert_eq!(listed.len(), 2);
@@ -1069,11 +1070,11 @@ fn an_unreadable_row_of_either_reason_is_set_aside_and_leaves_the_list() {
     let unrecorded = corrupt_record(&pair, "20261201T130000Z-0000000000000006", |text| {
         let mut record = ReceivedRecord::decode(&text).expect("decode");
         record.worktree = None;
-        record.encode()
+        record.encode().expect("encode")
     });
     assert_eq!(unreadable_ids(&pair), vec![bad.clone(), unrecorded.clone()]);
     let ref_before = pair.receiver.git.refs.borrow().clone();
-    let readable_before = pair.record().encode();
+    let readable_before = pair.record().encode().expect("encode");
 
     discard(&pair, &bad).expect("discard the malformed record");
     assert_eq!(unreadable_ids(&pair), vec![unrecorded.clone()]);
@@ -1110,7 +1111,7 @@ fn an_unreadable_row_of_either_reason_is_set_aside_and_leaves_the_list() {
         Err(omnifrons_app::handoff::HandoffStoreError::NotFound)
     );
     assert_eq!(*pair.receiver.git.refs.borrow(), ref_before, "no ref moved");
-    assert_eq!(pair.record().encode(), readable_before);
+    assert_eq!(pair.record().encode().expect("encode"), readable_before);
     assert_eq!(
         ready(list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list")).len(),
         1,
@@ -1121,13 +1122,13 @@ fn an_unreadable_row_of_either_reason_is_set_aside_and_leaves_the_list() {
 #[test]
 fn a_ready_row_is_refused_and_its_record_and_marker_are_byte_identical() {
     let pair = Pair::new(None);
-    let record = pair.record().encode();
+    let record = pair.record().encode().expect("encode");
     let terminal = pair.receiver.store.terminal(Role::Receiver, &pair.id);
     assert_eq!(
         refusal(discard(&pair, &pair.id).unwrap_err()),
         ResumeRefusal::NotDiscardable
     );
-    assert_eq!(pair.record().encode(), record);
+    assert_eq!(pair.record().encode().expect("encode"), record);
     assert_eq!(
         pair.receiver.store.terminal(Role::Receiver, &pair.id),
         terminal
@@ -1146,7 +1147,7 @@ fn another_projects_readable_record_is_refused_and_kept() {
     let other = corrupt_record(&pair, "20261201T130000Z-0000000000000007", |text| {
         let mut record = ReceivedRecord::decode(&text).expect("decode");
         record.project = other_project.clone();
-        record.encode()
+        record.encode().expect("encode")
     });
     let stored = pair.receiver.store.load(Role::Receiver, &other);
     assert_eq!(
@@ -1158,26 +1159,26 @@ fn another_projects_readable_record_is_refused_and_kept() {
 }
 
 #[test]
-fn an_unclaimed_record_is_refused_and_kept_even_when_it_cannot_be_read() {
+fn an_unclaimed_record_that_cannot_be_read_is_set_aside_like_a_claimed_one() {
     let pair = Pair::new(None);
     // Saved with no terminal marker: previewed, never claimed. Its text
-    // is unreadable, so only the terminal-state rule keeps it out.
+    // is unreadable, so the remote listing flags it and it can be cleared.
     let unclaimed = HandoffId::parse("20261201T130000Z-0000000000000008").expect("id");
     pair.receiver
         .store
         .save(Role::Receiver, &unclaimed, "not a record")
         .expect("save");
-    let stored = pair.receiver.store.load(Role::Receiver, &unclaimed);
+    assert_eq!(discard(&pair, &unclaimed), Ok(()));
     assert_eq!(
-        refusal(discard(&pair, &unclaimed).unwrap_err()),
-        ResumeRefusal::NotDiscardable
+        pair.receiver.store.load(Role::Receiver, &unclaimed),
+        Err(omnifrons_app::handoff::HandoffStoreError::NotFound)
     );
-    assert_eq!(pair.receiver.store.load(Role::Receiver, &unclaimed), stored);
+    assert_eq!(pair.receiver.store.discarded.borrow().len(), 1);
     assert_eq!(
-        pair.receiver.store.terminal(Role::Receiver, &unclaimed),
-        Ok(None)
+        ready(list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list")).len(),
+        1,
+        "the claimed row stays"
     );
-    assert!(pair.receiver.store.discarded.borrow().is_empty());
 }
 
 #[test]

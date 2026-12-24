@@ -38,7 +38,7 @@ use crate::switch_check::{SwitchCheck, switch_check};
 
 use super::git_port::{CandidateBuild, GitFailure, StatusFacts, WorktreeEntry};
 use super::message;
-use super::receiver::{received_ref, validate};
+use super::receiver::{Received, read_received, received_ref, validate};
 use super::record::{ReceivedRecord, ReleasedMark, ResumeMark, ResumeRelease};
 use super::store::{Role, Terminal};
 use super::{HandoffError, HandoffPorts, InvalidHandoff, project_of, repository};
@@ -442,7 +442,10 @@ fn classify_claimed(
 /// not decode, a malformed file, a worktree not recorded) is set aside: a
 /// row unreadable because the store failed to answer is refused with
 /// [`HandoffStoreError::Unavailable`](super::HandoffStoreError::Unavailable),
-/// as a retry may find a sound record. Neither the worktree nor the received ref is touched: no Git
+/// as a retry may find a sound record. A received record of a handoff that
+/// was previewed but never claimed is set aside the same way when it cannot
+/// be loaded, decoded or classified (the row [`list_remote`](super::list_remote)
+/// flags as unreadable); a readable one is refused. Neither the worktree nor the received ref is touched: no Git
 /// port is written.
 ///
 /// # Errors
@@ -465,11 +468,38 @@ pub fn discard_unreadable(
         Classification::Unreadable(_, Cause::StoreIo) => {
             return Err(HandoffError::Store(super::HandoffStoreError::Unavailable));
         }
-        Classification::Skipped | Classification::Readable(..) => {
-            return Err(ResumeRefusal::NotDiscardable.into());
-        }
+        Classification::Readable(..) => return Err(ResumeRefusal::NotDiscardable.into()),
+        Classification::Skipped => discard_unclaimed(ports, &project, handoff)?,
     }
     Ok(())
+}
+
+/// The received record of a handoff that is not a claimed row of `project`:
+/// set aside when it is a previewed or ended one this version cannot use,
+/// by the rule [`list_remote`](super::list_remote) flags it with. A record
+/// that reads, one that is not stored, or one whose readable text names
+/// another project is refused, and the store is left as it was.
+fn discard_unclaimed(
+    ports: &HandoffPorts<'_>,
+    project: &ProjectIdentity,
+    handoff: &HandoffId,
+) -> Result<(), HandoffError> {
+    let Received::Unreadable(reason) = read_received(ports, handoff) else {
+        return Err(ResumeRefusal::NotDiscardable.into());
+    };
+    let other_project = ports
+        .store
+        .load(Role::Receiver, handoff)
+        .ok()
+        .and_then(|text| ReceivedRecord::peek_project(&text))
+        .is_some_and(|other| other != *project);
+    if other_project {
+        return Err(ResumeRefusal::NotDiscardable.into());
+    }
+    if reason == UnreadableReason::StoreUnavailable {
+        return Err(HandoffError::Store(super::HandoffStoreError::Unavailable));
+    }
+    Ok(ports.store.discard(Role::Receiver, handoff)?)
 }
 
 /// What the user sees before releasing an `uncertain` resume.
@@ -564,7 +594,7 @@ pub fn release_resume(
     record.released = Some(released);
     ports
         .store
-        .save(Role::Receiver, &view.handoff, &record.encode())?;
+        .save(Role::Receiver, &view.handoff, &record.encode()?)?;
     Ok(released)
 }
 
@@ -878,7 +908,7 @@ pub fn begin_resume(
     record.resume = Some(ResumeMark::Starting);
     ports
         .store
-        .save(Role::Receiver, &plan.handoff, &record.encode())?;
+        .save(Role::Receiver, &plan.handoff, &record.encode()?)?;
     Ok(())
 }
 
@@ -908,7 +938,7 @@ pub fn abandon_resume(
     record.resume = None;
     ports
         .store
-        .save(Role::Receiver, &plan.handoff, &record.encode())?;
+        .save(Role::Receiver, &plan.handoff, &record.encode()?)?;
     Ok(())
 }
 
@@ -947,6 +977,6 @@ pub fn record_resume(
     record.resume = Some(ResumeMark::Outcome(outcome));
     ports
         .store
-        .save(Role::Receiver, handoff, &record.encode())?;
+        .save(Role::Receiver, handoff, &record.encode()?)?;
     Ok(outcome)
 }

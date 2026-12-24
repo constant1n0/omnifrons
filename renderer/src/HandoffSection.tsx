@@ -98,14 +98,14 @@ const ERROR_SENTENCES: Record<HandoffErrorCode, string> = {
   'worktree-changed': 'The worktree changed while the candidate was built. Prepare again.',
   'handoff-not-on-remote': 'The handoff is no longer on the remote.',
   'handoff-invalid': 'The handoff failed validation. Nothing was previewed or claimed.',
-  'worktree-path-refused': 'The worktree path must be absolute and outside the repository.',
+  'worktree-path-refused': 'The worktree path must be absolute, outside the repository, and valid UTF-8 (a folder name with other bytes cannot be recorded).',
   'worktree-path-taken': 'Another checkout is already at that worktree path.',
   'handoff-not-previewed': 'Preview the handoff before claiming it.',
   'handoff-not-stale': 'The handoff is not old enough to clean up.',
   'handoff-not-claimed': 'This handoff is not claimed on this device. Claim it before resuming.',
   'handoff-not-resumable': 'This handoff carries no state vector, so it cannot be resumed.',
   'handoff-worktree-missing': 'The claimed worktree is missing or cannot be used as a workspace.',
-  'handoff-not-discardable': 'Only an unreadable claimed handoff can be discarded; the list is out of date.',
+  'handoff-not-discardable': 'Only an unreadable handoff record can be discarded; the list is out of date.',
   'handoff-not-releasable': 'Only a resume that is uncertain or unfinished can be released.',
   'handoff-release-unconfirmed': 'Releasing a resume needs your explicit confirmation.',
   'handoff-release-drifted': 'The worktree changed since the release preview; preview it again.',
@@ -238,6 +238,17 @@ const UNREADABLE_SENTENCES: Record<HandoffUnreadableReason, string> = {
   'record-unreadable': 'this record cannot be read by this version',
   'worktree-not-recorded': 'this record names no worktree',
   'store-unavailable': 'this record could not be read right now; list the handoffs again to retry',
+}
+
+/** The remote list once the unreadable record of `handoffId` is gone: the row is advertised again, unseen here. */
+function withoutUnreadable(list: HandoffRemoteList, handoffId: string): HandoffRemoteList {
+  return {
+    ...list,
+    handoffs: list.handoffs.map((handoff) => {
+      if (handoff.handoffId !== handoffId || handoff.unreadable === undefined) return handoff
+      return { ...handoff, unreadable: undefined }
+    }),
+  }
 }
 
 /** What a claimed handoff's row says about its resume. */
@@ -1216,6 +1227,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
       () => {
         setDiscard(null)
         refreshClaimed()
+        setRemoteList((list) => (list === null ? list : withoutUnreadable(list, handoffId)))
       },
       (read) => {
         if (read.kind === 'handoff' && read.error.code === 'handoff-not-discardable') {
@@ -1423,6 +1435,24 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
           <FactList label="Remote handoff list">
             {remoteList.handoffs.map((handoff) => {
               const cleanup = cleanups[handoff.managedRef]
+              if (handoff.unreadable !== undefined) {
+                return (
+                  <li key={handoff.managedRef}>
+                    {`${handoff.handoffId} (${handoff.agent}, ${formatInstant(handoff.createdUnixSeconds)}, commit ${shortCommit(handoff.commit)}): ${UNREADABLE_SENTENCES[handoff.unreadable]}.`}
+                    {/* A read that failed right now may pass later, so the store refuses to set the record aside. */}
+                    {handoff.unreadable !== 'store-unavailable' && (
+                      <button
+                        type="button"
+                        aria-label={`Discard ${handoff.handoffId}`}
+                        onClick={() => handleDiscardOpen(handoff.handoffId)}
+                        disabled={busy}
+                      >
+                        Discard
+                      </button>
+                    )}
+                  </li>
+                )
+              }
               return (
                 <li key={handoff.managedRef}>
                   {`${handoff.handoffId} (${handoff.agent}, ${formatInstant(handoff.createdUnixSeconds)}, commit ${shortCommit(handoff.commit)})`}

@@ -7,10 +7,11 @@
 use std::path::{Path, PathBuf};
 
 use omnifrons_app::handoff::record::{ReceivedRecord, UncertainReason};
-use omnifrons_app::handoff::store::Terminal;
+use omnifrons_app::handoff::store::{Role, Terminal};
 use omnifrons_app::handoff::{
-    ClaimRequest, HandoffError, InvalidHandoff, RemoteRejection, StaleCleanup, claim,
-    cleanup_stale, list_remote, publish, receive_preview,
+    ClaimRequest, HandoffError, HandoffStore, HandoffStoreError, InvalidHandoff, RemoteRejection,
+    ResumeRefusal, StaleCleanup, UnreadableReason, claim, cleanup_stale, discard_unreadable,
+    list_remote, publish, receive_preview,
 };
 use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, ManagedRef};
 use omnifrons_domain::handoff::state::HandoffState;
@@ -1173,4 +1174,270 @@ fn the_remote_list_marks_unclaimed_refs_older_than_seven_days_for_cleanup() {
         cleanup_stale(&receiver, old.receiver.repo(), &old.managed(), &old.commit),
         Ok(StaleCleanup::NotAtExpected)
     );
+}
+
+/// Two handoffs advertised on one remote: the first previewed here, the
+/// second not yet. Returns `(previewed, other)`; the remote is `other`'s
+/// sender world with `previewed`'s ref added, and the receiver is
+/// `previewed`'s.
+fn two_advertised() -> (Pair, Pair) {
+    let previewed = Pair::prepared_at(NOW - 2 * DAY);
+    let other = Pair::prepared_at(NOW - DAY);
+    for (name, commit) in other.sender.git.world.remote.borrow().iter() {
+        previewed
+            .sender
+            .git
+            .world
+            .remote
+            .borrow_mut()
+            .insert(name.clone(), commit.clone());
+    }
+    receive_preview(
+        &previewed.receiver.ports(),
+        previewed.receiver.repo(),
+        &previewed.managed(),
+    )
+    .expect("preview");
+    (previewed, other)
+}
+
+/// The listing's rows as `(id, received, unreadable)`.
+fn listed_rows(pair: &Pair) -> Vec<(HandoffId, Option<HandoffState>, Option<UnreadableReason>)> {
+    list_remote(&pair.receiver.ports(), pair.receiver.repo())
+        .expect("list")
+        .handoffs
+        .iter()
+        .map(|h| (h.managed_ref.handoff().clone(), h.received, h.unreadable))
+        .collect()
+}
+
+#[test]
+fn a_garbage_received_record_is_one_flagged_row_and_the_healthy_one_is_listed_as_before() {
+    let (previewed, other) = two_advertised();
+    previewed
+        .receiver
+        .store
+        .save(Role::Receiver, &other.id, "not a record")
+        .expect("save");
+    assert_eq!(
+        listed_rows(&previewed),
+        [
+            (
+                previewed.id.clone(),
+                Some(HandoffState::PublishedUnverified),
+                None
+            ),
+            (
+                other.id.clone(),
+                None,
+                Some(UnreadableReason::RecordUnreadable)
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_store_that_cannot_answer_for_one_record_is_flagged_for_the_store_only() {
+    for through_terminal in [false, true] {
+        let (previewed, other) = two_advertised();
+        previewed
+            .receiver
+            .store
+            .save(
+                Role::Receiver,
+                &other.id,
+                &received(&previewed).encode().expect("encode"),
+            )
+            .expect("save");
+        let failures = if through_terminal {
+            &previewed.receiver.store.terminal_failures
+        } else {
+            &previewed.receiver.store.load_failures
+        };
+        failures
+            .borrow_mut()
+            .insert(other.id.clone(), HandoffStoreError::Unavailable);
+        let rows = listed_rows(&previewed);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].2, None, "the healthy row is unflagged");
+        assert_eq!(
+            rows[1],
+            (
+                other.id.clone(),
+                None,
+                Some(UnreadableReason::StoreUnavailable)
+            ),
+            "terminal: {through_terminal}"
+        );
+    }
+}
+
+#[test]
+fn a_malformed_stored_file_is_a_record_failure_row() {
+    let (previewed, other) = two_advertised();
+    previewed
+        .receiver
+        .store
+        .load_failures
+        .borrow_mut()
+        .insert(other.id.clone(), HandoffStoreError::Malformed);
+    assert_eq!(
+        listed_rows(&previewed)[1],
+        (
+            other.id.clone(),
+            None,
+            Some(UnreadableReason::RecordUnreadable)
+        )
+    );
+}
+
+fn discard_received(pair: &Pair, id: &HandoffId) -> Result<(), HandoffError> {
+    discard_unreadable(&pair.receiver.ports(), pair.receiver.repo(), id)
+}
+
+#[test]
+fn an_unreadable_record_of_a_handoff_never_claimed_is_set_aside_and_the_listing_recovers() {
+    let (previewed, other) = two_advertised();
+    previewed
+        .receiver
+        .store
+        .save(Role::Receiver, &other.id, "not a record")
+        .expect("save");
+    let before = listed_rows(&previewed);
+    assert_eq!(
+        before[1].2,
+        Some(UnreadableReason::RecordUnreadable),
+        "{before:?}"
+    );
+
+    assert_eq!(discard_received(&previewed, &other.id), Ok(()));
+
+    assert_eq!(
+        previewed.receiver.store.load(Role::Receiver, &other.id),
+        Err(HandoffStoreError::NotFound)
+    );
+    assert_eq!(previewed.receiver.store.discarded.borrow().len(), 1);
+    assert_eq!(
+        listed_rows(&previewed),
+        [
+            (
+                previewed.id.clone(),
+                Some(HandoffState::PublishedUnverified),
+                None
+            ),
+            (other.id.clone(), None, None),
+        ],
+        "the healthy row is unchanged and the discarded one is advertised again, unseen"
+    );
+}
+
+#[test]
+fn a_readable_received_record_is_still_refused_and_left_byte_identical() {
+    let (previewed, _other) = two_advertised();
+    let record = received(&previewed).encode().expect("encode");
+    assert_eq!(
+        discard_received(&previewed, &previewed.id),
+        Err(HandoffError::Resume(ResumeRefusal::NotDiscardable))
+    );
+    assert_eq!(received(&previewed).encode().expect("encode"), record);
+    assert!(previewed.receiver.store.discarded.borrow().is_empty());
+}
+
+#[test]
+fn a_received_row_unreadable_through_store_io_is_never_set_aside() {
+    let (previewed, other) = two_advertised();
+    previewed
+        .receiver
+        .store
+        .save(Role::Receiver, &other.id, "not a record")
+        .expect("save");
+    previewed
+        .receiver
+        .store
+        .load_failures
+        .borrow_mut()
+        .insert(other.id.clone(), HandoffStoreError::Unavailable);
+    assert_eq!(
+        discard_received(&previewed, &other.id),
+        Err(HandoffError::Store(HandoffStoreError::Unavailable))
+    );
+    assert!(previewed.receiver.store.discarded.borrow().is_empty());
+}
+
+#[test]
+fn a_handoff_with_no_record_is_not_discardable() {
+    let (previewed, other) = two_advertised();
+    assert_eq!(
+        discard_received(&previewed, &other.id),
+        Err(HandoffError::Resume(ResumeRefusal::NotDiscardable))
+    );
+}
+
+/// An absolute repository path whose parent directory name holds a byte
+/// that is not valid UTF-8 (Unix only: other platforms cannot name one).
+#[cfg(unix)]
+fn non_utf8_repository() -> PathBuf {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let mut path = absolute("/work");
+    path.push(OsStr::from_bytes(b"caf\xe9"));
+    path.push("receiver");
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn a_claim_whose_worktree_path_is_not_utf8_is_refused_before_anything_is_changed() {
+    let pair = Pair::with_receiver_at(NOW, &non_utf8_repository());
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+    let before = received(&pair).encode().expect("encode");
+
+    assert_eq!(
+        claim(&pair.receiver.ports(), pair.claim_request()),
+        Err(HandoffError::WorktreePathRefused)
+    );
+
+    assert_eq!(
+        pair.on_remote(),
+        Some(pair.commit.clone()),
+        "the remote ref is not consumed"
+    );
+    assert!(
+        pair.receiver.git.worktrees.borrow().is_empty(),
+        "no worktree is created"
+    );
+    assert_eq!(received(&pair).encode().expect("encode"), before);
+    assert_eq!(
+        pair.receiver.store.terminal(Role::Receiver, &pair.id),
+        Ok(None)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_record_never_holds_a_lossy_copy_of_a_non_utf8_worktree_path() {
+    use omnifrons_app::handoff::record::RecordError;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let pair = Pair::new();
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+    let mut record = received(&pair);
+    record.worktree = Some(absolute("/work").join(OsStr::from_bytes(b"caf\xe9")));
+    assert_eq!(record.encode(), Err(RecordError));
+
+    record.worktree = Some(absolute("/work/café"));
+    let text = record.encode().expect("a UTF-8 path encodes");
+    assert!(text.contains("café"), "{text}");
+    assert!(!text.contains('\u{fffd}'), "{text}");
+    assert_eq!(ReceivedRecord::decode(&text).expect("decode"), record);
 }

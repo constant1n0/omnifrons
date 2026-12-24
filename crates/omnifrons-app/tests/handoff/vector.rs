@@ -873,7 +873,11 @@ fn a_received_record_from_before_the_watermark_reads_unrecorded_and_a_new_previe
     let old = with_key.replace("sender-watermark=8:0a1b2c3d\n", "");
     let decoded = ReceivedRecord::decode(&old).expect("an old record decodes");
     assert_eq!(decoded.sender_watermark, SenderWatermark::Unrecorded);
-    assert_eq!(decoded.encode(), old, "re-encoding is byte-identical");
+    assert_eq!(
+        decoded.encode().expect("encode"),
+        old,
+        "re-encoding is byte-identical"
+    );
     pair.receiver
         .store
         .save(Role::Receiver, &pair.id, &old)

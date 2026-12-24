@@ -685,6 +685,29 @@ describe('handoffListRemote', () => {
   })
 })
 
+describe('handoffListRemote with an unreadable received record', () => {
+  const unreadable = (reason: unknown) => ({
+    ...REMOTE_LIST,
+    handoffs: [...REMOTE_LIST.handoffs, { ...REMOTE_LIST.handoffs[0]!, handoffId: HID, managedRef: REF, stale: false, unreadable: reason }],
+  })
+
+  it.each(['record-unreadable', 'store-unavailable'])('reads the %s reason of a row with no received state', async (reason) => {
+    answer('handoff_list_remote', unreadable(reason))
+
+    const list = await handoffListRemote()
+
+    expect(list.handoffs[2]).toEqual({ ...REMOTE_LIST.handoffs[0], handoffId: HID, managedRef: REF, stale: false, unreadable: reason })
+    expect(list.handoffs[2]!.received).toBeUndefined()
+    expect(list.handoffs[1]!.unreadable).toBeUndefined()
+  })
+
+  it('refuses a reason that is not one of the two it knows', async () => {
+    answer('handoff_list_remote', unreadable('worktree-not-recorded'))
+
+    expect(await malformedField(handoffListRemote())).toBe('handoffs[2].unreadable')
+  })
+})
+
 describe('handoffReceivePreview', () => {
   it('invokes handoff_receive_preview with exactly { managedRef } and returns the validated handoff', async () => {
     const calls = answer('handoff_receive_preview', RECEIVED)

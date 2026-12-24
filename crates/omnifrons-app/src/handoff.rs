@@ -231,8 +231,9 @@ pub enum HandoffError {
     /// The handoff belongs to another project (S9).
     #[error("the handoff belongs to another project")]
     ProjectMismatch,
-    /// The claim's worktree path is relative or inside the repository.
-    #[error("the worktree must be an absolute path outside the repository")]
+    /// The claim's worktree path is relative, inside the repository, or not
+    /// valid UTF-8 (the record holds text, so it could not name that path).
+    #[error("the worktree must be an absolute path outside the repository, and valid UTF-8")]
     WorktreePathRefused,
     /// Another checkout is at the claim's worktree path.
     #[error("another checkout is already at the worktree path")]
