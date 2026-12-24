@@ -557,6 +557,65 @@ fn a_fast_forward_that_fails_mid_checkout_is_taken_back_whole() {
     );
 }
 
+/// #317: the take-back of a failed fast-forward touches only what the pull
+/// wrote. A local edit of a path the pull does not change, untracked files
+/// (one in a directory the pull adds a file to) and an untracked symlink
+/// all survive.
+#[cfg(unix)]
+#[test]
+fn a_failed_fast_forward_keeps_every_local_file_it_did_not_pull() {
+    let f = Fixture::new("ff-keeps-local");
+    let s = &f.sandbox;
+    write(&f.work, "a/mod.txt", b"one\n");
+    write(&f.work, "a/mine.txt", b"mine\n");
+    write(&f.work, "z/keep.txt", b"keep\n");
+    s.git(&f.work, &["add", "-A"]);
+    s.git(&f.work, &["commit", "-q", "-m", "tracked"]);
+    s.git(&f.work, &["push", "-q", "origin", "main"]);
+    let other = f.other();
+    write(&other, "a/mod.txt", b"two\n");
+    write(&other, "b/new.txt", b"new\n");
+    write(&other, "z/added.txt", b"added\n");
+    s.git(&other, &["add", "-A"]);
+    s.git(&other, &["commit", "-q", "-m", "remote"]);
+    s.git(&other, &["push", "-q", "origin", "main"]);
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    write(&f.work, "a/mine.txt", b"my edit\n");
+    write(&f.work, "untracked.txt", b"u1\n");
+    write(&f.work, "b/other-untracked.txt", b"u2\n");
+    std::os::unix::fs::symlink("a/mine.txt", f.work.join("lnk")).expect("symlink");
+    let Some(_read_only) = ReadOnlyDir::new(f.work.join("z")) else {
+        return;
+    };
+
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullFailed)
+    );
+
+    assert_eq!(head(s, &f.work), before, "the branch did not move");
+    let read = |path: &str| std::fs::read(f.work.join(path)).expect(path);
+    assert_eq!(read("a/mine.txt"), b"my edit\n", "the local edit");
+    assert_eq!(read("untracked.txt"), b"u1\n");
+    assert_eq!(read("b/other-untracked.txt"), b"u2\n");
+    assert_eq!(
+        std::fs::read_link(f.work.join("lnk")).expect("the symlink stays"),
+        Path::new("a/mine.txt")
+    );
+    assert!(
+        !f.work.join("b/new.txt").exists(),
+        "the added path is removed"
+    );
+    assert_eq!(
+        read("a/mod.txt"),
+        b"one\n",
+        "the pulled path is back to head"
+    );
+}
+
 /// #317: when the take-back itself cannot complete, the answer is
 /// `PullInterrupted`, with what could be taken back taken back. The merge
 /// is a `git` wrapper that writes an added path and fails, and whose
