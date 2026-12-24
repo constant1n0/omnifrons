@@ -1373,6 +1373,46 @@ describe('SwitchSection pending list', () => {
     expect(switchCalls(calls, 'switch_restart')).toEqual([])
   })
 
+  it('keeps Cancel on a malformed or unverified row: a cancel concludes either', async () => {
+    const malformed: SwitchPendingRow = { ...PENDING_UNREADABLE, checkpointId: 'checkpoint-6-0', code: 'checkpoint-malformed' }
+    await ready((cmd) => (cmd === 'switch_list_pending' ? pendingList(PENDING_UNREADABLE, malformed) : null))
+
+    const [unverified, cannotRead] = await rows()
+
+    expect(within(unverified).getByRole('button', { name: 'Cancel pending switch checkpoint-5-1' })).toBeTruthy()
+    expect(within(cannotRead).getByRole('button', { name: 'Cancel pending switch checkpoint-6-0' })).toBeTruthy()
+  })
+
+  it('offers a store-unavailable row no Cancel, since it cannot succeed, but a way to list again', async () => {
+    const unavailable: SwitchPendingRow = {
+      kind: 'unreadable',
+      checkpointId: 'checkpoint-7-0',
+      code: 'checkpoint-store-unavailable',
+    }
+    let lists = 0
+    const calls = await ready((cmd) => {
+      if (cmd === 'switch_list_pending') {
+        lists += 1
+        return lists === 1 ? pendingList(unavailable) : pendingList(PENDING_PREPARED)
+      }
+      return null
+    })
+    const [row] = await rows()
+
+    expect(row.textContent).toContain(
+      'checkpoint-7-0: checkpoint-store-unavailable: The checkpoint store could not be read or written. Try again.',
+    )
+    expect(screen.queryByRole('button', { name: /^Cancel pending switch/ })).toBeNull()
+    expect(within(row).queryByRole('button', { name: /resume/i })).toBeNull()
+    expect(within(row).getAllByRole('button').map((item) => item.textContent)).toEqual(['Retry'])
+
+    fireEvent.click(button('Retry listing pending switches for checkpoint-7-0'))
+
+    await screen.findByRole('button', { name: 'Resume switch checkpoint-1795770799-0' })
+    expect(switchCalls(calls, 'switch_list_pending')).toEqual([{}, {}])
+    expect(switchCalls(calls, 'switch_cancel')).toEqual([])
+  })
+
   it('closes on a concluded answer to a row cancel and reloads the list', async () => {
     let lists = 0
     await ready((cmd) => {

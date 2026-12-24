@@ -382,7 +382,10 @@ function BriefBlock({ brief }: { brief: string }) {
  * The pending switches (checkpoints with no outcome yet), each with its
  * actions. A readable row can be resumed, which makes it the open switch,
  * or cancelled; an unreadable one can only be cancelled, because nothing may
- * start from a checkpoint that cannot be verified. No path is shown.
+ * start from a checkpoint that cannot be verified. A row whose store could
+ * not be read at all (`checkpoint-store-unavailable`) is not even
+ * cancellable: a cancel reads the same files first and fails the same way,
+ * so it offers only to read the list again. No path is shown.
  */
 function PendingList({
   rows,
@@ -390,6 +393,7 @@ function PendingList({
   resumeNeeds,
   onResume,
   onCancel,
+  onRetry,
 }: {
   rows: SwitchPendingRow[]
   actionsDisabled: boolean
@@ -397,6 +401,8 @@ function PendingList({
   resumeNeeds: string[]
   onResume: (row: Extract<SwitchPendingRow, { kind: 'readable' }>) => void
   onCancel: (checkpointId: string) => void
+  /** Reads the list again. */
+  onRetry: () => void
 }) {
   return (
     <>
@@ -443,14 +449,25 @@ function PendingList({
                   {ERROR_SENTENCES[row.code] ?? 'this checkpoint could not be read.'}{' '}
                 </>
               )}
-              <button
-                type="button"
-                aria-label={`Cancel pending switch ${id}`}
-                disabled={actionsDisabled}
-                onClick={() => onCancel(row.checkpointId)}
-              >
-                Cancel
-              </button>
+              {row.kind === 'unreadable' && row.code === 'checkpoint-store-unavailable' ? (
+                <button
+                  type="button"
+                  aria-label={`Retry listing pending switches for ${id}`}
+                  disabled={actionsDisabled}
+                  onClick={onRetry}
+                >
+                  Retry
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  aria-label={`Cancel pending switch ${id}`}
+                  disabled={actionsDisabled}
+                  onClick={() => onCancel(row.checkpointId)}
+                >
+                  Cancel
+                </button>
+              )}
             </li>
           )
         })}
@@ -789,6 +806,9 @@ export function SwitchSection({
           resumeNeeds={resumeNeeds}
           onResume={handleResume}
           onCancel={(checkpointId) => void handleCancelListed(checkpointId)}
+          onRetry={() => {
+            if (!busyRef.current) refreshPending()
+          }}
         />
       )}
 

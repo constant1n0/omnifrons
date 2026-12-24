@@ -28,6 +28,9 @@
 //! that fails there removes the file, and nothing is recorded; a sync that
 //! fails after a whole write keeps it, since another recorder may already
 //! have been answered from it, and only tells this recorder `Unavailable`.
+//! So does a directory sync that fails once the outcome is linked: the
+//! link stays, the same outcome again syncs the directory again before it
+//! is acknowledged, and a different one is refused with `Concluded`.
 //! A crash during that write, or on Windows a reader holding the file open
 //! when a failed write removes it, leaves a partial token, which reads as
 //! `Unavailable` until the checkpoint is pruned. A link or create that
@@ -66,6 +69,14 @@
 //! number in plain decimal (ASCII digits, no sign, no leading zero but for
 //! `0` itself, within `u64`). A name of another shape is not ours and is
 //! left alone. A load reads at most [`FsCheckpointStore::MAX_BYTES`].
+//!
+//! **Reservations.** A save reserves its name with an empty
+//! `<id>.checkpoint` before the sealed text replaces it, so an empty file
+//! is no checkpoint yet: [`CheckpointStore::list`] skips it, and a later
+//! save removes one last modified over an hour ago (a crash between the
+//! reserve and the replace left it), as it does a stale temporary file.
+//! Only an empty file named as a checkpoint is removed that way; a
+//! non-empty one, malformed or not, is never.
 //!
 //! **Listing.** [`CheckpointStore::list`] gives the checkpoints newest first,
 //! in the reverse of the order prune deletes in. Only a regular file
@@ -286,9 +297,11 @@ impl CheckpointStore for FsCheckpointStore {
             // failed part way: an error, never a silently shorter list.
             let entry = entry.map_err(|_| CheckpointStoreError::Unavailable)?;
             // A regular file only: `symlink_metadata` does not follow a
-            // link, and a directory or a link is never a checkpoint.
+            // link, and a directory or a link is never a checkpoint. A file
+            // of no bytes is a reservation a save has not sealed yet (or
+            // one a crash left): not a checkpoint, so not listed.
             if !std::fs::symlink_metadata(entry.path())
-                .is_ok_and(|metadata| metadata.file_type().is_file())
+                .is_ok_and(|metadata| metadata.file_type().is_file() && metadata.len() > 0)
             {
                 continue;
             }
@@ -325,7 +338,8 @@ struct OutcomeSteps {
     link: Link,
     write: WriteStep,
     sync: SyncStep,
-    /// The directory sync that makes a started mark's entry durable.
+    /// The directory sync that makes an outcome's or a started mark's entry
+    /// durable.
     sync_dir: DirSyncStep,
 }
 
@@ -353,12 +367,17 @@ impl FsCheckpointStore {
         let target = self.file(id, Self::OUTCOME_EXTENSION);
         let linked = link_owner_only(&self.dir, &target, outcome.as_str().as_bytes(), steps)
             .map_err(|_| CheckpointStoreError::Unavailable)?;
+        // An outcome is answered once its entry is durable: a directory that
+        // cannot be synced answers `Unavailable`, as a started mark's does,
+        // so a power loss never takes away an outcome that was reported. The
+        // link stays, and the same outcome again is synced again, then
+        // acknowledged.
+        let durable = || (steps.sync_dir)(&self.dir).map_err(|_| CheckpointStoreError::Unavailable);
         if linked {
-            sync_dir(&self.dir);
-            return Ok(());
+            return durable();
         }
         match read_outcome(&target)? {
-            Some(existing) if existing == outcome => Ok(()),
+            Some(existing) if existing == outcome => durable(),
             Some(existing) => Err(CheckpointStoreError::Concluded(existing)),
             // Taken when linked or created, gone since: a prune, or a
             // fallback create whose write failed, removed it, so what it
@@ -574,8 +593,20 @@ fn create_owner_only(target: &Path, bytes: &[u8], steps: OutcomeSteps) -> std::i
     Ok(true)
 }
 
-/// Remove temporary files in `dir` last modified over
-/// [`STALE_TEMPORARY_AGE`] ago. A fresh one may belong to a save in
+/// Whether `entry`, named `name`, is a reservation no sealed text replaced:
+/// a regular file of no bytes, named as the store writes a checkpoint.
+/// Nothing else is one, so nothing else is ever reclaimed as one.
+fn is_empty_reservation(entry: &std::fs::DirEntry, name: &str) -> bool {
+    name.strip_suffix(&format!(".{}", FsCheckpointStore::EXTENSION))
+        .is_some_and(|stem| order_key(stem).is_some())
+        && std::fs::symlink_metadata(entry.path())
+            .is_ok_and(|metadata| metadata.file_type().is_file() && metadata.len() == 0)
+}
+
+/// Remove temporary files, and reservations no sealed text replaced, in
+/// `dir` last modified over [`STALE_TEMPORARY_AGE`] ago: a save seals a
+/// reservation within moments, so one that old was left by a crash between
+/// the reserve and the replace. A fresh one may belong to a save in
 /// progress, so it stays.
 fn reclaim_stale_temporaries(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -593,7 +624,7 @@ fn reclaim_stale_temporaries(dir: &Path) {
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age > STALE_TEMPORARY_AGE);
-        if is_temporary && stale {
+        if stale && (is_temporary || is_empty_reservation(&entry, &name)) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -999,6 +1030,48 @@ mod tests {
             );
             assert_eq!(store.outcome(&id), Ok(Some(later)));
         }
+    }
+
+    /// A directory sync that fails once the outcome is linked answers
+    /// `Unavailable`: the entry may not survive a power loss, so the
+    /// recorder is not told its outcome stands. The link stays, and a retry
+    /// syncs the directory again and answers the same first-wins outcome.
+    #[test]
+    fn an_outcome_whose_directory_sync_fails_is_unavailable_and_a_retry_syncs_again() {
+        let temp = TempDir::new("outcome-dir-sync-fails");
+        let store = temp.store();
+        let id = store.save("sealed").expect("save");
+        let failing = OutcomeSteps {
+            sync_dir: failing_dir_sync,
+            ..OutcomeSteps::REAL
+        };
+
+        assert_eq!(
+            store.record_outcome_with(&id, SwitchOutcome::Aborted, failing),
+            Err(CheckpointStoreError::Unavailable),
+            "a linked outcome whose directory is not synced"
+        );
+        assert_eq!(
+            store.outcome(&id),
+            Ok(Some(SwitchOutcome::Aborted)),
+            "the link exists"
+        );
+        assert_eq!(
+            store.record_outcome_with(&id, SwitchOutcome::Aborted, failing),
+            Err(CheckpointStoreError::Unavailable),
+            "the same outcome again, still not durable"
+        );
+        assert_eq!(
+            store.record_outcome_with(&id, SwitchOutcome::Claimed, failing),
+            Err(CheckpointStoreError::Concluded(SwitchOutcome::Aborted)),
+            "a different outcome is refused with the first one, whatever the sync"
+        );
+        assert_eq!(
+            store.record_outcome(&id, SwitchOutcome::Aborted),
+            Ok(()),
+            "a retry with a working sync answers the same outcome"
+        );
+        assert_eq!(store.outcome(&id), Ok(Some(SwitchOutcome::Aborted)));
     }
 
     /// An id counts as future-dated only beyond the margin: up to

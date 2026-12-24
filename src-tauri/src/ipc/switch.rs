@@ -93,8 +93,8 @@ use crate::adapter_state::{
 };
 use crate::executable_state::SystemClock;
 use crate::ipc::commands::{
-    ORPHAN_STOP_DEADLINE, active_workspace, run_blocking, spawn_harness, task_panicked,
-    with_supervisor,
+    ORPHAN_STOP_DEADLINE, active_workspace, preflight_adapter_launch, run_blocking, spawn_harness,
+    task_panicked, with_supervisor,
 };
 use crate::ipc::dto::{
     ApprovalIdDto, HarnessFrame, HarnessKindDto, ProcessIdDto, ShellError, ShellErrorCode,
@@ -418,6 +418,12 @@ pub(crate) fn plan_restart(
 /// `slot` holds. `mark` runs first, once the restart is cleared to spawn,
 /// and durably marks the switch started ([`mark_spawn`]).
 ///
+/// `preflight` runs first of all, once the restart is cleared to spawn:
+/// handed the target and the composed prompt, it runs every check that can
+/// refuse the launch without starting a process (the approval gate, the
+/// launch's build, the outbox's state), and its refusal ends the restart
+/// with that error, no mark written and no outcome recorded.
+///
 /// `spawn` is handed the target, the composed prompt and the launch's
 /// origin, which carries `goal` (the user's prompt) and a share of
 /// `slot`: the launch must own that origin for as long as it runs, as
@@ -431,19 +437,36 @@ pub(crate) fn plan_restart(
 ///
 /// # Errors
 ///
-/// `mark`'s own error, with nothing spawned and the slot freed, when the
-/// started mark cannot be written: the restart is refused and can be
-/// retried.
-pub(crate) async fn conclude_restart<Mark, MarkFut, Spawn, SpawnFut, Record, RecordFut>(
+/// `preflight`'s own error, with nothing marked or spawned and the slot
+/// freed: the checkpoint stays restartable. `mark`'s own error, with
+/// nothing spawned and the slot freed, when the started mark cannot be
+/// written: the restart is refused and can be retried.
+// The steps are injected one by one, so each is faked in the tests: the
+// preflight, the mark, the spawn and the record, beside the plan, the
+// choice, the slot and the goal.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn conclude_restart<
+    Preflight,
+    PreflightFut,
+    Mark,
+    MarkFut,
+    Spawn,
+    SpawnFut,
+    Record,
+    RecordFut,
+>(
     plan: RestartPlan,
     start_anyway: bool,
     slot: SwitchTicket,
     goal: AgentPrompt,
+    preflight: Preflight,
     mark: Mark,
     spawn: Spawn,
     record: Record,
 ) -> Result<SwitchRestartDto, ShellError>
 where
+    Preflight: FnOnce(&AdapterId, &AgentPrompt) -> PreflightFut,
+    PreflightFut: Future<Output = Result<(), ShellError>>,
     Mark: FnOnce(RestartPlan) -> MarkFut,
     MarkFut: Future<Output = Result<(), ShellError>>,
     Spawn: FnOnce(AdapterId, AgentPrompt, LaunchOrigin) -> SpawnFut,
@@ -460,6 +483,12 @@ where
             SwitchRestartResultDto::NeedsReview,
         ));
     }
+    // Every refusal that can precede a process, before the mark: the
+    // approval gate, the launch's build and the outbox's state. One of them
+    // answers its own error, with no mark and no outcome, so the checkpoint
+    // stays restartable instead of being concluded `uncertain` for a target
+    // that never ran.
+    preflight(plan.target(), plan.prompt()).await?;
     // Before the spawn: a kill after it leaves the mark with no outcome,
     // which a later restart reads as `previously-started`. A mark that
     // cannot be written spawns nothing.
@@ -682,7 +711,10 @@ pub async fn switch_prepare(
 /// `invalid-request` for a malformed id; the prompt's own errors;
 /// `workspace-unavailable`; the outbox policy's error; `run-active` while
 /// the slot is taken or a process runs; [`plan_restart`]'s errors,
-/// `checkpoint-concluded` among them, with nothing spawned;
+/// `checkpoint-concluded` among them, with nothing spawned; the approval
+/// gate's denial, the launch build's error or `outbox-unavailable`, from
+/// the checks that precede any spawn, with no mark and no outcome written
+/// (the checkpoint stays restartable);
 /// `checkpoint-store-unavailable` when the plan's blocking task panicked,
 /// or when the started mark cannot be written or its task panicked, with
 /// nothing spawned. A spawn that fails is not an error: the payload
@@ -726,6 +758,14 @@ pub async fn switch_restart(
         start_anyway,
         slot,
         goal,
+        |adapter, prompt| {
+            preflight_adapter_launch(
+                app.clone(),
+                adapter.clone(),
+                approval.into(),
+                prompt.clone(),
+            )
+        },
         |plan| {
             mark_off_thread(move || {
                 let real = RealPorts::new(mark_outbox, mark_store);
@@ -1694,6 +1734,7 @@ mod tests {
             start_anyway,
             slot,
             AgentPrompt::new("now add tests").expect("prompt"),
+            |_adapter, _prompt| std::future::ready(Ok(())),
             |plan| std::future::ready(mark_spawn(&ports, &plan)),
             |adapter, prompt, origin| {
                 assert!(
@@ -1789,6 +1830,7 @@ mod tests {
             false,
             step,
             user_prompt,
+            |_adapter, _prompt| std::future::ready(Ok(())),
             |plan| std::future::ready(mark_spawn(&ports, &plan)),
             |adapter, prompt, origin| {
                 let _launch = tracker.begin_launch(&origin).expect("its own launch");
@@ -1933,6 +1975,7 @@ mod tests {
             false,
             slot,
             AgentPrompt::new("now add tests").expect("prompt"),
+            |_adapter, _prompt| std::future::ready(Ok(())),
             |plan| std::future::ready(mark_spawn(&ports, &plan)),
             |_adapter, _prompt, origin| {
                 late = Some(std::thread::spawn(move || {
@@ -1996,6 +2039,7 @@ mod tests {
                 false,
                 slot,
                 AgentPrompt::new("go").expect("prompt"),
+                |_adapter, _prompt| std::future::ready(Ok(())),
                 |plan| std::future::ready(mark_spawn(&ports, &plan)),
                 |_adapter, _prompt, _origin| std::future::ready(Ok(ProcessIdDto(7))),
                 |_plan, _started| -> std::future::Ready<Result<SwitchOutcome, ShellError>> {
@@ -2075,6 +2119,7 @@ mod tests {
             false,
             slot,
             AgentPrompt::new("go").expect("prompt"),
+            |_adapter, _prompt| std::future::ready(Ok(())),
             |plan| std::future::ready(mark_spawn(&ports, &plan)),
             |_adapter, _prompt, _origin| std::future::ready(Ok(ProcessIdDto(7))),
             |plan, started| {
@@ -2577,6 +2622,7 @@ mod tests {
                 start_anyway,
                 slot,
                 AgentPrompt::new("go").expect("prompt"),
+                |_adapter, _prompt| std::future::ready(Ok(())),
                 |plan| std::future::ready(mark_spawn(&ports, &plan)),
                 |_adapter, _prompt, _origin| {
                     *spawns.borrow_mut() += 1;
@@ -2629,6 +2675,7 @@ mod tests {
                 false,
                 slot,
                 AgentPrompt::new("go").expect("prompt"),
+                |_adapter, _prompt| std::future::ready(Ok(())),
                 |plan| std::future::ready(mark_spawn(&ports, &plan)),
                 |_adapter, _prompt, _origin| {
                     *marked_at_spawn.borrow_mut() = Some(mark_file(&fixture, &id).exists());
@@ -2680,6 +2727,7 @@ mod tests {
                 false,
                 slot,
                 AgentPrompt::new("go").expect("prompt"),
+                |_adapter, _prompt| std::future::ready(Ok(())),
                 |_plan| async {
                     run_blocking(
                         task_panicked(
@@ -2701,6 +2749,118 @@ mod tests {
             assert_eq!(error.code, ShellErrorCode::CheckpointStoreUnavailable);
             assert_eq!(spawns.into_inner(), 0);
             assert!(tracker.begin_switch().is_ok(), "the slot is free");
+        }
+
+        /// A restart whose preflight answers `preflight` and whose spawn
+        /// answers `answer`: the result, and how many spawns ran.
+        fn conclude_preflighted(
+            fixture: &Fixture,
+            id: &str,
+            preflight: Result<(), ShellError>,
+            answer: Result<ProcessIdDto, ShellError>,
+        ) -> (Result<crate::ipc::dto::SwitchRestartDto, ShellError>, usize) {
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+            let ports = fixture.ports(&inventory);
+            let plan =
+                plan_restart(&Idle, &ports, restart_request(fixture, id, "go")).expect("plan");
+            let spawns = RefCell::new(0_usize);
+            let tracker = RunTracker::default();
+            let slot = begin_step(&tracker).expect("slot");
+            let result = tauri::async_runtime::block_on(conclude_restart(
+                plan,
+                false,
+                slot,
+                AgentPrompt::new("go").expect("prompt"),
+                |_adapter, _prompt| std::future::ready(preflight),
+                |plan| std::future::ready(mark_spawn(&ports, &plan)),
+                |_adapter, _prompt, _origin| {
+                    *spawns.borrow_mut() += 1;
+                    std::future::ready(answer)
+                },
+                |plan, started| std::future::ready(record_spawn(&ports, &plan, started)),
+            ));
+            assert!(tracker.begin_switch().is_ok(), "the slot is free");
+            (result, spawns.into_inner())
+        }
+
+        /// #322: a refusal known to precede any spawn (the approval gate, the
+        /// launch build, the outbox) is checked before the mark, so it
+        /// writes no mark and no outcome, answers its own code and leaves the
+        /// checkpoint restartable.
+        #[test]
+        fn a_refusal_before_any_spawn_writes_no_mark_and_leaves_the_checkpoint_restartable() {
+            for (label, refusal) in [
+                (
+                    "gate",
+                    ShellError::new(
+                        ShellErrorCode::ChangedSinceApproval,
+                        "the executable's content has changed since it was approved",
+                    ),
+                ),
+                (
+                    "launch",
+                    ShellError::new(
+                        ShellErrorCode::PromptNotTypeable,
+                        "the launch cannot be built",
+                    ),
+                ),
+                (
+                    "outbox",
+                    ShellError::new(
+                        ShellErrorCode::OutboxUnavailable,
+                        "the classification policy could not be loaded",
+                    ),
+                ),
+            ] {
+                let fixture = Fixture::new("preflight-refused");
+                let id = prepare_from_finished(&fixture);
+
+                let (result, spawns) =
+                    conclude_preflighted(&fixture, &id, Err(refusal.clone()), Ok(ProcessIdDto(7)));
+
+                let error = result.expect_err("refused");
+                assert_eq!(error.code, refusal.code, "{label}: its own code");
+                assert_eq!(spawns, 0, "{label}: nothing was spawned");
+                assert!(
+                    !mark_file(&fixture, &id).exists(),
+                    "{label}: no started mark"
+                );
+                assert_eq!(fixture.outcome(&id), None, "{label}: no outcome");
+                // A later restart with a valid approval goes through.
+                let retried = restart(&fixture, &id, false, Ok(ProcessIdDto(8)));
+                assert_eq!(retried.spawned.len(), 1, "{label}: restartable");
+                assert_eq!(fixture.outcome(&id).as_deref(), Some("claimed"), "{label}");
+            }
+        }
+
+        /// A spawn that fails once the preflight passed is after the mark:
+        /// the target may have started, so it stays `uncertain`.
+        #[test]
+        fn a_spawn_that_fails_after_the_mark_still_records_uncertain() {
+            let fixture = Fixture::new("spawn-fails-after-mark");
+            let id = prepare_from_finished(&fixture);
+
+            let (result, spawns) = conclude_preflighted(
+                &fixture,
+                &id,
+                Ok(()),
+                Err(ShellError::new(
+                    ShellErrorCode::SpawnFailed,
+                    "the process could not be started",
+                )),
+            );
+
+            let dto = result.expect("concluded");
+            assert_eq!(spawns, 1);
+            assert!(matches!(
+                dto.result,
+                SwitchRestartResultDto::SpawnFailed {
+                    outcome: SwitchOutcomeTag::Uncertain,
+                    ..
+                }
+            ));
+            assert!(mark_file(&fixture, &id).exists(), "the mark stays");
+            assert_eq!(fixture.outcome(&id).as_deref(), Some("uncertain"));
         }
 
         /// Test 1 of the row: a restart of a checkpoint whose target may
@@ -2832,6 +2992,7 @@ mod tests {
                 false,
                 slot,
                 AgentPrompt::new("go").expect("prompt"),
+                |_adapter, _prompt| std::future::ready(Ok(())),
                 |plan| std::future::ready(mark_spawn(&ports, &plan)),
                 |_adapter, _prompt, _origin| std::future::ready(Ok(ProcessIdDto(7))),
                 |plan, started| std::future::ready(record_spawn(&ports, &plan, started)),

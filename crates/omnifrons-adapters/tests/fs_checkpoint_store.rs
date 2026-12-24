@@ -1071,3 +1071,74 @@ fn the_retention_still_prunes_the_oldest_checkpoint_and_list_gives_the_newest_si
     expected.reverse();
     assert_eq!(ids, expected, "newest first");
 }
+
+/// Date `path`'s last modification `age` ago.
+fn age(path: &Path, age: std::time::Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open")
+        .set_modified(std::time::SystemTime::now() - age)
+        .expect("age it");
+}
+
+/// A save reserves its name with an empty file before the sealed text
+/// replaces it: until then, or after a crash in between, the file holds
+/// no checkpoint yet and is not a pending switch.
+#[test]
+fn list_skips_a_zero_length_reservation_and_keeps_a_malformed_text() {
+    let temp = TempDir::new("list-reservation");
+    let dir = temp.store_dir();
+    std::fs::create_dir_all(&dir).expect("store dir");
+    seed(&dir, "checkpoint-5-0", "sealed");
+    seed(&dir, "checkpoint-6-0", "");
+    seed(&dir, "checkpoint-7-0", "not a sealed text");
+
+    assert_eq!(
+        listed(&temp.store()),
+        ["checkpoint-7-0", "checkpoint-5-0"],
+        "the empty reservation is not listed, a malformed text still is"
+    );
+}
+
+/// A reservation left empty by a crash between the reserve and the
+/// replace is reclaimed by a later save once it is older than the grace;
+/// a fresh one may belong to a save still sealing it. A non-empty text is
+/// never removed, however old and malformed.
+#[test]
+fn a_stale_zero_length_reservation_is_reclaimed_by_the_next_save() {
+    let temp = TempDir::new("reclaim-reservation");
+    let dir = temp.store_dir();
+    std::fs::create_dir_all(&dir).expect("store dir");
+    seed(&dir, "checkpoint-1-0", "");
+    seed(&dir, "checkpoint-2-0", "");
+    seed(&dir, "checkpoint-3-0", "not a sealed text");
+    seed(&dir, "checkpoint-4-0", "");
+    let stale = checkpoint_file(&dir, &id("checkpoint-1-0"));
+    let fresh = checkpoint_file(&dir, &id("checkpoint-2-0"));
+    let malformed = checkpoint_file(&dir, &id("checkpoint-3-0"));
+    let foreign = dir.join("notes.checkpoint");
+    std::fs::write(&foreign, "").expect("foreign");
+    age(&stale, std::time::Duration::from_hours(2));
+    age(&malformed, std::time::Duration::from_hours(2));
+    age(&foreign, std::time::Duration::from_hours(2));
+    // Just inside the grace: kept.
+    age(
+        &checkpoint_file(&dir, &id("checkpoint-4-0")),
+        std::time::Duration::from_mins(50),
+    );
+
+    temp.store().save("sealed text").expect("save");
+
+    assert!(!stale.exists(), "a stale empty reservation is reclaimed");
+    assert!(fresh.exists(), "a fresh one is left alone");
+    assert!(
+        checkpoint_file(&dir, &id("checkpoint-4-0")).exists(),
+        "one inside the grace is left alone"
+    );
+    assert!(malformed.exists(), "a non-empty text is never removed");
+    assert!(
+        foreign.exists(),
+        "a name the store does not write is not ours"
+    );
+}

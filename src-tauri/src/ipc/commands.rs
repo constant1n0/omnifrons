@@ -38,8 +38,9 @@ use omnifrons_app::run_outbox::{
 use omnifrons_app::{
     ApprovalStore, ApprovalStoreError, EnvPlan, ExecutableProber, FramePayload, GateDecision,
     HarnessKind, HarnessRequest, InvalidRequest, LaunchPlan, LaunchPlanError, LaunchRequest,
-    LineAssembler, OutputFrame, ProcessId, ProcessOutput, ProcessSupervisor, ProcessTerminalState,
-    StdinPlan, SupervisorError, TerminalChunk, TerminalNormalizer, WorkspaceRoot,
+    LineAssembler, OutputFrame, ProbedExecutable, ProcessId, ProcessOutput, ProcessSupervisor,
+    ProcessTerminalState, StdinPlan, SupervisorError, TerminalChunk, TerminalNormalizer,
+    WorkspaceRoot,
 };
 use omnifrons_domain::adapter::{
     AdapterEvent, AdapterId, AgentPrompt, PromptError, TransportClass,
@@ -1581,6 +1582,89 @@ fn take_launch_ticket(
         .map_err(|refusal| slot_refused(SlotClaim::Launch, refusal))
 }
 
+/// The checks of an adapter launch that precede any process: the managed
+/// `LaunchGate`'s decision on `approval_id` (a read-only re-probe), then the
+/// adapter's own `build_launch` for `workspace` and `prompt`. Both
+/// [`spawn_adapter_harness`] and [`preflight_adapter_launch`] run exactly
+/// these, so the answer a switch's preflight gives is the one the launch
+/// would. `progress` records the launch's stages.
+///
+/// # Errors
+///
+/// The mapped [`DenialReason`] if the gate denies the launch; the mapped
+/// [`LaunchPlanError`] if the adapter's `build_launch` fails.
+async fn check_adapter_launch(
+    app: &AppHandle,
+    adapter_id: &AdapterId,
+    approval_id: ApprovalId,
+    prompt: AgentPrompt,
+    workspace: &WorkspaceRoot,
+    progress: &LaunchProgress,
+) -> Result<(ProbedExecutable, LaunchPlan), ShellError> {
+    progress.reach("gate");
+    let decision = with_gate(
+        app.clone(),
+        || progress.failed("panicked"),
+        move |gate| gate.decide(approval_id),
+    )
+    .await?;
+    let executable = match decision {
+        GateDecision::Allowed { executable, .. } => executable,
+        GateDecision::Denied(reason) => return Err(ShellError::from(reason)),
+    };
+
+    progress.reach("launch-plan");
+    let state = app.state::<AdapterState>();
+    let adapter = state
+        .catalog
+        .get(adapter_id)
+        .expect("adapter_id was already validated via AdapterId::parse against the catalog");
+    let request = LaunchRequest {
+        prompt,
+        workspace: workspace.clone(),
+    };
+    let plan = adapter.build_launch(&request)?;
+    Ok((executable, plan))
+}
+
+/// Every check that can refuse an adapter launch before a process starts,
+/// run without launching: the approval gate, the launch's build and the
+/// outbox's policy. A switch's restart runs it before it marks the switch
+/// started, so a refusal here leaves the checkpoint restartable instead of
+/// concluding it `uncertain` for a target that never ran. Nothing is
+/// created: the run subdirectory is prepared only by the launch itself.
+///
+/// # Errors
+///
+/// [`ShellErrorCode::WorkspaceUnavailable`] if no workspace is active;
+/// [`check_adapter_launch`]'s errors; [`ShellErrorCode::OutboxUnavailable`]
+/// if the project's classification policy cannot be loaded.
+pub(crate) async fn preflight_adapter_launch(
+    app: AppHandle,
+    adapter_id: AdapterId,
+    approval_id: ApprovalId,
+    prompt: AgentPrompt,
+) -> Result<(), ShellError> {
+    let workspace = active_workspace(&app)?;
+    let progress = LaunchProgress::new();
+    check_adapter_launch(
+        &app,
+        &adapter_id,
+        approval_id,
+        prompt,
+        &workspace,
+        &progress,
+    )
+    .await?;
+    let store = app.state::<OutboxState>().policy_store;
+    run_blocking(
+        || progress.failed("panicked"),
+        move || load_outbox_policy(&store, &workspace),
+    )
+    .await?
+    .map(|_policy| ())
+}
+
 /// Validate `adapter_id`/`prompt` and an active workspace, decide (via the
 /// managed `LaunchGate`) whether `approval_id` may launch right now, build
 /// that adapter's own [`LaunchPlan`] for the current workspace and prompt,
@@ -1621,31 +1705,8 @@ async fn spawn_adapter_harness(
     let workspace = active_workspace(&app)?;
     let run_workspace = workspace.clone();
 
-    progress.reach("gate");
-    let decision = with_gate(
-        app.clone(),
-        || progress.failed("panicked"),
-        move |gate| gate.decide(approval_id),
-    )
-    .await?;
-    let executable = match decision {
-        GateDecision::Allowed { executable, .. } => executable,
-        GateDecision::Denied(reason) => return Err(ShellError::from(reason)),
-    };
-
-    progress.reach("launch-plan");
-    let plan = {
-        let state = app.state::<AdapterState>();
-        let adapter = state
-            .catalog
-            .get(&adapter_id)
-            .expect("adapter_id was already validated via AdapterId::parse against the catalog");
-        let request = LaunchRequest {
-            prompt,
-            workspace: workspace.clone(),
-        };
-        adapter.build_launch(&request)?
-    };
+    let (executable, plan) =
+        check_adapter_launch(&app, &adapter_id, approval_id, prompt, &workspace, progress).await?;
 
     // The run subdirectory is prepared before spawn and declared on the
     // plan (HAP-001-R9, R10; spike slice 5): the id is minted here, the
@@ -1779,6 +1840,20 @@ fn remove_empty_run_subdirectory(path: &std::path::Path) {
     }
 }
 
+/// Load the project's classification policy: one that cannot be loaded
+/// blocks a launch as `outbox-unavailable` (HAP-001-R10).
+fn load_outbox_policy(
+    store: &dyn OutboxPolicyStore,
+    workspace: &WorkspaceRoot,
+) -> Result<OutboxPolicy, ShellError> {
+    store.load(workspace).map_err(|_| {
+        ShellError::new(
+            ShellErrorCode::OutboxUnavailable,
+            "the classification policy could not be loaded, so no run subdirectory can be declared",
+        )
+    })
+}
+
 /// Load the project's policy and prepare `run_id`'s subdirectory under
 /// its outbox (HAP-001-R8, R10). A policy that cannot be loaded blocks the
 /// launch as `outbox-unavailable` (HAP-001-R10: an invalid outbox renders
@@ -1789,12 +1864,7 @@ fn prepare_run(
     workspace: &WorkspaceRoot,
     run_id: &RunId,
 ) -> Result<(PreparedRunSubdirectory, OutboxPolicy), ShellError> {
-    let policy = store.load(workspace).map_err(|_| {
-        ShellError::new(
-            ShellErrorCode::OutboxUnavailable,
-            "the classification policy could not be loaded, so no run subdirectory can be declared",
-        )
-    })?;
+    let policy = load_outbox_policy(store, workspace)?;
     let subdirectory = preparer.prepare(workspace, policy.outbox(), run_id)?;
     Ok((subdirectory, policy))
 }
