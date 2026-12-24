@@ -1645,24 +1645,59 @@ pub(crate) async fn preflight_adapter_launch(
     approval_id: ApprovalId,
     prompt: AgentPrompt,
 ) -> Result<(), ShellError> {
-    let workspace = active_workspace(&app)?;
+    bounded_preflight(LAUNCH_BUDGET, move |progress| async move {
+        let workspace = active_workspace(&app)?;
+        check_adapter_launch(
+            &app,
+            &adapter_id,
+            approval_id,
+            prompt,
+            &workspace,
+            &progress,
+        )
+        .await?;
+        let store = app.state::<OutboxState>().policy_store;
+        run_blocking(
+            || progress.failed("panicked"),
+            move || load_outbox_policy(&store, &workspace),
+        )
+        .await?
+        .map(|_policy| ())
+    })
+    .await
+}
+
+/// Runs `check`, a preflight of a launch, under the launch's own watchdog
+/// ([`run_launch_watchdog`]) so it never stays pending: the gate's
+/// re-probe reads an executable, which an unresponsive mount can stall
+/// forever, and before a switch checked it first it ran inside
+/// [`spawn_harness`]'s budget. `check` is handed the progress it records
+/// its steps in. A check that outlasts `budget` answers
+/// [`ShellErrorCode::LaunchTimedOut`] naming the last step reached, and one
+/// that panics [`ShellErrorCode::LaunchPanicked`]; its own result passes
+/// through otherwise. The preflight forks nothing, so a late outcome is
+/// dropped and no child is stopped.
+///
+/// # Errors
+///
+/// `check`'s own errors, or the watchdog's, as above.
+pub(crate) async fn bounded_preflight<Check, Fut>(
+    budget: Duration,
+    check: Check,
+) -> Result<(), ShellError>
+where
+    Check: FnOnce(LaunchProgress) -> Fut,
+    Fut: std::future::Future<Output = Result<(), ShellError>> + Send + 'static,
+{
     let progress = LaunchProgress::new();
-    check_adapter_launch(
-        &app,
-        &adapter_id,
-        approval_id,
-        prompt,
-        &workspace,
-        &progress,
+    run_launch_watchdog(
+        budget,
+        progress.clone(),
+        check(progress),
+        |_late| {},
+        |_id| {},
     )
-    .await?;
-    let store = app.state::<OutboxState>().policy_store;
-    run_blocking(
-        || progress.failed("panicked"),
-        move || load_outbox_policy(&store, &workspace),
-    )
-    .await?
-    .map(|_policy| ())
+    .await
 }
 
 /// Validate `adapter_id`/`prompt` and an active workspace, decide (via the
@@ -2644,11 +2679,11 @@ struct LaunchMarker {
 /// between steps so a panic or a timeout can name where the launch
 /// stopped and stop a child nobody holds. Cloning shares the marker.
 #[derive(Clone, Debug)]
-struct LaunchProgress(Arc<Mutex<LaunchMarker>>);
+pub(crate) struct LaunchProgress(Arc<Mutex<LaunchMarker>>);
 
 impl LaunchProgress {
     /// A marker at `request`: nothing past argument handling has run.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Arc::new(Mutex::new(LaunchMarker {
             step: "request",
             process: None,
@@ -2661,7 +2696,7 @@ impl LaunchProgress {
     }
 
     /// Record that the launch is now at `step`.
-    fn reach(&self, step: &'static str) {
+    pub(crate) fn reach(&self, step: &'static str) {
         self.marker().step = step;
     }
 

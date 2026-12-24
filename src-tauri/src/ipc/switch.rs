@@ -2502,7 +2502,7 @@ mod tests {
     /// store; the application's half is in `omnifrons-app`'s switch tests.
     mod interruption {
         use super::*;
-        use crate::ipc::commands::{run_blocking, task_panicked};
+        use crate::ipc::commands::{bounded_preflight, run_blocking, task_panicked};
 
         /// The one call a [`Faulty`] store fails.
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2835,6 +2835,65 @@ mod tests {
                 assert_eq!(retried.spawned.len(), 1, "{label}: restartable");
                 assert_eq!(fixture.outcome(&id).as_deref(), Some("claimed"), "{label}");
             }
+        }
+
+        /// #334 review: the preflight is bounded like the launch itself. One
+        /// that never returns (a gate re-probe stalled on an unresponsive
+        /// mount) answers `launch-timed-out` within the budget, writes no
+        /// mark and no outcome, frees the slot and leaves the checkpoint
+        /// restartable.
+        #[test]
+        fn a_preflight_that_never_returns_times_out_and_leaves_the_checkpoint_restartable() {
+            let fixture = Fixture::new("preflight-stalls");
+            let id = prepare_from_finished(&fixture);
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+            let ports = fixture.ports(&inventory);
+            let plan =
+                plan_restart(&Idle, &ports, restart_request(&fixture, &id, "go")).expect("plan");
+            let spawns = RefCell::new(0_usize);
+            let tracker = RunTracker::default();
+            let slot = begin_step(&tracker).expect("slot");
+            let started = std::time::Instant::now();
+
+            // Bounded here too: a preflight that lost its own bound must
+            // fail this test, never hang it.
+            let error = tauri::async_runtime::block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    conclude_restart(
+                        plan,
+                        false,
+                        slot,
+                        AgentPrompt::new("go").expect("prompt"),
+                        |_adapter, _prompt| {
+                            bounded_preflight(std::time::Duration::from_millis(50), |progress| {
+                                progress.reach("gate");
+                                std::future::pending::<Result<(), ShellError>>()
+                            })
+                        },
+                        |plan| std::future::ready(mark_spawn(&ports, &plan)),
+                        |_adapter, _prompt, _origin| {
+                            *spawns.borrow_mut() += 1;
+                            std::future::ready(Ok(ProcessIdDto(7)))
+                        },
+                        |plan, started| std::future::ready(record_spawn(&ports, &plan, started)),
+                    ),
+                )
+                .await
+            })
+            .expect("the restart answered within the test bound: the preflight is bounded")
+            .expect_err("the preflight timed out");
+
+            assert_eq!(error.code, ShellErrorCode::LaunchTimedOut);
+            assert!(error.message.contains("gate"), "{}", error.message);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            assert_eq!(spawns.into_inner(), 0, "nothing was spawned");
+            assert!(!mark_file(&fixture, &id).exists(), "no started mark");
+            assert_eq!(fixture.outcome(&id), None, "no outcome");
+            assert!(tracker.begin_switch().is_ok(), "the slot is free");
+            let retried = restart(&fixture, &id, false, Ok(ProcessIdDto(8)));
+            assert_eq!(retried.spawned.len(), 1, "a second restart proceeds");
+            assert_eq!(fixture.outcome(&id).as_deref(), Some("claimed"));
         }
 
         /// A spawn that fails once the preflight passed is after the mark:
