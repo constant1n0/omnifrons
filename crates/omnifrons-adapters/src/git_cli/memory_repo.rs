@@ -13,6 +13,7 @@ use std::path::Path;
 
 use omnifrons_app::memory_repo::{
     self as port, COMMIT_MESSAGE, MANIFEST_LIMIT_BYTES, MemoryRepoError, MemoryRepoPort,
+    PullInterruptedCause as Cause,
 };
 
 use super::error::GitError;
@@ -169,8 +170,8 @@ enum TakenBack {
     /// The two-tree switch met a lock another Git process holds (the index
     /// lock); the added paths were removed, the rest was not touched.
     LockHeld,
-    /// A step could not complete.
-    Incomplete,
+    /// A step could not complete, for the cause.
+    Incomplete(Cause),
 }
 
 /// A fast-forward merge cut off at its deadline, and what was known before
@@ -324,19 +325,24 @@ impl GitCli {
             && killed_merges_lock(cut.index_lock, cut.killed_at)
             && std::fs::remove_file(cut.index_lock).is_err()
         {
-            return Err(MemoryRepoError::PullInterrupted);
+            return Err(MemoryRepoError::PullInterrupted(Cause::StaleLockKept));
         }
         let Ok(now) = self.resolve_commit(back.repository, "HEAD") else {
-            return Err(MemoryRepoError::PullInterrupted);
+            return Err(MemoryRepoError::PullInterrupted(Cause::HeadUnreadable));
         };
         if now.as_ref() == Some(back.commit) {
             return Ok(port::FastForward::Advanced);
         }
         if now.as_ref() != Some(back.head) {
-            return Err(MemoryRepoError::PullInterrupted);
+            return Err(MemoryRepoError::PullInterrupted(Cause::BranchMoved));
         }
-        self.take_back(back);
-        Err(MemoryRepoError::PullInterrupted)
+        Err(MemoryRepoError::PullInterrupted(
+            match self.take_back(back) {
+                TakenBack::Restored => Cause::CutOff,
+                TakenBack::LockHeld => Cause::TakeBackLockHeld,
+                TakenBack::Incomplete(cause) => cause,
+            },
+        ))
     }
 
     /// The two-tree switch from `commit` to `head`: it restores an index the
@@ -365,13 +371,13 @@ impl GitCli {
     /// neutralizers keep every external filter driver off, as for the merge.
     /// Anything else was put there
     /// meanwhile (the user, another Git process) and stays. `false` when a
-    /// file stays, or one cannot be compared.
-    fn remove_added(&self, back: &TakeBack<'_>) -> bool {
+    /// file stays, or one cannot be compared, for the cause.
+    fn remove_added(&self, back: &TakeBack<'_>) -> Result<(), Cause> {
         if back.added.is_empty() {
-            return true;
+            return Ok(());
         }
         let Ok(blobs) = self.added_blobs(back) else {
-            return false;
+            return Err(Cause::AddedPathsNotComparable);
         };
         // The files standing at added paths, in a fixed order.
         let mut standing: Vec<(&Vec<u8>, std::path::PathBuf)> = Vec::new();
@@ -381,13 +387,13 @@ impl GitCli {
             // Never through a link: the check before the merge refused one,
             // so a link here now was made meanwhile.
             if leading_symlink(back.repository, path) {
-                return false;
+                return Err(Cause::AddedPathNotAFile);
             }
             // A name this platform cannot spell is not known to be absent
             // (the old take-back skipped it silently): the repository needs
             // a look.
             let Some(on_disk) = in_tree(back.repository, path) else {
-                return false;
+                return Err(Cause::AddedPathsNotComparable);
             };
             match on_disk.symlink_metadata() {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -399,15 +405,15 @@ impl GitCli {
                 Ok(meta) if meta.is_file() => standing.push((path, on_disk)),
                 // Unreadable, or a link or special file: never the merge's
                 // blob.
-                _ => return false,
+                _ => return Err(Cause::AddedPathNotAFile),
             }
         }
         if standing.is_empty() {
-            return true;
+            return Ok(());
         }
         // `--stdin-paths` reads one path per line.
         if standing.iter().any(|(path, _)| path.contains(&b'\n')) {
-            return false;
+            return Err(Cause::AddedPathsNotComparable);
         }
         let input: Vec<u8> = standing
             .iter()
@@ -419,26 +425,26 @@ impl GitCli {
                 .args(["hash-object", "--stdin-paths"])
                 .stdin(input),
         ) else {
-            return false;
+            return Err(Cause::AddedPathsNotComparable);
         };
         let printed = String::from_utf8_lossy(&hashed);
         let ids: Vec<&str> = printed.lines().collect();
         if ids.len() != standing.len() {
-            return false;
+            return Err(Cause::AddedPathsNotComparable);
         }
-        let mut all = true;
+        let mut outcome = Ok(());
         for ((path, on_disk), id) in standing.iter().zip(ids) {
             if blobs.get(*path).is_some_and(|blob| blob == id) {
                 if let Err(error) = std::fs::remove_file(on_disk)
                     && error.kind() != std::io::ErrorKind::NotFound
                 {
-                    all = false;
+                    outcome = Err(Cause::AddedFileNotRemoved);
                 }
             } else {
-                all = false;
+                outcome = Err(Cause::ContentMismatch);
             }
         }
-        all
+        outcome
     }
 
     /// The blob the pull adds at each added path (`diff --raw -z`, the
@@ -501,7 +507,8 @@ impl GitCli {
                 Ok(taken_back) if taken_back.success() || taken_back.stderr.contains(LOCK_HELD) => {
                     MemoryRepoError::Busy
                 }
-                Ok(_) | Err(_) => MemoryRepoError::PullInterrupted,
+                Ok(_) => MemoryRepoError::PullInterrupted(Cause::LockSwitchFailed),
+                Err(_) => MemoryRepoError::PullInterrupted(Cause::SwitchNotRun),
             };
         }
         // Any other failure (a file it could not write) may have left the
@@ -515,7 +522,8 @@ impl GitCli {
             // neither "local changes in the way" nor "Git is unavailable".
             TakenBack::Restored => MemoryRepoError::PullFailed,
             // The tree may hold part of the pull: the repository needs a look.
-            TakenBack::LockHeld | TakenBack::Incomplete => MemoryRepoError::PullInterrupted,
+            TakenBack::LockHeld => MemoryRepoError::PullInterrupted(Cause::TakeBackLockHeld),
+            TakenBack::Incomplete(cause) => MemoryRepoError::PullInterrupted(cause),
         }
     }
 
@@ -529,17 +537,17 @@ impl GitCli {
     fn take_back(&self, back: &TakeBack<'_>) -> TakenBack {
         // The added paths first: nothing stood there before the merge, and
         // the switch below refuses to remove a file the index does not hold.
-        if !self.remove_added(back) {
-            return TakenBack::Incomplete;
+        if let Err(cause) = self.remove_added(back) {
+            return TakenBack::Incomplete(cause);
         }
         let Ok(switched) = self.switch_back(back) else {
-            return TakenBack::Incomplete;
+            return TakenBack::Incomplete(Cause::SwitchNotRun);
         };
         if !switched.success() {
             return if switched.stderr.contains(LOCK_HELD) {
                 TakenBack::LockHeld
             } else {
-                TakenBack::Incomplete
+                TakenBack::Incomplete(Cause::SwitchFailed)
             };
         }
         let restore: Vec<u8> = back
@@ -556,7 +564,7 @@ impl GitCli {
                     .stdin(restore),
             );
             if !rewritten.is_ok_and(|finished| finished.success()) {
-                return TakenBack::Incomplete;
+                return TakenBack::Incomplete(Cause::RestoreIncomplete);
             }
         }
         TakenBack::Restored

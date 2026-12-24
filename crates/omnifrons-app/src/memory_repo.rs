@@ -12,6 +12,57 @@ pub const MANIFEST_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
 /// The fixed commit message of a memory commit.
 pub const COMMIT_MESSAGE: &str = "sync engram memories";
 
+/// Why a pull answered [`MemoryRepoError::PullInterrupted`]. Typed and
+/// path-free: it names the step that could not complete, never a path,
+/// Git's message or a URL, so it is safe to log or show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PullInterruptedCause {
+    /// The merge was cut off at its deadline; what it wrote was taken back
+    /// as far as it could be.
+    #[error("cut off at its deadline")]
+    CutOff,
+    /// The killed merge's index lock could not be removed.
+    #[error("the killed merge's index lock stays")]
+    StaleLockKept,
+    /// The branch head could not be read after the cut-off.
+    #[error("the branch head could not be read")]
+    HeadUnreadable,
+    /// The branch is neither where the pull started nor where it ends.
+    #[error("the branch moved elsewhere")]
+    BranchMoved,
+    /// The files at the added paths could not be compared with the pulled
+    /// blobs (a name this platform cannot spell, a failed listing or hash).
+    #[error("the added files could not be compared")]
+    AddedPathsNotComparable,
+    /// A link, special file or unreadable entry stands at an added path.
+    #[error("a non-file entry stands at an added path")]
+    AddedPathNotAFile,
+    /// A file at an added path has other content than the pulled blob (made
+    /// meanwhile), so it stays.
+    #[error("a file at an added path differs from the pulled content")]
+    ContentMismatch,
+    /// A file that matched the pulled blob could not be removed.
+    #[error("an added file could not be removed")]
+    AddedFileNotRemoved,
+    /// The two-tree switch could not be run.
+    #[error("the take-back switch could not run")]
+    SwitchNotRun,
+    /// The two-tree switch ran and failed for a reason other than a lock.
+    #[error("the take-back switch failed")]
+    SwitchFailed,
+    /// The merge failed on a lock another process holds and the take-back
+    /// switch, which should have found the same lock, failed or could not
+    /// run.
+    #[error("the take-back switch failed while a lock was held")]
+    LockSwitchFailed,
+    /// The take-back switch met a lock another Git process holds.
+    #[error("the take-back met a lock another process holds")]
+    TakeBackLockHeld,
+    /// The pulled paths could not all be rewritten.
+    #[error("the pulled paths could not be rewritten")]
+    RestoreIncomplete,
+}
+
 /// Why a memory repository operation failed. Closed: its text never
 /// carries a path, a URL or a remote's answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -91,8 +142,12 @@ pub enum MemoryRepoError {
     /// failed and what it had written could not be taken back completely.
     /// What it wrote was taken back as far as it could be; the repository
     /// may need attention before the next pull.
-    #[error("the pull of the memory repository was cut off or interrupted")]
-    PullInterrupted,
+    ///
+    /// The cause is a typed, path-free reason kept for diagnostics; it never
+    /// carries a path, Git's message or a URL, and the shell answers every
+    /// cause with the same code.
+    #[error("the pull of the memory repository was cut off or interrupted ({0})")]
+    PullInterrupted(PullInterruptedCause),
     /// The fast-forward failed for a reason other than its deadline, a lock
     /// another Git process holds, local changes in the way or a moved
     /// branch, and everything it had written was taken back: the working

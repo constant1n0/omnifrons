@@ -859,7 +859,8 @@ fn repo_error(error: MemoryRepoError) -> ShellError {
             "the memory repository has local changes the remote's would overwrite; publish or \
              set them aside first (nothing was changed)",
         ),
-        E::PullInterrupted => (
+        // Every cause answers alike: the cause is a diagnostic, not a wire code.
+        E::PullInterrupted(_) => (
             C::MemoryPullInterrupted,
             "the pull of the memory repository did not finish (it ran out of time, or failed and what \
              it had written could not be taken back completely); what it had written was taken \
@@ -3738,10 +3739,41 @@ mod tests {
     /// attention, never that nothing changed (#306).
     #[test]
     fn a_cut_off_pull_says_the_repository_may_need_attention() {
-        let error = super::repo_error(MemoryRepoError::PullInterrupted);
+        let error = super::repo_error(MemoryRepoError::PullInterrupted(
+            omnifrons_app::memory_repo::PullInterruptedCause::CutOff,
+        ));
         assert_eq!(error.code, ShellErrorCode::MemoryPullInterrupted);
         assert!(error.message.contains("git"), "{}", error.message);
         assert!(!error.message.contains("nothing was"), "{}", error.message);
+    }
+
+    /// Every cause of an interrupted pull maps to the same wire code and
+    /// message: the cause is kept for diagnostics, never sent.
+    #[test]
+    fn every_pull_interrupted_cause_maps_to_one_code() {
+        use omnifrons_app::memory_repo::PullInterruptedCause as Cause;
+        for cause in [
+            Cause::CutOff,
+            Cause::StaleLockKept,
+            Cause::HeadUnreadable,
+            Cause::BranchMoved,
+            Cause::AddedPathsNotComparable,
+            Cause::AddedPathNotAFile,
+            Cause::ContentMismatch,
+            Cause::AddedFileNotRemoved,
+            Cause::SwitchNotRun,
+            Cause::SwitchFailed,
+            Cause::LockSwitchFailed,
+            Cause::TakeBackLockHeld,
+            Cause::RestoreIncomplete,
+        ] {
+            let error = super::repo_error(MemoryRepoError::PullInterrupted(cause));
+            assert_eq!(
+                error.code,
+                ShellErrorCode::MemoryPullInterrupted,
+                "{cause:?}"
+            );
+        }
     }
 
     /// A panic in the receive task says nothing about what was done.

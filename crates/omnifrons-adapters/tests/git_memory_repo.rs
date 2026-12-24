@@ -19,6 +19,9 @@ use omnifrons_app::memory_repo::{
     MANIFEST_LIMIT_BYTES, MemoryRepoError, MemoryRepoPort, PushOutcome, PushTarget,
     UpstreamManifest,
 };
+// Only the Unix-only take-back tests name a cause.
+#[cfg(unix)]
+use omnifrons_app::memory_repo::PullInterruptedCause as Cause;
 
 use support::{Sandbox, write};
 
@@ -710,7 +713,7 @@ fn a_failed_fast_forward_leaves_an_added_path_holding_other_content() {
 
     assert_eq!(
         cli.fast_forward(&f.work, &tip),
-        Err(MemoryRepoError::PullInterrupted)
+        Err(MemoryRepoError::PullInterrupted(Cause::ContentMismatch))
     );
 
     assert_eq!(head(s, &f.work), before);
@@ -737,7 +740,7 @@ fn a_cut_off_fast_forward_leaves_an_added_path_holding_other_content() {
 
     assert_eq!(
         hanging.fast_forward(&f.work, &tip),
-        Err(MemoryRepoError::PullInterrupted)
+        Err(MemoryRepoError::PullInterrupted(Cause::ContentMismatch))
     );
 
     assert_eq!(head(s, &f.work), before);
@@ -787,8 +790,14 @@ fn the_take_back_compares_added_files_as_the_checkout_converted_them() {
         "the CRLF file the merge wrote is removed"
     );
     drop(read_only);
+}
 
-    // A file at an added path whose content differs after the conversion.
+/// The other half of the CRLF comparison needs no read-only directory, so it
+/// runs for every user, root included: a file at an added path whose content
+/// differs after the checkout's conversion is not the merge's and stays.
+#[cfg(unix)]
+#[test]
+fn content_that_differs_after_crlf_conversion_stays() {
     let (g, before, tip) = pull_adding_a_file("ff-crlf-other");
     let s = &g.sandbox;
     s.git(&g.work, &["config", "core.autocrlf", "true"]);
@@ -802,7 +811,7 @@ fn the_take_back_compares_added_files_as_the_checkout_converted_them() {
     let cli = s.cli_with_program_dir(&wrapper);
     assert_eq!(
         cli.fast_forward(&g.work, &tip),
-        Err(MemoryRepoError::PullInterrupted)
+        Err(MemoryRepoError::PullInterrupted(Cause::ContentMismatch))
     );
     assert_eq!(head(s, &g.work), before);
     assert_eq!(
@@ -856,7 +865,7 @@ fn a_lock_failure_whose_switch_fails_is_interrupted_not_busy() {
 
     assert_eq!(
         cli.fast_forward(&f.work, &tip),
-        Err(MemoryRepoError::PullInterrupted)
+        Err(MemoryRepoError::PullInterrupted(Cause::LockSwitchFailed))
     );
     assert_eq!(head(s, &f.work), before);
 }
@@ -902,7 +911,7 @@ fn a_failed_fast_forward_whose_take_back_cannot_complete_is_interrupted() {
 
     assert_eq!(
         cli.fast_forward(&f.work, &tip),
-        Err(MemoryRepoError::PullInterrupted)
+        Err(MemoryRepoError::PullInterrupted(Cause::RestoreIncomplete))
     );
     assert_eq!(head(s, &f.work), before, "the branch did not move");
     assert!(
@@ -1054,7 +1063,7 @@ fn a_fast_forward_cut_off_at_its_deadline_is_taken_back() {
 
     assert_eq!(
         hanging.fast_forward(&f.work, &tip),
-        Err(MemoryRepoError::PullInterrupted)
+        Err(MemoryRepoError::PullInterrupted(Cause::CutOff))
     );
     assert_eq!(head(s, &f.work), before);
     assert!(
@@ -1103,7 +1112,7 @@ fn a_fast_forward_cut_off_after_its_checkout_is_taken_back() {
 
     assert_eq!(
         hanging.fast_forward(&f.work, &tip),
-        Err(MemoryRepoError::PullInterrupted)
+        Err(MemoryRepoError::PullInterrupted(Cause::CutOff))
     );
     assert_eq!(head(s, &f.work), before);
     assert_eq!(
@@ -1255,7 +1264,7 @@ fn a_cut_off_directory_to_file_pull_is_taken_back() {
     );
     assert_eq!(
         hanging.fast_forward(&f.work, &tip),
-        Err(MemoryRepoError::PullInterrupted)
+        Err(MemoryRepoError::PullInterrupted(Cause::CutOff))
     );
     assert_eq!(head(s, &f.work), before);
     assert_eq!(
@@ -2621,4 +2630,364 @@ fn a_symlink_manifest_at_the_upstream_is_refused() {
         f.cli().manifest_at_upstream(&f.work),
         Err(MemoryRepoError::Unreadable)
     );
+}
+
+/// The take-back's causes (#326): a typed, path-free reason kept for every
+/// `PullInterrupted`. The merge is a wrapper that writes part of the pull
+/// and fails, and `other_cases` makes one later step fail, hang or answer
+/// as a lock.
+#[cfg(unix)]
+fn interrupted_by(
+    label: &str,
+    merge_body: &str,
+    other_cases: &str,
+    timeout: std::time::Duration,
+) -> MemoryRepoError {
+    let (f, before, tip) = pull_adding_a_file(label);
+    let s = &f.sandbox;
+    let wrapper = failing_merge_git(s, "cause-git", merge_body, 1, other_cases);
+    let cli = s.cli_with_program_dir_and_timeout(&wrapper, timeout);
+    let answer = cli.fast_forward(&f.work, &tip);
+    assert_eq!(head(s, &f.work), before, "the branch did not move");
+    answer.expect_err("the pull did not finish")
+}
+
+#[cfg(unix)]
+const MERGE_FAILS: &str = "echo 'error: unable to write' >&2";
+
+#[cfg(unix)]
+const GIT_LOCK_MESSAGE: &str =
+    "echo \"fatal: Unable to create '$PWD/.git/index.lock': File exists.\" >&2";
+
+/// The two-tree switch ran and failed for a reason other than a lock.
+#[cfg(unix)]
+#[test]
+fn a_failed_take_back_switch_is_kept_as_its_cause() {
+    let error = interrupted_by(
+        "cause-switch-failed",
+        MERGE_FAILS,
+        "  *\" read-tree \"*)\n    echo 'fatal: unable to switch' >&2\n    exit 128 ;;\n",
+        std::time::Duration::from_secs(30),
+    );
+    assert_eq!(error, MemoryRepoError::PullInterrupted(Cause::SwitchFailed));
+}
+
+/// The switch met a lock another Git process holds, after a merge that
+/// failed for another reason.
+#[cfg(unix)]
+#[test]
+fn a_take_back_switch_that_meets_a_lock_is_kept_as_its_cause() {
+    let error = interrupted_by(
+        "cause-switch-lock",
+        MERGE_FAILS,
+        &format!("  *\" read-tree \"*)\n    {GIT_LOCK_MESSAGE}\n    exit 128 ;;\n"),
+        std::time::Duration::from_secs(30),
+    );
+    assert_eq!(
+        error,
+        MemoryRepoError::PullInterrupted(Cause::TakeBackLockHeld)
+    );
+}
+
+/// A switch that cannot run (here, one that runs past its deadline) is its
+/// own cause, after either kind of failed merge.
+#[cfg(unix)]
+#[test]
+fn a_take_back_switch_that_cannot_run_is_kept_as_its_cause() {
+    let hang = "  *\" read-tree \"*)\n    exec sleep 60 ;;\n";
+    for (label, merge_body) in [
+        ("cause-not-run", MERGE_FAILS),
+        ("cause-not-run-lock", GIT_LOCK_MESSAGE),
+    ] {
+        let error = interrupted_by(label, merge_body, hang, std::time::Duration::from_secs(5));
+        assert_eq!(
+            error,
+            MemoryRepoError::PullInterrupted(Cause::SwitchNotRun),
+            "{label}"
+        );
+    }
+}
+
+/// The added files cannot be listed, so none is compared or removed.
+#[cfg(unix)]
+#[test]
+fn a_take_back_that_cannot_list_the_added_files_is_kept_as_its_cause() {
+    let error = interrupted_by(
+        "cause-not-comparable",
+        "printf 'theirs\\n' > added.txt\n    echo 'error: unable to write' >&2",
+        "  *\" diff \"*\"--no-abbrev\"*)\n    exit 1 ;;\n",
+        std::time::Duration::from_secs(30),
+    );
+    assert_eq!(
+        error,
+        MemoryRepoError::PullInterrupted(Cause::AddedPathsNotComparable)
+    );
+}
+
+/// A file the merge wrote that the take-back may remove, in a directory
+/// that became read-only: it stays, and the cause says it could not go.
+#[cfg(unix)]
+#[test]
+fn an_added_file_that_cannot_be_removed_is_kept_as_its_cause() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let f = Fixture::new("cause-not-removed");
+    let s = &f.sandbox;
+    write(&f.work, "z/keep.txt", b"keep\n");
+    s.git(&f.work, &["add", "-A"]);
+    s.git(&f.work, &["commit", "-q", "-m", "tracked"]);
+    s.git(&f.work, &["push", "-q", "origin", "main"]);
+    let other = f.other();
+    write(&other, "z/added.txt", b"theirs\n");
+    s.git(&other, &["add", "-A"]);
+    s.git(&other, &["commit", "-q", "-m", "remote"]);
+    s.git(&other, &["push", "-q", "origin", "main"]);
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    // A directory permission does not stop root: the failure cannot be made.
+    let Some(probe) = ReadOnlyDir::new(f.work.join("z")) else {
+        return;
+    };
+    drop(probe);
+    let wrapper = failing_merge_git(
+        s,
+        "read-only-git",
+        "printf 'theirs\\n' > z/added.txt\n    chmod 555 z\n    echo 'error: unable to write' >&2",
+        1,
+        "",
+    );
+    let cli = s.cli_with_program_dir(&wrapper);
+
+    let answer = cli.fast_forward(&f.work, &tip);
+    std::fs::set_permissions(f.work.join("z"), std::fs::Permissions::from_mode(0o755))
+        .expect("writable again");
+
+    assert_eq!(
+        answer,
+        Err(MemoryRepoError::PullInterrupted(Cause::AddedFileNotRemoved))
+    );
+    assert_eq!(head(s, &f.work), before);
+    assert!(f.work.join("z/added.txt").exists(), "the file stays");
+}
+
+/// A cut-off merge whose killed lock cannot be removed (here a directory
+/// stands where the lock file would) leaves it, and says so.
+#[cfg(unix)]
+#[test]
+fn a_cut_off_lock_that_cannot_be_removed_is_kept_as_its_cause() {
+    let (f, before, tip) = pull_adding_a_file("cause-stale-lock");
+    let s = &f.sandbox;
+    let hanging = s.cli_with_program_dir_and_timeout(
+        &hanging_git(
+            s,
+            "stale-lock-git",
+            "mkdir .git/index.lock\n    : > .git/index.lock/held",
+        ),
+        std::time::Duration::from_secs(5),
+    );
+
+    assert_eq!(
+        hanging.fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullInterrupted(Cause::StaleLockKept))
+    );
+    assert_eq!(head(s, &f.work), before);
+}
+
+/// A cut-off merge after which the branch head cannot be read.
+#[cfg(unix)]
+#[test]
+fn a_cut_off_whose_head_cannot_be_read_is_kept_as_its_cause() {
+    let (f, _before, tip) = pull_adding_a_file("cause-head-unreadable");
+    let s = &f.sandbox;
+    let hanging = s.cli_with_program_dir_and_timeout(
+        &hanging_git(s, "head-git", "printf 'garbage\\n' > .git/HEAD"),
+        std::time::Duration::from_secs(5),
+    );
+
+    assert_eq!(
+        hanging.fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullInterrupted(Cause::HeadUnreadable))
+    );
+}
+
+/// A cut-off merge after which the branch is neither at `head` nor at the
+/// pulled commit: nothing is taken back.
+#[cfg(unix)]
+#[test]
+fn a_cut_off_that_leaves_the_branch_elsewhere_is_kept_as_its_cause() {
+    let (f, before, tip) = pull_adding_a_file("cause-branch-moved");
+    let s = &f.sandbox;
+    let hanging = s.cli_with_program_dir_and_timeout(
+        &hanging_git(s, "moved-git", "\"$REAL\" update-ref HEAD HEAD~1"),
+        std::time::Duration::from_secs(5),
+    );
+
+    assert_eq!(
+        hanging.fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullInterrupted(Cause::BranchMoved))
+    );
+    assert_ne!(head(s, &f.work), before, "the branch was moved elsewhere");
+}
+
+/// docs/roaming-and-engram-sync.md: a pulled symbolic link at an added path
+/// is left in place, never removed, and the answer is `PullInterrupted`.
+#[cfg(unix)]
+#[test]
+fn a_pulled_symlink_at_an_added_path_is_left_in_place() {
+    let f = Fixture::new("ff-added-symlink");
+    let s = &f.sandbox;
+    publish_manifest(s, &f.work, b"{\"base\":1}\n");
+    let other = f.other();
+    std::os::unix::fs::symlink("elsewhere", other.join("added.txt")).expect("symlink");
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    let wrapper = failing_merge_git(
+        s,
+        "symlink-git",
+        "ln -s elsewhere added.txt\n    echo 'error: unable to write' >&2",
+        1,
+        "",
+    );
+    let cli = s.cli_with_program_dir(&wrapper);
+
+    assert_eq!(
+        cli.fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullInterrupted(Cause::AddedPathNotAFile))
+    );
+
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(
+        std::fs::read_link(f.work.join("added.txt")).expect("the link stays"),
+        Path::new("elsewhere")
+    );
+}
+
+/// A fixture whose upstream adds `.gitattributes` (`attributes`) and
+/// `added.txt` (`theirs`), fetched.
+#[cfg(unix)]
+fn pull_adding_attributes(label: &str, attributes: &[u8]) -> (Fixture, String, String) {
+    let f = Fixture::new(label);
+    let s = &f.sandbox;
+    let other = f.other();
+    write(&other, ".gitattributes", attributes);
+    write(&other, "added.txt", b"theirs\n");
+    s.git(&other, &["add", "-A"]);
+    s.git(&other, &["commit", "-q", "-m", "attributes"]);
+    s.git(&other, &["push", "-q", "origin", "main"]);
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    (f, before, tip)
+}
+
+/// A pull that adds a `.gitattributes` which changes how an added file is
+/// checked out (`eol=crlf`). The take-back hashes with the attributes of
+/// the tree as it stands. When the merge failed before it wrote the
+/// attributes, a CRLF file does not hash to the pulled blob: it stays and
+/// the answer is conservative. When both were written, both are removed.
+/// Nothing else is touched either way.
+#[cfg(unix)]
+#[test]
+fn a_pull_adding_attributes_is_taken_back_conservatively() {
+    let attributes = b"added.txt text eol=crlf\n";
+    let crlf = "printf 'theirs\\r\\n' > added.txt";
+
+    let (f, before, tip) = pull_adding_attributes("ff-attrs-missing", attributes);
+    let s = &f.sandbox;
+    write(&f.work, "unrelated.txt", b"mine\n");
+    let wrapper = failing_merge_git(
+        s,
+        "attrs-missing-git",
+        &format!("{crlf}\n    echo 'error: unable to write' >&2"),
+        1,
+        "",
+    );
+    assert_eq!(
+        s.cli_with_program_dir(&wrapper).fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullInterrupted(Cause::ContentMismatch)),
+        "the attributes the take-back sees differ from the merge's"
+    );
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(
+        std::fs::read(f.work.join("added.txt")).expect("the file stays"),
+        b"theirs\r\n"
+    );
+    assert_eq!(
+        std::fs::read(f.work.join("unrelated.txt")).expect("untouched"),
+        b"mine\n"
+    );
+
+    let (f, before, tip) = pull_adding_attributes("ff-attrs-written", attributes);
+    let s = &f.sandbox;
+    write(&f.work, "unrelated.txt", b"mine\n");
+    let wrapper = failing_merge_git(
+        s,
+        "attrs-written-git",
+        &format!(
+            "printf 'added.txt text eol=crlf\\n' > .gitattributes\n    {crlf}\n    \
+             echo 'error: unable to write' >&2"
+        ),
+        1,
+        "",
+    );
+    assert_eq!(
+        s.cli_with_program_dir(&wrapper).fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullFailed),
+        "both files are the merge's own"
+    );
+    assert_eq!(head(s, &f.work), before);
+    assert!(!f.work.join(".gitattributes").exists());
+    assert!(!f.work.join("added.txt").exists());
+    assert_eq!(
+        std::fs::read(f.work.join("unrelated.txt")).expect("untouched"),
+        b"mine\n"
+    );
+}
+
+/// A filter driver marked `required` in the repository config never runs
+/// during the take-back (the neutralizers switch it and its `required`
+/// off), and the take-back still removes what the merge wrote.
+#[cfg(unix)]
+#[test]
+fn a_required_filter_driver_never_runs_in_the_take_back() {
+    let (f, before, tip) = pull_adding_attributes("ff-required-filter", b"added.txt filter=mtg\n");
+    let s = &f.sandbox;
+    let marker = s.path("mtg-filter-marker");
+    for (key, value) in [
+        (
+            "filter.mtg.clean",
+            format!("sh -c 'echo ran >> {}; cat'", marker.display()),
+        ),
+        (
+            "filter.mtg.smudge",
+            format!("sh -c 'echo ran >> {}; cat'", marker.display()),
+        ),
+        ("filter.mtg.required", "true".to_owned()),
+    ] {
+        s.git(&f.work, &["config", key, &value]);
+    }
+    let wrapper = failing_merge_git(
+        s,
+        "required-filter-git",
+        "printf 'added.txt filter=mtg\\n' > .gitattributes\n    printf 'theirs\\n' > added.txt\n    \
+         echo 'error: unable to write' >&2",
+        1,
+        "",
+    );
+
+    assert_eq!(
+        s.cli_with_program_dir(&wrapper).fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullFailed)
+    );
+
+    assert!(!marker.exists(), "the required filter driver ran");
+    assert_eq!(head(s, &f.work), before);
+    assert!(!f.work.join(".gitattributes").exists());
+    assert!(!f.work.join("added.txt").exists());
 }
