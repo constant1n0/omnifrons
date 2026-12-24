@@ -13,7 +13,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use omnifrons_adapters::git_cli::{GitCli, GitCliOptions, GitEnv, ObjectId};
+use omnifrons_adapters::git_cli::{GitCli, GitCliOptions, GitEnv, GitError, ObjectId};
 
 /// Variables the test-side `git` must not inherit from the test runner.
 const SCRUBBED: [&str; 14] = [
@@ -59,7 +59,7 @@ impl Sandbox {
         for dir in [&home, &xdg, &scratch] {
             std::fs::create_dir_all(dir).expect("sandbox dir");
         }
-        let cli = cli(&home, &xdg, scratch, local, network, None, true);
+        let cli = cli(&home, &xdg, &scratch, local, network, None, true);
         Self {
             root,
             home,
@@ -83,7 +83,7 @@ impl Sandbox {
         cli(
             &self.home,
             &self.xdg,
-            scratch,
+            &scratch,
             timeout,
             timeout,
             Some(dir),
@@ -98,7 +98,7 @@ impl Sandbox {
         let scratch = self.root.join("scratch");
         let timeout = Duration::from_secs(30);
         cli(
-            &self.home, &self.xdg, scratch, timeout, timeout, None, false,
+            &self.home, &self.xdg, &scratch, timeout, timeout, None, false,
         )
     }
 
@@ -196,7 +196,7 @@ impl Sandbox {
 fn cli(
     home: &Path,
     xdg: &Path,
-    scratch: PathBuf,
+    scratch: &Path,
     local: Duration,
     network: Duration,
     program_dir: Option<&Path>,
@@ -219,13 +219,102 @@ fn cli(
         .expect("PATH");
         assert!(env.set("PATH", path));
     }
-    GitCli::locate(GitCliOptions {
-        env,
-        scratch_root: scratch,
-        local_timeout: local,
-        network_timeout: network,
+    // `locate` runs `git version`: the first execution of a wrapper script
+    // this test just wrote. See `retry_while_busy` for why that can fail.
+    retry_while_busy(BUSY_ATTEMPTS, BUSY_PAUSE, || {
+        GitCli::locate(GitCliOptions {
+            env: env.clone(),
+            scratch_root: scratch.to_path_buf(),
+            local_timeout: local,
+            network_timeout: network,
+        })
     })
     .expect("git on PATH")
+}
+
+/// How many times a first execution is tried when the kernel reports the
+/// program busy, and the pause between tries: at most about 1 s in total.
+const BUSY_ATTEMPTS: u32 = 20;
+const BUSY_PAUSE: Duration = Duration::from_millis(50);
+
+/// Runs `attempt`, trying again (up to `attempts` runs in all, `pause`
+/// apart) while it fails with `ExecutableFileBusy` (`ETXTBSY`).
+///
+/// A test writes an executable and runs it at once while another test
+/// thread forks: the child inherits the write descriptor of the new file
+/// and holds it until its own `exec`, so `execve` of the file fails with
+/// "Text file busy". The descriptor is gone within microseconds, and once
+/// one execution has succeeded no later one can race again, so retrying
+/// the first execution is enough. Any other result, success or failure, is
+/// returned as it is.
+fn retry_while_busy<T>(
+    attempts: u32,
+    pause: Duration,
+    mut attempt: impl FnMut() -> Result<T, GitError>,
+) -> Result<T, GitError> {
+    let mut tries = 1;
+    loop {
+        match attempt() {
+            Err(GitError::Io {
+                kind: std::io::ErrorKind::ExecutableFileBusy,
+                ..
+            }) if tries < attempts => {
+                tries += 1;
+                std::thread::sleep(pause);
+            }
+            other => return other,
+        }
+    }
+}
+
+fn busy() -> GitError {
+    GitError::Io {
+        operation: "version",
+        kind: std::io::ErrorKind::ExecutableFileBusy,
+        message: "Text file busy (os error 26)".to_owned(),
+    }
+}
+
+#[test]
+fn a_busy_first_execution_is_retried_until_it_succeeds() {
+    let mut runs = 0;
+    let result = retry_while_busy(5, Duration::ZERO, || {
+        runs += 1;
+        if runs <= 2 { Err(busy()) } else { Ok(runs) }
+    });
+    assert!(matches!(result, Ok(3)), "{result:?}");
+    assert_eq!(runs, 3);
+}
+
+#[test]
+fn a_program_that_stays_busy_gives_up_after_the_bound_with_that_error() {
+    let mut runs = 0;
+    let result: Result<(), GitError> = retry_while_busy(5, Duration::ZERO, || {
+        runs += 1;
+        Err(busy())
+    });
+    assert!(
+        matches!(
+            result,
+            Err(GitError::Io {
+                kind: std::io::ErrorKind::ExecutableFileBusy,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(runs, 5);
+}
+
+#[test]
+fn any_other_failure_is_returned_at_once() {
+    let mut runs = 0;
+    let result: Result<(), GitError> = retry_while_busy(5, Duration::ZERO, || {
+        runs += 1;
+        Err(GitError::GitNotFound)
+    });
+    assert!(matches!(result, Err(GitError::GitNotFound)), "{result:?}");
+    assert_eq!(runs, 1);
 }
 
 impl Drop for Sandbox {
