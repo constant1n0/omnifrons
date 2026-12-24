@@ -2540,7 +2540,7 @@ pub enum ShellErrorCode {
     MemoryImportIncomplete,
     /// `memory_receive`: the pull of the memory repository did not finish: it ran out of time and was stopped, or it failed and what it had written could not be taken back completely. What it had written was taken back where it could be; the repository may need attention before the next receive.
     MemoryPullInterrupted,
-    /// `memory_receive`: the pull of the memory repository failed (it could not write its files: a read-only folder, a full disk, a locked file) and everything it had written was taken back; nothing was changed. Fix the cause, then receive again.
+    /// `memory_receive`: the pull of the memory repository failed (for example it could not write its files: a read-only folder, a full disk, a file another program holds open) and everything it had written was taken back; nothing was changed. Check the memory repository, then receive again.
     MemoryPullFailed,
     /// `memory_publish`: the remote is ahead of the memory repository, so the push was refused (non-fast-forward): receive the memory first.
     MemoryReceiveFirst,
@@ -2554,7 +2554,7 @@ pub enum ShellErrorCode {
     MemoryPushRejected,
     /// `memory_publish`: the memory repository has no Git identity (`user.name` and `user.email`).
     MemoryNoIdentity,
-    /// `memory_publish`: the memory repository's ignore rules ignore `.engram` (its manifest) or an untracked file under it (a chunk the manifest lists), so the commit would lack it and nothing is committed.
+    /// `memory_publish`: the memory repository's ignore rules ignore `.engram`'s manifest or an untracked file under `.engram/chunks` (a chunk the manifest lists), so the commit would lack it and nothing is committed.
     MemoryEngramIgnored,
     /// `memory_publish`: another Git process is using the memory repository.
     MemoryRepoBusy,

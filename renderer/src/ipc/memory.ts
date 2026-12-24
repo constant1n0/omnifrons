@@ -457,7 +457,7 @@ export const MEMORY_FAILURE_SENTENCES: Record<MemoryShellCode, string> = {
   'memory-pull-interrupted':
     'The pull of the memory repository did not finish: it ran out of time, or it failed and what it had written could not be taken back completely. What it had written was taken back where it could be. Check the memory repository in Git before you receive again.',
   'memory-pull-failed':
-    'The pull could not write the memory repository’s files, so everything it wrote was taken back and nothing was changed. Check the folder’s permissions and free disk space, then receive again.',
+    'The pull could not finish writing the memory repository’s files (for example a read-only folder, a full disk or a file another program holds open), so everything it wrote was taken back and nothing was changed. Check the memory repository, then receive again.',
   'memory-receive-first':
     'The remote has memory this device has not received. Receive the memory first, then publish again. Your export is recorded on this device.',
   'memory-no-upstream': 'The memory repository needs a branch with an upstream before it can be published.',
@@ -466,7 +466,7 @@ export const MEMORY_FAILURE_SENTENCES: Record<MemoryShellCode, string> = {
   'memory-push-rejected': 'The memory repository’s remote refused the push.',
   'memory-no-identity': 'The memory repository has no Git identity. Set user.name and user.email there.',
   'memory-engram-ignored':
-    'The memory repository’s ignore rules ignore the .engram folder or a file under it, so it cannot be published whole. Nothing was committed or pushed.',
+    'The memory repository’s ignore rules ignore the .engram manifest or a chunk file under .engram, so it cannot be published whole. Nothing was committed or pushed.',
   'memory-repo-busy': 'Another Git process is using the memory repository. Try again in a moment.',
   'memory-repo-unusable':
     'Git is unavailable, or the memory folder is not the top level of a Git repository that can be read.',

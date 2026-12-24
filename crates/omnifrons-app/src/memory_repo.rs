@@ -26,11 +26,14 @@ pub enum MemoryRepoError {
     /// is ever invented.
     #[error("no Git identity is configured; set user.name and user.email")]
     NoIdentity,
-    /// The repository's ignore rules would leave something under `.engram/`
-    /// out of the commit: the manifest (`git check-ignore`) or any other
-    /// untracked file there, a chunk the manifest lists included. Detected
-    /// before anything is staged; nothing is committed.
-    #[error("a file under .engram is ignored by the memory repository's ignore rules")]
+    /// The repository's ignore rules would leave something the manifest
+    /// lists out of the commit: the manifest itself (`git check-ignore`) or
+    /// an untracked file under `.engram/chunks/`. A file ignored elsewhere
+    /// under `.engram/` is the repository's own choice and does not refuse.
+    /// Detected before anything is staged; nothing is committed.
+    #[error(
+        "the manifest or a chunk under .engram is ignored by the memory repository's ignore rules"
+    )]
     EngramIgnored,
     /// Another Git process holds the repository's index lock; nothing was
     /// staged or committed. Retry once it finishes.
@@ -90,11 +93,14 @@ pub enum MemoryRepoError {
     /// may need attention before the next pull.
     #[error("the pull of the memory repository was cut off or interrupted")]
     PullInterrupted,
-    /// The fast-forward failed for a reason other than its deadline, local
-    /// changes in the way or a moved branch (a file it could not write, a
-    /// full disk, a locked file), and everything it had written was taken
-    /// back: the working tree, the index and the branch are as they were.
-    #[error("the pull of the memory repository could not write its files")]
+    /// The fast-forward failed for a reason other than its deadline, a lock
+    /// another Git process holds, local changes in the way or a moved
+    /// branch, and everything it had written was taken back: the working
+    /// tree, the index and the branch are as they were. The cause is not
+    /// read from Git's message; a file it could not write (a read-only
+    /// folder, a full disk, a file another program holds open) is the usual
+    /// one.
+    #[error("the pull of the memory repository failed and was taken back")]
     PullFailed,
 }
 
@@ -417,7 +423,7 @@ pub trait MemoryRepoPort {
     /// - [`MemoryRepoError::NoUpstream`] on a detached `HEAD` or a branch
     ///   without an upstream.
     /// - [`MemoryRepoError::EngramIgnored`] when the manifest, or any
-    ///   untracked file under `.engram/`, is ignored.
+    ///   untracked file under `.engram/chunks/`, is ignored.
     /// - [`MemoryRepoError::Busy`] when another Git process holds the index
     ///   lock, or moved `HEAD` meanwhile. Their commit stays, this one is on
     ///   no branch, and the `.engram/` index entries go back to `HEAD`.

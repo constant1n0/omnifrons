@@ -616,6 +616,128 @@ fn a_failed_fast_forward_keeps_every_local_file_it_did_not_pull() {
     );
 }
 
+/// A `git` wrapper in `dir_name` whose fast-forward merge runs `merge_body`
+/// and then exits with `exit_code`, everything else going to the real Git.
+#[cfg(unix)]
+fn failing_merge_git(s: &Sandbox, dir_name: &str, merge_body: &str, exit_code: u8) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = s.path(dir_name);
+    std::fs::create_dir_all(&dir).expect("wrapper dir");
+    let wrapper = dir.join("git");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nREAL='{real}'\ncase \" $* \" in\n  *\" merge \"*\"--ff-only\"*)\n    \
+             {merge_body}\n    exit {exit_code} ;;\nesac\nexec \"$REAL\" \"$@\"\n",
+            real = s.cli.program().display(),
+        ),
+    )
+    .expect("wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    dir
+}
+
+/// A fixture whose upstream adds `added.txt` (`theirs`) and changes the
+/// manifest, fetched: the work repository and the fetched head.
+#[cfg(unix)]
+fn pull_adding_a_file(label: &str) -> (Fixture, String, String) {
+    let f = Fixture::new(label);
+    let s = &f.sandbox;
+    publish_manifest(s, &f.work, b"{\"base\":1}\n");
+    let other = f.other();
+    write(&other, "added.txt", b"theirs\n");
+    publish_manifest(s, &other, b"{\"remote\":1}\n");
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    (f, before, tip)
+}
+
+/// #317 (review): a merge that fails on a lock another Git process holds
+/// takes back with the two-tree switch alone, which touches nothing while
+/// that process holds the index lock. A file at an added path is then the
+/// other process's own (a concurrent pull of the same upstream), never
+/// removed.
+#[cfg(unix)]
+#[test]
+fn a_merge_failing_on_a_held_index_lock_never_removes_a_file_it_did_not_write() {
+    let (f, before, tip) = pull_adding_a_file("ff-lock-keeps-files");
+    let s = &f.sandbox;
+    write(&f.work, ".git/index.lock", b"");
+    let wrapper = failing_merge_git(
+        s,
+        "lock-git",
+        "printf 'theirs\\n' > added.txt\n    \
+         echo \"fatal: Unable to create '$PWD/.git/index.lock': File exists.\" >&2",
+        128,
+    );
+    let cli = s.cli_with_program_dir(&wrapper);
+
+    assert_eq!(cli.fast_forward(&f.work, &tip), Err(MemoryRepoError::Busy));
+
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(
+        std::fs::read(f.work.join("added.txt")).expect("the other process's file stays"),
+        b"theirs\n"
+    );
+}
+
+/// #317 (review): a file at an added path whose content is not the pulled
+/// blob is not the merge's: it stays, and the answer says the repository
+/// needs a look.
+#[cfg(unix)]
+#[test]
+fn a_failed_fast_forward_leaves_an_added_path_holding_other_content() {
+    let (f, before, tip) = pull_adding_a_file("ff-other-content");
+    let s = &f.sandbox;
+    let wrapper = failing_merge_git(
+        s,
+        "other-content-git",
+        "printf 'someone else\\n' > added.txt\n    echo 'error: unable to write' >&2",
+        1,
+    );
+    let cli = s.cli_with_program_dir(&wrapper);
+
+    assert_eq!(
+        cli.fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullInterrupted)
+    );
+
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(
+        std::fs::read(f.work.join("added.txt")).expect("the file stays"),
+        b"someone else\n"
+    );
+}
+
+/// The same for a merge cut off at its deadline: the take-back is shared.
+#[cfg(unix)]
+#[test]
+fn a_cut_off_fast_forward_leaves_an_added_path_holding_other_content() {
+    let (f, before, tip) = pull_adding_a_file("ff-cut-off-other-content");
+    let s = &f.sandbox;
+    let hanging = s.cli_with_program_dir_and_timeout(
+        &hanging_git(
+            s,
+            "other-content-hang",
+            "printf 'someone else\\n' > added.txt",
+        ),
+        std::time::Duration::from_secs(5),
+    );
+
+    assert_eq!(
+        hanging.fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullInterrupted)
+    );
+
+    assert_eq!(head(s, &f.work), before);
+    assert_eq!(
+        std::fs::read(f.work.join("added.txt")).expect("the file stays"),
+        b"someone else\n"
+    );
+}
+
 /// #317: when the take-back itself cannot complete, the answer is
 /// `PullInterrupted`, with what could be taken back taken back. The merge
 /// is a `git` wrapper that writes an added path and fails, and whose
@@ -645,7 +767,7 @@ fn a_failed_fast_forward_whose_take_back_cannot_complete_is_interrupted() {
         &wrapper,
         format!(
             "#!/bin/sh\nREAL='{real}'\ncase \" $* \" in\n  *\" merge \"*\"--ff-only\"*)\n    \
-             printf 'partial\\n' > added.txt\n    echo 'error: unable to write' >&2\n    \
+             printf 'added\\n' > added.txt\n    echo 'error: unable to write' >&2\n    \
              exit 1 ;;\n  *\" checkout-index \"*)\n    exit 1 ;;\nesac\n\
              exec \"$REAL\" \"$@\"\n",
             real = s.cli.program().display(),
@@ -754,7 +876,7 @@ fn hanging_merge_git(s: &Sandbox) -> PathBuf {
 /// index lock it took.
 #[cfg(unix)]
 const HANGING_PARTIAL: &str = "printf '{\"partial\":1}\\n' > .engram/manifest.json\n    \
-     : > .git/index.lock\n    printf 'partial\\n' > added.txt";
+     : > .git/index.lock\n    printf 'theirs\\n' > added.txt";
 
 /// What a merge cut off after it wrote the index and the working tree, and
 /// before it moved the branch, leaves: the checkout of `commit` complete.
@@ -1003,7 +1125,7 @@ fn a_cut_off_directory_to_file_pull_is_taken_back() {
     let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
         panic!("fetched");
     };
-    let replaced = "rm -r notes\n    printf 'partial\\n' > notes\n    : > .git/index.lock";
+    let replaced = "rm -r notes\n    printf 'a file now\\n' > notes\n    : > .git/index.lock";
     let hanging = s.cli_with_program_dir_and_timeout(
         &hanging_git(s, "dir-to-file-git", replaced),
         std::time::Duration::from_secs(5),
@@ -2114,6 +2236,37 @@ fn an_ignored_chunk_under_engram_is_refused_and_nothing_is_committed() {
         Err(MemoryRepoError::EngramIgnored)
     );
     assert_eq!(head(s, &f.work), before);
+}
+
+/// #315, narrowed: a file a repository deliberately ignores under `.engram/`
+/// outside `chunks/` (a scratch or lock file) never refuses a publish and is
+/// never committed.
+#[test]
+fn an_ignored_scratch_file_under_engram_outside_the_chunks_still_publishes() {
+    let f = Fixture::new("commit-ignored-scratch");
+    let s = &f.sandbox;
+    write(&f.work, ".gitignore", b"*.tmp\n");
+    write(&f.work, ".engram/manifest.json", b"{}\n");
+    write(&f.work, ".engram/chunks/a.jsonl.gz", b"chunk");
+    write(&f.work, ".engram/scratch.tmp", b"scratch");
+
+    let outcome = f.cli().commit_engram(&f.work).expect("commit");
+
+    assert!(
+        matches!(outcome, CommitOutcome::Committed(_)),
+        "{outcome:?}"
+    );
+    let tree = s.git(
+        &f.work,
+        &["ls-tree", "-r", "--name-only", "HEAD", ".engram"],
+    );
+    let mut paths: Vec<&str> = tree.lines().collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [".engram/chunks/a.jsonl.gz", ".engram/manifest.json"]
+    );
+    assert!(f.work.join(".engram/scratch.tmp").exists());
 }
 
 /// #315: a file tracked under `.engram/` that a later ignore rule matches is

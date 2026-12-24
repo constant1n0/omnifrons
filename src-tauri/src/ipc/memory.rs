@@ -841,8 +841,8 @@ fn repo_error(error: MemoryRepoError) -> ShellError {
         ),
         E::EngramIgnored => (
             C::MemoryEngramIgnored,
-            "the memory repository's ignore rules ignore .engram or a file under it, so it cannot be \
-             published whole (nothing was committed or pushed)",
+            "the memory repository's ignore rules ignore the .engram manifest or a chunk file \
+             under .engram, so it cannot be published whole (nothing was committed or pushed)",
         ),
         E::Busy => (
             C::MemoryRepoBusy,
@@ -868,9 +868,10 @@ fn repo_error(error: MemoryRepoError) -> ShellError {
         ),
         E::PullFailed => (
             C::MemoryPullFailed,
-            "the pull of the memory repository could not write its files; what it had written \
-             was taken back (nothing was changed). Check the folder's permissions and free disk \
-             space, then receive again",
+            "the pull of the memory repository could not finish writing its files (for example a \
+             read-only folder, a full disk or a file another program holds open); what it had \
+             written was taken back (nothing was changed). Check the memory repository, then \
+             receive again",
         ),
         E::OperationInProgress => (
             C::MemoryOperationInProgress,
