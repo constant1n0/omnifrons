@@ -790,16 +790,21 @@ pub struct PendingSwitch {
 pub enum PendingEntry {
     /// A checkpoint of the active project that opened.
     Readable(PendingSwitch),
-    /// A checkpoint that could not be read or verified: it can be
-    /// cancelled but never restarted. Its project is unknown, so it is
-    /// listed whatever the workspace. `error` is the one [`restart`] gives
-    /// for it ([`SwitchError::Store`], [`SwitchError::CheckpointUnverified`]
-    /// or [`SwitchError::CheckpointMalformed`]).
+    /// A checkpoint that could not be read or verified: it can never be
+    /// restarted. Its project is unknown, so it is listed whatever the
+    /// workspace. `error` is the one [`restart`] gives for it
+    /// ([`SwitchError::Store`], [`SwitchError::CheckpointUnverified`] or
+    /// [`SwitchError::CheckpointMalformed`]).
     Unreadable {
         /// The checkpoint.
         id: CheckpointId,
         /// Why it did not open.
         error: SwitchError,
+        /// Whether a cancel can conclude it. A cancel reads the outcome and
+        /// the started mark, never the sealed text, so it fails the same way
+        /// when one of those could not be read, and succeeds when only the
+        /// text could not be loaded or verified.
+        cancellable: bool,
     },
 }
 
@@ -830,30 +835,56 @@ pub fn list_pending(
         match pending_entry(ports, &project, &id) {
             Ok(Some(entry)) => pending.push(entry),
             Ok(None) => {}
-            Err(error) => pending.push(PendingEntry::Unreadable { id, error }),
+            Err(Unread { error, cancellable }) => pending.push(PendingEntry::Unreadable {
+                id,
+                error,
+                cancellable,
+            }),
         }
     }
     Ok(pending)
 }
 
+/// Why a checkpoint could not be read, and whether a cancel can still
+/// conclude it.
+struct Unread {
+    error: SwitchError,
+    cancellable: bool,
+}
+
 /// The entry for `id`, or `None` when it is not pending for `project`; an
-/// error for a checkpoint that cannot be read, in the order [`restart`]
-/// reads it: outcome, mark, text.
+/// [`Unread`] for a checkpoint that cannot be read, in the order
+/// [`restart`] reads it: outcome, mark, text. A failure of the outcome or
+/// the mark is not cancellable, as a cancel reads those two first; one of
+/// the text is.
 fn pending_entry(
     ports: &SwitchPorts<'_>,
     project: &Sha256Digest,
     id: &CheckpointId,
-) -> Result<Option<PendingEntry>, SwitchError> {
-    if read(ports.store.outcome(id))?.is_none_or(|outcome| outcome.is_some()) {
+) -> Result<Option<PendingEntry>, Unread> {
+    let record = |error| Unread {
+        error,
+        cancellable: false,
+    };
+    let text_failure = |error| Unread {
+        error,
+        cancellable: true,
+    };
+    if read(ports.store.outcome(id))
+        .map_err(record)?
+        .is_none_or(|outcome| outcome.is_some())
+    {
         return Ok(None);
     }
-    let Some(started) = read(ports.store.is_started(id))? else {
+    let Some(started) = read(ports.store.is_started(id)).map_err(record)? else {
         return Ok(None);
     };
-    let Some(text) = read(ports.store.load(id))? else {
+    let Some(text) = read(ports.store.load(id)).map_err(text_failure)? else {
         return Ok(None);
     };
-    let checkpoint = open(&text, ports.hasher).map_err(open_failure)?;
+    let checkpoint = open(&text, ports.hasher)
+        .map_err(open_failure)
+        .map_err(text_failure)?;
     let facts = checkpoint.facts();
     if facts.project != *project {
         return Ok(None);

@@ -64,9 +64,20 @@ struct Faults {
     /// The read of a checkpoint's outcome, as an outcome file that exists
     /// but cannot be read would answer.
     outcome: bool,
+    /// The read of a checkpoint's sealed text, as a file that exists but
+    /// cannot be loaded (invalid UTF-8, too large, not openable) would
+    /// answer: its outcome and mark stay readable.
+    text: bool,
 }
 
 impl MemoryStore {
+    /// The stored text, whatever the faults: whether the checkpoint is held.
+    fn exists(&self, id: &CheckpointId) -> Result<String, CheckpointStoreError> {
+        Self::index(id)
+            .and_then(|at| self.texts.borrow().get(at).cloned())
+            .ok_or(CheckpointStoreError::NotFound)
+    }
+
     fn index(id: &CheckpointId) -> Option<usize> {
         id.as_str().strip_prefix("checkpoint-")?.parse().ok()
     }
@@ -86,13 +97,15 @@ impl CheckpointStore for MemoryStore {
     }
 
     fn load(&self, id: &CheckpointId) -> Result<String, CheckpointStoreError> {
-        Self::index(id)
-            .and_then(|at| self.texts.borrow().get(at).cloned())
-            .ok_or(CheckpointStoreError::NotFound)
+        let text = self.exists(id)?;
+        if self.faults.borrow().text {
+            return Err(CheckpointStoreError::Unavailable);
+        }
+        Ok(text)
     }
 
     fn outcome(&self, id: &CheckpointId) -> Result<Option<SwitchOutcome>, CheckpointStoreError> {
-        self.load(id)?;
+        self.exists(id)?;
         if self.faults.borrow().outcome {
             return Err(CheckpointStoreError::Unavailable);
         }
@@ -120,7 +133,7 @@ impl CheckpointStore for MemoryStore {
     }
 
     fn mark_started(&self, id: &CheckpointId) -> Result<(), CheckpointStoreError> {
-        self.load(id)?;
+        self.exists(id)?;
         if self.faults.borrow().mark {
             return Err(CheckpointStoreError::Unavailable);
         }
@@ -132,7 +145,7 @@ impl CheckpointStore for MemoryStore {
     }
 
     fn is_started(&self, id: &CheckpointId) -> Result<bool, CheckpointStoreError> {
-        self.load(id)?;
+        self.exists(id)?;
         if self.faults.borrow().started {
             return Err(CheckpointStoreError::Unavailable);
         }
@@ -1208,10 +1221,11 @@ fn an_unreadable_checkpoint_is_listed_with_its_error_and_the_rest_still_are() {
         assert!(entries.contains(&PendingEntry::Unreadable {
             id: tampered.id.clone(),
             error: SwitchError::CheckpointUnverified,
+            cancellable: true,
         }));
         assert!(entries.iter().any(|entry| matches!(
             entry,
-            PendingEntry::Unreadable { id, error: SwitchError::CheckpointMalformed(_) }
+            PendingEntry::Unreadable { id, error: SwitchError::CheckpointMalformed(_), cancellable: true }
                 if *id == malformed.id
         )));
         assert_eq!(
@@ -1235,6 +1249,7 @@ fn a_switch_whose_store_cannot_be_read_is_listed_unreadable() {
         Ok(vec![PendingEntry::Unreadable {
             id: prepared.id,
             error: SwitchError::Store(CheckpointStoreError::Unavailable),
+            cancellable: false,
         }])
     );
 }
@@ -1253,11 +1268,38 @@ fn an_unreadable_outcome_is_listed_unreadable_as_a_restart_answers() {
         Ok(vec![PendingEntry::Unreadable {
             id: prepared.id.clone(),
             error: SwitchError::Store(CheckpointStoreError::Unavailable),
+            cancellable: false,
         }])
     );
     assert_eq!(
         fixture.restart(&prepared.id, "go on").map(|_| ()),
         Err(SwitchError::Store(CheckpointStoreError::Unavailable))
+    );
+}
+
+/// A text that cannot be loaded (invalid UTF-8, over the size bound, a file
+/// that cannot be opened) answers `Unavailable` as an unreadable outcome or
+/// mark does, but a cancel reads only the outcome and the mark, so it can
+/// still conclude the switch: the row is cancellable, and the cancel records
+/// `aborted`. An outcome or a mark that cannot be read is not (#319).
+#[test]
+fn a_text_that_cannot_be_loaded_is_listed_cancellable_and_a_cancel_concludes_it() {
+    let fixture = Fixture::new(unchanged(1));
+    let prepared = fixture.prepare(stopped());
+    fixture.store.faults.borrow_mut().text = true;
+
+    assert_eq!(
+        list_pending(&fixture.ports(), &workspace()),
+        Ok(vec![PendingEntry::Unreadable {
+            id: prepared.id.clone(),
+            error: SwitchError::Store(CheckpointStoreError::Unavailable),
+            cancellable: true,
+        }])
+    );
+    assert_eq!(
+        record_outcome(&fixture.ports(), RestartEnd::Cancelled(&prepared.id)),
+        Ok(SwitchOutcome::Aborted),
+        "the cancel never reads the text"
     );
 }
 

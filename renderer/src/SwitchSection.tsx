@@ -382,10 +382,12 @@ function BriefBlock({ brief }: { brief: string }) {
  * The pending switches (checkpoints with no outcome yet), each with its
  * actions. A readable row can be resumed, which makes it the open switch,
  * or cancelled; an unreadable one can only be cancelled, because nothing may
- * start from a checkpoint that cannot be verified. A row whose store could
- * not be read at all (`checkpoint-store-unavailable`) is not even
- * cancellable: a cancel reads the same files first and fails the same way,
- * so it offers only to read the list again. No path is shown.
+ * start from a checkpoint that cannot be verified. A row is cancellable
+ * only when the shell says so: one whose outcome or started mark could not
+ * be read is not, since a cancel reads those first and fails the same way,
+ * so it offers only to read the list again. A store-unavailable row always
+ * offers that Retry; one whose text alone could not be loaded also keeps
+ * Cancel, which never reads the text. No path is shown.
  */
 function PendingList({
   rows,
@@ -449,16 +451,7 @@ function PendingList({
                   {ERROR_SENTENCES[row.code] ?? 'this checkpoint could not be read.'}{' '}
                 </>
               )}
-              {row.kind === 'unreadable' && row.code === 'checkpoint-store-unavailable' ? (
-                <button
-                  type="button"
-                  aria-label={`Retry listing pending switches for ${id}`}
-                  disabled={actionsDisabled}
-                  onClick={onRetry}
-                >
-                  Retry
-                </button>
-              ) : (
+              {row.kind === 'readable' || row.cancellable ? (
                 <button
                   type="button"
                   aria-label={`Cancel pending switch ${id}`}
@@ -467,6 +460,19 @@ function PendingList({
                 >
                   Cancel
                 </button>
+              ) : null}
+              {row.kind === 'unreadable' && row.code === 'checkpoint-store-unavailable' && (
+                <>
+                  {' '}
+                  <button
+                    type="button"
+                    aria-label={`Retry listing pending switches for ${id}`}
+                    disabled={actionsDisabled}
+                    onClick={onRetry}
+                  >
+                    Retry
+                  </button>
+                </>
               )}
             </li>
           )

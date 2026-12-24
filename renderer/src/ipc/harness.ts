@@ -2923,12 +2923,14 @@ export type SwitchPendingRow =
       started: boolean
     }
   /**
-   * A checkpoint that could not be read or verified: it can be cancelled but
-   * never restarted. `code` is the error a restart of it answers
+   * A checkpoint that could not be read or verified: it can never be
+   * restarted. `code` is the error a restart of it answers
    * (`checkpoint-store-unavailable`, `checkpoint-malformed` or
-   * `checkpoint-unverified`).
+   * `checkpoint-unverified`). `cancellable` says whether a cancel can
+   * conclude it: not when its outcome or started mark could not be read,
+   * since a cancel reads those first and fails the same way.
    */
-  | { kind: 'unreadable'; checkpointId: string; code: ShellErrorCode }
+  | { kind: 'unreadable'; checkpointId: string; code: ShellErrorCode; cancellable: boolean }
 
 /** `switchListPending`'s payload, schema `"omnifrons.switch-pending/1"`: newest first, empty when none. */
 export interface SwitchPending {

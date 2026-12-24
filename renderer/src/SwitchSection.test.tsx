@@ -1192,6 +1192,7 @@ describe('SwitchSection pending list', () => {
     kind: 'unreadable',
     checkpointId: 'checkpoint-5-1',
     code: 'checkpoint-unverified',
+    cancellable: true,
   }
 
   function pendingList(...switches: SwitchPendingRow[]): SwitchPending {
@@ -1383,11 +1384,35 @@ describe('SwitchSection pending list', () => {
     expect(within(cannotRead).getByRole('button', { name: 'Cancel pending switch checkpoint-6-0' })).toBeTruthy()
   })
 
-  it('offers a store-unavailable row no Cancel, since it cannot succeed, but a way to list again', async () => {
+  it('offers a store-unavailable row whose text could not be loaded both Cancel and Retry: a cancel never reads the text', async () => {
+    const textUnavailable: SwitchPendingRow = {
+      kind: 'unreadable',
+      checkpointId: 'checkpoint-8-0',
+      code: 'checkpoint-store-unavailable',
+      cancellable: true,
+    }
+    const calls = await ready((cmd) => {
+      if (cmd === 'switch_list_pending') return pendingList(textUnavailable)
+      if (cmd === 'switch_cancel') {
+        return { schema: 'omnifrons.switch-cancel/1', checkpointId: 'checkpoint-8-0', outcome: 'aborted' }
+      }
+      return null
+    })
+    const [row] = await rows()
+
+    expect(within(row).getAllByRole('button').map((item) => item.textContent)).toEqual(['Cancel', 'Retry'])
+    fireEvent.click(button('Cancel pending switch checkpoint-8-0'))
+
+    await screen.findByRole('region', { name: 'Switch outcome' })
+    expect(switchCalls(calls, 'switch_cancel')).toEqual([{ checkpointId: 'checkpoint-8-0' }])
+  })
+
+  it('offers a store-unavailable row whose outcome or mark could not be read no Cancel, since it cannot succeed, but a way to list again', async () => {
     const unavailable: SwitchPendingRow = {
       kind: 'unreadable',
       checkpointId: 'checkpoint-7-0',
       code: 'checkpoint-store-unavailable',
+      cancellable: false,
     }
     let lists = 0
     const calls = await ready((cmd) => {

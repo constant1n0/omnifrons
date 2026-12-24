@@ -4375,13 +4375,16 @@ pub enum SwitchPendingRowDto {
         /// Whether a started mark exists: the target may have run.
         started: bool,
     },
-    /// A checkpoint that could not be read or verified: it can be cancelled
-    /// but never restarted. `code` is the error a restart of it answers
+    /// A checkpoint that could not be read or verified: it can never be
+    /// restarted. `code` is the error a restart of it answers
     /// (`checkpoint-store-unavailable`, `checkpoint-malformed` or
-    /// `checkpoint-unverified`).
+    /// `checkpoint-unverified`). `cancellable` says whether a cancel can
+    /// conclude it: not when its outcome or started mark could not be read,
+    /// as a cancel reads those first and fails the same way.
     Unreadable {
         checkpoint_id: String,
         code: ShellErrorCode,
+        cancellable: bool,
     },
 }
 
@@ -4408,12 +4411,14 @@ impl SwitchPendingRowDto {
         }
     }
 
-    /// The row for the checkpoint `checkpoint_id`, which failed with `code`.
+    /// The row for the checkpoint `checkpoint_id`, which failed with `code`
+    /// and which a cancel can conclude when `cancellable`.
     #[must_use]
-    pub fn unreadable(checkpoint_id: &str, code: ShellErrorCode) -> Self {
+    pub fn unreadable(checkpoint_id: &str, code: ShellErrorCode, cancellable: bool) -> Self {
         Self::Unreadable {
             checkpoint_id: checkpoint_id.to_string(),
             code,
+            cancellable,
         }
     }
 }
@@ -8704,7 +8709,16 @@ mod tests {
                 SwitchState::Uncertain(vec![SwitchReason::PreviouslyStarted]),
                 true,
             )),
-            SwitchPendingRowDto::unreadable("checkpoint-5-1", ShellErrorCode::CheckpointUnverified),
+            SwitchPendingRowDto::unreadable(
+                "checkpoint-5-1",
+                ShellErrorCode::CheckpointUnverified,
+                true,
+            ),
+            SwitchPendingRowDto::unreadable(
+                "checkpoint-6-0",
+                ShellErrorCode::CheckpointStoreUnavailable,
+                false,
+            ),
         ]);
 
         assert_eq!(
@@ -8735,7 +8749,14 @@ mod tests {
                     {
                         "kind": "unreadable",
                         "checkpointId": "checkpoint-5-1",
-                        "code": "checkpoint-unverified"
+                        "code": "checkpoint-unverified",
+                        "cancellable": true
+                    },
+                    {
+                        "kind": "unreadable",
+                        "checkpointId": "checkpoint-6-0",
+                        "code": "checkpoint-store-unavailable",
+                        "cancellable": false
                     }
                 ]
             })

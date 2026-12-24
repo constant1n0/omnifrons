@@ -855,8 +855,12 @@ pub(crate) fn list_pending_switches(
         .into_iter()
         .map(|entry| match entry {
             PendingEntry::Readable(pending) => SwitchPendingRowDto::readable(&pending),
-            PendingEntry::Unreadable { id, error } => {
-                SwitchPendingRowDto::unreadable(id.as_str(), switch_error(error).code)
+            PendingEntry::Unreadable {
+                id,
+                error,
+                cancellable,
+            } => {
+                SwitchPendingRowDto::unreadable(id.as_str(), switch_error(error).code, cancellable)
             }
         })
         .collect();
@@ -3310,7 +3314,8 @@ mod tests {
                 serde_json::json!({
                     "kind": "unreadable",
                     "checkpointId": tampered,
-                    "code": "checkpoint-unverified"
+                    "code": "checkpoint-unverified",
+                    "cancellable": true
                 })
             );
             assert_eq!(
@@ -3318,11 +3323,45 @@ mod tests {
                 serde_json::json!({
                     "kind": "unreadable",
                     "checkpointId": malformed,
-                    "code": "checkpoint-malformed"
+                    "code": "checkpoint-malformed",
+                    "cancellable": true
                 })
             );
             assert_eq!(by_id(&good)["kind"], "readable");
             assert_eq!(ids(&listing).len(), 3);
+        }
+
+        /// A text that cannot be loaded (here invalid UTF-8) answers
+        /// `checkpoint-store-unavailable` as an unreadable outcome does, but
+        /// a cancel never reads it: the row is `cancellable` and the cancel
+        /// answers `aborted`. A mark that cannot be read is not (#319).
+        #[test]
+        fn a_text_that_cannot_be_loaded_is_listed_cancellable_and_cancels() {
+            let fixture = Fixture::new("pending-text-unavailable");
+            let id = prepare_from_finished(&fixture);
+            let file = fixture
+                .store
+                .dir()
+                .join(format!("{id}.{}", FsCheckpointStore::EXTENSION));
+            std::fs::write(&file, [0xff_u8, 0xfe, 0xfd]).expect("invalid UTF-8");
+
+            let listing = listed(&fixture);
+
+            assert_eq!(
+                listing["switches"][0],
+                serde_json::json!({
+                    "kind": "unreadable",
+                    "checkpointId": id,
+                    "code": "checkpoint-store-unavailable",
+                    "cancellable": true
+                })
+            );
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+            let cancelled = cancel_switch(&RunTracker::default(), &fixture.ports(&inventory), &id)
+                .expect("a cancel concludes it");
+            assert_eq!(cancelled.outcome, SwitchOutcomeTag::Aborted);
+            assert_eq!(fixture.outcome(&id).as_deref(), Some("aborted"));
+            assert_eq!(ids(&listed(&fixture)), Vec::<String>::new());
         }
 
         /// Only the enumeration failing fails the listing, mapped as every
