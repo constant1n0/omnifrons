@@ -267,8 +267,33 @@ fn record_terminal_order(
     if order.len() > MAX_RETAINED_TERMINAL_CHILDREN
         && let Some(evicted) = order.pop_front()
     {
-        lock_recovery::lock(children, "children").remove(&evicted);
+        // Only a `Terminal` entry is ever evicted. `ProcessId` is the OS
+        // pid, so a retired run's id can come back as a live run's
+        // ([`insert_spawned`] purges the stale record, and this check is
+        // what keeps a record that slipped through from removing the live
+        // run, whose dropped child would orphan its descendants).
+        let mut children = lock_recovery::lock(children, "children");
+        if matches!(children.get(&evicted), Some(Tracked::Terminal(_))) {
+            children.remove(&evicted);
+        }
     }
+}
+
+/// Insert the freshly spawned `tracked` entry under `id`, first purging
+/// `id` from `terminal_order`: a retained `Terminal` entry of an earlier
+/// run with the same pid is replaced here, and its record must not stay to
+/// evict this run later. Takes `terminal_order` and then `children`, the
+/// documented order, holding the first across the insert so no eviction
+/// can run between the purge and the insert.
+fn insert_spawned(
+    children: &Mutex<HashMap<ProcessId, Tracked>>,
+    terminal_order: &Mutex<VecDeque<ProcessId>>,
+    id: ProcessId,
+    tracked: Tracked,
+) {
+    let mut order = lock_recovery::lock(terminal_order, "terminal_order");
+    order.retain(|queued| *queued != id);
+    lock_recovery::lock(children, "children").insert(id, tracked);
 }
 
 /// How often the idle-phase reaper retakes its descendant census: a procfs
@@ -595,25 +620,53 @@ fn self_exit_verdict(
 }
 
 /// Marks `id` as being stopped for as long as it lives (see
-/// [`Inner::stopping`]).
+/// [`Inner::stopping`]). Only the stop that put the id there takes it out
+/// again: a second stop of the same id (`first == false`) leaves the mark
+/// to the first, so the first's sweep stays marked until it returns.
 struct StoppingGuard<'a> {
     stopping: &'a Mutex<HashSet<ProcessId>>,
     id: ProcessId,
+    /// Whether no other stop of `id` was in flight when this one began.
+    first: bool,
 }
 
 impl<'a> StoppingGuard<'a> {
     fn new(stopping: &'a Mutex<HashSet<ProcessId>>, id: ProcessId) -> Self {
-        lock_recovery::lock(stopping, "stopping").insert(id);
-        Self { stopping, id }
+        let first = lock_recovery::lock(stopping, "stopping").insert(id);
+        Self {
+            stopping,
+            id,
+            first,
+        }
     }
 }
 
 impl Drop for StoppingGuard<'_> {
     fn drop(&mut self) {
+        if !self.first {
+            return;
+        }
         // Poison-tolerant: this runs during unwinding as readily as not.
         let mut set = lock_recovery::lock(self.stopping, "stopping");
         set.remove(&self.id);
     }
+}
+
+/// Whether a `stop` of `id` is sweeping its reaped child's descendants: the
+/// entry (known to be `Terminal`, so the caller holds `children`) carries
+/// only the reap-derived state until [`unix::record_settled_state`]
+/// replaces it. A child that exited by itself and holds a lingering group
+/// is not that: its stop only signals the group, and the recorded state
+/// stands. Takes `stopping`, and after it `lingering`, one at a time; the
+/// caller may hold `children` (`children` then `stopping`, `children` then
+/// `lingering`, the only nestings).
+fn stop_is_sweeping(
+    stopping: &Mutex<HashSet<ProcessId>>,
+    lingering: &Mutex<HashMap<ProcessId, Vec<GroupMember>>>,
+    id: ProcessId,
+) -> bool {
+    lock_recovery::lock(stopping, "stopping").contains(&id)
+        && !lock_recovery::lock(lingering, "lingering").contains_key(&id)
 }
 
 /// How often `stop` re-checks whether a settle is still in flight.
@@ -629,6 +682,20 @@ fn settle_owed(
 ) -> bool {
     let _children = lock_recovery::lock(children, "children");
     lock_recovery::lock(settling, "settling").contains_key(&id)
+}
+
+/// Whether another stop of `id` is still sweeping its reaped child (see
+/// [`stop_is_sweeping`]). Takes `children` first, releases everything
+/// before returning, so the caller can sleep between checks.
+fn sweep_owed(
+    children: &Mutex<HashMap<ProcessId, Tracked>>,
+    stopping: &Mutex<HashSet<ProcessId>>,
+    lingering: &Mutex<HashMap<ProcessId, Vec<GroupMember>>>,
+    id: ProcessId,
+) -> bool {
+    let children = lock_recovery::lock(children, "children");
+    matches!(children.get(&id), Some(Tracked::Terminal(_)))
+        && stop_is_sweeping(stopping, lingering, id)
 }
 
 /// Gives the self-exit reaper's claim on `id` back when its task ends, on
@@ -1974,7 +2041,10 @@ async fn hold_reaper_at_exit(id: ProcessId) {
 /// Pids whose reaper a unit test holds inside its `children` critical
 /// section, after the `stopping` check passed and before it reaps, for as
 /// long as the pid stays here; each hold is recorded in [`REACHED_REAPS`]
-/// as it begins.
+/// as it begins. A `stop` is held the same way at the start of its
+/// descendant sweep (`unix::settled`), once its direct child is reaped and
+/// before the settled state is recorded; the reaper never reaches its own
+/// hold for a pid being stopped, so the two cannot meet.
 #[cfg(test)]
 static HELD_REAPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
@@ -2459,14 +2529,17 @@ struct Inner {
     children: Arc<Mutex<HashMap<ProcessId, Tracked>>>,
     /// The order, oldest first, in which entries in `children` transitioned
     /// to `Tracked::Terminal`. Every id pushed here exactly once, at the
-    /// moment of that transition (`record_terminal_order`); consulted only
+    /// moment of that transition (`record_terminal_order`), and purged when
+    /// a new run takes the same pid (`insert_spawned`); consulted only
     /// to decide which entry to evict once [`MAX_RETAINED_TERMINAL_CHILDREN`]
     /// is exceeded.
     terminal_order: Arc<Mutex<VecDeque<ProcessId>>>,
     /// Ids a `stop` call is working on right now. The self-exit reaper
     /// leaves these alone, so the state `stop` proves (`Killed`, or the
     /// settled descendant verdict) is never pre-empted by a bare reap of the
-    /// child that `stop` itself just signalled.
+    /// child that `stop` itself just signalled. `observe` reports such an id
+    /// as running while its entry is `Terminal` with only the reap-derived
+    /// state (`stop_is_sweeping`), and a second `stop` waits for the first.
     stopping: Arc<Mutex<HashSet<ProcessId>>>,
     /// Ids whose self-exit reap is done but whose descendant sweep is not.
     /// Their `Tracked::Terminal` carries only the reap-derived state, so
@@ -2972,7 +3045,9 @@ impl TokioProcessSupervisor {
         drop(command);
 
         let recorded = RecordedCensus::default();
-        lock_recovery::lock(&self.inner.children, "children").insert(
+        insert_spawned(
+            &self.inner.children,
+            &self.inner.terminal_order,
             id,
             Tracked::Running(
                 Box::new(child),
@@ -3298,7 +3373,7 @@ impl ProcessSupervisor for TokioProcessSupervisor {
         deadline: Duration,
     ) -> Result<ProcessTerminalState, SupervisorError> {
         let _guard = self.inner.runtime.enter();
-        let _stopping = StoppingGuard::new(&self.inner.stopping, id);
+        let stopping = StoppingGuard::new(&self.inner.stopping, id);
         // With the guard registered no new self-exit reap can start, so a
         // settle in flight is the only one there will be: wait for its
         // verdict instead of reporting (and recording) the bare reap.
@@ -3311,8 +3386,21 @@ impl ProcessSupervisor for TokioProcessSupervisor {
         // `children` it could look between the reap and the insert, find
         // nothing owed, and take the bare reap. Neither lock is held across
         // the sleep.
+        // A second stop of an id another stop is already sweeping waits the
+        // same way, for that stop's settled state: until then the entry
+        // holds only the reap-derived one, which this stop would return.
+        // Bounded by the same `settle_wait`. The first stop never waits for
+        // itself: its own mark is in `stopping` too.
         let waited = std::time::Instant::now();
-        while settle_owed(&self.inner.children, &self.inner.settling, id) {
+        while settle_owed(&self.inner.children, &self.inner.settling, id)
+            || (!stopping.first
+                && sweep_owed(
+                    &self.inner.children,
+                    &self.inner.stopping,
+                    &self.inner.lingering,
+                    id,
+                ))
+        {
             if waited.elapsed() >= self.inner.reap_pacing.settle_wait {
                 tracing::warn!(
                     pid = id.0,
@@ -3414,6 +3502,17 @@ impl ProcessSupervisor for TokioProcessSupervisor {
             // id from `settling` inside this `children` critical section, so
             // the reaper's late verdict is discarded and one child never shows
             // two terminal states. `children` may nest `settling`, not back.
+            // Likewise while a `stop` sweeps the descendants of a child it
+            // reaped (`stop_is_sweeping`): the entry carries the
+            // reap-derived state until the stop records its settled one, and
+            // the stop alone sends the one `State` frame. That mark is
+            // always removed when the stop ends, so this never outlasts it;
+            // `children` then `stopping`, and not back.
+            Tracked::Terminal(_)
+                if stop_is_sweeping(&self.inner.stopping, &self.inner.lingering, id) =>
+            {
+                Some(ProcessStatus::Running)
+            }
             Tracked::Terminal(state) => {
                 let mut settling = lock_recovery::lock(&self.inner.settling, "settling");
                 match settling.get(&id).map(std::time::Instant::elapsed) {
@@ -3865,6 +3964,10 @@ mod unix {
         reaped: ProcessTerminalState,
         walk_unfinished: bool,
     ) -> ProcessTerminalState {
+        // The child is reaped and its entry carries only the reap-derived
+        // state: the window a test holds open with `HELD_REAPS`.
+        #[cfg(test)]
+        crate::hold_reaper_before_reap(ProcessId(u32::try_from(pgid.as_raw()).unwrap_or(0)));
         let state = census.settle(pgid, reaped);
         if walk_unfinished {
             ProcessTerminalState::OrphanRiskUncertain
@@ -3884,10 +3987,11 @@ mod unix {
     /// and the final `State` frame telling the same story as the `stop`
     /// call that proved it -- rather than the strictly weaker claim the
     /// reap alone supported. During the sweep itself (bounded, and only
-    /// when something was actually found to sweep) a concurrent `observe`
-    /// can still see that earlier reap-derived state: a transient, not a
-    /// final answer, and never one this supervisor reports after `stop`
-    /// has returned.
+    /// when something was actually found to sweep) the entry still carries
+    /// the earlier reap-derived state, but `stop` is registered in
+    /// `Inner::stopping` meanwhile: a concurrent `observe` reports the
+    /// child as still running, a second `stop` waits for this state, and
+    /// the final `State` frame is sent only below (#314).
     pub(crate) fn record_settled_state(
         children: &Mutex<HashMap<ProcessId, Tracked>>,
         outputs: &OutputTable,
@@ -5602,6 +5706,128 @@ mod self_exit_tests {
         drop(frames);
     }
 
+    /// The `HeldReap` hold, taken by a stop at the start of its descendant
+    /// sweep: the child is reaped, its entry carries the reap-derived
+    /// state, and the settled state is not yet recorded (#314).
+    ///
+    /// Spawns a child that runs until stopped, with a frame receiver, and
+    /// holds the stop sweep of its pid.
+    #[cfg(target_os = "linux")]
+    fn a_child_whose_stop_sweep_is_held() -> (
+        TokioProcessSupervisor,
+        omnifrons_app::ProcessId,
+        std::sync::mpsc::Receiver<omnifrons_app::OutputFrame>,
+        HeldReap,
+    ) {
+        let mut supervisor = TokioProcessSupervisor::new();
+        let id = supervisor
+            .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", "exec sleep 30"]))
+            .expect("spawning sh must succeed");
+        let hold = HeldReap::new(id.0);
+        let frames = supervisor.subscribe(id).expect("subscribe must succeed");
+        (supervisor, id, frames, hold)
+    }
+
+    /// #314: while a stop sweeps a reaped child's descendants, `observe`
+    /// reports it as still running and finalizes nothing; the one `State`
+    /// frame is the settled state `stop` returns. Before, `observe` saw
+    /// `Terminal(reap-derived)` and sent the frame with it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_observe_during_a_stops_sweep_reports_running_and_sends_no_frame() {
+        let (supervisor, id, frames, hold) = a_child_whose_stop_sweep_is_held();
+        let mut handle = supervisor.clone();
+        let stop = std::thread::spawn(move || handle.stop(id, Duration::from_secs(5)));
+        hold.wait_until_reached();
+
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Running),
+            "a child whose stop is still sweeping is not yet terminal"
+        );
+        assert!(
+            supervisor.running_ids().contains(&id),
+            "running() must keep reporting it"
+        );
+        assert!(
+            frames.try_recv().is_err(),
+            "no frame may be sent before the stop's settled state"
+        );
+
+        drop(hold);
+        let state = stop
+            .join()
+            .expect("the stop must not panic")
+            .expect("stop must return a result");
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Terminal(state)),
+            "after the stop, observe reports what it returned"
+        );
+        assert_eq!(
+            drain_states(&frames),
+            vec![state],
+            "exactly one State frame, carrying the stop's state"
+        );
+    }
+
+    /// #314: a second stop during the first's sweep waits for the settled
+    /// state, as it does for the self-exit reaper's settle, and returns the
+    /// same one instead of the reap-derived state recorded meanwhile.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_stop_during_a_stops_sweep_returns_the_settled_state() {
+        let (supervisor, id, frames, hold) = a_child_whose_stop_sweep_is_held();
+        let mut first = supervisor.clone();
+        let first = std::thread::spawn(move || first.stop(id, Duration::from_secs(5)));
+        hold.wait_until_reached();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut second = supervisor.clone();
+        let second = std::thread::spawn(move || {
+            let outcome = second.stop(id, Duration::from_secs(5));
+            let _ = sender.send(());
+            outcome
+        });
+        // A longer pause only gives the second stop time to return early,
+        // which turns a failure into a pass, never the reverse.
+        assert!(
+            receiver.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the second stop returned before the first's settled state"
+        );
+
+        drop(hold);
+        let first = first
+            .join()
+            .expect("the first stop must not panic")
+            .expect("the first stop must return a result");
+        let second = second
+            .join()
+            .expect("the second stop must not panic")
+            .expect("the second stop must return a result");
+        assert_eq!(second, first);
+        assert_eq!(drain_states(&frames), vec![first]);
+    }
+
+    /// A stop of a child with no descendants still sends its `State` frame
+    /// exactly once, with the state it returns.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_without_descendants_sends_its_state_frame_once() {
+        let mut supervisor = TokioProcessSupervisor::new();
+        let id = supervisor
+            .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", "exec sleep 30"]))
+            .expect("spawning sh must succeed");
+        let frames = supervisor.subscribe(id).expect("subscribe must succeed");
+
+        let state = supervisor
+            .stop(id, Duration::from_secs(5))
+            .expect("stop must return a result");
+
+        assert_eq!(supervisor.observe(id), Some(ProcessStatus::Terminal(state)));
+        assert_eq!(drain_states(&frames), vec![state]);
+    }
+
     /// #199: a Stop that lands after the child exited on its own, before
     /// the self-exit reaper reaped it, sweeps a helper that left the group
     /// with `setsid` and that the reaper's census sighted while the child
@@ -6683,6 +6909,124 @@ mod terminal_registry_tests {
             .and_then(super::pty::TerminalEntry::upgrade)
             .is_some();
         assert!(!entry_upgrades, "a closed master must never upgrade");
+    }
+}
+
+/// `ProcessId` is the OS pid, so a retired run's id can come back as a live
+/// run's: the live run must never be evicted by the retired one's record
+/// (#320).
+#[cfg(all(test, unix))]
+mod terminal_order_tests {
+    use std::time::Duration;
+
+    use omnifrons_app::{
+        ProcessId, ProcessSpec, ProcessStatus, ProcessSupervisor, ProcessTerminalState,
+    };
+
+    use super::{
+        MAX_RETAINED_TERMINAL_CHILDREN, TokioProcessSupervisor, Tracked, insert_spawned,
+        record_terminal_order,
+    };
+
+    /// Ids no real run holds, one per terminal transition.
+    fn transitions() -> impl Iterator<Item = ProcessId> {
+        (0..MAX_RETAINED_TERMINAL_CHILDREN).map(|n| {
+            ProcessId(u32::MAX - u32::try_from(n).expect("the retention cap fits in a u32"))
+        })
+    }
+
+    fn spawn_sleeper(supervisor: &mut TokioProcessSupervisor) -> ProcessId {
+        supervisor
+            .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", "exec sleep 30"]))
+            .expect("spawning sh must succeed")
+    }
+
+    fn stop_and_check(supervisor: &mut TokioProcessSupervisor, id: ProcessId) {
+        let state = supervisor
+            .stop(id, Duration::from_secs(5))
+            .expect("the live run must still be known");
+        assert!(matches!(
+            state,
+            ProcessTerminalState::Exited { .. } | ProcessTerminalState::Killed
+        ));
+    }
+
+    /// A record of the id left in `terminal_order` (as a retired run of the
+    /// same pid leaves one) must not evict the live run when it reaches the
+    /// front.
+    #[test]
+    fn a_stale_record_never_evicts_a_live_run_that_reused_its_pid() {
+        let mut supervisor = TokioProcessSupervisor::new();
+        let id = spawn_sleeper(&mut supervisor);
+        supervisor
+            .inner
+            .terminal_order
+            .lock()
+            .expect("terminal_order poisoned")
+            .push_back(id);
+
+        for fake in transitions() {
+            record_terminal_order(
+                &supervisor.inner.children,
+                &supervisor.inner.terminal_order,
+                fake,
+            );
+        }
+
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Running),
+            "the live run must survive the retired run's eviction"
+        );
+        stop_and_check(&mut supervisor, id);
+    }
+
+    /// Inserting a spawned entry over a retained one purges the id from
+    /// `terminal_order`, so the order holds each live id at most once and
+    /// the replaced run's slot cannot come due for the live one.
+    #[test]
+    fn a_spawn_purges_the_retired_runs_record_of_its_id() {
+        let mut supervisor = TokioProcessSupervisor::new();
+        let id = spawn_sleeper(&mut supervisor);
+        let live: Tracked = supervisor
+            .inner
+            .children
+            .lock()
+            .expect("children poisoned")
+            .remove(&id)
+            .expect("the spawned entry must be tracked");
+        supervisor
+            .inner
+            .terminal_order
+            .lock()
+            .expect("terminal_order poisoned")
+            .push_back(id);
+
+        insert_spawned(
+            &supervisor.inner.children,
+            &supervisor.inner.terminal_order,
+            id,
+            live,
+        );
+
+        assert!(
+            !supervisor
+                .inner
+                .terminal_order
+                .lock()
+                .expect("terminal_order poisoned")
+                .contains(&id),
+            "a live id must not stay in terminal_order"
+        );
+        for fake in transitions() {
+            record_terminal_order(
+                &supervisor.inner.children,
+                &supervisor.inner.terminal_order,
+                fake,
+            );
+        }
+        assert_eq!(supervisor.observe(id), Some(ProcessStatus::Running));
+        stop_and_check(&mut supervisor, id);
     }
 }
 

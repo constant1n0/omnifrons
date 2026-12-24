@@ -540,7 +540,29 @@ impl Census {
 /// Bounded by construction: exactly two signal rounds, each followed by at
 /// most one [`SWEEP_GRACE`], and one final classification. There is no
 /// "until clean" loop.
+///
+/// A signal error other than `ESRCH` is remembered, not returned at once:
+/// every other survivor of the round is still signalled and the `SIGKILL`
+/// round still runs. The sweep then ends with
+/// [`Unproven::SignalFailed`], so the verdict stays `OrphanRiskUncertain`
+/// (#321).
 fn sweep(proc_root: &Path, recorded: &[Identity]) -> Result<(), Unproven> {
+    sweep_with(proc_root, recorded, &mut |pid, signal| kill(pid, signal))
+}
+
+/// [`sweep`] with the signal injected, so a test can make one recorded
+/// process unsignallable (`EPERM`, as a root-owned descendant after `sudo`
+/// is) without needing such a process.
+fn sweep_with(
+    proc_root: &Path,
+    recorded: &[Identity],
+    send: &mut dyn FnMut(Pid, Signal) -> nix::Result<()>,
+) -> Result<(), Unproven> {
+    // The first signal error, kept to the end: a survivor that cannot be
+    // signalled must not leave another one unsignalled, nor skip the
+    // SIGKILL round. It is the verdict's reason whatever the final read
+    // finds, because it is the failure that left the termination unproven.
+    let mut failed: Option<Errno> = None;
     for signal in [Signal::SIGTERM, Signal::SIGKILL] {
         // Re-read immediately before signalling, every round: this is what
         // keeps a recycled pid from being signalled, and it is also the
@@ -548,21 +570,24 @@ fn sweep(proc_root: &Path, recorded: &[Identity]) -> Result<(), Unproven> {
         // recycled between this read and the `kill` below.
         let survivors = survivors_in(proc_root, recorded)?;
         if survivors.is_empty() {
-            return Ok(());
+            return failed.map_or(Ok(()), |errno| Err(Unproven::SignalFailed(errno)));
         }
         for identity in &survivors {
-            match kill(identity.pid, signal) {
+            match send(identity.pid, signal) {
                 // ESRCH: it died between the read above and this signal.
                 Ok(()) | Err(Errno::ESRCH) => {}
-                Err(errno) => return Err(Unproven::SignalFailed(errno)),
+                Err(errno) => {
+                    failed.get_or_insert(errno);
+                }
             }
         }
         wait_out_grace(proc_root, recorded);
     }
-    if survivors_in(proc_root, recorded)?.is_empty() {
-        Ok(())
-    } else {
-        Err(Unproven::DescendantStillRunning)
+    let remaining = survivors_in(proc_root, recorded)?;
+    match (failed, remaining.is_empty()) {
+        (Some(errno), _) => Err(Unproven::SignalFailed(errno)),
+        (None, true) => Ok(()),
+        (None, false) => Err(Unproven::DescendantStillRunning),
     }
 }
 
@@ -854,7 +879,7 @@ mod tests {
 
     use super::{
         Census, Identity, Stat, Unproven, descendants_of, exit_group_census_in,
-        member_still_in_group_in, parse_comm, parse_stat, survivors_in,
+        member_still_in_group_in, parse_comm, parse_stat, read_stat, survivors_in, sweep_with,
     };
 
     /// The bound the supervisor runs with.
@@ -1500,5 +1525,86 @@ mod tests {
             parse_comm("77 (cmd) with ) parens) R 1 55 55"),
             Some("cmd) with ) parens".to_string())
         );
+    }
+
+    /// Kills and reaps a real child when dropped, even on a failed assert.
+    struct Reaped(std::process::Child);
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The `(pid, starttime)` of a live child, read from the real `/proc`.
+    fn live_identity(child: &std::process::Child) -> Identity {
+        let raw = i32::try_from(child.id()).expect("a pid fits in an i32");
+        let stat = read_stat(Path::new("/proc"), pid(raw))
+            .expect("the child's stat must be readable")
+            .expect("the child must be running");
+        identity(raw, stat.starttime)
+    }
+
+    /// #321: a recorded descendant that cannot be signalled must not stop
+    /// the sweep from terminating the others. The unsignallable one sorts
+    /// first, as a root-owned process after `sudo` could; the other ignores
+    /// `SIGTERM`, so only the `SIGKILL` round can end it.
+    #[test]
+    fn a_failed_signal_never_stops_the_sweep_from_killing_the_other_survivors() {
+        let mut unsignallable = Reaped(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawning sleep must succeed"),
+        );
+        let mut stubborn = Reaped(
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "trap '' TERM; while :; do sleep 0.05; done"])
+                .spawn()
+                .expect("spawning sh must succeed"),
+        );
+        let first = live_identity(&unsignallable.0);
+        let second = live_identity(&stubborn.0);
+        // Let the shell install its trap before the sweep's first signal.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        let mut seen = Vec::new();
+        let outcome = sweep_with(
+            Path::new("/proc"),
+            &[first, second],
+            &mut |target, signal| {
+                seen.push((target, signal));
+                if target == first.pid {
+                    Err(nix::errno::Errno::EPERM)
+                } else {
+                    nix::sys::signal::kill(target, signal)
+                }
+            },
+        );
+
+        assert_eq!(
+            outcome,
+            Err(Unproven::SignalFailed(nix::errno::Errno::EPERM)),
+            "the failure must be reported at the end"
+        );
+        assert!(
+            survivors_in(Path::new("/proc"), &[second])
+                .expect("the stubborn child's stat must be readable")
+                .is_empty(),
+            "the SIGKILL round must have ended the process that ignores SIGTERM"
+        );
+        assert!(
+            seen.contains(&(second.pid, nix::sys::signal::Signal::SIGKILL)),
+            "signals sent: {seen:?}"
+        );
+        // Both are reaped by their guards; the unsignallable one never got
+        // a real signal from the sweep.
+        assert!(
+            survivors_in(Path::new("/proc"), &[first])
+                .expect("the first child's stat must be readable")
+                .contains(&first)
+        );
+        let _ = (&mut unsignallable, &mut stubborn);
     }
 }
