@@ -440,7 +440,9 @@ impl GitCli {
                 {
                     outcome = Err(Cause::AddedFileNotRemoved);
                 }
-            } else {
+            } else if outcome.is_ok() {
+                // A failed removal outranks a mismatch (see the enum), and
+                // the order of the paths never decides.
                 outcome = Err(Cause::ContentMismatch);
             }
         }

@@ -859,14 +859,18 @@ fn repo_error(error: MemoryRepoError) -> ShellError {
             "the memory repository has local changes the remote's would overwrite; publish or \
              set them aside first (nothing was changed)",
         ),
-        // Every cause answers alike: the cause is a diagnostic, not a wire code.
-        E::PullInterrupted(_) => (
-            C::MemoryPullInterrupted,
-            "the pull of the memory repository did not finish (it ran out of time, or failed and what \
+        // Every cause answers alike: the cause is a diagnostic, not a wire
+        // code, so it goes to the log (typed, never a path or Git's text).
+        E::PullInterrupted(cause) => {
+            tracing::warn!(?cause, "the memory pull was interrupted");
+            (
+                C::MemoryPullInterrupted,
+                "the pull of the memory repository did not finish (it ran out of time, or failed and what \
              it had written could not be taken back completely); what it had written was taken \
              back where it could be. Check the memory repository (git status) before you \
              receive again",
-        ),
+            )
+        }
         E::PullFailed => (
             C::MemoryPullFailed,
             "the pull of the memory repository could not finish writing its files (for example a \
@@ -3752,6 +3756,7 @@ mod tests {
     #[test]
     fn every_pull_interrupted_cause_maps_to_one_code() {
         use omnifrons_app::memory_repo::PullInterruptedCause as Cause;
+        let mut messages = std::collections::HashSet::new();
         for cause in [
             Cause::CutOff,
             Cause::StaleLockKept,
@@ -3773,7 +3778,9 @@ mod tests {
                 ShellErrorCode::MemoryPullInterrupted,
                 "{cause:?}"
             );
+            messages.insert(error.message);
         }
+        assert_eq!(messages.len(), 1, "the cause never reaches the message");
     }
 
     /// A panic in the receive task says nothing about what was done.

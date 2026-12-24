@@ -15,6 +15,12 @@ pub const COMMIT_MESSAGE: &str = "sync engram memories";
 /// Why a pull answered [`MemoryRepoError::PullInterrupted`]. Typed and
 /// path-free: it names the step that could not complete, never a path,
 /// Git's message or a URL, so it is safe to log or show.
+///
+/// When several added paths stay, the cause is the worst of them, never
+/// the one of the last path: a removal that failed (`AddedFileNotRemoved`)
+/// outranks a file with other content (`ContentMismatch`), since it hides
+/// a worse state. A link or special file (`AddedPathNotAFile`) or an
+/// uncomparable name stops the check before any file is compared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PullInterruptedCause {
     /// The merge was cut off at its deadline; what it wrote was taken back
@@ -51,8 +57,8 @@ pub enum PullInterruptedCause {
     #[error("the take-back switch failed")]
     SwitchFailed,
     /// The merge failed on a lock another process holds and the take-back
-    /// switch, which should have found the same lock, failed or could not
-    /// run.
+    /// switch, which should have found the same lock, ran and failed (one
+    /// that could not run is `SwitchNotRun`).
     #[error("the take-back switch failed while a lock was held")]
     LockSwitchFailed,
     /// The take-back switch met a lock another Git process holds.

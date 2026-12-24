@@ -2991,3 +2991,60 @@ fn a_required_filter_driver_never_runs_in_the_take_back() {
     assert!(!f.work.join(".gitattributes").exists());
     assert!(!f.work.join("added.txt").exists());
 }
+
+/// Several added paths stay at once: a removal that failed outranks a file
+/// with other content, whichever path comes first.
+#[cfg(unix)]
+#[test]
+fn the_cause_of_several_staying_files_does_not_depend_on_path_order() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for (label, dir) in [("ro-first", "a"), ("ro-last", "z")] {
+        let f = Fixture::new(&format!("cause-order-{label}"));
+        let s = &f.sandbox;
+        write(&f.work, &format!("{dir}/keep.txt"), b"keep\n");
+        s.git(&f.work, &["add", "-A"]);
+        s.git(&f.work, &["commit", "-q", "-m", "tracked"]);
+        s.git(&f.work, &["push", "-q", "origin", "main"]);
+        let other = f.other();
+        write(&other, &format!("{dir}/added.txt"), b"theirs\n");
+        write(&other, "m.txt", b"theirs\n");
+        s.git(&other, &["add", "-A"]);
+        s.git(&other, &["commit", "-q", "-m", "remote"]);
+        s.git(&other, &["push", "-q", "origin", "main"]);
+        let before = head(s, &f.work);
+        let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+            panic!("fetched");
+        };
+        // A directory permission does not stop root: the failure cannot be made.
+        let Some(probe) = ReadOnlyDir::new(f.work.join(dir)) else {
+            return;
+        };
+        drop(probe);
+        let wrapper = failing_merge_git(
+            s,
+            "order-git",
+            &format!(
+                "printf 'theirs\\n' > {dir}/added.txt\n    printf 'someone else\\n' > m.txt\n    \
+                 chmod 555 {dir}\n    echo 'error: unable to write' >&2"
+            ),
+            1,
+            "",
+        );
+
+        let answer = s.cli_with_program_dir(&wrapper).fast_forward(&f.work, &tip);
+        std::fs::set_permissions(f.work.join(dir), std::fs::Permissions::from_mode(0o755))
+            .expect("writable again");
+
+        assert_eq!(
+            answer,
+            Err(MemoryRepoError::PullInterrupted(Cause::AddedFileNotRemoved)),
+            "{label}"
+        );
+        assert_eq!(head(s, &f.work), before, "{label}");
+        assert!(
+            f.work.join("m.txt").exists(),
+            "{label}: the other file stays"
+        );
+    }
+}
