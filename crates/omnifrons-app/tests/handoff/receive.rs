@@ -13,7 +13,7 @@ use omnifrons_app::handoff::{
     ResumeRefusal, StaleCleanup, UnreadableReason, claim, cleanup_stale, discard_unreadable,
     list_remote, publish, receive_preview,
 };
-use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, ManagedRef};
+use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, ManagedRef, ProjectIdentity};
 use omnifrons_domain::handoff::state::HandoffState;
 
 use omnifrons_app::content_hasher::ContentHasher;
@@ -1375,11 +1375,50 @@ fn a_remote_that_cannot_be_listed_refuses_the_discard_and_leaves_the_record() {
 }
 
 #[test]
-fn a_local_refusal_asks_the_remote_nothing() {
-    let (previewed, _other) = two_advertised();
-    let calls = previewed.receiver.git.count("list_remote_refs");
-    assert!(discard_received(&previewed, &previewed.id).is_err());
-    assert_eq!(previewed.receiver.git.count("list_remote_refs"), calls);
+fn every_local_refusal_asks_the_remote_nothing() {
+    let (previewed, other) = two_advertised();
+    let git = &previewed.receiver.git;
+    let calls = git.count("list_remote_refs");
+
+    // A readable record.
+    assert_eq!(
+        discard_received(&previewed, &previewed.id),
+        Err(HandoffError::Resume(ResumeRefusal::NotDiscardable))
+    );
+    assert_eq!(git.count("list_remote_refs"), calls, "readable record");
+
+    // Another project's record: its project line reads, the rest does not.
+    let mut record = received(&previewed);
+    record.project =
+        ProjectIdentity::from_roots([oid("commit", b"another project's root")]).expect("project");
+    let encoded = record.encode().expect("encode");
+    let text = encoded.replace("remote-deleted=5:false", "remote-deleted=7:unknown");
+    assert_ne!(text, encoded, "the flag is corrupted");
+    assert!(ReceivedRecord::decode(&text).is_err(), "unreadable");
+    previewed
+        .receiver
+        .store
+        .save(Role::Receiver, &other.id, &text)
+        .expect("save");
+    assert_eq!(
+        discard_received(&previewed, &other.id),
+        Err(HandoffError::Resume(ResumeRefusal::NotDiscardable))
+    );
+    assert_eq!(git.count("list_remote_refs"), calls, "another project");
+
+    // A record the store fails to read right now.
+    previewed
+        .receiver
+        .store
+        .load_failures
+        .borrow_mut()
+        .insert(other.id.clone(), HandoffStoreError::Unavailable);
+    assert_eq!(
+        discard_received(&previewed, &other.id),
+        Err(HandoffError::Store(HandoffStoreError::Unavailable))
+    );
+    assert_eq!(git.count("list_remote_refs"), calls, "store unavailable");
+    assert!(previewed.receiver.store.discarded.borrow().is_empty());
 }
 
 #[test]
