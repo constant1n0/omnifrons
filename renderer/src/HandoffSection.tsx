@@ -841,6 +841,8 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
   const [sent, setSent] = useState<HandoffSentList | null>(null)
   const [sentCancel, setSentCancel] = useState<HandoffCancel | null>(null)
   const [remoteList, setRemoteList] = useState<HandoffRemoteList | null>(null)
+  /** Remote rows whose discard was refused as out of date: no Discard until the remote is listed again. */
+  const [staleDiscards, setStaleDiscards] = useState<string[]>([])
   const [cleanups, setCleanups] = useState<Record<string, HandoffCleanupResult>>({})
   const [received, setReceived] = useState<HandoffReceivePreview | null>(null)
   const [worktree, setWorktree] = useState('')
@@ -1062,6 +1064,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
     void run('listing remote handoffs', handoffListRemote, (list) => {
       setRemoteList(list)
       setCleanups({})
+      setStaleDiscards([])
     })
   }
 
@@ -1233,6 +1236,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
         if (read.kind === 'handoff' && read.error.code === 'handoff-not-discardable') {
           setDiscard(null)
           refreshClaimed()
+          setStaleDiscards((current) => [...current, handoffId])
         }
       },
     )
@@ -1440,7 +1444,7 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
                   <li key={handoff.managedRef}>
                     {`${handoff.handoffId} (${handoff.agent}, ${formatInstant(handoff.createdUnixSeconds)}, commit ${shortCommit(handoff.commit)}): ${UNREADABLE_SENTENCES[handoff.unreadable]}.`}
                     {/* A read that failed right now may pass later, so the store refuses to set the record aside. */}
-                    {handoff.unreadable !== 'store-unavailable' && (
+                    {handoff.unreadable !== 'store-unavailable' && !staleDiscards.includes(handoff.handoffId) && (
                       <button
                         type="button"
                         aria-label={`Discard ${handoff.handoffId}`}

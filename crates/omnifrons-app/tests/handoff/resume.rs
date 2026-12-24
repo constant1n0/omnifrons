@@ -1159,6 +1159,50 @@ fn another_projects_readable_record_is_refused_and_kept() {
 }
 
 #[test]
+fn another_projects_unreadable_never_claimed_record_is_refused_and_kept() {
+    let pair = Pair::new(None);
+    let other_project = omnifrons_domain::handoff::ids::ProjectIdentity::from_roots([oid(
+        "commit",
+        b"another project's root",
+    )])
+    .expect("project");
+    // Previewed and ended without a claim; the project line reads, the rest
+    // of the record does not, so only the project guard keeps it.
+    let id = HandoffId::parse("20261201T130000Z-00000000000000a1").expect("id");
+    let mut record =
+        ReceivedRecord::decode(&pair.record().encode().expect("encode")).expect("decode");
+    record.project = other_project;
+    let text = record
+        .encode()
+        .expect("encode")
+        .replace("remote-deleted=4:true", "remote-deleted=7:unknown");
+    pair.receiver
+        .store
+        .save(Role::Receiver, &id, &text)
+        .expect("save");
+    pair.receiver
+        .store
+        .record_terminal(
+            Role::Receiver,
+            &id,
+            omnifrons_app::handoff::Terminal::Aborted,
+        )
+        .expect("terminal");
+    assert!(ReceivedRecord::decode(&text).is_err(), "unreadable");
+    let stored = pair.receiver.store.load(Role::Receiver, &id);
+    let terminal = pair.receiver.store.terminal(Role::Receiver, &id);
+
+    assert_eq!(
+        refusal(discard(&pair, &id).unwrap_err()),
+        ResumeRefusal::NotDiscardable
+    );
+
+    assert_eq!(pair.receiver.store.load(Role::Receiver, &id), stored);
+    assert_eq!(pair.receiver.store.terminal(Role::Receiver, &id), terminal);
+    assert!(pair.receiver.store.discarded.borrow().is_empty());
+}
+
+#[test]
 fn an_unclaimed_record_that_cannot_be_read_is_set_aside_like_a_claimed_one() {
     let pair = Pair::new(None);
     // Saved with no terminal marker: previewed, never claimed. Its text

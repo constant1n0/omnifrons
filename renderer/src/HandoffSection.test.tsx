@@ -695,6 +695,24 @@ describe('an unreadable received record on the remote list', () => {
     expect(within(remote).queryByRole('button', { name: `Discard ${BUSY}` })).toBeNull()
   })
 
+  it('offers no Discard on the row any more once the discard is refused as out of date, and shows the refusal', async () => {
+    const calls = mount(
+      answers({
+        handoff_list_remote: WITH_BAD,
+        handoff_discard_unreadable: () => Promise.reject({ code: 'handoff-not-discardable', message: 'SHELL TEXT' }),
+      }),
+    )
+    const remote = await listRemote()
+
+    fireEvent.click(within(remote).getByRole('button', { name: `Discard ${BAD}` }))
+    fireEvent.click(await screen.findByRole('button', { name: `Confirm discard of ${BAD}` }))
+
+    expect(await alertText()).toBe('handoff-not-discardable: Only an unreadable handoff record can be discarded; the list is out of date.')
+    await waitFor(() => expect(within(remote).queryByRole('button', { name: `Discard ${BAD}` })).toBeNull())
+    expect(argsOf(calls, 'handoff_discard_unreadable')).toEqual([{ handoffId: BAD }])
+    expect(screen.queryByRole('region', { name: 'Discard unreadable handoff' })).toBeNull()
+  })
+
   it('discards it through the existing command, after the confirmation, and the row comes back unseen', async () => {
     const calls = mount(answers({ handoff_list_remote: WITH_BAD, handoff_discard_unreadable: DISCARDED }))
     const remote = await listRemote()

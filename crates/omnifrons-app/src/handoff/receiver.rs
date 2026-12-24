@@ -649,7 +649,6 @@ pub(super) fn received_ref(managed_ref: &ManagedRef) -> String {
     )
 }
 
-/// The record's state, or the terminal one the store holds.
 /// What this device's stored record of a received handoff comes to.
 pub(super) enum Received {
     /// No record is stored: the handoff was never previewed here.
@@ -684,6 +683,7 @@ pub(super) fn read_received(ports: &HandoffPorts<'_>, handoff: &HandoffId) -> Re
     }
 }
 
+/// The record's state, or the terminal one the store holds.
 fn state_of(
     ports: &HandoffPorts<'_>,
     record: &ReceivedRecord,
