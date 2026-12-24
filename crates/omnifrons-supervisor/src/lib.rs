@@ -479,8 +479,27 @@ type GroupMember = ();
 /// verdict was; see [`Inner::lingering`].
 type LingeringGroups = Arc<Mutex<HashMap<ProcessId, Vec<GroupMember>>>>;
 
-/// The ids whose stop is sweeping a reaped child; see [`Inner::sweeping`].
-type SweepingSet = Mutex<HashSet<ProcessId>>;
+/// The ids whose stop reaped the child and has not yet ended, with how far
+/// its sweep is; see [`Inner::sweeping`].
+type SweepingSet = Mutex<HashMap<ProcessId, SweepPhase>>;
+
+/// How far the stop that reaped a child has got.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "only `unix::record_settled_state` records")
+)]
+enum SweepPhase {
+    /// Sweeping: the entry carries only the reap-derived state, and
+    /// `observe` reports the child as running.
+    Sweeping,
+    /// The settled state is in the entry (and about to go out as the `State`
+    /// frame); the stop that reaped has not ended yet. Set by
+    /// `unix::record_settled_state` in the `children` critical section that
+    /// writes the state, so a stop that waited for the sweep never takes a
+    /// mark ended by an unwind for it.
+    Recorded,
+}
 
 /// The diagnostic delivered just before the `State` frame of a run whose
 /// readers outlasted the exit grace.
@@ -700,7 +719,7 @@ fn sweep_owed(
     id: ProcessId,
 ) -> bool {
     let _children = lock_recovery::lock(children, "children");
-    lock_recovery::lock(sweeping, "sweeping").contains(&id)
+    lock_recovery::lock(sweeping, "sweeping").get(&id) == Some(&SweepPhase::Sweeping)
 }
 
 /// Gives the self-exit reaper's claim on `id` back when its task ends, on
@@ -2147,6 +2166,15 @@ fn gate_stop_before_signal(id: ProcessId) {
     }
 }
 
+/// Pids whose next `unix::settled` a unit test makes panic, once: a stop
+/// that unwinds in its sweep.
+#[cfg(all(test, unix))]
+static PANICKING_SWEEPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Every pid `unix::settled` swept, in order, so a test can count sweeps.
+#[cfg(all(test, unix))]
+static SWEEP_CALLS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
 /// Pids whose census walk a unit test makes panic, so a failed census task
 /// can be exercised.
 #[cfg(test)]
@@ -2617,8 +2645,9 @@ struct Inner {
     /// until `unix::record_settled_state` replaces it. Set in the `children`
     /// critical section that writes that `Terminal` (`unix::poll_until_reaped`),
     /// so no one sees the entry without the mark, and cleared where the
-    /// settled state is recorded, or when the stop ends (`SweepMark`). While
-    /// it is set `observe` reports the child as running and finalizes
+    /// settled state is recorded (it then turns `Recorded`, which `observe`
+    /// reads as terminal), and removed when the stop ends (`SweepMark`). While
+    /// it is `Sweeping` `observe` reports the child as running and finalizes
     /// nothing, and a second `stop` waits. A stop that finds the entry
     /// already `Terminal` never sets it. Nested only `children` then
     /// `sweeping`.
@@ -2756,7 +2785,7 @@ impl TokioProcessSupervisor {
                 children: Arc::new(Mutex::new(HashMap::new())),
                 terminal_order: Arc::new(Mutex::new(VecDeque::new())),
                 stopping: Arc::new(Mutex::new(HashSet::new())),
-                sweeping: Mutex::new(HashSet::new()),
+                sweeping: Mutex::new(HashMap::new()),
                 settling: Arc::new(Mutex::new(HashMap::new())),
                 lingering: Arc::new(Mutex::new(HashMap::new())),
                 exit_members: Arc::new(Mutex::new(HashMap::new())),
@@ -3590,7 +3619,8 @@ impl ProcessSupervisor for TokioProcessSupervisor {
             // state is recorded and whenever the stop ends, so this never
             // outlasts it; `children` then `sweeping`, and not back.
             Tracked::Terminal(_)
-                if lock_recovery::lock(&self.inner.sweeping, "sweeping").contains(&id) =>
+                if lock_recovery::lock(&self.inner.sweeping, "sweeping").get(&id)
+                    == Some(&SweepPhase::Sweeping) =>
             {
                 Some(ProcessStatus::Running)
             }
@@ -3827,6 +3857,7 @@ mod unix {
     use nix::unistd::Pid;
     use omnifrons_app::{ProcessId, ProcessTerminalState, SupervisorError};
 
+    use crate::output_capture::FrameSettled;
     use crate::output_capture::{self, OutputTable};
     use crate::record_terminal_order;
     use crate::{GroupMember, SweepMark, Tracked};
@@ -4060,12 +4091,13 @@ mod unix {
 
     /// The state `stop` returns once `poll_until_reaped` reported the child
     /// reaped (#331). Whichever stop reaped it holds the [`SweepMark`] and
-    /// owns the sweep: it sweeps, records the settled state, and alone
-    /// clears the mark. A stop that reaped nothing (the entry was already
-    /// `Terminal`) and finds the id swept by another stop waits, bounded by
-    /// `settle_wait`, for that stop's settled state and returns it, sweeping
-    /// and recording nothing. Past the bound it sweeps and records as it
-    /// would without a sweeper, and leaves the mark to its owner.
+    /// owns the sweep: it sweeps, records the settled state and alone moves
+    /// the mark on. A stop that reaped nothing (the entry was already
+    /// `Terminal`) asks [`settled_by_sweeper`]: it returns the state another
+    /// stop settled, or `OrphanRiskUncertain` when that stop's sweep
+    /// outlasts `settle_wait` (recording and sending nothing, the owner
+    /// will), and otherwise sweeps and records for itself, as it would
+    /// without a sweeper, owning no mark.
     fn settle_after_reap(
         ctx: &SweepCtx<'_>,
         census: &Census,
@@ -4090,30 +4122,55 @@ mod unix {
         state
     }
 
-    /// The settled state another stop recorded for `ctx.id`, when that stop
-    /// was sweeping it as this call began; `None` when no stop was, or when
-    /// `settle_wait` elapsed first. Takes `children` and then `sweeping`
-    /// (the existing nesting) per check, and holds neither across the sleep.
+    /// What a stop that reaped nothing does about a sweep by another stop
+    /// (#331): `Some(state)` is the state it returns, sweeping and recording
+    /// nothing; `None` makes it sweep and record for itself, owning no mark.
+    /// Each round, taking `children` and then `sweeping` (the existing
+    /// nesting) and then, after both are released, `outputs`:
+    /// - the reaping stop is `Sweeping`: wait, bounded by `settle_wait`; at
+    ///   the bound answer `OrphanRiskUncertain` (not proven yet) and leave
+    ///   the recording and the `State` frame to the owner;
+    /// - it is `Recorded`: its settled state is in the entry;
+    /// - no mark: a confirmed state recorded for the id is the settled one
+    ///   (the owner finished); none means the owner abandoned its sweep (it
+    ///   unwound) or there never was one, and this stop sweeps. An id whose
+    ///   output entry is gone had its frame sent already, so the entry's
+    ///   state is the settled one (`FrameSettled::Gone`).
+    ///
+    /// No lock is held across the sleep.
     fn settled_by_sweeper(ctx: &SweepCtx<'_>) -> Option<ProcessTerminalState> {
         let waited = Instant::now();
-        let mut seen_sweeping = false;
         loop {
-            {
+            let phase = {
                 let guard = crate::lock_recovery::lock(ctx.children, "children");
-                if !crate::lock_recovery::lock(ctx.sweeping, "sweeping").contains(&ctx.id) {
-                    return match guard.get(&ctx.id) {
-                        Some(Tracked::Terminal(state)) if seen_sweeping => Some(*state),
-                        _ => None,
-                    };
+                let phase = crate::lock_recovery::lock(ctx.sweeping, "sweeping")
+                    .get(&ctx.id)
+                    .copied();
+                if phase == Some(crate::SweepPhase::Recorded)
+                    && let Some(Tracked::Terminal(state)) = guard.get(&ctx.id)
+                {
+                    return Some(*state);
                 }
-                seen_sweeping = true;
+                phase
+            };
+            if phase.is_none() {
+                return match crate::output_capture::frame_settled(ctx.outputs, ctx.id) {
+                    FrameSettled::Confirmed(state) => Some(state),
+                    FrameSettled::Unconfirmed => None,
+                    FrameSettled::Gone => {
+                        match crate::lock_recovery::lock(ctx.children, "children").get(&ctx.id) {
+                            Some(Tracked::Terminal(state)) => Some(*state),
+                            _ => None,
+                        }
+                    }
+                };
             }
             if waited.elapsed() >= ctx.settle_wait {
                 tracing::warn!(
                     pid = ctx.id.0,
-                    "another stop's settled state not recorded in time; settling anyway"
+                    "another stop's settled state not recorded in time; reporting orphan-risk"
                 );
-                return None;
+                return Some(ProcessTerminalState::OrphanRiskUncertain);
             }
             std::thread::sleep(crate::SETTLE_POLL);
         }
@@ -4157,6 +4214,22 @@ mod unix {
         // state: the window a test holds open with `HELD_REAPS`.
         #[cfg(test)]
         crate::hold_reaper_before_reap(ProcessId(u32::try_from(pgid.as_raw()).unwrap_or(0)));
+        #[cfg(test)]
+        {
+            let swept = u32::try_from(pgid.as_raw()).unwrap_or(0);
+            crate::SWEEP_CALLS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(swept);
+            let mut panicking = crate::PANICKING_SWEEPS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(at) = panicking.iter().position(|armed| *armed == swept) {
+                panicking.remove(at);
+                drop(panicking);
+                panic!("sweep panicked on purpose (test)");
+            }
+        }
         let state = census.settle(pgid, reaped);
         if walk_unfinished {
             ProcessTerminalState::OrphanRiskUncertain
@@ -4200,7 +4273,8 @@ mod unix {
             // Only by the stop that set the mark (#331): one that did not
             // reap the child never clears the reaping stop's.
             if owned_sweep.is_some() {
-                crate::lock_recovery::lock(sweeping, "sweeping").remove(&id);
+                crate::lock_recovery::lock(sweeping, "sweeping")
+                    .insert(id, crate::SweepPhase::Recorded);
             }
         }
         // Output capture learns the terminal state only here, once it is
@@ -4307,7 +4381,8 @@ mod unix {
                     // Marked in this critical section, so no one sees this
                     // `Terminal` without the mark (`children` then
                     // `sweeping`). The caller's guard ends it.
-                    crate::lock_recovery::lock(sweeping, "sweeping").insert(id);
+                    crate::lock_recovery::lock(sweeping, "sweeping")
+                        .insert(id, crate::SweepPhase::Sweeping);
                     let mark = SweepMark { sweeping, id };
                     drop(guard);
                     record_terminal_order(children, terminal_order, id);
@@ -6130,7 +6205,8 @@ mod self_exit_tests {
                 .sweeping
                 .lock()
                 .expect("sweeping poisoned")
-                .contains(&id)
+                .get(&id)
+                == Some(&crate::SweepPhase::Sweeping)
         };
 
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -6185,6 +6261,142 @@ mod self_exit_tests {
             vec![reaping],
             "exactly one State frame, carrying the reaping stop's state"
         );
+    }
+
+    /// #331 R4-001: the stop that reaped the child unwinds during its sweep,
+    /// so its mark ends without a settled state ever being recorded. A stop
+    /// waiting on it must not take that for a settled state and return the
+    /// bare reap: it sweeps and records itself, and the one `State` frame
+    /// carries its state.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_waiting_on_a_reaping_stop_that_unwinds_sweeps_and_records_itself() {
+        let (supervisor, id, frames, hold) = a_child_whose_stop_sweep_is_held();
+        let hold = hold.once();
+        let gate = GatedStop::new(id.0);
+        let mut first = supervisor.clone();
+        let first = std::thread::spawn(move || first.stop(id, Duration::from_secs(5)));
+        gate.wait_until_reached();
+        let mut second = supervisor.clone();
+        let second = std::thread::spawn(move || second.stop(id, Duration::from_secs(5)));
+        hold.wait_until_reached();
+        let _panics = super::register_hook(&super::PANICKING_SWEEPS, id.0);
+        gate.open();
+
+        drop(hold);
+        assert!(
+            second.join().is_err(),
+            "the reaping stop must unwind in its sweep"
+        );
+        let state = first
+            .join()
+            .expect("the waiting stop must not panic")
+            .expect("the waiting stop must return a result");
+        // Before any `observe`, which would send the frame itself.
+        assert_eq!(
+            drain_states(&frames),
+            vec![state],
+            "exactly one State frame, sent by the stop that finished"
+        );
+        assert_eq!(supervisor.observe(id), Some(ProcessStatus::Terminal(state)));
+    }
+
+    /// #331 R3-001: the reaping stop finishes its whole stop before the
+    /// first stop, which reaped nothing, resumes. The first stop returns
+    /// the recorded state without sweeping or recording again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_first_stop_resuming_after_the_reaping_stop_finished_sweeps_nothing() {
+        let mut supervisor = TokioProcessSupervisor::new();
+        let id = supervisor
+            .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", "exec sleep 30"]))
+            .expect("spawning sh must succeed");
+        let frames = supervisor.subscribe(id).expect("subscribe must succeed");
+        super::SWEEP_CALLS
+            .lock()
+            .expect("sweep calls poisoned")
+            .retain(|pid| *pid != id.0);
+        let gate = GatedStop::new(id.0);
+        let mut first = supervisor.clone();
+        let first = std::thread::spawn(move || first.stop(id, Duration::from_secs(5)));
+        gate.wait_until_reached();
+
+        let reaped = supervisor
+            .clone()
+            .stop(id, Duration::from_secs(5))
+            .expect("the reaping stop must return a result");
+        gate.open();
+        let resumed = first
+            .join()
+            .expect("the first stop must not panic")
+            .expect("the first stop must return a result");
+
+        assert_eq!(resumed, reaped);
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Terminal(reaped))
+        );
+        assert_eq!(
+            super::SWEEP_CALLS
+                .lock()
+                .expect("sweep calls poisoned")
+                .iter()
+                .filter(|pid| **pid == id.0)
+                .count(),
+            1,
+            "the child is swept once, by the stop that reaped it"
+        );
+        assert_eq!(drain_states(&frames), vec![reaped]);
+    }
+
+    /// #331 R3-002: the reaping stop's sweep outlasts the waiting stop's
+    /// `settle_wait`. The waiter answers `OrphanRiskUncertain` (not proven
+    /// yet) and records and sends nothing; `observe` keeps reporting
+    /// `Running` until the reaping stop records, and the one `State` frame
+    /// carries its state.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_that_outwaits_the_reaping_stops_sweep_answers_uncertain_and_records_nothing() {
+        let pacing = ReapPacing {
+            settle_wait: Duration::from_millis(50),
+            ..SHORT
+        };
+        let mut supervisor = TokioProcessSupervisor::build_with(None, pacing);
+        let id = supervisor
+            .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", "exec sleep 30"]))
+            .expect("spawning sh must succeed");
+        let hold = HeldReap::new(id.0).once();
+        let frames = supervisor.subscribe(id).expect("subscribe must succeed");
+        let gate = GatedStop::new(id.0);
+        let mut first = supervisor.clone();
+        let first = std::thread::spawn(move || first.stop(id, Duration::from_secs(5)));
+        gate.wait_until_reached();
+        let mut second = supervisor.clone();
+        let second = std::thread::spawn(move || second.stop(id, Duration::from_secs(5)));
+        hold.wait_until_reached();
+
+        gate.open();
+        let waited = first
+            .join()
+            .expect("the waiting stop must not panic")
+            .expect("the waiting stop must return a result");
+        assert_eq!(waited, ProcessTerminalState::OrphanRiskUncertain);
+        assert_eq!(supervisor.observe(id), Some(ProcessStatus::Running));
+        assert!(
+            frames.try_recv().is_err(),
+            "the waiting stop must not send the frame"
+        );
+
+        drop(hold);
+        let reaping = second
+            .join()
+            .expect("the reaping stop must not panic")
+            .expect("the reaping stop must return a result");
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Terminal(reaping))
+        );
+        assert_eq!(drain_states(&frames), vec![reaping]);
     }
 
     /// #314 verifier B1: a stop of a child that is already terminal only

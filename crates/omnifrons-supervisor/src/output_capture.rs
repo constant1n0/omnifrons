@@ -649,6 +649,33 @@ pub(crate) fn record_confirmed_state(
     record_final_state(outputs, id, state, Vec::new(), false);
 }
 
+/// What the output table says about `id`'s final `State` frame.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameSettled {
+    /// A state is recorded (by [`record_confirmed_state`] or
+    /// [`record_final_state`]): the one the frame carries or carried.
+    Confirmed(ProcessTerminalState),
+    /// The entry exists and no state is recorded yet.
+    Unconfirmed,
+    /// No entry. The table drops an entry only once its `State` frame is
+    /// out and its receiver taken, and every spawned child gets one, so for
+    /// a child still tracked this means the frame was sent already.
+    Gone,
+}
+
+/// [`FrameSettled`] for `id`. Takes only the `outputs` lock, never nested in
+/// another.
+#[cfg(unix)]
+pub(crate) fn frame_settled(outputs: &OutputTable, id: ProcessId) -> FrameSettled {
+    match lock_recovery::lock(outputs, "outputs").get(&id) {
+        None => FrameSettled::Gone,
+        Some(entry) => entry
+            .confirmed_state
+            .map_or(FrameSettled::Unconfirmed, FrameSettled::Confirmed),
+    }
+}
+
 /// Stage what a settled self-exit verdict carries besides its state --
 /// `notes`, diagnostic `stderr` texts delivered in order just before the
 /// `State` frame (an empty list keeps any already recorded), and, when
