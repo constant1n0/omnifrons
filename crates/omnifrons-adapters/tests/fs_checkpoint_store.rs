@@ -1016,7 +1016,17 @@ fn list_skips_a_symlink_and_a_name_that_is_not_utf_8() {
     let mut raw = b"checkpoint-7-0-".to_vec();
     raw.push(0xff);
     raw.extend_from_slice(b".checkpoint");
-    std::fs::write(dir.join(std::ffi::OsStr::from_bytes(&raw)), "x").expect("non-utf-8");
+    let written = std::fs::write(dir.join(std::ffi::OsStr::from_bytes(&raw)), "x");
+    // APFS refuses a name that is not UTF-8 with EILSEQ (92 on macOS), so
+    // such a file cannot exist in the store there: only the symlink half of
+    // the case is left to prove. Any other failure still fails the test.
+    let refused = cfg!(target_os = "macos")
+        && written
+            .as_ref()
+            .is_err_and(|error| error.raw_os_error() == Some(92));
+    if !refused {
+        written.expect("non-utf-8");
+    }
 
     assert_eq!(listed(&temp.store()), ["checkpoint-5-0"]);
 }
