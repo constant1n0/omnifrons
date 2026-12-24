@@ -617,9 +617,16 @@ fn a_failed_fast_forward_keeps_every_local_file_it_did_not_pull() {
 }
 
 /// A `git` wrapper in `dir_name` whose fast-forward merge runs `merge_body`
-/// and then exits with `exit_code`, everything else going to the real Git.
+/// and then exits with `exit_code`, `other_cases` being further `case` arms
+/// of the wrapper script, everything else going to the real Git.
 #[cfg(unix)]
-fn failing_merge_git(s: &Sandbox, dir_name: &str, merge_body: &str, exit_code: u8) -> PathBuf {
+fn failing_merge_git(
+    s: &Sandbox,
+    dir_name: &str,
+    merge_body: &str,
+    exit_code: u8,
+    other_cases: &str,
+) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = s.path(dir_name);
     std::fs::create_dir_all(&dir).expect("wrapper dir");
@@ -628,7 +635,7 @@ fn failing_merge_git(s: &Sandbox, dir_name: &str, merge_body: &str, exit_code: u
         &wrapper,
         format!(
             "#!/bin/sh\nREAL='{real}'\ncase \" $* \" in\n  *\" merge \"*\"--ff-only\"*)\n    \
-             {merge_body}\n    exit {exit_code} ;;\nesac\nexec \"$REAL\" \"$@\"\n",
+             {merge_body}\n    exit {exit_code} ;;\n{other_cases}esac\nexec \"$REAL\" \"$@\"\n",
             real = s.cli.program().display(),
         ),
     )
@@ -671,6 +678,7 @@ fn a_merge_failing_on_a_held_index_lock_never_removes_a_file_it_did_not_write() 
         "printf 'theirs\\n' > added.txt\n    \
          echo \"fatal: Unable to create '$PWD/.git/index.lock': File exists.\" >&2",
         128,
+        "",
     );
     let cli = s.cli_with_program_dir(&wrapper);
 
@@ -696,6 +704,7 @@ fn a_failed_fast_forward_leaves_an_added_path_holding_other_content() {
         "other-content-git",
         "printf 'someone else\\n' > added.txt\n    echo 'error: unable to write' >&2",
         1,
+        "",
     );
     let cli = s.cli_with_program_dir(&wrapper);
 
@@ -736,6 +745,120 @@ fn a_cut_off_fast_forward_leaves_an_added_path_holding_other_content() {
         std::fs::read(f.work.join("added.txt")).expect("the file stays"),
         b"someone else\n"
     );
+}
+
+/// #317 (review): the merge writes a file through Git's own checkout
+/// conversions (here `core.autocrlf`), so the take-back must map the
+/// on-disk bytes back to the blob before it compares: the file the merge
+/// wrote as CRLF is removed, one holding other content after the
+/// conversion stays.
+#[cfg(unix)]
+#[test]
+fn the_take_back_compares_added_files_as_the_checkout_converted_them() {
+    let f = Fixture::new("ff-crlf");
+    let s = &f.sandbox;
+    write(&f.work, "z/keep.txt", b"keep\n");
+    s.git(&f.work, &["add", "-A"]);
+    s.git(&f.work, &["commit", "-q", "-m", "tracked"]);
+    s.git(&f.work, &["push", "-q", "origin", "main"]);
+    let other = f.other();
+    write(&other, "b/new.txt", b"line\n");
+    write(&other, "z/added.txt", b"added\n");
+    s.git(&other, &["add", "-A"]);
+    s.git(&other, &["commit", "-q", "-m", "remote"]);
+    s.git(&other, &["push", "-q", "origin", "main"]);
+    s.git(&f.work, &["config", "core.autocrlf", "true"]);
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    let Some(read_only) = ReadOnlyDir::new(f.work.join("z")) else {
+        return;
+    };
+
+    assert_eq!(
+        f.cli().fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullFailed)
+    );
+
+    assert_eq!(head(s, &f.work), before);
+    assert!(
+        !f.work.join("b/new.txt").exists(),
+        "the CRLF file the merge wrote is removed"
+    );
+    drop(read_only);
+
+    // A file at an added path whose content differs after the conversion.
+    let (g, before, tip) = pull_adding_a_file("ff-crlf-other");
+    let s = &g.sandbox;
+    s.git(&g.work, &["config", "core.autocrlf", "true"]);
+    let wrapper = failing_merge_git(
+        s,
+        "crlf-other-git",
+        "printf 'someone else\\r\\n' > added.txt\n    echo 'error: unable to write' >&2",
+        1,
+        "",
+    );
+    let cli = s.cli_with_program_dir(&wrapper);
+    assert_eq!(
+        cli.fast_forward(&g.work, &tip),
+        Err(MemoryRepoError::PullInterrupted)
+    );
+    assert_eq!(head(s, &g.work), before);
+    assert_eq!(
+        std::fs::read(g.work.join("added.txt")).expect("the file stays"),
+        b"someone else\r\n"
+    );
+}
+
+/// The same CRLF file, whose conversion gives the pulled blob, is taken
+/// back when a wrapper's merge writes it and fails.
+#[cfg(unix)]
+#[test]
+fn a_crlf_file_the_merge_wrote_is_removed_by_the_take_back() {
+    let (f, before, tip) = pull_adding_a_file("ff-crlf-wrapper");
+    let s = &f.sandbox;
+    s.git(&f.work, &["config", "core.autocrlf", "true"]);
+    let wrapper = failing_merge_git(
+        s,
+        "crlf-git",
+        "printf 'theirs\\r\\n' > added.txt\n    echo 'error: unable to write' >&2",
+        1,
+        "",
+    );
+    let cli = s.cli_with_program_dir(&wrapper);
+
+    assert_eq!(
+        cli.fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullFailed)
+    );
+
+    assert_eq!(head(s, &f.work), before);
+    assert!(!f.work.join("added.txt").exists());
+}
+
+/// #317 (review): a merge that failed on a lock, whose take-back switch
+/// then fails without meeting a lock, may have left the pull checked out:
+/// the repository needs a look, never a plain "busy".
+#[cfg(unix)]
+#[test]
+fn a_lock_failure_whose_switch_fails_is_interrupted_not_busy() {
+    let (f, before, tip) = pull_adding_a_file("ff-lock-switch-fails");
+    let s = &f.sandbox;
+    let wrapper = failing_merge_git(
+        s,
+        "lock-switch-git",
+        "echo \"fatal: Unable to create '$PWD/.git/refs/heads/main.lock': File exists.\" >&2",
+        128,
+        "  *\" read-tree \"*)\n    echo 'fatal: unable to switch' >&2\n    exit 128 ;;\n",
+    );
+    let cli = s.cli_with_program_dir(&wrapper);
+
+    assert_eq!(
+        cli.fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullInterrupted)
+    );
+    assert_eq!(head(s, &f.work), before);
 }
 
 /// #317: when the take-back itself cannot complete, the answer is

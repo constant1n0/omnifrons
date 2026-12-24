@@ -359,8 +359,11 @@ impl GitCli {
 
     /// Remove the files the merge wrote at the paths the pull adds, and
     /// only those: a file there is the merge's own when its content is the
-    /// blob the pull adds at that path (`hash-object --no-filters` against
-    /// the diff's blob, no filter running). Anything else was put there
+    /// blob the pull adds at that path: `hash-object` maps the bytes on
+    /// disk back through Git's own checkout conversions (`core.autocrlf`,
+    /// the `text` and `eol` attributes), as the merge applied them, and the
+    /// neutralizers keep every external filter driver off, as for the merge.
+    /// Anything else was put there
     /// meanwhile (the user, another Git process) and stays. `false` when a
     /// file stays, or one cannot be compared.
     fn remove_added(&self, back: &TakeBack<'_>) -> bool {
@@ -380,6 +383,9 @@ impl GitCli {
             if leading_symlink(back.repository, path) {
                 return false;
             }
+            // A name this platform cannot spell is not known to be absent
+            // (the old take-back skipped it silently): the repository needs
+            // a look.
             let Some(on_disk) = in_tree(back.repository, path) else {
                 return false;
             };
@@ -410,7 +416,7 @@ impl GitCli {
         let Ok(hashed) = self.exec.run_ok(
             self.local("memory take-back hash", back.repository)
                 .args(back.neutralizers)
-                .args(["hash-object", "--no-filters", "--stdin-paths"])
+                .args(["hash-object", "--stdin-paths"])
                 .stdin(input),
         ) else {
             return false;
@@ -474,7 +480,7 @@ impl GitCli {
     /// at `head`, after taking back what it wrote.
     fn after_failed_merge(
         &self,
-        merged: super::exec::Finished,
+        merged: &super::exec::Finished,
         back: &TakeBack<'_>,
     ) -> MemoryRepoError {
         // A lock the merge could not take is `Busy`: the index lock (the
@@ -488,12 +494,14 @@ impl GitCli {
         // ref's lock the merge had written the index, and the switch takes
         // back what it wrote, added paths included.
         if merged.stderr.contains(LOCK_HELD) {
+            // Only a switch that succeeded or met the same lock proves the
+            // merge's checkout is back (or never was): any other outcome,
+            // failed or not run, may leave part of the pull checked out.
             return match self.switch_back(back) {
-                Err(error) => local_error(&error),
                 Ok(taken_back) if taken_back.success() || taken_back.stderr.contains(LOCK_HELD) => {
                     MemoryRepoError::Busy
                 }
-                Ok(_) => local_error(&merged.into_failure()),
+                Ok(_) | Err(_) => MemoryRepoError::PullInterrupted,
             };
         }
         // Any other failure (a file it could not write) may have left the
@@ -994,7 +1002,7 @@ impl MemoryRepoPort for GitCli {
             return Err(MemoryRepoError::Busy);
         }
         Err(self.after_failed_merge(
-            merged,
+            &merged,
             &TakeBack {
                 repository,
                 neutralizers: &neutralizers,
