@@ -324,6 +324,51 @@ describe('AgentPanel', () => {
     })
   })
 
+  it("reads the pending switches again after a workspace pick, so the previous project's rows never stay", async () => {
+    // AgentPanel remounts the Switch section on every workspace pick, and its
+    // mount reads `switch_list_pending` for the workspace the shell now holds.
+    let lists = 0
+    const handlers = defaultHandlers((cmd) => {
+      if (cmd === 'workspace_pick') return { displayPath: '/home/user/project-b', workArea: 'valid' }
+      if (cmd === 'switch_list_pending') {
+        lists += 1
+        return {
+          schema: 'omnifrons.switch-pending/1',
+          switches:
+            lists === 1
+              ? [
+                  {
+                    kind: 'readable',
+                    checkpointId: 'checkpoint-1795770799-0',
+                    createdUnixSeconds: 1795770799,
+                    outgoingAdapter: 'claude-code',
+                    targetAdapter: 'stream-json-cli',
+                    state: 'prepared',
+                    reasons: [],
+                    started: false,
+                  },
+                ]
+              : [],
+        }
+      }
+      return null
+    })
+    mockIPC((cmd, args) => handlers(cmd, args))
+    render(<AgentPanel />)
+    expect((await screen.findByRole('list', { name: 'Pending switches' })).children).toHaveLength(1)
+    expect(lists).toBe(1)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Pick workspace' }))
+    await screen.findByText('/home/user/project-b')
+
+    await waitFor(() => {
+      expect(lists).toBe(2)
+    })
+    await waitFor(() => {
+      expect(screen.queryByRole('list', { name: 'Pending switches' })).toBeNull()
+    })
+  })
+
   it('asks the vault to read its state again after a successful workspace pick', async () => {
     // A workspace picked over a clear vault turns it unavailable in the
     // shell; nothing else refreshes the renderer's held state.

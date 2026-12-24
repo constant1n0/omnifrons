@@ -1441,12 +1441,176 @@ describe('SwitchSection pending list', () => {
     const line = await screen.findByLabelText('Pending switches error')
 
     expect(line.textContent).toBe(
-      'Could not list the pending switches. checkpoint-store-unavailable: The checkpoint store could not be read or written. Try again.',
+      'Could not list the pending switches. checkpoint-store-unavailable: The checkpoint store could not be read or written. Try again. Retry',
     )
     expect(screen.queryByRole('list', { name: 'Pending switches' })).toBeNull()
     expect(button('Prepare switch').disabled).toBe(false)
     const preview = await prepare()
     expect(preview.textContent).toContain('Target: stream-json-cli')
+  })
+
+  const LIST_FAILURE = { code: 'checkpoint-store-unavailable', message: 'the store could not be read' }
+
+  function retryButton(): HTMLButtonElement {
+    return button('Retry listing pending switches')
+  }
+
+  it('reads the list again on Retry after a failed listing, removes the error line and shows the rows', async () => {
+    let lists = 0
+    const calls = await ready((cmd) => {
+      if (cmd === 'switch_list_pending') {
+        lists += 1
+        return lists === 1 ? Promise.reject(LIST_FAILURE) : pendingList(PENDING_PREPARED)
+      }
+      return null
+    })
+    await screen.findByLabelText('Pending switches error')
+    expect(screen.queryByRole('list', { name: 'Pending switches' })).toBeNull()
+
+    fireEvent.click(retryButton())
+
+    expect(await rows()).toHaveLength(1)
+    await waitFor(() => {
+      expect(screen.queryByLabelText('Pending switches error')).toBeNull()
+    })
+    expect(screen.queryByRole('button', { name: 'Retry listing pending switches' })).toBeNull()
+    expect(switchCalls(calls, 'switch_list_pending')).toEqual([{}, {}])
+  })
+
+  it('keeps the error line and Retry when the retry fails too', async () => {
+    const calls = await ready((cmd) =>
+      cmd === 'switch_list_pending' ? Promise.reject(LIST_FAILURE) : null,
+    )
+    await screen.findByLabelText('Pending switches error')
+
+    fireEvent.click(retryButton())
+
+    await waitFor(() => {
+      expect(switchCalls(calls, 'switch_list_pending')).toHaveLength(2)
+    })
+    expect(await screen.findByLabelText('Pending switches error')).toBeTruthy()
+    expect(retryButton().disabled).toBe(false)
+  })
+
+  it('disables Retry while a step runs and sends no second listing from it', async () => {
+    const prepared = held<SwitchPrepare>()
+    const calls = await ready((cmd) => {
+      if (cmd === 'switch_list_pending') return Promise.reject(LIST_FAILURE)
+      if (cmd === 'switch_prepare') return prepared.promise
+      return null
+    })
+    await screen.findByLabelText('Pending switches error')
+
+    fireEvent.click(button('Prepare switch'))
+    await screen.findByText('preparing the switch')
+
+    expect(retryButton().disabled).toBe(true)
+    fireEvent.click(retryButton())
+    expect(switchCalls(calls, 'switch_list_pending')).toHaveLength(1)
+    await act(async () => {
+      prepared.resolve(PREPARED)
+      await prepared.promise
+    })
+    await screen.findByRole('region', { name: 'Switch preview' })
+    expect(retryButton().disabled).toBe(false)
+  })
+
+  it('clears the earlier rows when the reload after a row cancel fails, leaving only the error line and Retry', async () => {
+    let lists = 0
+    await ready((cmd) => {
+      if (cmd === 'switch_list_pending') {
+        lists += 1
+        return lists === 1 ? pendingList(PENDING_PREPARED, PENDING_STARTED) : Promise.reject(LIST_FAILURE)
+      }
+      if (cmd === 'switch_cancel') {
+        return { schema: 'omnifrons.switch-cancel/1', checkpointId: 'checkpoint-1795770799-0', outcome: 'aborted' }
+      }
+      return null
+    })
+    expect(await rows()).toHaveLength(2)
+
+    fireEvent.click(button('Cancel pending switch checkpoint-1795770799-0'))
+
+    await screen.findByLabelText('Pending switches error')
+    expect(screen.queryByRole('list', { name: 'Pending switches' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /^(Resume|Cancel pending) switch/ })).toBeNull()
+    expect(retryButton().disabled).toBe(false)
+  })
+
+  it('treats an answer that is not a listing as a failed one: the rows are cleared and Retry is offered', async () => {
+    let lists = 0
+    await ready((cmd) => {
+      if (cmd === 'switch_list_pending') {
+        lists += 1
+        return lists === 1 ? pendingList(PENDING_PREPARED) : { schema: 'omnifrons.switch-pending/1' }
+      }
+      if (cmd === 'switch_prepare') return PREPARED
+      if (cmd === 'switch_cancel') return CANCELLED
+      return null
+    })
+    await rows()
+    await prepare()
+    fireEvent.click(button('Cancel switch'))
+
+    await screen.findByLabelText('Pending switches error')
+    expect(screen.queryByRole('list', { name: 'Pending switches' })).toBeNull()
+    expect(retryButton()).toBeTruthy()
+  })
+
+  it('never lets an older listing answer replace a newer one across a retry', async () => {
+    const first = held<SwitchPending>()
+    const second = held<SwitchPending>()
+    let lists = 0
+    await ready((cmd) => {
+      if (cmd === 'switch_list_pending') {
+        lists += 1
+        if (lists === 1) return Promise.reject(LIST_FAILURE)
+        return lists === 2 ? first.promise : second.promise
+      }
+      return null
+    })
+    await screen.findByLabelText('Pending switches error')
+    fireEvent.click(retryButton())
+    await waitFor(() => expect(lists).toBe(2))
+    fireEvent.click(retryButton())
+    await waitFor(() => expect(lists).toBe(3))
+
+    await act(async () => {
+      second.resolve(pendingList(PENDING_STARTED))
+      await second.promise
+    })
+    expect(await rows()).toHaveLength(1)
+    await act(async () => {
+      first.resolve(pendingList(PENDING_PREPARED, PENDING_UNREADABLE))
+      await first.promise
+    })
+
+    const [only] = await rows()
+    expect(only.textContent).toContain('uncertain')
+    expect(screen.getByRole('list', { name: 'Pending switches' }).children).toHaveLength(1)
+  })
+
+  it('labels a resumed row as resumed, and a fresh Prepare never, even when its answer carries no switch check', async () => {
+    const withoutCheck: Partial<SwitchPrepare> = { ...PREPARED }
+    delete withoutCheck.switchCheck
+    await ready((cmd) => {
+      if (cmd === 'switch_list_pending') return pendingList(PENDING_PREPARED)
+      if (cmd === 'switch_prepare') return withoutCheck
+      if (cmd === 'switch_cancel') return CANCELLED
+      return null
+    })
+    await rows()
+
+    fireEvent.click(button('Resume switch checkpoint-1795770799-0'))
+    const resumed = await screen.findByRole('region', { name: 'Switch preview' })
+    expect(resumed.textContent).toContain('Resumed from the pending list')
+    fireEvent.click(button('Cancel switch'))
+    await screen.findByRole('region', { name: 'Switch outcome' })
+
+    const preview = await prepare()
+
+    expect(preview.textContent).not.toContain('Resumed from the pending list')
+    expect(within(preview).queryByLabelText('Checkpoint switch check')).toBeNull()
   })
 
   it('never lets an older listing answer replace a newer one', async () => {
