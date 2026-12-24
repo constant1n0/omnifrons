@@ -479,6 +479,9 @@ type GroupMember = ();
 /// verdict was; see [`Inner::lingering`].
 type LingeringGroups = Arc<Mutex<HashMap<ProcessId, Vec<GroupMember>>>>;
 
+/// The ids whose stop is sweeping a reaped child; see [`Inner::sweeping`].
+type SweepingSet = Mutex<HashSet<ProcessId>>;
+
 /// The diagnostic delivered just before the `State` frame of a run whose
 /// readers outlasted the exit grace.
 const LINGERING_NOTE: &str = "the child exited, but a descendant still holds its output open: \
@@ -652,21 +655,24 @@ impl Drop for StoppingGuard<'_> {
     }
 }
 
-/// Whether a `stop` of `id` is sweeping its reaped child's descendants: the
-/// entry (known to be `Terminal`, so the caller holds `children`) carries
-/// only the reap-derived state until [`unix::record_settled_state`]
-/// replaces it. A child that exited by itself and holds a lingering group
-/// is not that: its stop only signals the group, and the recorded state
-/// stands. Takes `stopping`, and after it `lingering`, one at a time; the
-/// caller may hold `children` (`children` then `stopping`, `children` then
-/// `lingering`, the only nestings).
-fn stop_is_sweeping(
-    stopping: &Mutex<HashSet<ProcessId>>,
-    lingering: &Mutex<HashMap<ProcessId, Vec<GroupMember>>>,
+/// Marks `id` as swept by the `stop` that reaped it (see
+/// [`Inner::sweeping`]) until dropped or cleared by
+/// `unix::record_settled_state`. The stop holds it from the `children`
+/// critical section that writes the reap-derived `Terminal` until it records
+/// the settled state, so it ends with that stop on every path: a return, an
+/// error or a panic.
+#[cfg(unix)]
+struct SweepMark<'a> {
+    sweeping: &'a SweepingSet,
     id: ProcessId,
-) -> bool {
-    lock_recovery::lock(stopping, "stopping").contains(&id)
-        && !lock_recovery::lock(lingering, "lingering").contains_key(&id)
+}
+
+#[cfg(unix)]
+impl Drop for SweepMark<'_> {
+    fn drop(&mut self) {
+        // Poison-tolerant: this runs during unwinding as readily as not.
+        lock_recovery::lock(self.sweeping, "sweeping").remove(&self.id);
+    }
 }
 
 /// How often `stop` re-checks whether a settle is still in flight.
@@ -684,18 +690,17 @@ fn settle_owed(
     lock_recovery::lock(settling, "settling").contains_key(&id)
 }
 
-/// Whether another stop of `id` is still sweeping its reaped child (see
-/// [`stop_is_sweeping`]). Takes `children` first, releases everything
-/// before returning, so the caller can sleep between checks.
+/// Whether another stop of `id` is still sweeping the child it reaped (see
+/// [`Inner::sweeping`]). Takes `children` and then `sweeping`, the only
+/// nesting of the two, and releases both before returning, so the caller
+/// can sleep between checks.
 fn sweep_owed(
     children: &Mutex<HashMap<ProcessId, Tracked>>,
-    stopping: &Mutex<HashSet<ProcessId>>,
-    lingering: &Mutex<HashMap<ProcessId, Vec<GroupMember>>>,
+    sweeping: &SweepingSet,
     id: ProcessId,
 ) -> bool {
-    let children = lock_recovery::lock(children, "children");
-    matches!(children.get(&id), Some(Tracked::Terminal(_)))
-        && stop_is_sweeping(stopping, lingering, id)
+    let _children = lock_recovery::lock(children, "children");
+    lock_recovery::lock(sweeping, "sweeping").contains(&id)
 }
 
 /// Gives the self-exit reaper's claim on `id` back when its task ends, on
@@ -2537,10 +2542,20 @@ struct Inner {
     /// Ids a `stop` call is working on right now. The self-exit reaper
     /// leaves these alone, so the state `stop` proves (`Killed`, or the
     /// settled descendant verdict) is never pre-empted by a bare reap of the
-    /// child that `stop` itself just signalled. `observe` reports such an id
-    /// as running while its entry is `Terminal` with only the reap-derived
-    /// state (`stop_is_sweeping`), and a second `stop` waits for the first.
+    /// child that `stop` itself just signalled. A second `stop` of an id
+    /// registers too (`StoppingGuard::first`).
     stopping: Arc<Mutex<HashSet<ProcessId>>>,
+    /// Ids whose `stop` reaped the child and is sweeping its descendants:
+    /// the entry is `Tracked::Terminal` with only the reap-derived state
+    /// until `unix::record_settled_state` replaces it. Set in the `children`
+    /// critical section that writes that `Terminal` (`unix::poll_until_reaped`),
+    /// so no one sees the entry without the mark, and cleared where the
+    /// settled state is recorded, or when the stop ends (`SweepMark`). While
+    /// it is set `observe` reports the child as running and finalizes
+    /// nothing, and a second `stop` waits. A stop that finds the entry
+    /// already `Terminal` never sets it. Nested only `children` then
+    /// `sweeping`.
+    sweeping: SweepingSet,
     /// Ids whose self-exit reap is done but whose descendant sweep is not.
     /// Their `Tracked::Terminal` carries only the reap-derived state, so
     /// until the settle records the verdict `observe` reports the child as
@@ -2674,6 +2689,7 @@ impl TokioProcessSupervisor {
                 children: Arc::new(Mutex::new(HashMap::new())),
                 terminal_order: Arc::new(Mutex::new(VecDeque::new())),
                 stopping: Arc::new(Mutex::new(HashSet::new())),
+                sweeping: Mutex::new(HashSet::new()),
                 settling: Arc::new(Mutex::new(HashMap::new())),
                 lingering: Arc::new(Mutex::new(HashMap::new())),
                 exit_members: Arc::new(Mutex::new(HashMap::new())),
@@ -3393,13 +3409,7 @@ impl ProcessSupervisor for TokioProcessSupervisor {
         // itself: its own mark is in `stopping` too.
         let waited = std::time::Instant::now();
         while settle_owed(&self.inner.children, &self.inner.settling, id)
-            || (!stopping.first
-                && sweep_owed(
-                    &self.inner.children,
-                    &self.inner.stopping,
-                    &self.inner.lingering,
-                    id,
-                ))
+            || (!stopping.first && sweep_owed(&self.inner.children, &self.inner.sweeping, id))
         {
             if waited.elapsed() >= self.inner.reap_pacing.settle_wait {
                 tracing::warn!(
@@ -3416,7 +3426,7 @@ impl ProcessSupervisor for TokioProcessSupervisor {
             unix::stop(
                 &self.inner.children,
                 &self.inner.terminal_order,
-                &self.inner.lingering,
+                (&self.inner.lingering, &self.inner.sweeping),
                 &self.inner.outputs,
                 id,
                 deadline,
@@ -3502,14 +3512,14 @@ impl ProcessSupervisor for TokioProcessSupervisor {
             // id from `settling` inside this `children` critical section, so
             // the reaper's late verdict is discarded and one child never shows
             // two terminal states. `children` may nest `settling`, not back.
-            // Likewise while a `stop` sweeps the descendants of a child it
-            // reaped (`stop_is_sweeping`): the entry carries the
-            // reap-derived state until the stop records its settled one, and
-            // the stop alone sends the one `State` frame. That mark is
-            // always removed when the stop ends, so this never outlasts it;
-            // `children` then `stopping`, and not back.
+            // Likewise while the `stop` that reaped it sweeps its descendants
+            // (`Inner::sweeping`): the entry carries the reap-derived state
+            // until the stop records its settled one, and the stop alone
+            // sends the one `State` frame. The mark is cleared before that
+            // state is recorded and whenever the stop ends, so this never
+            // outlasts it; `children` then `sweeping`, and not back.
             Tracked::Terminal(_)
-                if stop_is_sweeping(&self.inner.stopping, &self.inner.lingering, id) =>
+                if lock_recovery::lock(&self.inner.sweeping, "sweeping").contains(&id) =>
             {
                 Some(ProcessStatus::Running)
             }
@@ -3748,7 +3758,7 @@ mod unix {
 
     use crate::output_capture::{self, OutputTable};
     use crate::record_terminal_order;
-    use crate::{GroupMember, Tracked};
+    use crate::{GroupMember, SweepMark, Tracked};
 
     const POLL_INTERVAL: Duration = Duration::from_millis(20);
     const KILL_GRACE: Duration = Duration::from_millis(500);
@@ -3782,7 +3792,10 @@ mod unix {
     pub(crate) fn stop(
         children: &Mutex<HashMap<ProcessId, Tracked>>,
         terminal_order: &Mutex<VecDeque<ProcessId>>,
-        lingering: &Mutex<HashMap<ProcessId, Vec<GroupMember>>>,
+        (lingering, sweeping): (
+            &Mutex<HashMap<ProcessId, Vec<GroupMember>>>,
+            &crate::SweepingSet,
+        ),
         outputs: &OutputTable,
         id: ProcessId,
         deadline: Duration,
@@ -3872,9 +3885,10 @@ mod unix {
             return Ok(ProcessTerminalState::OrphanRiskUncertain);
         }
 
-        if let Some(state) = poll_until_reaped(
+        if let Some((state, _sweep)) = poll_until_reaped(
             children,
             terminal_order,
+            sweeping,
             id,
             deadline,
             ProcessTerminalState::Exited { code: None },
@@ -3885,7 +3899,7 @@ mod unix {
             // `OrphanRiskUncertain` unless all of them -- and the process
             // group itself -- are proven gone.
             let state = settled(&census, pgid, state, walk_unfinished);
-            record_settled_state(children, outputs, id, state);
+            record_settled_state(children, sweeping, outputs, id, state);
             tracing::debug!(pid = id.0, ?state, "process group terminated gracefully");
             return Ok(state);
         }
@@ -3906,9 +3920,10 @@ mod unix {
             return Ok(ProcessTerminalState::OrphanRiskUncertain);
         }
 
-        if let Some(state) = poll_until_reaped(
+        if let Some((state, _sweep)) = poll_until_reaped(
             children,
             terminal_order,
+            sweeping,
             id,
             KILL_GRACE,
             ProcessTerminalState::Killed,
@@ -3916,7 +3931,7 @@ mod unix {
             // Same proof obligation as the graceful path above: a reaped
             // direct child is not a contained process tree.
             let state = settled(&census, pgid, state, walk_unfinished);
-            record_settled_state(children, outputs, id, state);
+            record_settled_state(children, sweeping, outputs, id, state);
             return Ok(state);
         }
 
@@ -3994,6 +4009,7 @@ mod unix {
     /// the final `State` frame is sent only below (#314).
     pub(crate) fn record_settled_state(
         children: &Mutex<HashMap<ProcessId, Tracked>>,
+        sweeping: &crate::SweepingSet,
         outputs: &OutputTable,
         id: ProcessId,
         state: ProcessTerminalState,
@@ -4003,6 +4019,10 @@ mod unix {
             if let Some(tracked) = guard.get_mut(&id) {
                 *tracked = Tracked::Terminal(state);
             }
+            // Cleared in the same critical section that records the settled
+            // state, and before the frame below: whoever observes the
+            // `State` frame then finds `observe` reporting it terminal.
+            crate::lock_recovery::lock(sweeping, "sweeping").remove(&id);
         }
         // Output capture learns the terminal state only here, once it is
         // settled: its final `State` frame is sent at most once, so sending
@@ -4075,13 +4095,14 @@ mod unix {
     /// caller may finally report also depends on its descendants, so
     /// publishing it to output capture is deliberately left to
     /// [`record_settled_state`], after that proof exists.
-    fn poll_until_reaped(
+    fn poll_until_reaped<'a>(
         children: &Mutex<HashMap<ProcessId, Tracked>>,
         terminal_order: &Mutex<VecDeque<ProcessId>>,
+        sweeping: &'a crate::SweepingSet,
         id: ProcessId,
         budget: Duration,
         on_reap: ProcessTerminalState,
-    ) -> Option<ProcessTerminalState> {
+    ) -> Option<(ProcessTerminalState, Option<SweepMark<'a>>)> {
         let start = Instant::now();
         loop {
             {
@@ -4094,7 +4115,7 @@ mod unix {
                     let Tracked::Terminal(state) = tracked else {
                         unreachable!("the entry is not Running, so it is Terminal")
                     };
-                    return Some(*state);
+                    return Some((*state, None));
                 };
                 if let Ok(Some(status)) = child.try_wait() {
                     let state = match on_reap {
@@ -4104,9 +4125,14 @@ mod unix {
                         other => other,
                     };
                     *tracked = Tracked::Terminal(state);
+                    // Marked in this critical section, so no one sees this
+                    // `Terminal` without the mark (`children` then
+                    // `sweeping`). The caller's guard ends it.
+                    crate::lock_recovery::lock(sweeping, "sweeping").insert(id);
+                    let mark = SweepMark { sweeping, id };
                     drop(guard);
                     record_terminal_order(children, terminal_order, id);
-                    return Some(state);
+                    return Some((state, Some(mark)));
                 }
             }
             let elapsed = start.elapsed();
@@ -5797,6 +5823,22 @@ mod self_exit_tests {
         );
 
         drop(hold);
+        // Whichever stop sends the frame, `observe` reports the terminal
+        // state from the moment it is out: the mark that deferred it is
+        // cleared before the frame is sent.
+        loop {
+            match frames.recv_timeout(Duration::from_secs(10)) {
+                Ok(frame) if matches!(frame.payload, FramePayload::State(_)) => {
+                    assert!(
+                        matches!(supervisor.observe(id), Some(ProcessStatus::Terminal(_))),
+                        "observe still reports running after the State frame"
+                    );
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => panic!("no State frame: {error}"),
+            }
+        }
         let first = first
             .join()
             .expect("the first stop must not panic")
@@ -5806,7 +5848,43 @@ mod self_exit_tests {
             .expect("the second stop must not panic")
             .expect("the second stop must return a result");
         assert_eq!(second, first);
-        assert_eq!(drain_states(&frames), vec![first]);
+        assert!(drain_states(&frames).is_empty(), "exactly one State frame");
+    }
+
+    /// #314 verifier B1: a stop of a child that is already terminal only
+    /// returns the recorded state, so no concurrent `observe` may ever go
+    /// back from `Terminal` to `Running` meanwhile.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_of_a_terminal_child_never_makes_observe_report_running_again() {
+        let mut supervisor = TokioProcessSupervisor::new();
+        let id = supervisor
+            .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", "exec sleep 30"]))
+            .expect("spawning sh must succeed");
+        let state = supervisor
+            .stop(id, Duration::from_secs(5))
+            .expect("stop must return a result");
+        assert_eq!(supervisor.observe(id), Some(ProcessStatus::Terminal(state)));
+
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut handle = supervisor.clone();
+        let flag = std::sync::Arc::clone(&done);
+        let stops = std::thread::spawn(move || {
+            for _ in 0..3000 {
+                assert_eq!(handle.stop(id, Duration::from_secs(5)), Ok(state));
+            }
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let mut polls = 0_u32;
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            assert_eq!(
+                supervisor.observe(id),
+                Some(ProcessStatus::Terminal(state)),
+                "observe flapped back to running after {polls} polls"
+            );
+            polls += 1;
+        }
+        stops.join().expect("the stops must not panic");
     }
 
     /// A stop of a child with no descendants still sends its `State` frame
@@ -7097,6 +7175,7 @@ mod poisoned_lock_tests {
         poison(&inner.children);
         poison(&inner.terminal_order);
         poison(&inner.stopping);
+        poison(&inner.sweeping);
         poison(&inner.settling);
         poison(&inner.lingering);
         poison(&inner.exit_members);
