@@ -45,7 +45,9 @@
 //! **Bounded.** A record read takes at most [`FsHandoffStore::MAX_BYTES`].
 //! Each terminal state recorded prunes the oldest ended handoffs of its
 //! role beyond [`FsHandoffStore::RETAINED`]; a handoff that has not ended
-//! is never pruned, so a failed publish keeps its record (HTP-001-R12).
+//! is never pruned, so a failed publish keeps its record (HTP-001-R12),
+//! and neither is the one whose terminal state was just recorded, so a
+//! claim that succeeded stays listed and resumable.
 //!
 //! No error carries a path: the port's errors are `NotFound`,
 //! `Unavailable` (an I/O failure), `Malformed` (a stored file that was read
@@ -147,14 +149,17 @@ impl FsHandoffStore {
         Ok(ids)
     }
 
-    /// Delete the oldest ended handoffs of `role` beyond [`Self::RETAINED`].
-    /// Best effort: a file that cannot be deleted stays for the next prune.
-    fn prune(&self, role: Role) {
+    /// Delete the oldest ended handoffs of `role` beyond [`Self::RETAINED`],
+    /// never `spare`: the handoff whose terminal marker was just recorded
+    /// stays, whatever its id says about its age, so a claim that just
+    /// succeeded is still listed and resumable. Best effort: a file that
+    /// cannot be deleted stays for the next prune.
+    fn prune(&self, role: Role, spare: &HandoffId) {
         let Ok(ended) = self.ids(role, Self::TERMINAL_EXTENSION) else {
             return;
         };
         let excess = ended.len().saturating_sub(Self::RETAINED);
-        for id in ended.iter().take(excess) {
+        for id in ended.iter().filter(|id| *id != spare).take(excess) {
             let _ = std::fs::remove_file(self.file(role, id, Self::RECORD_EXTENSION));
             let _ = std::fs::remove_file(self.file(role, id, Self::TERMINAL_EXTENSION));
         }
@@ -215,7 +220,7 @@ impl HandoffStore for FsHandoffStore {
             .map_err(|_| HandoffStoreError::Unavailable)?;
         if linked {
             sync_dir(&dir);
-            self.prune(role);
+            self.prune(role, id);
             return Ok(());
         }
         match read_terminal(&target)? {

@@ -274,6 +274,54 @@ fn retention_prunes_only_ended_handoffs_oldest_first() {
     );
 }
 
+#[test]
+fn retention_never_prunes_the_handoff_that_just_ended() {
+    let temp = TempDir::new("retention-spares-the-ended");
+    let store = temp.store();
+    let retained = FsHandoffStore::RETAINED as u64;
+    // A full set of ended handoffs whose ids are all newer than `old`.
+    for n in 100..100 + retained {
+        store.save(Role::Receiver, &id(n), "ended").expect("save");
+        store
+            .record_terminal(Role::Receiver, &id(n), Terminal::Aborted)
+            .expect("end");
+    }
+    let old = id(1);
+    store.save(Role::Receiver, &old, "claimed").expect("save");
+    assert_eq!(
+        store.terminal(Role::Receiver, &old),
+        Ok(None),
+        "still open before it ends"
+    );
+
+    store
+        .record_terminal(Role::Receiver, &old, Terminal::Claimed)
+        .expect("end");
+
+    assert_eq!(store.load(Role::Receiver, &old), Ok("claimed".to_owned()));
+    assert_eq!(
+        store.terminal(Role::Receiver, &old),
+        Ok(Some(Terminal::Claimed)),
+        "its terminal marker survives"
+    );
+    let listed = store.list(Role::Receiver).expect("list");
+    assert_eq!(
+        listed.len(),
+        FsHandoffStore::RETAINED,
+        "the cap still holds"
+    );
+    assert_eq!(listed[0], old);
+    assert_eq!(
+        store.load(Role::Receiver, &id(100)),
+        Err(HandoffStoreError::NotFound),
+        "the oldest other ended handoff is the one pruned"
+    );
+    assert_eq!(
+        store.terminal(Role::Receiver, &id(101)),
+        Ok(Some(Terminal::Aborted))
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn every_directory_and_file_is_owner_only() {
