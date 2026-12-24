@@ -484,12 +484,12 @@ type LingeringGroups = Arc<Mutex<HashMap<ProcessId, Vec<GroupMember>>>>;
 type SweepingSet = Mutex<HashMap<ProcessId, SweepPhase>>;
 
 /// The census each in-flight `stop` of an id took before it signalled, keyed
-/// by a per-stop token, so the stop that sweeps covers every concurrent
-/// stop's sightings (#337). A stop removes its own entry when it ends
+/// by a per-stop token, with whether its census walk was left unfinished, so
+/// the stop that sweeps covers every concurrent stop's sightings (#337). A stop removes its own entry when it ends
 /// (`unix::Contribution`), so nothing outlives the stops that made it. Taken
 /// alone, never nested in another lock.
 #[cfg(unix)]
-type CensusShare = Mutex<HashMap<ProcessId, Vec<(u64, Census)>>>;
+type CensusShare = Mutex<HashMap<ProcessId, Vec<(u64, Census, bool)>>>;
 
 /// How far the stop that reaped a child has got.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1297,10 +1297,10 @@ impl Census {
         Self
     }
 
-    // Nothing is recorded here, so there is nothing to merge or to cover.
+    // Nothing is recorded here, so there is nothing to union or to cover.
     #[cfg_attr(not(unix), allow(dead_code))]
-    fn merge(self, _fresh: Self, _bound: usize) -> Self {
-        self
+    fn union_of(own: &Self, _others: &[Self], _bound: usize) -> (Self, bool) {
+        (own.clone(), false)
     }
 
     #[allow(clippy::unused_self)]
@@ -2202,6 +2202,14 @@ enum CensusSeam {
     /// As `Unshared`, and the adopting stop cannot prove its own sightings
     /// gone, without sweeping them.
     Unproven,
+    /// The census is `Unavailable` (an entry could not be read), shared.
+    Unavailable,
+    /// The census walk was left unfinished, shared.
+    Unfinished,
+    /// As `Unfinished`, kept out of the shared store.
+    UnfinishedUnshared,
+    /// No effect.
+    Normal,
 }
 
 /// Thread name to [`CensusSeam`], consulted by `unix::Contribution::share`.
@@ -2220,21 +2228,28 @@ fn census_seam() -> Option<CensusSeam> {
         .map(|(_, seam)| *seam)
 }
 
-/// Apply the seam registered for the current thread: the census to use and
-/// whether it stays out of the shared store.
+/// What a seam makes of a stop's census: the census to use, whether it
+/// stays out of the shared store, and whether its walk counts as unfinished.
 #[cfg(all(test, unix))]
-fn apply_census_seam(census: Census) -> (Census, bool) {
+fn apply_census_seam(census: Census) -> (Census, bool, bool) {
     #[cfg(target_os = "linux")]
     {
         match census_seam() {
-            Some(CensusSeam::Blind) => (Census::Snapshot(Vec::new()), false),
-            Some(CensusSeam::Unshared | CensusSeam::Unproven) => (census, true),
-            _ => (census, false),
+            Some(CensusSeam::Blind) => (Census::Snapshot(Vec::new()), false, false),
+            Some(CensusSeam::Unshared | CensusSeam::Unproven) => (census, true, false),
+            Some(CensusSeam::Unavailable) => (
+                Census::Unavailable(descendants::Unproven::EntryUnreadable),
+                false,
+                false,
+            ),
+            Some(CensusSeam::Unfinished) => (census, false, true),
+            Some(CensusSeam::UnfinishedUnshared) => (census, true, true),
+            _ => (census, false, false),
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        (census, false)
+        (census, false, false)
     }
 }
 
@@ -4049,7 +4064,7 @@ mod unix {
         );
         // Before anything is signalled, so the stop that sweeps covers what
         // this one sighted (#337).
-        let (census, _contribution) = Contribution::share(shared, id, census);
+        let (census, _contribution) = Contribution::share(shared, id, census, &mut walk_unfinished);
 
         // Best-effort: a group that has already exited yields ESRCH here,
         // which is not itself a failure -- the loop below confirms the
@@ -4190,19 +4205,28 @@ mod unix {
         /// Record `census` for this stop and hand it back with the guard.
         /// Test seams (`CENSUS_SEAMS`) can blind a named thread's census or
         /// keep it out of the store.
-        fn share(shared: &'a crate::CensusShare, id: ProcessId, census: Census) -> (Census, Self) {
+        fn share(
+            shared: &'a crate::CensusShare,
+            id: ProcessId,
+            census: Census,
+            walk_unfinished: &mut bool,
+        ) -> (Census, Self) {
             static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             let token = NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let guard = Self { shared, id, token };
             #[cfg(test)]
-            let (census, unshared) = crate::apply_census_seam(census);
+            let (census, unshared, unfinished) = crate::apply_census_seam(census);
+            #[cfg(test)]
+            {
+                *walk_unfinished |= unfinished;
+            }
             #[cfg(not(test))]
             let unshared = false;
             if !unshared {
                 crate::lock_recovery::lock(shared, "censuses")
                     .entry(id)
                     .or_default()
-                    .push((token, census.clone()));
+                    .push((token, census.clone(), *walk_unfinished));
             }
             (census, guard)
         }
@@ -4213,7 +4237,7 @@ mod unix {
             // Poison-tolerant: this runs during unwinding as readily as not.
             let mut guard = crate::lock_recovery::lock(self.shared, "censuses");
             if let Some(entries) = guard.get_mut(&self.id) {
-                entries.retain(|(token, _)| *token != self.token);
+                entries.retain(|(token, ..)| *token != self.token);
                 if entries.is_empty() {
                     guard.remove(&self.id);
                 }
@@ -4222,23 +4246,30 @@ mod unix {
     }
 
     impl SweepCtx<'_> {
-        /// `own` merged with every in-flight stop's census of this id, read
-        /// now, when more than one stop contributed; `None` for a lone stop,
-        /// whose census stands as it is. Takes only the `censuses` lock.
-        fn union_with(&self, own: &Census) -> Option<Census> {
-            let others: Vec<Census> = {
+        /// Every identity any in-flight stop of this id recorded, read now,
+        /// when more than one stop contributed (`None` for a lone stop,
+        /// whose census stands as it is), and whether the evidence is
+        /// incomplete: a contributor's census was unavailable or its walk
+        /// unfinished, or the identities exceeded the bound. The identities
+        /// stay sweepable whatever the flag says; it only forces the
+        /// verdict to `OrphanRiskUncertain`. Takes only the `censuses` lock.
+        fn union_with(&self, own: &Census) -> Option<(Census, bool)> {
+            let (others, unfinished): (Vec<Census>, bool) = {
                 let guard = crate::lock_recovery::lock(self.shared, "censuses");
                 let entries = guard.get(&self.id)?;
                 if entries.len() < 2 {
                     return None;
                 }
-                entries.iter().map(|(_, census)| census.clone()).collect()
+                (
+                    entries
+                        .iter()
+                        .map(|(_, census, _)| census.clone())
+                        .collect(),
+                    entries.iter().any(|(_, _, unfinished)| *unfinished),
+                )
             };
-            Some(
-                others
-                    .into_iter()
-                    .fold(own.clone(), |all, one| all.merge(one, self.census_bound)),
-            )
+            let (all, incomplete) = Census::union_of(own, &others, self.census_bound);
+            Some((all, incomplete || unfinished))
         }
     }
 
@@ -4273,17 +4304,19 @@ mod unix {
             #[cfg(not(all(test, target_os = "linux")))]
             let seam: Option<()> = None;
             #[cfg(all(test, target_os = "linux"))]
-            let proven = match seam {
+            let swept = match seam {
                 Some(crate::CensusSeam::Uncovered) => true,
                 Some(crate::CensusSeam::Unproven) => false,
                 _ => census.sweep_survivors(),
             };
             #[cfg(not(all(test, target_os = "linux")))]
-            let proven = {
+            let swept = {
                 let _ = seam;
                 census.sweep_survivors()
             };
-            if proven {
+            // A census whose walk was left unfinished may hold unseen
+            // escaped descendants: never proven, whatever was swept.
+            if swept && !walk_unfinished {
                 return state;
             }
             if state != ProcessTerminalState::OrphanRiskUncertain {
@@ -4293,12 +4326,10 @@ mod unix {
         }
         // The union of every concurrent stop's sightings, read now (#337).
         let union = ctx.union_with(census);
-        let state = settled(
-            union.as_ref().unwrap_or(census),
-            pgid,
-            reaped,
-            walk_unfinished,
-        );
+        let (all, incomplete) = union
+            .as_ref()
+            .map_or((census, false), |(all, incomplete)| (all, *incomplete));
+        let state = settled(all, pgid, reaped, walk_unfinished || incomplete);
         record_settled_state(
             ctx.children,
             ctx.sweeping,
@@ -6649,17 +6680,30 @@ mod self_exit_tests {
         })
     }
 
-    /// Two concurrent stops of one child that has a `setsid` helper (which
-    /// no `killpg` reaches). Stop A sights the helper, then pauses before
-    /// signalling; stop B's census misses it, reaps the child and sweeps
-    /// while A waits. The stops run on threads named after the calling test,
-    /// so no two tests share a census seam. Returns once both stops have
-    /// returned, with the supervisor, the id and the verdicts `[A, B]`; the
-    /// helper must be gone by then when `helper_dies`.
+    /// How [`two_stops`] arranges its two concurrent stops.
     #[cfg(target_os = "linux")]
-    fn two_stops_one_of_which_sighted_a_helper(
-        a_seam: super::CensusSeam,
-        helper_dies: bool,
+    struct TwoStops {
+        /// What happens to stop A's census (A registers first and pauses).
+        a: super::CensusSeam,
+        /// What happens to stop B's census (B reaps and sweeps).
+        b: super::CensusSeam,
+        /// How many `setsid` helpers the child has.
+        helpers: usize,
+        /// A test-sized census bound, if any.
+        bound: Option<usize>,
+        /// At least this many helpers must be gone once both stops return.
+        dead: usize,
+    }
+
+    /// Two concurrent stops of one child that has `setsid` helpers (which
+    /// no `killpg` reaches). Stop A pauses before signalling; stop B reaps
+    /// the child and sweeps while A waits. The stops run on threads named
+    /// after the calling test, so no two tests share a census seam. Returns
+    /// once both have returned, with the supervisor, the id and the
+    /// verdicts `[A, B]`.
+    #[cfg(target_os = "linux")]
+    fn two_stops(
+        config: &TwoStops,
     ) -> (
         TokioProcessSupervisor,
         omnifrons_app::ProcessId,
@@ -6670,37 +6714,46 @@ mod self_exit_tests {
             .unwrap_or("t")
             .replace("::", "-");
         let file =
-            std::env::temp_dir().join(format!("sso4-helper-{}-{prefix}", std::process::id()));
-        let script = format!(
-            "setsid sleep 30 & echo $! > {}; exec sleep 30",
-            file.display()
-        );
-        let mut supervisor = TokioProcessSupervisor::new();
+            std::env::temp_dir().join(format!("sso5-helper-{}-{prefix}", std::process::id()));
+        let starts = "setsid sleep 30 & echo $! >> FILE; ".repeat(config.helpers);
+        let script = format!("{starts}exec sleep 30").replace("FILE", &file.display().to_string());
+        let mut supervisor = match config.bound {
+            Some(census_bound) => TokioProcessSupervisor::build_with(
+                None,
+                ReapPacing {
+                    census_bound,
+                    ..SHORT
+                },
+            ),
+            None => TokioProcessSupervisor::new(),
+        };
         let id = supervisor
             .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", &script]))
             .expect("spawning sh must succeed");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let helper = loop {
+        let pids = loop {
             assert!(
                 std::time::Instant::now() < deadline,
-                "the helper never wrote its pid"
+                "the helpers never wrote their pids"
             );
-            if let Some(pid) = std::fs::read_to_string(&file)
-                .ok()
-                .and_then(|text| text.trim().parse::<u32>().ok())
-            {
-                break pid;
+            let pids: Vec<u32> = std::fs::read_to_string(&file)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.trim().parse().ok())
+                .collect();
+            if pids.len() == config.helpers {
+                break pids;
             }
             std::thread::sleep(Duration::from_millis(5));
         };
         let _ = std::fs::remove_file(&file);
-        let _kill = KillHelper(helper);
+        let _kills: Vec<KillHelper> = pids.iter().map(|pid| KillHelper(*pid)).collect();
         // Keyed by this child's pid, which no other live test shares.
         let hold = HeldReap::new(id.0).once();
         let gate = GatedStop::new(id.0);
         let (name_a, name_b) = (format!("{prefix}-a"), format!("{prefix}-b"));
-        let _blind = CensusSeamGuard::new(&name_b, super::CensusSeam::Blind);
-        let _a = CensusSeamGuard::new(&name_a, a_seam);
+        let _seam_b = CensusSeamGuard::new(&name_b, config.b);
+        let _seam_a = CensusSeamGuard::new(&name_a, config.a);
         let spawn_stop = |name: &str| {
             let mut handle = supervisor.clone();
             std::thread::Builder::new()
@@ -6719,17 +6772,37 @@ mod self_exit_tests {
                 .expect("a stop must not panic")
                 .expect("a stop must return a result")
         });
-        if helper_dies {
-            let end = std::time::Instant::now() + Duration::from_secs(5);
-            while !not_running(helper) && std::time::Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            assert!(
-                not_running(helper),
-                "the helper outlived both stops, which reported {states:?}"
-            );
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        let gone = || pids.iter().filter(|pid| not_running(**pid)).count();
+        while gone() < config.dead && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(
+            gone() >= config.dead,
+            "{} of {} helpers outlived both stops, which reported {states:?}",
+            pids.len() - gone(),
+            pids.len()
+        );
         (supervisor, id, states)
+    }
+
+    /// The common arrangement: one helper, which must die.
+    #[cfg(target_os = "linux")]
+    fn two_stops_one_of_which_sighted_a_helper(
+        a: super::CensusSeam,
+        helper_dies: bool,
+    ) -> (
+        TokioProcessSupervisor,
+        omnifrons_app::ProcessId,
+        [ProcessTerminalState; 2],
+    ) {
+        two_stops(&TwoStops {
+            a,
+            b: super::CensusSeam::Blind,
+            helpers: 1,
+            bound: None,
+            dead: usize::from(helper_dies),
+        })
     }
 
     /// #337 (Codex P1): stop A sights a session-escaped helper, stop B's
@@ -6782,6 +6855,89 @@ mod self_exit_tests {
             Some(ProcessStatus::Terminal(
                 ProcessTerminalState::OrphanRiskUncertain
             ))
+        );
+    }
+
+    /// #337 P2: a concurrent stop's census is unavailable. The union keeps
+    /// the owner's valid snapshot sweepable (the helper dies) and only the
+    /// verdict is forced to `OrphanRiskUncertain`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unavailable_census_beside_a_valid_one_still_sweeps_and_is_never_clean() {
+        let (supervisor, id, [adopter, owner]) = two_stops(&TwoStops {
+            a: super::CensusSeam::Unavailable,
+            b: super::CensusSeam::Normal,
+            helpers: 1,
+            bound: None,
+            dead: 1,
+        });
+        let uncertain = ProcessTerminalState::OrphanRiskUncertain;
+        assert_eq!((adopter, owner), (uncertain, uncertain));
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Terminal(uncertain))
+        );
+    }
+
+    /// #337 P2: the union exceeds a test-sized bound. It sweeps up to the
+    /// bound, the owner's own sightings first, and the verdict is not clean.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_union_past_the_bound_sweeps_up_to_it_and_is_never_clean() {
+        let (supervisor, id, [adopter, owner]) = two_stops(&TwoStops {
+            a: super::CensusSeam::Uncovered,
+            b: super::CensusSeam::Normal,
+            helpers: 2,
+            bound: Some(1),
+            dead: 1,
+        });
+        let uncertain = ProcessTerminalState::OrphanRiskUncertain;
+        assert_eq!((adopter, owner), (uncertain, uncertain));
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Terminal(uncertain))
+        );
+    }
+
+    /// #337 P2: an adopter whose census walk was left unfinished, and whose
+    /// contribution the owner never read, answers `OrphanRiskUncertain`
+    /// although the owner settled clean, and the entry keeps it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_adopter_with_an_unfinished_walk_never_returns_the_owners_clean_verdict() {
+        let (supervisor, id, [adopter, owner]) = two_stops(&TwoStops {
+            a: super::CensusSeam::UnfinishedUnshared,
+            b: super::CensusSeam::Normal,
+            helpers: 1,
+            bound: None,
+            dead: 1,
+        });
+        let uncertain = ProcessTerminalState::OrphanRiskUncertain;
+        assert_eq!(adopter, uncertain);
+        assert_ne!(owner, uncertain);
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Terminal(uncertain))
+        );
+    }
+
+    /// #337 P2: the unfinished walk travels with the shared sightings, so
+    /// the owner's settle is not clean either when the contribution is read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unfinished_walk_in_a_shared_contribution_makes_the_owners_verdict_uncertain() {
+        let (supervisor, id, [adopter, owner]) = two_stops(&TwoStops {
+            a: super::CensusSeam::Unfinished,
+            b: super::CensusSeam::Normal,
+            helpers: 1,
+            bound: None,
+            dead: 1,
+        });
+        let uncertain = ProcessTerminalState::OrphanRiskUncertain;
+        assert_eq!((adopter, owner), (uncertain, uncertain));
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Terminal(uncertain))
         );
     }
 

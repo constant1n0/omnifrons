@@ -519,6 +519,35 @@ impl Census {
         }
     }
 
+    /// Every identity `own` and `others` recorded, `own`'s first and at most
+    /// `bound` in all, as one snapshot, with whether the evidence is
+    /// incomplete: some census was unavailable, or identities were dropped
+    /// at the bound. Unlike [`Self::merge`] an unavailable census never
+    /// discards what the others recorded: the identities stay sweepable and
+    /// the flag only keeps the verdict from being clean.
+    pub(crate) fn union_of(own: &Self, others: &[Self], bound: usize) -> (Self, bool) {
+        let mut identities: Vec<Identity> = Vec::new();
+        let mut incomplete = false;
+        for census in std::iter::once(own).chain(others) {
+            match census {
+                Self::Snapshot(seen) => {
+                    for identity in seen {
+                        if identities.contains(identity) {
+                            continue;
+                        }
+                        if identities.len() >= bound {
+                            incomplete = true;
+                        } else {
+                            identities.push(*identity);
+                        }
+                    }
+                }
+                Self::Unavailable(_) => incomplete = true,
+            }
+        }
+        (Self::Snapshot(identities), incomplete)
+    }
+
     /// Terminate whatever this census recorded that is still running, as
     /// [`Self::settle`] does, without the group check: `true` only when
     /// every recorded process is proven gone. For a stop that adopted
