@@ -2199,6 +2199,9 @@ enum CensusSeam {
     /// An adopting stop does not sweep its own sightings, so a test can
     /// tell what the sweeping stop covered from what the adopter would.
     Uncovered,
+    /// As `Unshared`, and the adopting stop cannot prove its own sightings
+    /// gone, without sweeping them.
+    Unproven,
 }
 
 /// Thread name to [`CensusSeam`], consulted by `unix::Contribution::share`.
@@ -2225,7 +2228,7 @@ fn apply_census_seam(census: Census) -> (Census, bool) {
     {
         match census_seam() {
             Some(CensusSeam::Blind) => (Census::Snapshot(Vec::new()), false),
-            Some(CensusSeam::Unshared) => (census, true),
+            Some(CensusSeam::Unshared | CensusSeam::Unproven) => (census, true),
             _ => (census, false),
         }
     }
@@ -4260,15 +4263,33 @@ mod unix {
         {
             // The owner swept what it had read when it settled; what this
             // stop sighted and the owner may not have is swept here (#337).
+            // That is up to two `SWEEP_GRACE` periods on top of the wait
+            // for the owner (`settle_wait`). Sightings not proven gone make
+            // the worse verdict win: this stop answers, and the entry
+            // keeps from then on, `OrphanRiskUncertain` (no frame is sent;
+            // the owner's may already be out with its own verdict).
             #[cfg(all(test, target_os = "linux"))]
-            let uncovered = matches!(crate::census_seam(), Some(crate::CensusSeam::Uncovered));
+            let seam = crate::census_seam();
             #[cfg(not(all(test, target_os = "linux")))]
-            let uncovered = false;
-            return if uncovered || census.sweep_survivors() {
-                state
-            } else {
-                ProcessTerminalState::OrphanRiskUncertain
+            let seam: Option<()> = None;
+            #[cfg(all(test, target_os = "linux"))]
+            let proven = match seam {
+                Some(crate::CensusSeam::Uncovered) => true,
+                Some(crate::CensusSeam::Unproven) => false,
+                _ => census.sweep_survivors(),
             };
+            #[cfg(not(all(test, target_os = "linux")))]
+            let proven = {
+                let _ = seam;
+                census.sweep_survivors()
+            };
+            if proven {
+                return state;
+            }
+            if state != ProcessTerminalState::OrphanRiskUncertain {
+                downgrade_settled_state(ctx);
+            }
+            return ProcessTerminalState::OrphanRiskUncertain;
         }
         // The union of every concurrent stop's sightings, read now (#337).
         let union = ctx.union_with(census);
@@ -4287,6 +4308,17 @@ mod unix {
             sweep.as_ref(),
         );
         state
+    }
+
+    /// Replace the settled state in the entry by `OrphanRiskUncertain`, for
+    /// a stop that adopted another stop's verdict and could not prove its
+    /// own sightings gone. Under `children` alone, as `record_settled_state`
+    /// writes the entry; no mark moves and no frame is sent.
+    fn downgrade_settled_state(ctx: &SweepCtx<'_>) {
+        let mut guard = crate::lock_recovery::lock(ctx.children, "children");
+        if let Some(tracked @ Tracked::Terminal(_)) = guard.get_mut(&ctx.id) {
+            *tracked = Tracked::Terminal(ProcessTerminalState::OrphanRiskUncertain);
+        }
     }
 
     /// What a stop that reaped nothing does about a sweep by another stop
@@ -6619,21 +6651,26 @@ mod self_exit_tests {
 
     /// Two concurrent stops of one child that has a `setsid` helper (which
     /// no `killpg` reaches). Stop A sights the helper, then pauses before
-    /// signalling; stop B's census misses it (`b_seam`), reaps the child and
-    /// sweeps while A waits. Returns once both stops have returned, with the
-    /// helper's pid and the supervisor.
+    /// signalling; stop B's census misses it, reaps the child and sweeps
+    /// while A waits. The stops run on threads named after the calling test,
+    /// so no two tests share a census seam. Returns once both stops have
+    /// returned, with the supervisor, the id and the verdicts `[A, B]`; the
+    /// helper must be gone by then when `helper_dies`.
     #[cfg(target_os = "linux")]
     fn two_stops_one_of_which_sighted_a_helper(
         a_seam: super::CensusSeam,
-    ) -> (TokioProcessSupervisor, u32, [ProcessTerminalState; 2]) {
-        let file = std::env::temp_dir().join(format!(
-            "sso3-helper-{}-{}",
-            std::process::id(),
-            std::thread::current()
-                .name()
-                .unwrap_or("t")
-                .replace("::", "-")
-        ));
+        helper_dies: bool,
+    ) -> (
+        TokioProcessSupervisor,
+        omnifrons_app::ProcessId,
+        [ProcessTerminalState; 2],
+    ) {
+        let prefix = std::thread::current()
+            .name()
+            .unwrap_or("t")
+            .replace("::", "-");
+        let file =
+            std::env::temp_dir().join(format!("sso4-helper-{}-{prefix}", std::process::id()));
         let script = format!(
             "setsid sleep 30 & echo $! > {}; exec sleep 30",
             file.display()
@@ -6658,11 +6695,12 @@ mod self_exit_tests {
         };
         let _ = std::fs::remove_file(&file);
         let _kill = KillHelper(helper);
-        // The helper is a child of the stopped one, in a session of its own.
+        // Keyed by this child's pid, which no other live test shares.
         let hold = HeldReap::new(id.0).once();
         let gate = GatedStop::new(id.0);
-        let _blind = CensusSeamGuard::new("sso3-b", super::CensusSeam::Blind);
-        let _a = CensusSeamGuard::new("sso3-a", a_seam);
+        let (name_a, name_b) = (format!("{prefix}-a"), format!("{prefix}-b"));
+        let _blind = CensusSeamGuard::new(&name_b, super::CensusSeam::Blind);
+        let _a = CensusSeamGuard::new(&name_a, a_seam);
         let spawn_stop = |name: &str| {
             let mut handle = supervisor.clone();
             std::thread::Builder::new()
@@ -6670,9 +6708,9 @@ mod self_exit_tests {
                 .spawn(move || handle.stop(id, Duration::from_secs(5)))
                 .expect("spawn the stop thread")
         };
-        let a = spawn_stop("sso3-a");
+        let a = spawn_stop(&name_a);
         gate.wait_until_reached();
-        let b = spawn_stop("sso3-b");
+        let b = spawn_stop(&name_b);
         hold.wait_until_reached();
         gate.open();
         drop(hold);
@@ -6681,16 +6719,17 @@ mod self_exit_tests {
                 .expect("a stop must not panic")
                 .expect("a stop must return a result")
         });
-        let end = std::time::Instant::now() + Duration::from_secs(5);
-        while !not_running(helper) && std::time::Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(5));
+        if helper_dies {
+            let end = std::time::Instant::now() + Duration::from_secs(5);
+            while !not_running(helper) && std::time::Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                not_running(helper),
+                "the helper outlived both stops, which reported {states:?}"
+            );
         }
-        let survived = !not_running(helper);
-        assert!(
-            !survived,
-            "the helper outlived both stops, which reported {states:?}"
-        );
-        (supervisor, helper, states)
+        (supervisor, id, states)
     }
 
     /// #337 (Codex P1): stop A sights a session-escaped helper, stop B's
@@ -6701,8 +6740,10 @@ mod self_exit_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_reaping_stops_sweep_covers_the_census_of_a_concurrent_stop() {
-        let (supervisor, _helper, _states) =
-            two_stops_one_of_which_sighted_a_helper(super::CensusSeam::Uncovered);
+        let (supervisor, id, [adopter, owner]) =
+            two_stops_one_of_which_sighted_a_helper(super::CensusSeam::Uncovered, true);
+        assert_eq!(adopter, owner, "A's sightings are in B's sweep");
+        assert_eq!(supervisor.observe(id), Some(ProcessStatus::Terminal(owner)));
         assert!(
             supervisor
                 .inner
@@ -6716,11 +6757,32 @@ mod self_exit_tests {
 
     /// #337: a stop whose census the owner never read (it was taken after
     /// the owner's union) covers its own sightings after adopting the
-    /// owner's verdict.
+    /// owner's verdict, and returns the owner's state once they are gone.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_stop_adopting_a_verdict_sweeps_the_sightings_the_owner_never_read() {
-        let _ = two_stops_one_of_which_sighted_a_helper(super::CensusSeam::Unshared);
+        let (supervisor, id, [adopter, owner]) =
+            two_stops_one_of_which_sighted_a_helper(super::CensusSeam::Unshared, true);
+        assert_eq!(adopter, owner);
+        assert_eq!(supervisor.observe(id), Some(ProcessStatus::Terminal(owner)));
+    }
+
+    /// #337: an adopting stop that cannot prove its own sightings gone
+    /// answers `OrphanRiskUncertain`, and the entry keeps that worse
+    /// verdict, so a later `observe` does not report the owner's clean one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_adopter_that_cannot_prove_its_sightings_gone_downgrades_the_entry() {
+        let (supervisor, id, [adopter, owner]) =
+            two_stops_one_of_which_sighted_a_helper(super::CensusSeam::Unproven, false);
+        assert_eq!(adopter, ProcessTerminalState::OrphanRiskUncertain);
+        assert_ne!(owner, ProcessTerminalState::OrphanRiskUncertain);
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Terminal(
+                ProcessTerminalState::OrphanRiskUncertain
+            ))
+        );
     }
 
     /// #314 verifier B1: a stop of a child that is already terminal only
