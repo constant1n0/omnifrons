@@ -161,25 +161,50 @@ fn the_oldest_terminal_entry_is_evicted_past_the_retention_cap() {
         .expect("spawning the first (soon-to-be-evicted) process must succeed");
     wait_for_terminal(&supervisor, first_id);
 
-    // One more than the retention cap: by the time the 257th has gone
-    // Terminal, the first must have aged out.
+    // One more distinct id than the retention cap: by the time the 257th
+    // distinct id has gone Terminal, the oldest must have aged out. A pid
+    // the OS hands to a later spawn (fast on Windows) is that later run's
+    // from then on, and a spawn purges its id's old record (#320), so only
+    // distinct ids count towards the cap. Bounded: the loop gives up long
+    // before it could run away.
+    let mut distinct = std::collections::HashSet::from([first_id]);
+    let mut first_reused = false;
     let mut last_id = first_id;
-    for _ in 0..256 {
+    let mut spawns = 1;
+    while distinct.len() <= 256 {
+        assert!(
+            spawns < 1024,
+            "1024 spawns gave only {} distinct ids: the OS reuses pids too fast for this test",
+            distinct.len()
+        );
         last_id = supervisor
             .spawn_harness(&short_lived())
             .expect("spawning a short-lived process must succeed");
         wait_for_terminal(&supervisor, last_id);
+        first_reused |= last_id == first_id;
+        distinct.insert(last_id);
+        spawns += 1;
     }
 
-    assert_eq!(
-        supervisor.observe(first_id),
-        None,
-        "the oldest Terminal entry must have been evicted past the 256-entry retention cap"
-    );
-    let stop_after_eviction = supervisor
-        .stop(first_id, Duration::from_secs(1))
-        .expect_err("stop on an evicted id must report UnknownProcess, never re-signal a pid");
-    assert_eq!(stop_after_eviction, SupervisorError::UnknownProcess);
+    if first_reused {
+        // The first run's pid now belongs to a later run, which a retired
+        // record must never evict (#320): it is still retained, proved.
+        let observed = supervisor.observe(first_id);
+        assert!(
+            confirmed_terminal(observed).is_some(),
+            "a later run that reused the first pid must stay retained; observed {observed:?}"
+        );
+    } else {
+        assert_eq!(
+            supervisor.observe(first_id),
+            None,
+            "the oldest Terminal entry must have been evicted past the 256-entry retention cap"
+        );
+        let stop_after_eviction = supervisor
+            .stop(first_id, Duration::from_secs(1))
+            .expect_err("stop on an evicted id must report UnknownProcess, never re-signal a pid");
+        assert_eq!(stop_after_eviction, SupervisorError::UnknownProcess);
+    }
 
     // The most recently terminated entry must still be retained. The
     // assertion prints what was actually observed: the one time this test
