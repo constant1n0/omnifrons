@@ -639,6 +639,29 @@ fn upstream(ports: &HandoffPorts<'_>, repo: &Path) -> Result<(String, CheckedUrl
     Ok((remote, urls))
 }
 
+/// Whether this project's upstream remote advertises a managed ref of
+/// `handoff` (under any agent). It is the one fact that ties a received
+/// record to the calling project without reading the record: the store is
+/// shared by every project of the device and a terminal marker names no
+/// project. Asks the remote the way [`list_remote`] does, consent included.
+///
+/// # Errors
+/// As [`list_remote`].
+pub(super) fn advertised_on_remote(
+    ports: &HandoffPorts<'_>,
+    repo: &Path,
+    handoff: &HandoffId,
+) -> Result<bool, HandoffError> {
+    let (remote, _) = upstream(ports, repo)?;
+    let pattern = format!("{}*", ManagedRef::PREFIX);
+    Ok(ports
+        .git
+        .list_remote_refs(repo, &remote, &pattern)?
+        .iter()
+        .filter_map(|(name, _)| ManagedRef::parse(name).ok())
+        .any(|managed_ref| managed_ref.handoff() == handoff))
+}
+
 /// The local ref a receiver fetches `managed_ref` into:
 /// `refs/omnifrons/received/<agent>/<handoff>`.
 pub(super) fn received_ref(managed_ref: &ManagedRef) -> String {

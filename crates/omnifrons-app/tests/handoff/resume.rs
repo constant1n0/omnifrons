@@ -1203,26 +1203,25 @@ fn another_projects_unreadable_never_claimed_record_is_refused_and_kept() {
 }
 
 #[test]
-fn an_unclaimed_record_that_cannot_be_read_is_set_aside_like_a_claimed_one() {
+fn an_unclaimed_unreadable_record_the_remote_does_not_advertise_is_refused_and_kept() {
     let pair = Pair::new(None);
     // Saved with no terminal marker: previewed, never claimed. Its text
-    // is unreadable, so the remote listing flags it and it can be cleared.
+    // names no project and the claim deleted this project's remote ref, so
+    // nothing ties it to this project.
     let unclaimed = HandoffId::parse("20261201T130000Z-0000000000000008").expect("id");
     pair.receiver
         .store
         .save(Role::Receiver, &unclaimed, "not a record")
         .expect("save");
-    assert_eq!(discard(&pair, &unclaimed), Ok(()));
+    assert_eq!(
+        refusal(discard(&pair, &unclaimed).unwrap_err()),
+        ResumeRefusal::NotDiscardable
+    );
     assert_eq!(
         pair.receiver.store.load(Role::Receiver, &unclaimed),
-        Err(omnifrons_app::handoff::HandoffStoreError::NotFound)
+        Ok("not a record".to_owned())
     );
-    assert_eq!(pair.receiver.store.discarded.borrow().len(), 1);
-    assert_eq!(
-        ready(list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list")).len(),
-        1,
-        "the claimed row stays"
-    );
+    assert!(pair.receiver.store.discarded.borrow().is_empty());
 }
 
 #[test]

@@ -2403,7 +2403,8 @@ pub enum ShellErrorCode {
     /// was started.
     HandoffResumeConcluded,
     /// Only an unreadable handoff record can be discarded; the row is not
-    /// one any more (or never was). Nothing was moved.
+    /// one any more (or never was), or a never-claimed one this project's
+    /// remote does not advertise. Nothing was moved.
     HandoffNotDiscardable,
     /// Only a resume marked `uncertain` or still `starting` can be
     /// released. Nothing was recorded.

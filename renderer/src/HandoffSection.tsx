@@ -105,7 +105,7 @@ const ERROR_SENTENCES: Record<HandoffErrorCode, string> = {
   'handoff-not-claimed': 'This handoff is not claimed on this device. Claim it before resuming.',
   'handoff-not-resumable': 'This handoff carries no state vector, so it cannot be resumed.',
   'handoff-worktree-missing': 'The claimed worktree is missing or cannot be used as a workspace.',
-  'handoff-not-discardable': 'Only an unreadable handoff record can be discarded; the list is out of date.',
+  'handoff-not-discardable': 'Only an unreadable handoff record of this project can be discarded; the list is out of date.',
   'handoff-not-releasable': 'Only a resume that is uncertain or unfinished can be released.',
   'handoff-release-unconfirmed': 'Releasing a resume needs your explicit confirmation.',
   'handoff-release-drifted': 'The worktree changed since the release preview; preview it again.',

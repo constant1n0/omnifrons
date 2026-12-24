@@ -1332,6 +1332,57 @@ fn an_unreadable_record_of_a_handoff_never_claimed_is_set_aside_and_the_listing_
 }
 
 #[test]
+fn an_unreadable_record_the_remote_does_not_advertise_is_refused_and_kept() {
+    let (previewed, _other) = two_advertised();
+    // Another project's garbage record, or a stale id: the text names no
+    // project and no ref of it is on this project's remote.
+    let foreign = HandoffId::parse("20261201T130000Z-00000000000000b1").expect("id");
+    previewed
+        .receiver
+        .store
+        .save(Role::Receiver, &foreign, "not a record")
+        .expect("save");
+    assert_eq!(
+        discard_received(&previewed, &foreign),
+        Err(HandoffError::Resume(ResumeRefusal::NotDiscardable))
+    );
+    assert_eq!(
+        previewed.receiver.store.load(Role::Receiver, &foreign),
+        Ok("not a record".to_owned())
+    );
+    assert!(previewed.receiver.store.discarded.borrow().is_empty());
+}
+
+#[test]
+fn a_remote_that_cannot_be_listed_refuses_the_discard_and_leaves_the_record() {
+    let (previewed, other) = two_advertised();
+    previewed
+        .receiver
+        .store
+        .save(Role::Receiver, &other.id, "not a record")
+        .expect("save");
+    let git = &previewed.receiver.git;
+    git.fail_once("list_remote_refs", When::Before);
+    let listing_error = list_remote(&previewed.receiver.ports(), previewed.receiver.repo())
+        .expect_err("the listing fails");
+    git.fail_once("list_remote_refs", When::Before);
+    assert_eq!(discard_received(&previewed, &other.id), Err(listing_error));
+    assert_eq!(
+        previewed.receiver.store.load(Role::Receiver, &other.id),
+        Ok("not a record".to_owned())
+    );
+    assert!(previewed.receiver.store.discarded.borrow().is_empty());
+}
+
+#[test]
+fn a_local_refusal_asks_the_remote_nothing() {
+    let (previewed, _other) = two_advertised();
+    let calls = previewed.receiver.git.count("list_remote_refs");
+    assert!(discard_received(&previewed, &previewed.id).is_err());
+    assert_eq!(previewed.receiver.git.count("list_remote_refs"), calls);
+}
+
+#[test]
 fn a_readable_received_record_is_still_refused_and_left_byte_identical() {
     let (previewed, _other) = two_advertised();
     let record = received(&previewed).encode().expect("encode");

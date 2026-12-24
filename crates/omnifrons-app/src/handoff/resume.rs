@@ -38,7 +38,7 @@ use crate::switch_check::{SwitchCheck, switch_check};
 
 use super::git_port::{CandidateBuild, GitFailure, StatusFacts, WorktreeEntry};
 use super::message;
-use super::receiver::{Received, read_received, received_ref, validate};
+use super::receiver::{Received, advertised_on_remote, read_received, received_ref, validate};
 use super::record::{ReceivedRecord, ReleasedMark, ResumeMark, ResumeRelease};
 use super::store::{Role, Terminal};
 use super::{HandoffError, HandoffPorts, InvalidHandoff, project_of, repository};
@@ -469,18 +469,22 @@ pub fn discard_unreadable(
             return Err(HandoffError::Store(super::HandoffStoreError::Unavailable));
         }
         Classification::Readable(..) => return Err(ResumeRefusal::NotDiscardable.into()),
-        Classification::Skipped => discard_unclaimed(ports, &project, handoff)?,
+        Classification::Skipped => discard_unclaimed(ports, repo, &project, handoff)?,
     }
     Ok(())
 }
 
 /// The received record of a handoff that is not a claimed row of `project`:
 /// set aside when it is a previewed or ended one this version cannot use,
-/// by the rule [`list_remote`](super::list_remote) flags it with. A record
-/// that reads, one that is not stored, or one whose readable text names
-/// another project is refused, and the store is left as it was.
+/// by the rule [`list_remote`](super::list_remote) flags it with, and only
+/// when this project's upstream remote advertises the handoff. A record
+/// that reads, one that is not stored, one whose readable text names
+/// another project, or one the remote does not advertise is refused, and
+/// the store is left as it was; a remote that cannot be asked refuses with
+/// the error [`list_remote`](super::list_remote) answers.
 fn discard_unclaimed(
     ports: &HandoffPorts<'_>,
+    repo: &Path,
     project: &ProjectIdentity,
     handoff: &HandoffId,
 ) -> Result<(), HandoffError> {
@@ -498,6 +502,13 @@ fn discard_unclaimed(
     }
     if reason == UnreadableReason::StoreUnavailable {
         return Err(HandoffError::Store(super::HandoffStoreError::Unavailable));
+    }
+    // The record is unreadable by definition, so its text cannot say whose
+    // it is and the store is shared by every project: only an id this
+    // project's own remote advertises is tied to it. Asked last, so every
+    // local refusal above costs no remote call.
+    if !advertised_on_remote(ports, repo, handoff)? {
+        return Err(ResumeRefusal::NotDiscardable.into());
     }
     Ok(ports.store.discard(Role::Receiver, handoff)?)
 }

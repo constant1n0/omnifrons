@@ -1330,8 +1330,9 @@ pub(crate) fn resume_release_for(
         .map_err(handoff_error)
 }
 
-/// Set the unreadable received row `handoff` aside (claimed, or previewed and flagged by the remote list), judged again under the
-/// locks: its record and marker move to the store's `discarded` folder.
+/// Set the unreadable received row `handoff` aside (claimed, or previewed
+/// and flagged by the remote list, which also needs this project's remote
+/// to advertise it), judged again under the locks: its record and marker move to the store's `discarded` folder.
 /// The worktree and the received ref are never touched.
 pub(crate) fn discard_unreadable_for(
     ports: &HandoffPorts<'_>,
@@ -2213,7 +2214,9 @@ pub async fn handoff_resume_release(
 ///
 /// `invalid-request`, `run-active` while the slot is taken,
 /// `workspace-unavailable`, `handoff-not-discardable` when the row is no
-/// longer an unreadable received record, `git-unavailable`,
+/// longer an unreadable received record (or a never-claimed one this
+/// project's remote does not advertise), `git-unavailable`,
+/// [`handoff_error`]'s remote codes (`consent-needed` among them),
 /// `handoff-store-unavailable`.
 #[tauri::command]
 pub async fn handoff_discard_unreadable(
@@ -4657,28 +4660,24 @@ mod tests {
         }
 
         #[test]
-        fn discarding_an_unreadable_record_of_a_handoff_never_claimed_moves_it_too() {
+        fn discarding_an_unreadable_record_of_a_handoff_never_claimed_asks_the_remote_first() {
             let scratch = super::Scratch::new("discard-unclaimed");
             scratch.init(&[("a.txt", "a\n")]);
             let real = scratch.ports();
             let id = super::handoff_id();
-            // Previewed, never claimed: a record and no terminal marker.
+            // Previewed, never claimed: a record and no terminal marker. The
+            // discard confirms the id on this project's remote, so it takes
+            // the remote consent like the listing, before any call.
             real.store
                 .save(Role::Receiver, &id, "not a record")
                 .expect("save");
 
-            let answer =
+            let refused =
                 super::super::discard_unreadable_for(&real.ports(), &scratch.workspace(), &id)
-                    .expect("an unreadable previewed record is set aside");
+                    .expect_err("the remote is not consented to yet");
 
-            assert_eq!(
-                json_of(&answer),
-                serde_json::json!({
-                    "schema": HANDOFF_DISCARD_SCHEMA,
-                    "handoffId": id.as_str(),
-                })
-            );
-            assert_eq!(real.store.list(Role::Receiver), Ok(Vec::new()));
+            assert_eq!(json_of(&refused)["code"], "consent-needed");
+            assert_eq!(real.store.list(Role::Receiver), Ok(vec![id]));
         }
 
         #[test]
