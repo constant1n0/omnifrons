@@ -476,6 +476,137 @@ fn a_locked_branch_ref_is_busy_and_the_checkout_is_taken_back() {
     );
 }
 
+/// A directory made read-only for the test, writable again on drop so the
+/// sandbox can be removed even when an assertion fails.
+#[cfg(unix)]
+struct ReadOnlyDir(PathBuf);
+
+#[cfg(unix)]
+impl ReadOnlyDir {
+    /// Make `dir` read-only (`0555`). `None`, with the reason printed, when
+    /// a file can still be created in it: a directory permission does not
+    /// stop root, so the failure this models cannot be made there.
+    fn new(dir: PathBuf) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+            .expect("make the directory read-only");
+        let guard = Self(dir);
+        let probe = guard.0.join(".write-probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            eprintln!("skipped: a read-only directory does not stop this user (root)");
+            return None;
+        }
+        Some(guard)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnlyDir {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+/// A pull whose checkout fails after it wrote other paths (#317): `other`
+/// modifies `a/mod.txt`, adds `b/new.txt` (both in writable directories)
+/// and adds `z/added.txt`, the one `z` being read-only. Git checks out in
+/// path order, so the first two are written before the third fails.
+#[cfg(unix)]
+#[test]
+fn a_fast_forward_that_fails_mid_checkout_is_taken_back_whole() {
+    let f = Fixture::new("ff-mid-checkout");
+    let s = &f.sandbox;
+    write(&f.work, "a/mod.txt", b"one\n");
+    write(&f.work, "z/keep.txt", b"keep\n");
+    s.git(&f.work, &["add", "-A"]);
+    s.git(&f.work, &["commit", "-q", "-m", "tracked"]);
+    s.git(&f.work, &["push", "-q", "origin", "main"]);
+    let other = f.other();
+    write(&other, "a/mod.txt", b"two\n");
+    write(&other, "b/new.txt", b"new\n");
+    write(&other, "z/added.txt", b"added\n");
+    s.git(&other, &["add", "-A"]);
+    s.git(&other, &["commit", "-q", "-m", "remote"]);
+    s.git(&other, &["push", "-q", "origin", "main"]);
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    let Some(_read_only) = ReadOnlyDir::new(f.work.join("z")) else {
+        return;
+    };
+
+    let answer = f.cli().fast_forward(&f.work, &tip);
+
+    assert_eq!(answer, Err(MemoryRepoError::PullFailed));
+    assert_eq!(head(s, &f.work), before, "the branch did not move");
+    assert_eq!(
+        s.git(&f.work, &["status", "--porcelain"]),
+        "",
+        "the added path is gone and the modified one is back"
+    );
+    assert_eq!(
+        std::fs::read(f.work.join("a/mod.txt")).expect("modified path"),
+        b"one\n"
+    );
+    assert!(
+        !f.work.join("b/new.txt").exists(),
+        "the added path is removed"
+    );
+}
+
+/// #317: when the take-back itself cannot complete, the answer is
+/// `PullInterrupted`, with what could be taken back taken back. The merge
+/// is a `git` wrapper that writes an added path and fails, and whose
+/// `checkout-index` (the last step of the take-back) fails too.
+#[cfg(unix)]
+#[test]
+fn a_failed_fast_forward_whose_take_back_cannot_complete_is_interrupted() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let f = Fixture::new("ff-take-back-fails");
+    let s = &f.sandbox;
+    publish_manifest(s, &f.work, b"{\"base\":1}\n");
+    let other = f.other();
+    publish_manifest(s, &other, b"{\"remote\":2}\n");
+    write(&other, "added.txt", b"added\n");
+    s.git(&other, &["add", "-A"]);
+    s.git(&other, &["commit", "-q", "-m", "added"]);
+    s.git(&other, &["push", "-q", "origin", "main"]);
+    let before = head(s, &f.work);
+    let Ok(FetchOutcome::Fetched(tip)) = f.cli().fetch_upstream(&f.work) else {
+        panic!("fetched");
+    };
+    let wrapper_dir = s.path("failing-git");
+    std::fs::create_dir_all(&wrapper_dir).expect("wrapper dir");
+    let wrapper = wrapper_dir.join("git");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nREAL='{real}'\ncase \" $* \" in\n  *\" merge \"*\"--ff-only\"*)\n    \
+             printf 'partial\\n' > added.txt\n    echo 'error: unable to write' >&2\n    \
+             exit 1 ;;\n  *\" checkout-index \"*)\n    exit 1 ;;\nesac\n\
+             exec \"$REAL\" \"$@\"\n",
+            real = s.cli.program().display(),
+        ),
+    )
+    .expect("wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let cli = s.cli_with_program_dir(&wrapper_dir);
+
+    assert_eq!(
+        cli.fast_forward(&f.work, &tip),
+        Err(MemoryRepoError::PullInterrupted)
+    );
+    assert_eq!(head(s, &f.work), before, "the branch did not move");
+    assert!(
+        !f.work.join("added.txt").exists(),
+        "the added path is removed before the step that failed"
+    );
+}
+
 /// A local change on a path the pull changes is refused even when it
 /// already holds the incoming content, staged or not, with the branch ref
 /// free or locked: the take-back after a failed branch update could not
@@ -1891,6 +2022,106 @@ fn an_ignored_engram_folder_has_its_own_error_and_stages_nothing() {
     assert_eq!(s.git(&f.work, &["diff", "--cached", "--name-only"]), "");
     let text = MemoryRepoError::EngramIgnored.to_string();
     assert!(!text.contains('/'), "{text}");
+}
+
+/// #315: an ignore rule that matches a chunk the manifest lists, but not
+/// the manifest, must not let Publish report a commit that lacks the chunk.
+#[test]
+fn an_ignored_chunk_under_engram_is_refused_and_nothing_is_committed() {
+    let f = Fixture::new("commit-ignored-chunk");
+    let s = &f.sandbox;
+    write(&f.work, ".gitignore", b"*.gz\n");
+    write(&f.work, ".engram/manifest.json", b"{}\n");
+    write(&f.work, ".engram/chunks/a.jsonl.gz", b"chunk");
+    write(&f.work, ".engram/chunks/b.jsonl", b"kept");
+    let before = head(s, &f.work);
+    let index_before = s.git(&f.work, &["ls-files", "--stage"]);
+
+    assert_eq!(
+        f.cli().commit_engram(&f.work),
+        Err(MemoryRepoError::EngramIgnored)
+    );
+
+    assert_eq!(head(s, &f.work), before, "no commit landed");
+    assert_eq!(
+        s.git(&f.work, &["ls-files", "--stage"]),
+        index_before,
+        "the user's index is untouched"
+    );
+    assert_eq!(s.git(&f.work, &["diff", "--cached", "--name-only"]), "");
+    // The same through the confirmed path Publish uses.
+    assert_eq!(
+        outcome(f.cli().commit_engram_confirmed(&f.work, &|_| true)),
+        Err(MemoryRepoError::EngramIgnored)
+    );
+    assert_eq!(head(s, &f.work), before);
+}
+
+/// #315: a file tracked under `.engram/` that a later ignore rule matches is
+/// still staged as before: the check refuses only untracked ignored files.
+#[test]
+fn a_tracked_file_under_engram_that_a_rule_now_ignores_is_still_committed() {
+    let f = Fixture::new("commit-tracked-ignored");
+    let s = &f.sandbox;
+    publish_manifest(s, &f.work, b"{\"v\":1}\n");
+    write(&f.work, ".engram/chunks/a.jsonl.gz", b"one");
+    s.git(&f.work, &["add", "-f", ".engram/chunks/a.jsonl.gz"]);
+    s.git(&f.work, &["commit", "-q", "-m", "chunk"]);
+    s.git(&f.work, &["push", "-q", "origin", "main"]);
+    write(&f.work, ".gitignore", b"*.gz\n");
+    write(&f.work, ".engram/chunks/a.jsonl.gz", b"two");
+
+    let outcome = f.cli().commit_engram(&f.work).expect("commit");
+
+    assert!(
+        matches!(outcome, CommitOutcome::Committed(_)),
+        "{outcome:?}"
+    );
+    let shown = s.git(&f.work, &["show", "HEAD:.engram/chunks/a.jsonl.gz"]);
+    assert_eq!(shown, "two");
+}
+
+/// #315, existing behaviour: with no ignore rule every file under
+/// `.engram/` is in the commit, and an ignored manifest is still refused.
+#[test]
+fn every_file_under_engram_is_committed_when_none_is_ignored() {
+    let f = Fixture::new("commit-all-engram");
+    let s = &f.sandbox;
+    write(&f.work, ".engram/manifest.json", b"{}\n");
+    write(&f.work, ".engram/chunks/a.jsonl.gz", b"chunk");
+    write(&f.work, ".engram/chunks/deeper/b.jsonl.gz", b"chunk");
+    write(&f.work, ".engram/notes.txt", b"n");
+
+    let outcome = f.cli().commit_engram(&f.work).expect("commit");
+
+    assert!(
+        matches!(outcome, CommitOutcome::Committed(_)),
+        "{outcome:?}"
+    );
+    let tree = s.git(
+        &f.work,
+        &["ls-tree", "-r", "--name-only", "HEAD", ".engram"],
+    );
+    let mut paths: Vec<&str> = tree.lines().collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            ".engram/chunks/a.jsonl.gz",
+            ".engram/chunks/deeper/b.jsonl.gz",
+            ".engram/manifest.json",
+            ".engram/notes.txt",
+        ]
+    );
+    // An ignored manifest alone is still refused.
+    write(&f.work, ".engram/manifest.json", b"{\"v\":2}\n");
+    write(&f.work, ".gitignore", b"manifest.json\n");
+    s.git(&f.work, &["rm", "-q", "--cached", ".engram/manifest.json"]);
+    s.git(&f.work, &["commit", "-q", "-m", "untrack"]);
+    assert_eq!(
+        f.cli().commit_engram(&f.work),
+        Err(MemoryRepoError::EngramIgnored)
+    );
 }
 
 #[test]

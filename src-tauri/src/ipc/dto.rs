@@ -2538,8 +2538,10 @@ pub enum ShellErrorCode {
     MemoryImportFailed,
     /// `memory_receive`: Engram's import ended, but chunks are still pending import (for example a chunk file missing from the memory repository), or the status could not be read to confirm it. The receive is not complete.
     MemoryImportIncomplete,
-    /// `memory_receive`: the pull of the memory repository did not finish in time and was stopped. What it had written was taken back where it could be; the repository may need attention before the next receive.
+    /// `memory_receive`: the pull of the memory repository did not finish: it ran out of time and was stopped, or it failed and what it had written could not be taken back completely. What it had written was taken back where it could be; the repository may need attention before the next receive.
     MemoryPullInterrupted,
+    /// `memory_receive`: the pull of the memory repository failed (it could not write its files: a read-only folder, a full disk, a locked file) and everything it had written was taken back; nothing was changed. Fix the cause, then receive again.
+    MemoryPullFailed,
     /// `memory_publish`: the remote is ahead of the memory repository, so the push was refused (non-fast-forward): receive the memory first.
     MemoryReceiveFirst,
     /// `memory_publish`: the memory repository has no branch with an upstream to publish to.
@@ -2552,7 +2554,7 @@ pub enum ShellErrorCode {
     MemoryPushRejected,
     /// `memory_publish`: the memory repository has no Git identity (`user.name` and `user.email`).
     MemoryNoIdentity,
-    /// `memory_publish`: the memory repository's ignore rules ignore `.engram`, so it cannot be committed.
+    /// `memory_publish`: the memory repository's ignore rules ignore `.engram` (its manifest) or an untracked file under it (a chunk the manifest lists), so the commit would lack it and nothing is committed.
     MemoryEngramIgnored,
     /// `memory_publish`: another Git process is using the memory repository.
     MemoryRepoBusy,
@@ -9103,6 +9105,7 @@ mod tests {
                 ShellErrorCode::MemoryPullInterrupted,
                 "memory-pull-interrupted",
             ),
+            (ShellErrorCode::MemoryPullFailed, "memory-pull-failed"),
             (ShellErrorCode::MemoryReceiveFirst, "memory-receive-first"),
             (ShellErrorCode::MemoryNoUpstream, "memory-no-upstream"),
             (ShellErrorCode::MemoryOffline, "memory-offline"),

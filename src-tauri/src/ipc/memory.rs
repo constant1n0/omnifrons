@@ -841,7 +841,8 @@ fn repo_error(error: MemoryRepoError) -> ShellError {
         ),
         E::EngramIgnored => (
             C::MemoryEngramIgnored,
-            "the memory repository's ignore rules ignore .engram",
+            "the memory repository's ignore rules ignore .engram or a file under it, so it cannot be \
+             published whole (nothing was committed or pushed)",
         ),
         E::Busy => (
             C::MemoryRepoBusy,
@@ -860,9 +861,16 @@ fn repo_error(error: MemoryRepoError) -> ShellError {
         ),
         E::PullInterrupted => (
             C::MemoryPullInterrupted,
-            "the pull of the memory repository did not finish in time and was stopped; what it \
-             had written was taken back where it could be. Check the memory repository (git \
-             status) before you receive again",
+            "the pull of the memory repository did not finish (it ran out of time, or failed and what \
+             it had written could not be taken back completely); what it had written was taken \
+             back where it could be. Check the memory repository (git status) before you \
+             receive again",
+        ),
+        E::PullFailed => (
+            C::MemoryPullFailed,
+            "the pull of the memory repository could not write its files; what it had written \
+             was taken back (nothing was changed). Check the folder's permissions and free disk \
+             space, then receive again",
         ),
         E::OperationInProgress => (
             C::MemoryOperationInProgress,
@@ -4181,6 +4189,7 @@ mod tests {
             (E::Rejected, ShellErrorCode::MemoryPushRejected),
             (E::ManifestTooLarge, ShellErrorCode::MemoryRepoUnusable),
             (E::Unreadable, ShellErrorCode::MemoryRepoUnusable),
+            (E::PullFailed, ShellErrorCode::MemoryPullFailed),
         ];
         for (error, code) in all {
             let shell = super::repo_error(error);

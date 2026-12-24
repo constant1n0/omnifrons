@@ -147,18 +147,37 @@ impl GitCli {
 /// Paths as Git prints them (`-z`), one entry each.
 type PathSet = std::collections::HashSet<Vec<u8>>;
 
-/// A fast-forward merge cut off at its deadline, and what was known before
-/// it ran.
-struct CutOff<'a> {
+/// What a take-back of a failed fast-forward needs: where the merge ran and
+/// what the pull changes.
+#[derive(Clone, Copy)]
+struct TakeBack<'a> {
     repository: &'a Path,
     neutralizers: &'a [std::ffi::OsString],
     head: &'a ObjectId,
     commit: &'a ObjectId,
+    pulled: &'a PathSet,
+    added: &'a PathSet,
+}
+
+/// How a take-back ended.
+enum TakenBack {
+    /// Every step ran: the working tree and the index are as before the
+    /// merge.
+    Restored,
+    /// The two-tree switch met a lock another Git process holds (the index
+    /// lock); the added paths were removed, the rest was not touched.
+    LockHeld,
+    /// A step could not complete.
+    Incomplete,
+}
+
+/// A fast-forward merge cut off at its deadline, and what was known before
+/// it ran.
+struct CutOff<'a> {
+    back: TakeBack<'a>,
     index_lock: &'a Path,
     lock_before: bool,
     killed_at: std::time::SystemTime,
-    pulled: &'a PathSet,
-    added: &'a PathSet,
 }
 
 /// How long a lock found after a merge was cut off must stay, unchanged,
@@ -296,79 +315,93 @@ impl GitCli {
     ///    fails either test is left, and the take-back then stops at it.
     /// 2. A branch already at `commit` means the merge finished: Git moves
     ///    the branch last.
-    /// 3. A branch still at `head` is taken back. Every path the pull adds
-    ///    is removed first. The two-tree switch from `commit` to `head` then
-    ///    restores an index the merge had renamed, and every pulled path in
-    ///    `head` is rewritten from that index. The pull touched only paths
-    ///    that matched `head` and added only paths where nothing stood, so
-    ///    this restores what was there.
+    /// 3. A branch still at `head` is taken back ([`Self::take_back`]).
     fn after_cut_off(&self, cut: &CutOff<'_>) -> Result<port::FastForward, MemoryRepoError> {
+        let back = &cut.back;
         if !cut.lock_before
             && killed_merges_lock(cut.index_lock, cut.killed_at)
             && std::fs::remove_file(cut.index_lock).is_err()
         {
             return Err(MemoryRepoError::PullInterrupted);
         }
-        let Ok(now) = self.resolve_commit(cut.repository, "HEAD") else {
+        let Ok(now) = self.resolve_commit(back.repository, "HEAD") else {
             return Err(MemoryRepoError::PullInterrupted);
         };
-        if now.as_ref() == Some(cut.commit) {
+        if now.as_ref() == Some(back.commit) {
             return Ok(port::FastForward::Advanced);
         }
-        if now.as_ref() != Some(cut.head) {
+        if now.as_ref() != Some(back.head) {
             return Err(MemoryRepoError::PullInterrupted);
         }
+        self.take_back(back);
+        Err(MemoryRepoError::PullInterrupted)
+    }
+
+    /// Take back what a failed fast-forward wrote while the branch is still
+    /// at `head`. Every path the pull adds is removed first. The two-tree
+    /// switch from `commit` to `head` then restores an index the merge had
+    /// renamed, and every pulled path in `head` is rewritten from that
+    /// index. The pull touched only paths that matched `head` and added
+    /// only paths where nothing stood ([`Self::pulled_paths_clear`]), so
+    /// this restores what was there.
+    fn take_back(&self, back: &TakeBack<'_>) -> TakenBack {
         // The added paths first: nothing stood there before the merge, and
         // the switch below refuses to remove a file the index does not hold.
-        for path in cut.added {
+        for path in back.added {
             // Never through a link: the check before the merge refused one,
             // so a link here now was made meanwhile.
-            if leading_symlink(cut.repository, path) {
-                return Err(MemoryRepoError::PullInterrupted);
+            if leading_symlink(back.repository, path) {
+                return TakenBack::Incomplete;
             }
             // A directory still there is one the merge never replaced (a
             // tracked directory the pull turns into a file): it stays, and
             // its files are rewritten below with the other pulled paths.
-            if let Some(on_disk) = in_tree(cut.repository, path)
+            if let Some(on_disk) = in_tree(back.repository, path)
                 && !on_disk.symlink_metadata().is_ok_and(|meta| meta.is_dir())
                 && let Err(error) = std::fs::remove_file(on_disk)
                 && error.kind() != std::io::ErrorKind::NotFound
             {
-                return Err(MemoryRepoError::PullInterrupted);
+                return TakenBack::Incomplete;
             }
         }
-        let switched = self.exec.run(
-            self.local("memory cut-off take-back", cut.repository)
-                .args(cut.neutralizers)
+        let Ok(switched) = self.exec.run(
+            self.local("memory take-back", back.repository)
+                .args(back.neutralizers)
                 .args([
                     "read-tree",
                     "-m",
                     "-u",
-                    cut.commit.as_str(),
-                    cut.head.as_str(),
+                    back.commit.as_str(),
+                    back.head.as_str(),
                 ]),
-        );
-        if !switched.is_ok_and(|finished| finished.success()) {
-            return Err(MemoryRepoError::PullInterrupted);
+        ) else {
+            return TakenBack::Incomplete;
+        };
+        if !switched.success() {
+            return if switched.stderr.contains(LOCK_HELD) {
+                TakenBack::LockHeld
+            } else {
+                TakenBack::Incomplete
+            };
         }
-        let restore: Vec<u8> = cut
+        let restore: Vec<u8> = back
             .pulled
             .iter()
-            .filter(|path| !cut.added.contains(*path))
+            .filter(|path| !back.added.contains(*path))
             .flat_map(|path| path.iter().copied().chain(std::iter::once(0)))
             .collect();
         if !restore.is_empty() {
             let rewritten = self.exec.run(
-                self.local("memory cut-off restore", cut.repository)
-                    .args(cut.neutralizers)
+                self.local("memory take-back restore", back.repository)
+                    .args(back.neutralizers)
                     .args(["checkout-index", "-f", "-q", "-z", "--stdin"])
                     .stdin(restore),
             );
             if !rewritten.is_ok_and(|finished| finished.success()) {
-                return Err(MemoryRepoError::PullInterrupted);
+                return TakenBack::Incomplete;
             }
         }
-        Err(MemoryRepoError::PullInterrupted)
+        TakenBack::Restored
     }
 }
 
@@ -781,15 +814,17 @@ impl MemoryRepoPort for GitCli {
             Ok(merged) => merged,
             Err(GitError::TimedOut { .. }) => {
                 return self.after_cut_off(&CutOff {
-                    repository,
-                    neutralizers: &neutralizers,
-                    head: &head,
-                    commit: &commit,
+                    back: TakeBack {
+                        repository,
+                        neutralizers: &neutralizers,
+                        head: &head,
+                        commit: &commit,
+                        pulled: &pulled,
+                        added: &added,
+                    },
                     index_lock: &index_lock,
                     lock_before,
                     killed_at: std::time::SystemTime::now(),
-                    pulled: &pulled,
-                    added: &added,
                 });
             }
             Err(error) => return Err(local_error(&error)),
@@ -809,31 +844,39 @@ impl MemoryRepoPort for GitCli {
             return Err(MemoryRepoError::Busy);
         }
         // The merge writes the index and the working tree before it moves
-        // the branch, so a branch ref it could not update (another Git
-        // process holds its lock, or a killed one left it) leaves the pulled
-        // changes checked out on the unmoved branch. Take them back with the
-        // same two-tree switch, from `commit` to `head`: a path the merge
+        // the branch, so a merge that failed (a branch ref it could not
+        // update, another Git process holding its lock or a killed one's
+        // leftover, a file it could not write) may have left the pulled
+        // changes checked out on the unmoved branch. Take them back as
+        // after a cut-off: the added paths removed, the two-tree switch from
+        // `commit` to `head`, the pulled paths rewritten. A path the merge
         // did not reach already matches `head` and is kept, and so is a
         // local change of the user's, as the merge kept it.
-        let taken_back = self
-            .exec
-            .run(
-                self.local("memory fast-forward take-back", repository)
-                    .args(&neutralizers)
-                    .args(["read-tree", "-m", "-u", commit.as_str(), head.as_str()]),
-            )
-            .map_err(|error| local_error(&error))?;
+        let taken_back = self.take_back(&TakeBack {
+            repository,
+            neutralizers: &neutralizers,
+            head: &head,
+            commit: &commit,
+            pulled: &pulled,
+            added: &added,
+        });
         // A lock the merge could not take is `Busy`: the index lock (the
         // merge wrote nothing, and the take-back finds the same lock) or a
         // branch ref's, whose checkout was just taken back. Which lock is
         // never read from its path, so a branch named `index` is no index
         // lock (#305).
         if merged.stderr.contains(LOCK_HELD)
-            && (taken_back.success() || taken_back.stderr.contains(LOCK_HELD))
+            && matches!(taken_back, TakenBack::Restored | TakenBack::LockHeld)
         {
             return Err(MemoryRepoError::Busy);
         }
-        Err(local_error(&merged.into_failure()))
+        match taken_back {
+            // Nothing moved, whatever the merge failed on: its own answer,
+            // neither "local changes in the way" nor "Git is unavailable".
+            TakenBack::Restored => Err(MemoryRepoError::PullFailed),
+            // The tree may hold part of the pull: the repository needs a look.
+            TakenBack::LockHeld | TakenBack::Incomplete => Err(MemoryRepoError::PullInterrupted),
+        }
     }
 
     fn manifest_at_upstream(
@@ -972,6 +1015,27 @@ impl GitCli {
         self.exec
             .run_ok(indexed("memory read-tree").args(["read-tree", base]))
             .map_err(|error| local_error(&error))?;
+        // `add --all` skips an untracked file the ignore rules match, and
+        // the commit would then lack a chunk the manifest lists (#315). Any
+        // such file under `.engram` that stands on disk is refused here,
+        // against the index just read: a tracked file a rule now matches
+        // is in it, so it is staged as ever.
+        let ignored = self
+            .exec
+            .run_ok(indexed("memory ignored files").args([
+                "--literal-pathspecs",
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ENGRAM_DIR,
+            ]))
+            .map_err(|error| local_error(&error))?;
+        if !ignored.is_empty() {
+            return Err(MemoryRepoError::EngramIgnored);
+        }
         let staged = self
             .exec
             .run(indexed("memory add").args([

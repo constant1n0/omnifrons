@@ -37,8 +37,10 @@ export const MEMORY_SHELL_CODES = [
   // `memory_receive`'s import failed, or left chunks pending import.
   'memory-import-failed',
   'memory-import-incomplete',
-  // `memory_receive`'s pull was cut off at its deadline.
+  // `memory_receive`'s pull was cut off at its deadline, or failed and could not be taken back completely.
   'memory-pull-interrupted',
+  // `memory_receive`'s pull could not write its files; everything it wrote was taken back.
+  'memory-pull-failed',
   'memory-receive-first',
   'memory-no-upstream',
   'memory-offline',
@@ -453,7 +455,9 @@ export const MEMORY_FAILURE_SENTENCES: Record<MemoryShellCode, string> = {
   'memory-import-incomplete':
     'Engram finished, but some memory is still waiting to be imported, so the receive is not complete. A chunk may be missing from the memory repository: receive again after the sender publishes.',
   'memory-pull-interrupted':
-    'The pull of the memory repository did not finish in time and was stopped. What it had written was taken back where it could be. Check the memory repository in Git before you receive again.',
+    'The pull of the memory repository did not finish: it ran out of time, or it failed and what it had written could not be taken back completely. What it had written was taken back where it could be. Check the memory repository in Git before you receive again.',
+  'memory-pull-failed':
+    'The pull could not write the memory repository’s files, so everything it wrote was taken back and nothing was changed. Check the folder’s permissions and free disk space, then receive again.',
   'memory-receive-first':
     'The remote has memory this device has not received. Receive the memory first, then publish again. Your export is recorded on this device.',
   'memory-no-upstream': 'The memory repository needs a branch with an upstream before it can be published.',
@@ -461,7 +465,8 @@ export const MEMORY_FAILURE_SENTENCES: Record<MemoryShellCode, string> = {
   'memory-auth-failed': 'The memory repository’s remote refused the credentials Git holds. Nothing was pushed.',
   'memory-push-rejected': 'The memory repository’s remote refused the push.',
   'memory-no-identity': 'The memory repository has no Git identity. Set user.name and user.email there.',
-  'memory-engram-ignored': 'The memory repository’s ignore rules ignore the .engram folder, so it cannot be published.',
+  'memory-engram-ignored':
+    'The memory repository’s ignore rules ignore the .engram folder or a file under it, so it cannot be published whole. Nothing was committed or pushed.',
   'memory-repo-busy': 'Another Git process is using the memory repository. Try again in a moment.',
   'memory-repo-unusable':
     'Git is unavailable, or the memory folder is not the top level of a Git repository that can be read.',
