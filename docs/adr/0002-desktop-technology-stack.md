@@ -158,7 +158,7 @@ Update signing tests do not approve automatic updates until the separate update-
 ## Acceptance evidence
 
 1. VP-001 passes on every pinned baseline or records an approved, bounded exception, in two stages:
-   - **Stage 1 (pre-alpha):** VP-001 on the pinned Linux baseline(s) gives the recorded accept, remediate, or supersede outcome.
+   - **Stage 1 (pre-alpha):** VP-001's pre-alpha scenarios on the pinned Linux baseline(s) give the recorded accept, remediate, or supersede outcome; the plan's scenario catalog names which scenarios belong to each stage.
    - **Stage 2 (alpha):** VP-001 on the pinned Windows and macOS baselines, including the Windows Job Object proof (VP-S5) and the macOS containment scenario (VP-S7), passes or records approved, bounded exceptions. A Stage 2 failure re-opens the decision through remediation or the Electron supersede path described in [Electron fallback candidate](#electron-fallback-candidate).
 2. The threat model and renderer-content review approve the actual IPC, path, Git, process, content, and secret boundaries.
 3. The team names maintainers capable of owning and reviewing Rust.

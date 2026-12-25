@@ -83,7 +83,7 @@ Terms already defined by another artifact are used here with that artifact's mea
 | Cross-baseline transfer | Applying one baseline's passing result to a different OS or architecture row; prohibited under VP-001-R15. |
 | Evidence matrix | The complete set of evidence-record rows produced by one VP-001 run; the deliverable [Planned verification artifact](adr/0002-desktop-technology-stack.md#planned-verification-artifact) names alongside the accept/remediate/supersede recommendation. |
 | Operator role | The role recorded as having executed a given scenario row; distinct from the role that later signs the resulting `Accepted` transition ([Approval record and repository integrity](governance.md#approval-record-and-repository-integrity) ("repository's `main` branch is protected")). |
-| Full rerun | Executing all 29 scenarios against every pinned baseline of the stage in scope (Linux for the pre-alpha, Windows and macOS for the alpha); required before each promotion gate (open decision D7). |
+| Full rerun | Executing every scenario of the stage in scope against each of its pinned baselines (the pre-alpha scenarios on Linux; in the alpha, all 29 on each baseline whose OS the scenario names); required before each promotion gate (open decision D7). |
 | Delta rerun | Executing only the scenarios that discharge requirements tied to a changed field; the default between promotion gates (open decision D7). |
 
 ## Pinned baselines
@@ -115,7 +115,7 @@ A baseline is one OS/architecture/WebView/runtime combination, not an OS family:
 
 ## Scenario catalog
 
-Every scenario below runs once per pinned baseline — never once for the OS family — against a packaged release build, never a development-mode build (adr/0002-desktop-technology-stack.md § Planned verification artifact; VP-001-R2). Each admits exactly three outcomes: `pass`, `fail`, or `uncertain` as a distinct third result, never folded into either extreme (adr/0002-desktop-technology-stack.md § Planned verification artifact; VP-001-R3). "OS" names the baseline(s) a scenario applies to; "W/M/L" means it runs identically on Windows, macOS, and Linux, each producing its own independently recorded row. VP-S5 (Windows) and VP-S7 (macOS) belong to the alpha stage; every other scenario runs on the Linux baseline(s) in the pre-alpha stage and on Windows and macOS in the alpha stage, where its "OS" column includes them. Three scenarios (VP-S5, VP-S6, VP-S7) are single-OS by nature — a Job Object policy has no Linux or macOS analogue, and the reverse holds for cgroups — so each still discharges the shared containment requirement (VP-001-R5) through a platform-specific procedure rather than a shared one.
+Every scenario below runs once per pinned baseline — never once for the OS family — against a packaged release build, never a development-mode build (adr/0002-desktop-technology-stack.md § Planned verification artifact; VP-001-R2). Each admits exactly three outcomes: `pass`, `fail`, or `uncertain` as a distinct third result, never folded into either extreme (adr/0002-desktop-technology-stack.md § Planned verification artifact; VP-001-R3). "OS" names the baseline(s) a scenario applies to; "W/M/L" means it runs identically on Windows, macOS, and Linux, each producing its own independently recorded row. VP-S5 (Windows) and VP-S7 (macOS) belong to the alpha stage. On Linux, VP-S8 to VP-S11 (platform signing, revocation, and signed-update recovery; production installers and updates are pre-alpha non-goals) and VP-S19 and VP-S21 (comparisons across system WebViews) also run in the alpha stage; every other scenario runs on the Linux baseline(s) in the pre-alpha stage. In the alpha stage, every scenario runs on each pinned baseline whose OS its "OS" column includes. Three scenarios (VP-S5, VP-S6, VP-S7) are single-OS by nature — a Job Object policy has no Linux or macOS analogue, and the reverse holds for cgroups — so each still discharges the shared containment requirement (VP-001-R5) through a platform-specific procedure rather than a shared one.
 
 | ID | Claim | OS | Procedure | Pass criterion | Evidence | Discharges |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -219,7 +219,7 @@ No exception relabels `uncertain` or `unsupported` behavior as guaranteed (GOV-0
 
 ## Cadence and ownership
 
-Cadence triggers align to the roadmap's own maturity stages — Pre-alpha, Alpha, Beta, and 1.0 (roadmap.md § Maturity, channel, and SemVer mapping) — plus any stack or OS-baseline change that falls between them. A "delta" rerun covers only the scenarios discharging requirements tied to the changed field; a "full" rerun executes all 29 scenarios against every pinned baseline of the stage in scope.
+Cadence triggers align to the roadmap's own maturity stages — Pre-alpha, Alpha, Beta, and 1.0 (roadmap.md § Maturity, channel, and SemVer mapping) — plus any stack or OS-baseline change that falls between them. A "delta" rerun covers only the scenarios discharging requirements tied to the changed field; a "full" rerun executes every scenario of the stage in scope against each of its pinned baselines.
 
 | Trigger | Scope of rerun | Owner |
 | --- | --- | --- |
