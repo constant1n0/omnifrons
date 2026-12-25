@@ -157,7 +157,6 @@ export function summarizeTerminal(classified) {
         summary.textEntries += 1;
         summary.lineCount += item.lines.length;
         summary.text += item.lines.join('');
-        if (item.lines.some((line) => line.trim() === 'corpus-done')) summary.closingLineSeen = true;
         break;
       case 'terminal-action':
         summary.actions.push({ kind: item.action, text: item.text });
@@ -180,6 +179,9 @@ export function summarizeTerminal(classified) {
         break;
     }
   }
+  // Completion is read off the concatenated text, in the comparison form the
+  // text match uses, so a read boundary inside the closing line is harmless.
+  summary.closingLineSeen = comparisonForm(summary.text).includes('corpus-done');
   return summary;
 }
 
@@ -218,6 +220,54 @@ export function compareToExpected(summary, expected) {
     unallowlistedAction: extraAction,
     dropsMatch,
   };
+}
+
+/**
+ * Reduce the transcript-DOM probe (`{ linkElements, attributeValues }`: how
+ * many elements carry `href`, `src`, `action`, `formaction` or `xlink:href`,
+ * and every attribute value in the transcript subtree) to counts: the
+ * link-bearing elements, and the attribute values naming a forbidden string.
+ * A hyperlink target can survive in an attribute while the visible text stays
+ * benign, which a text-only scan cannot see.
+ */
+export function scanTranscriptDom({ linkElements, attributeValues }, forbidden) {
+  return {
+    linkAttributeElements: linkElements,
+    forbiddenInAttributes: attributeValues.filter((value) => forbidden.some((needle) => value.includes(needle))).length,
+  };
+}
+
+/**
+ * Whether anything that reached the page is a control the normalizer must
+ * drop: a forbidden string or an ESC byte in the page text, a link-bearing
+ * element in the transcript, or a forbidden string in a transcript attribute.
+ * This covers what reaches the page only; the wire-level mapping (an ESC
+ * never leaves the shell) is pinned by the shell test
+ * `pty_forwarder_maps_the_corpus_to_the_expected_chunks_actions_and_drops`.
+ */
+export function isControlLeaked(pageLeaks, domLeaks) {
+  return (
+    pageLeaks.forbiddenFound > 0 ||
+    pageLeaks.escapeByteFound ||
+    domLeaks.linkAttributeElements > 0 ||
+    domLeaks.forbiddenInAttributes > 0
+  );
+}
+
+/**
+ * Whether a descriptor read (`{ section, label, notes, disclosure }`, found
+ * structurally in the page) is complete enough to evaluate: the Agent section
+ * exists and all three texts are non-empty strings, whatever they say. A
+ * reworded label is a complete read (evaluated as a missing advisory label);
+ * an absent section or node is not.
+ */
+export function isDescriptorRead(read) {
+  return (
+    read !== null &&
+    read !== undefined &&
+    read.section === true &&
+    [read.label, read.notes, read.disclosure].every((text) => typeof text === 'string' && text !== '')
+  );
 }
 
 /** Whether `pageText` carries any of the `forbidden` strings or an ESC byte. */

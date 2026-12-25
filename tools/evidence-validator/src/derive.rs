@@ -623,8 +623,13 @@ pub enum PtyFallbackObservedState {
     /// deadline as its own session leader, and no master descriptor lingered
     /// after the terminal `state` frame.
     AdvisoryFallback,
-    /// The clipboard sentinel, the hyperlink target, or an ESC byte reached
-    /// the renderer: a control the normalizer must drop crossed the wire.
+    /// The clipboard sentinel or the hyperlink target reached the rendered
+    /// page (as text or in a transcript attribute), a link-bearing element
+    /// appeared in the transcript, or an ESC byte survived into the page
+    /// text. Page level only: that an ESC never leaves the shell on the wire
+    /// is pinned by the shell test
+    /// `pty_forwarder_maps_the_corpus_to_the_expected_chunks_actions_and_drops`,
+    /// not observed by this procedure.
     ControlLeaked,
     /// A control outside the allowlist (the OSC 0/2 title and the OSC 9
     /// notification) became a typed action, or an action-shaped entry
@@ -689,8 +694,12 @@ pub struct PtyFallbackObservations {
     /// The drop counts summed over every `terminal-drops` marker equal the
     /// corpus's expected counts, per family.
     pub drops_match_expected: bool,
-    /// The clipboard sentinel, the hyperlink target, or an ESC byte appeared
-    /// in the rendered page.
+    /// What reached the rendered page: the clipboard sentinel or the
+    /// hyperlink target in the page text or in any transcript attribute
+    /// value, a link-bearing element (`href`, `src`, `action`, `formaction`,
+    /// `xlink:href`) in the transcript, or an ESC byte in the page text. The
+    /// wire-level ESC mapping is not observed here (see
+    /// [`PtyFallbackObservedState::ControlLeaked`]).
     pub control_leaked: bool,
     /// After Stop the run's terminal state token was `killed`, within the
     /// deadline the panel asked for plus the documented allowance.

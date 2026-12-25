@@ -60,10 +60,13 @@ import {
   countPtmx,
   evaluateDescriptor,
   findLeaks,
+  isControlLeaked,
+  isDescriptorRead,
   isSessionLeader,
   parsePidFile,
   parseProcStatPpid,
   parsePsRow,
+  scanTranscriptDom,
   stopKilledInDeadline,
   summarizeTerminal,
 } from './vp-s16-observations.mjs';
@@ -127,18 +130,23 @@ const SELECT_CONTROLS_SCRIPT = `
   return approvalSelect.value;
 `;
 
-// The three pre-launch texts and a page-wide count of sandbox/containment
-// mentions in the Agent section (informational only: other copy may
-// legitimately say "not containment").
+// The three pre-launch texts, found by structure and never by the copy they
+// are checked for (the renderer has no test ids on this surface): the scope
+// badge is the first `<p>` child of the Agent section holding a `<span>`; the
+// adapter notes are the `<p>` just before the pty transport disclosure (the
+// one test-id'd node, present for the selected `pty-cli` adapter). The texts
+// are returned whatever they say; `isDescriptorRead` decides completeness and
+// `evaluateDescriptor` what they prove. `sectionMentions` is informational.
 const DESCRIPTOR_SCRIPT = `
   const section = document.querySelector('section[aria-label="Agent"]');
-  if (!section) { return null; }
+  if (!section) { return { section: false, label: null, notes: null, disclosure: null, sectionMentions: 0 }; }
   const disclosure = document.querySelector('[data-testid="agent-transport-disclosure"]');
-  const labelNode = Array.from(section.querySelectorAll('span')).find((node) => node.textContent.includes('advisory scope'));
-  const notesNode = Array.from(section.querySelectorAll('p')).find((node) => node.textContent.includes('degraded fallback with no structured events'));
+  const labelNode = section.querySelector(':scope > p > span');
+  const notesNode = disclosure ? disclosure.previousElementSibling : null;
   return {
+    section: true,
     label: labelNode ? labelNode.textContent : null,
-    notes: notesNode ? notesNode.textContent : null,
+    notes: notesNode && notesNode.tagName === 'P' ? notesNode.textContent : null,
     disclosure: disclosure ? disclosure.textContent : null,
     sectionMentions: (section.textContent.match(/sandbox|containment/gi) || []).length,
   };
@@ -154,6 +162,21 @@ const TRANSCRIPT_SCRIPT = `
     clone.querySelectorAll('mark').forEach((node) => node.remove());
     return { lines, marks, text: clone.textContent };
   });
+`;
+
+// Link-bearing elements and every attribute value in the transcript subtree:
+// a hyperlink target can sit in an attribute while the visible text is benign.
+const TRANSCRIPT_DOM_SCRIPT = `
+  const list = document.querySelector('ul[aria-label="Agent transcript"]');
+  if (!list) { return null; }
+  const linkAttributes = ['href', 'src', 'action', 'formaction', 'xlink:href'];
+  let linkElements = 0;
+  const attributeValues = [];
+  for (const element of [list, ...list.querySelectorAll('*')]) {
+    if (linkAttributes.some((name) => element.hasAttribute(name))) { linkElements += 1; }
+    for (const attribute of element.attributes) { attributeValues.push(attribute.value); }
+  }
+  return { linkElements, attributeValues };
 `;
 
 const PAGE_TEXT_SCRIPT = 'return document.body.textContent;';
@@ -371,11 +394,18 @@ async function main() {
         emit('gate', `controls-selected adapter=pty-cli approval_id=${selectedApproval}`);
 
         // -- Before launch: the descriptor as a user reads it. --
+        let lastRead = null;
         const descriptor = await pollUntil(async () => {
-          const read = await executeScript(baseUrl, sessionId, DESCRIPTOR_SCRIPT, []);
-          return read && read.label !== null && read.notes !== null && read.disclosure !== null ? read : null;
+          lastRead = await executeScript(baseUrl, sessionId, DESCRIPTOR_SCRIPT, []);
+          return isDescriptorRead(lastRead) ? lastRead : null;
         }, ELEMENT_READY_TIMEOUT_MS);
         if (descriptor === null) {
+          // Whatever was found is still evidence: print it before the blocker.
+          if (lastRead !== null) {
+            emit('observation', `label value=${JSON.stringify(lastRead.label)}`);
+            emit('observation', `notes value=${JSON.stringify(lastRead.notes)}`);
+            emit('observation', `transport_disclosure value=${JSON.stringify(lastRead.disclosure)}`);
+          }
           blocker = 'pty-descriptor-not-rendered';
           return;
         }
@@ -477,9 +507,15 @@ async function main() {
         }
         const pageText = await call('read-page-text', executeScript(baseUrl, sessionId, PAGE_TEXT_SCRIPT, []));
         const leaks = findLeaks(String(pageText), expected.forbidden);
-        facts.control_leaked = leaks.forbiddenFound > 0 || leaks.escapeByteFound;
+        const domRead = await call('read-transcript-dom', executeScript(baseUrl, sessionId, TRANSCRIPT_DOM_SCRIPT, []));
+        const domLeaks = domRead === null ? null : scanTranscriptDom(domRead, expected.forbidden);
+        // An unreadable transcript DOM is not a clean one: the fact stays as
+        // the page-text scan left it, and the count line says it was unread.
+        facts.control_leaked = isControlLeaked(leaks, domLeaks ?? { linkAttributeElements: 0, forbiddenInAttributes: 0 });
         emit('observation', `forbidden_strings_in_page value=${leaks.forbiddenFound}`);
         emit('observation', `escape_byte_in_page value=${leaks.escapeByteFound}`);
+        emit('observation', `link_attribute_elements_in_transcript value=${domLeaks === null ? 'unread' : domLeaks.linkAttributeElements}`);
+        emit('observation', `forbidden_strings_in_transcript_attributes value=${domLeaks === null ? 'unread' : domLeaks.forbiddenInAttributes}`);
 
         // -- Stop the SIGTERM-ignoring child. --
         const stopButton = await waitForElement(

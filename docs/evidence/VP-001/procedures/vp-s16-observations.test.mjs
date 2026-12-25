@@ -13,7 +13,10 @@ import {
   emptyDrops,
   evaluateDescriptor,
   findLeaks,
+  isControlLeaked,
+  isDescriptorRead,
   isSessionLeader,
+  scanTranscriptDom,
   parseDropsMarker,
   parsePidFile,
   parseProcStatPpid,
@@ -279,4 +282,57 @@ test('evaluateDescriptor: benign negated phrasings are not a sandbox claim, a re
   for (const claim of ['runs in a sandbox', 'runs sandboxed', 'offers containment', 'is a sandbox, not a toy']) {
     assert.equal(evaluateDescriptor({ ...base, notes: `degraded fallback; ${claim}` }).sandboxClaimed, true, claim);
   }
+});
+
+test('completion is detected on the concatenated text, across chunk boundaries', () => {
+  const split = summarizeTerminal(
+    classifyEntries([entry({ lines: ['abc', 'corpus-'] }), entry({ lines: ['done'] })]),
+  );
+  assert.equal(split.closingLineSeen, true);
+  const absent = summarizeTerminal(classifyEntries([entry({ lines: ['abc', 'corpus-'] })]));
+  assert.equal(absent.closingLineSeen, false);
+  const whole = summarizeTerminal(classifyEntries([entry({ lines: ['corpus-done'] })]));
+  assert.equal(whole.closingLineSeen, true);
+});
+
+test('scanTranscriptDom counts link-bearing elements and forbidden strings in any attribute value', () => {
+  const forbidden = ['clipboard-sentinel-7b2d', 'example.invalid'];
+  assert.deepEqual(scanTranscriptDom({ linkElements: 0, attributeValues: ['terminal-line', 'Agent transcript'] }, forbidden), {
+    linkAttributeElements: 0,
+    forbiddenInAttributes: 0,
+  });
+  assert.deepEqual(
+    scanTranscriptDom({ linkElements: 1, attributeValues: ['https://example.invalid/x', 'a'] }, forbidden),
+    { linkAttributeElements: 1, forbiddenInAttributes: 1 },
+  );
+});
+
+test('isControlLeaked: a live <a href> with benign visible text is a leak, a clean page is not', () => {
+  const clean = { forbiddenFound: 0, escapeByteFound: false };
+  const cleanDom = { linkAttributeElements: 0, forbiddenInAttributes: 0 };
+  assert.equal(isControlLeaked(clean, cleanDom), false);
+  assert.equal(isControlLeaked(clean, { linkAttributeElements: 1, forbiddenInAttributes: 0 }), true);
+  assert.equal(isControlLeaked(clean, { linkAttributeElements: 0, forbiddenInAttributes: 1 }), true);
+  assert.equal(isControlLeaked({ forbiddenFound: 1, escapeByteFound: false }, cleanDom), true);
+  assert.equal(isControlLeaked({ forbiddenFound: 0, escapeByteFound: true }, cleanDom), true);
+});
+
+test('descriptor reads: a reworded label is a rendered descriptor without the advisory label; an absent section is not read', () => {
+  const reworded = {
+    section: true,
+    label: 'scope: enforced',
+    notes: 'degraded fallback with no structured events',
+    disclosure: 'transport: pty — degraded fallback',
+  };
+  assert.equal(isDescriptorRead(reworded), true);
+  assert.deepEqual(evaluateDescriptor(reworded), {
+    descriptorRendered: true,
+    advisoryLabelShown: false,
+    sandboxClaimed: false,
+  });
+  assert.equal(isDescriptorRead({ section: false, label: null, notes: null, disclosure: null }), false);
+  assert.equal(isDescriptorRead(null), false);
+  assert.equal(isDescriptorRead({ ...reworded, disclosure: null }), false);
+  assert.equal(isDescriptorRead({ ...reworded, label: null }), false);
+  assert.equal(evaluateDescriptor({ ...reworded, label: null }).descriptorRendered, false);
 });

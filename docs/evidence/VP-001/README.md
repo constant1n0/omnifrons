@@ -89,8 +89,8 @@ stop path. `vp-s16-agent --expected` prints the expected text, typed actions
 and drop counts from the same module; the procedure compares against that,
 never against a copy.
 
-What one run shows, as `observation=<key> value=<v>` lines (the fifteen
-boolean ones carry exactly the field names of
+What one run shows, as `observation=<key> value=<v>` lines (the boolean
+ones, one per field, carry exactly the field names of
 `tools/evidence-validator`'s `PtyFallbackObservations`):
 
 - before launch: the `pty-cli` descriptor's `advisory scope` label, notes and
@@ -98,8 +98,13 @@ boolean ones carry exactly the field names of
   without negating it;
 - the terminal text, typed actions (only the OSC 0/2 title and the OSC 9
   notification are allowlisted) and per-family drop counts the renderer drew
-  from the corpus, and whether the clipboard sentinel, the hyperlink target or
-  an ESC byte reached the page;
+  from the corpus, and whether the clipboard sentinel or the hyperlink target
+  reached the page text or any transcript attribute value, any element in the
+  transcript carries `href`, `src`, `action`, `formaction` or `xlink:href`, or
+  an ESC byte survived into the page text (page level only: that no ESC leaves
+  the shell on the wire is pinned by the shell test
+  `pty_forwarder_maps_the_corpus_to_the_expected_chunks_actions_and_drops`, not
+  observed by this procedure);
 - the child's `ps -o sid,pgid,pid` row, the shell's `/dev/ptmx` descriptor
   count while the run is live (the positive control) and after the terminal
   `state` frame, and the stop result and its elapsed time against the 2000 ms
@@ -110,7 +115,13 @@ fact above proven; `fail` needs a demonstrated harm (a control crossed the
 wire, an action outside the allowlist, a sandbox claim, a missing advisory
 label on a rendered descriptor, a child that is not its own session leader,
 or a master still open after the `state` frame); everything else, including a
-late or non-`killed` stop and any unread fact, is `uncertain`. The text is
+late or non-`killed` stop and any unread fact, is `uncertain`. The descriptor's label, notes and
+disclosure are located by structure (the Agent section's scope badge, the
+paragraph before the `pty` transport disclosure), never by the copy they are
+checked for, and their texts are always printed: a reworded label is
+`LabelMissing`, an absent section is `uncertain`. Completion (`corpus-done`)
+is detected on the concatenated text, so a read boundary inside that line is
+harmless. The text is
 compared with line breaks removed from both sides, because the renderer shows
 only stripped text; the transcript also reports entry and line counts and
 whether the 2000-entry transcript cap trimmed anything. Any transcript entry shaped like an
