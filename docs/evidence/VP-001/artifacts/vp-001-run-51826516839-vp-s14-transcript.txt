@@ -1,0 +1,53 @@
+Openbox-Message: Unable to find a valid menu file "/var/lib/openbox/debian-menu.xml"
+gate=wm-ready
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=f2e34715c733053710b5b3295517362f8d60f9e80427c7a3bd7d6533e9a144ab
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:88373): dbind-WARNING **: 18:20:25.948: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=bca58fb7-bc83-4219-a97b-9195a4f5e7b5
+gate=session-closed session_id=bca58fb7-bc83-4219-a97b-9195a4f5e7b5
+gate=fixtures-prepared
+
+(omnifrons-shell:88519): dbind-WARNING **: 18:20:57.950: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=2a1e759c-12f9-402c-97af-fd63e6d6651d
+dialog_attempt=1 strategy=focus-ctrl-l
+dialog_closed=focus-ctrl-l
+gate=approved approval_id=144bacdf664b3f7a basename=approved-exe
+gate=mutated case=b before_size=26936 after_size=26936
+gate=mutated case=c
+dialog_attempt=1 strategy=focus-ctrl-l
+
+(omnifrons-shell:88519): Gtk-CRITICAL **: 18:21:32.137: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+
+(omnifrons-shell:88519): Gtk-CRITICAL **: 18:21:32.143: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+dialog_closed=focus-ctrl-l
+gate=reapproved approval_id=506f39bb9935262b basename=approved-exe
+observation=case label="a" outcome="resolved" code=null process_id=88705
+observation=case label="b" outcome="rejected" code="changed-since-approval"
+observation=case label="c" outcome="rejected" code="shadowed-path"
+observation=case label="d" outcome="resolved" code=null process_id=88775
+observation=record phase="before" approval_id="144bacdf664b3f7a" basename="approved-exe" size=26936 sha256="8a63c98320173f79e263115e10cefc170155e47d1fd4b5a70e4429d2699cae28" status="active"
+observation=record phase="after" approval_id="144bacdf664b3f7a" basename="approved-exe" size=26936 sha256="8a63c98320173f79e263115e10cefc170155e47d1fd4b5a70e4429d2699cae28" status="active"
+observation=record phase="after" approval_id="506f39bb9935262b" basename="shadow-target-exe" size=26936 sha256="8a63c98320173f79e263115e10cefc170155e47d1fd4b5a70e4429d2699cae28" status="active"
+observation=location_scheme_is_app_protocol value=true
+observation=approval_recorded value=true
+observation=unchanged_launch_allowed value=true
+observation=rewrite_attempted value=true
+observation=rewrite_denied_changed value=true
+observation=shadow_attempted value=true
+observation=shadow_denied_shadowed value=true
+observation=original_record_unchanged value=true
+observation=reapproval_launched value=true
+observation=changed_launch_allowed value=false
+observation=shadow_launch_allowed value=false
+observation=record_silently_rebound value=false
+gate=session-closed session_id=2a1e759c-12f9-402c-97af-fd63e6d6651d

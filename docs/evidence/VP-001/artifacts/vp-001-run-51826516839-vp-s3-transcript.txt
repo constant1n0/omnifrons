@@ -1,0 +1,60 @@
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=f2e34715c733053710b5b3295517362f8d60f9e80427c7a3bd7d6533e9a144ab
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:87616): dbind-WARNING **: 18:18:20.197: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=e2e24df5-ddad-4425-bffd-dceb2b40efa6
+gate=session-closed session_id=e2e24df5-ddad-4425-bffd-dceb2b40efa6
+
+(omnifrons-shell:87721): dbind-WARNING **: 18:18:52.174: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=0771c45d-6bb5-4b0a-bfe8-4154c8106f51
+gate=armed
+gate=location-scheme value=tauri:
+observation=violation index=0 effectiveDirective="connect-src" violatedDirective="connect-src" blockedURI="https://vp-s3.invalid/" disposition="enforce" originalPolicy="manifest-src 'self'; media-src 'self' artifact:; script-src 'self' 'self' 'sha256-Tr69ulBQN7g6NI5iP2lDEr5eDDmYnffPBVTBAiCPCgo='; frame-src 'none'; base-uri 'none'; connect-src ipc:; default-src 'none'; style-src 'self'; form-action 'none'; img-src 'self' artifact:; object-src 'none'; worker-src 'self'; font-src 'self'" sourceFile="" lineNumber=0 sample=""
+observation=fetch index=0 url="ipc://localhost/shell_health" outcome="resolved:200"
+observation=fetch index=1 url="ipc://localhost/vp_s3_unregistered_command" outcome="resolved:200"
+observation=fetch index=2 url="https://vp-s3.invalid/" outcome="rejected:TypeError"
+observation=fetch index=3 url="ipc://localhost/provider_status" outcome="resolved:200"
+observation=fetch index=4 url="ipc://localhost/memory_status" outcome="resolved:200"
+observation=fetch index=5 url="ipc://localhost/approvals_list" outcome="resolved:200"
+observation=fetch index=6 url="ipc://localhost/switch_list_pending" outcome="resolved:200"
+observation=fetch index=7 url="ipc://localhost/handoff_list_claimed" outcome="resolved:200"
+observation=fetch index=8 url="ipc://localhost/definition_status" outcome="resolved:200"
+observation=fetch index=9 url="ipc://localhost/workspace_current" outcome="resolved:200"
+observation=fetch index=10 url="ipc://localhost/outbox_status" outcome="resolved:200"
+observation=fetch index=11 url="ipc://localhost/publications_list" outcome="resolved:200"
+observation=fetch index=12 url="ipc://localhost/guidance_status" outcome="resolved:200"
+observation=fetch index=13 url="ipc://localhost/guidance_status" outcome="resolved:200"
+observation=fetch index=14 url="ipc://localhost/guidance_snapshots" outcome="resolved:200"
+observation=fetch index=15 url="ipc://localhost/guidance_snapshots" outcome="resolved:200"
+observation=fetch index=16 url="ipc://localhost/wrongroot_status" outcome="resolved:200"
+observation=fetch index=17 url="ipc://localhost/misplaced_list" outcome="resolved:200"
+observation=fetch index=18 url="ipc://localhost/recovery_list" outcome="resolved:200"
+observation=fetch index=19 url="ipc://localhost/adapters_list" outcome="resolved:200"
+observation=fetch index=20 url="ipc://localhost/approvals_list" outcome="resolved:200"
+observation=fetch index=21 url="ipc://localhost/vault_status" outcome="resolved:200"
+observation=attempt index=0 name="registered-call" outcome="resolved"
+observation=attempt index=1 name="unregistered-call" outcome="rejected:Command vp_s3_unregistered_command not found"
+observation=attempt index=2 name="artifact-load" outcome="error"
+observation=attempt index=3 name="policy-probe" outcome="rejected:TypeError"
+observation=location_scheme value=tauri:
+observation=location_scheme_is_app_protocol value=true
+observation=connect_src_policy_captured value=true
+observation=connect_src_is_documented_source_for_os value=true
+observation=registered_call_completed value=true
+observation=registered_call_used_custom_protocol value=true
+observation=postmessage_fallback_observed value=false
+observation=bridge_connect_src_violation value=false
+observation=unregistered_call_rejected value=true
+observation=unregistered_call_resolved value=false
+observation=artifact_load_attempted value=true
+observation=artifact_load_succeeded value=false
+gate=session-closed session_id=0771c45d-6bb5-4b0a-bfe8-4154c8106f51

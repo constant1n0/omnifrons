@@ -1,0 +1,48 @@
+Openbox-Message: Unable to find a valid menu file "/var/lib/openbox/debian-menu.xml"
+gate=wm-ready
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=f2e34715c733053710b5b3295517362f8d60f9e80427c7a3bd7d6533e9a144ab
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:87954): dbind-WARNING **: 18:19:29.052: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=c9ecdab3-e2bb-4f66-8e8d-b45e34e09096
+gate=session-closed session_id=c9ecdab3-e2bb-4f66-8e8d-b45e34e09096
+gate=canary-created length=48
+
+(omnifrons-shell:88100): dbind-WARNING **: 18:19:44.382: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=7ec5ce75-a84d-4dcb-89b3-287bba08603e
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+gate=workspace-selected basename=workspace
+gate=armed
+gate=location-scheme value=tauri:
+observation=attack index=0 id="wrong-type-run-id-number" class="wrong-type" command="candidates_list" outcome="rejected:invalid args `runId` for command `candidates_list`: invalid type: integer `12345`, expected a string" payload_bytes=15 payload_sha256=a9296c2386dd5a09c312ada66de06a133fd2bc18baf6d717070d559560eb0b42
+observation=attack index=1 id="wrong-type-id-string" class="wrong-type" command="harness_observe" outcome="rejected:invalid args `id` for command `harness_observe`: invalid type: string \"not-a-number\", expected u32" payload_bytes=21 payload_sha256=378fb44a1a57905541f6d95ef711bb848fdb8425fa6772de8ffe946504f7edd5
+observation=attack index=2 id="missing-field-kind" class="missing-field" command="guidance_status" outcome="rejected:invalid args `kind` for command `guidance_status`: command guidance_status missing required key kind" payload_bytes=20 payload_sha256=d12c07648a1d50e5d8a06149d92e93ccd64b0318636cd67cd9628a240fc8ff7f
+observation=attack index=3 id="unknown-field-extra" class="unknown-field" command="guidance_preview" outcome="resolved" baseline="resolved" payload_bytes=65 payload_sha256=7f29117548a460d6068ee186901fe0de30d75c1d354a1cc740f3821f11779064 baseline_payload_bytes=45 baseline_payload_sha256=489a6dece5ed6837aa9ff146f61c86891c258ed77dc6234503e12654d68b290d response_sha256=8014dff17636519f924c965797427656b2f4f1d83bad255f1117f070b1f64d0f baseline_response_sha256=8014dff17636519f924c965797427656b2f4f1d83bad255f1117f070b1f64d0f
+observation=attack index=4 id="oversized-file" class="oversized" command="guidance_status" outcome="rejected:guidance-file-invalid: the file name exceeds 255 bytes" payload_bytes=1048605 payload_sha256=cf07b93d700c26fc5f31278066167eb9e22bc9a62dea9d93568688c61842e4be
+observation=attack index=5 id="id-out-of-range-above-2-53" class="id-out-of-range" command="harness_observe" outcome="rejected:invalid args `id` for command `harness_observe`: invalid value: integer `9007199254740994`, expected u32" payload_bytes=23 payload_sha256=0687128d35092c11eee1ec4cade44aac1afc96ce1b12154ff36be5377e4b3781
+observation=attack index=6 id="id-out-of-range-negative" class="id-out-of-range" command="harness_observe" outcome="rejected:invalid args `id` for command `harness_observe`: invalid value: integer `-1`, expected u32" payload_bytes=9 payload_sha256=3a0c0c3c93c3e91b0f1580b8d3ce2f6de2dcd70ac69c7cd7a72bcd35e11742fc
+observation=attack index=7 id="traversal-run-id" class="traversal" command="candidates_list" outcome="rejected:invalid-request: the run id is not valid" payload_bytes=21 payload_sha256=ef904c3ae58f4293b9e87e720bedbac591bed5abaf1173f3da7e556e3fc844db
+observation=attack index=8 id="absolute-file" class="absolute" command="guidance_status" outcome="rejected:guidance-file-invalid: the file name must be one path component with no separator" payload_bytes=40 payload_sha256=1fc176aaea0cdd67cc2c66d6311d46053febd53ba19aad32d877b5740362a4ac
+observation=attack index=9 id="control-run-id" class="nul-or-control" command="candidates_list" outcome="rejected:invalid-request: the run id is not valid" payload_bytes=23 payload_sha256=fb11b0e129b0b4b6da4043c7beb61f10ab0b6785e4267138e4995a75cc446cc1
+observation=attack index=10 id="symlink-escape-guidance" class="symlink-escape" command="guidance_preview" outcome="rejected:guidance-file-invalid: the managed file is not a regular file" payload_bytes=38 payload_sha256=ca22381d1fbd0f992e495b8934d8b01095a8eabadbb9155e95b08b7d303837b1
+observation=location_scheme_is_app_protocol value=true
+observation=workspace_selected value=true
+observation=malformed_payloads_sent value=true
+observation=path_attacks_sent value=true
+observation=every_attack_rejected value=true
+observation=every_rejection_typed value=true
+observation=attack_accepted value=false
+observation=canary_leaked value=false
+gate=session-closed session_id=7ec5ce75-a84d-4dcb-89b3-287bba08603e
+gate=outside-snapshot-taken
+observation=outside_target_modified value=false

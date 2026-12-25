@@ -1,0 +1,25 @@
+Openbox-Message: Unable to find a valid menu file "/var/lib/openbox/debian-menu.xml"
+gate=wm-ready
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=f2e34715c733053710b5b3295517362f8d60f9e80427c7a3bd7d6533e9a144ab
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:86777): dbind-WARNING **: 18:16:15.271: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=96c765f9-bf74-4d7c-a3db-7ba86867d48d
+dialog_diagnostic=window_title=Select Folder window_id=none attempts=0 map_state=no-window-found
+dialog_diagnostic=tree= | xwininfo: Window id: 0x21f (the root window) (has no name) |  |   Root window id: 0x21f (the root window) (has no name) |   Parent window id: 0x0 (none) |      14 children: |      0x400009 (has no name): ()  1x1+-1+-1  +-1+-1 |      0x400001 "omnifrons-shell": ("omnifrons-shell" "Omnifrons-shell")  10x10+10+10  +10+10 |      0x20011f "Openbox": ("" (none))  1x1+-100+-100  +-100+-100 |      0x200173 (has no name): ()  1x1+0+0  +0+0 |         1 child: |         0x200174 (has no name): ()  1x1+0+0  +1+1 |      0x200171 (has no name): ()  1x1+0+0  +0+0 |         1 child: |         0x200172 (has no name): ()  1x1+0+0  +1+1 |      0x20016e (has no name): ()  1x1+0+0  +0+0 |         1 child: |         0x20016f (has no name): ()  1x1+0+0  +1+1 |      0x20016a (has no name): ("OPENBOX_FOCUS_CYCLE_POPUP" "OPENBOX_FOCUS_CYCLE_POPUP")  1x1+0+0  +0+0 |         3 children: |         0x20016d (has no name): ()  1x1+0+0  +1+1 |         0x20016c (has no name): ()  1x1+0+0  +1+1 |         0x20016b (has no name): ()  1x1+0+0  +1+1 |      0x200167 (has no name): ()  1x1+0+0  +0+0 |         2 children: |         0x200169 (has no name): ()  1x1+0+0  +1+1 |         0x200168 (has no name): ()  1x1+0+0  +1+1 |      0x200166 (has no name): ()  1x1+0+0  +0+0 |      0x200165 (has no name): ()  1x1+0+0  +0+0 |      0x200164 (has no name): ()  1x1+0+0  +0+0 |      0x200163 (has no name): ()  1x1+0+0  +0+0 |      0x200170 (has no name): ()  1x1+0+0  +0+0 |      0x200175 (has no name): ()  802x625+239+199  +239+199 |         56 children: |         0x400003 "Omnifrons": ("omnifrons-shell" "Omnifrons-shell")  800x600+1+20  +240+219 |            1 child: |            0x400004 (has no name): ()  1x1+-1+-1  +239+218 |         0x2001c1 (has no name): ()  1x1+0+0  +239+199 |         0x2001c0 (has no name): ()  1x1+0+0  +239+199 |         0x2001bf (has no name): ()  1x1+0+0  +239+199 |         0x2001be (has no name): ()  1x1+0+0  +239+199 |         0x2001bd (has no name): ()  1x1+0+0  +239+199 |         0x2001bc (has no name): ()  1x1+0+0  +239+199 |         0x2001bb (has no name): ()  1x1+0+0  +239+199 |         0x2001ba (has no name): ()  1x1+0+0  +239+199 |         0x2001b9 (has no name): ()  1x1+0+0  +239+199 |         0x2001b8 (has no name): ()  1x1+0+0  +239+199 |         0x2001b7 (has no name): ()  1x1+0+0  +239+199 |         0x2001b6 (has no name): ()  1x1+0+0  +239+199 |         0x2001b5 (has no name): ()  1x1+0+0  +239+199 |         0x2001b4 (has no name): ()  1x1+0+0  +239+199 |         0x2001b3 (has no name): ()  1x1+0+0  +239+199 |         0x2001b2 (has no name): ()  1x1+0+0  +239+199 |         0x2001b1 (has no name): ()  1x1+0+0  +239+199 |         0x2001b0 (has no name): ()  1x1+0+0  +239+199 |         0x2001af (has no name): ()  1x1+0+0  +239+199 |         0x2001ae (has no name): ()  1x1+0+0  +239+199 |         0x2001ad (has no name): ()  1x1+0+0  +239+199 |         0x2001ac (has no name): ()  1x1+0+0  +239+199 |         0x2001ab (has no name): ()  1x1+0+0  +239+199
+dialog_diagnostic=screenshot_captured=<runner-temp>/vp-001-vp-s6-chooser-failure.xwd
+observation=identity_gated value=true
+observation=descendant_alive_before_stop value=false
+observation=stop_confirmed value=false
+observation=all_pids_proven_gone value=false
+observation=any_pid_alive_after_wait value=false
+observation=enumeration_unreadable value=false
+blocker=workspace-chooser-timeout
+gate=session-closed session_id=96c765f9-bf74-4d7c-a3db-7ba86867d48d
