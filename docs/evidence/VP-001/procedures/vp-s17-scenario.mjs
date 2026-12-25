@@ -1,0 +1,757 @@
+#!/usr/bin/env node
+// VP-S17 scenario orchestrator (desktop-stack-verification-plan.md, catalog
+// row VP-S17: "Handoff interruption on each OS"; procedure: interrupt at
+// prepare, publish, claim, import, switch and cleanup; pass: "Recoverable or
+// explicitly `uncertain`; never false completion"; evidence: "Interruption
+// matrix"). This step of the harness runs the PUBLISH and CLAIM phases, each
+// interrupted twice (before the remote service ran, and after it ran but
+// before its answer ended), plus the kill-and-relaunch proof every phase
+// stands on. Prepare, import, switch and cleanup are printed as unobserved.
+//
+// How an interruption is made: the clones' `core.sshCommand` is
+// `vp-s17-standin.sh <marks-dir>` (see vp-s17-linux.sh), which runs the Git
+// service locally and, when a marker file exists, hangs before or after it.
+// The scenario arms the marker, clicks the panel's button, waits for the
+// stand-in's own log line (the proof the step was in flight), SIGKILLs the
+// packaged app (`omnifrons-shell`), ends the hung stand-in, and relaunches
+// the app through a NEW WebDriver session. After the relaunch it reads what
+// the panel says, what the remote and the local refs hold, retries through
+// the path the product offers, and reads again.
+//
+// Retry paths. Claim: the panel's own List remote -> Preview -> Claim. Publish:
+// the panel offers no publish after a restart (the preview that carries the
+// Publish button is gone; the Sent list offers Cancel only), so the retry is a
+// DIAGNOSTIC direct `handoff_publish` call from the page, labelled
+// `retry_path value=direct-ipc` -- the command the sentence "publish again to
+// resume it" refers to, not a click on the panel.
+//
+// Prints observations only (`observation=`/`gate=`/`blocker=` lines); no
+// outcome word is chosen here: `derive_handoff_interruption`
+// (tools/evidence-validator) is the only place a result exists.
+//
+// Invoked as `node vp-s17-scenario.mjs <baseUrl> <applicationPath>
+// <senderDir> <receiverDir> <bareDir> <marksDir>` by `vp-s17-linux.sh`, after
+// its AV1/AV2 gate. Env: VP001_S17_BOOKMARKS_FILE (the GTK bookmarks file the
+// driver seeded, rewritten here before each chooser so Alt+1 lands on the
+// right clone; unset when the driver skipped seeding).
+
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+
+import { runScenarioSession, withDeadline } from './scenario-session.mjs';
+import {
+  clickElement,
+  createSession,
+  deleteSession,
+  executeScript,
+  findElement,
+  getElementText,
+} from './webdriver-session.mjs';
+import { driveChooserWithPath, WORKSPACE_CHOOSER_STRATEGIES } from './vp-s6-xdotool.mjs';
+import {
+  classifyClaim,
+  classifyPublish,
+  combineVariants,
+  findSentRow,
+  hasClaimedRow,
+  matrixLines,
+  parseApprovedId,
+  parseManagedRefIds,
+  parseStandinLog,
+  standinEventSeen,
+  unobservedPhase,
+  windowLanded,
+} from './vp-s17-observations.mjs';
+
+function emit(key, value) {
+  process.stdout.write(`${key}=${value}\n`);
+}
+
+const json = (value) => JSON.stringify(value);
+
+// -- Bounds. Nothing here retries a step; each is one bounded wait. --
+
+const POLL_INTERVAL_MS = 250;
+const ELEMENT_READY_TIMEOUT_MS = 10_000;
+const CHOOSER_TIMEOUT_MS = 15_000;
+const STEP_TIMEOUT_MS = 60_000;
+/** A push reaches the remote under a 120 s Git deadline (HTP-001 D2); a clean one here takes seconds. */
+const REMOTE_STEP_TIMEOUT_MS = 90_000;
+const HANG_LOG_TIMEOUT_MS = 40_000;
+const KILL_GONE_TIMEOUT_MS = 10_000;
+const DIRECT_CALL_TIMEOUT_MS = 90_000;
+const SETTLE_MS = 1_000;
+
+const HANDOFF = "//section[@aria-label='Handoff']";
+const AGENT_SECTION = "//section[@aria-label='Agent']";
+const SHELL_COMM = 'omnifrons-shell';
+
+async function pollUntil(checkFn, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    // A rejection (e.g. "no such element" while the page renders) means "not
+    // ready yet", like a falsy result; the bound turns a stuck check into a blocker.
+    let result;
+    try {
+      result = await checkFn();
+    } catch {
+      result = null;
+    }
+    if (result) return result;
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+  }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// -- Page scripts. --
+
+const SNAPSHOT_SCRIPT = `
+  const root = document.querySelector('section[aria-label="Handoff"]');
+  if (!root) { return null; }
+  const textOf = (selector) => { const node = root.querySelector(selector); return node ? node.textContent : null; };
+  const rowsOf = (label) => {
+    const list = root.querySelector('ul[aria-label="' + label + '"]');
+    if (!list) { return null; }
+    return Array.from(list.children).map((item) => {
+      const buttons = Array.from(item.querySelectorAll('button')).map((node) => node.getAttribute('aria-label') || node.textContent.trim());
+      const clone = item.cloneNode(true);
+      clone.querySelectorAll('button').forEach((node) => node.remove());
+      return { text: clone.textContent, buttons };
+    });
+  };
+  const paragraphs = Array.from(root.querySelectorAll('p')).map((node) => node.textContent);
+  const alertNode = root.querySelector('[role="alert"]');
+  const statusNode = root.querySelector('[role="status"]');
+  return {
+    alert: alertNode ? alertNode.textContent : null,
+    busy: statusNode ? statusNode.textContent : null,
+    preview: Boolean(root.querySelector('section[aria-label="Handoff preview"]')),
+    approval: textOf('p[aria-label="Approval"]'),
+    published: textOf('p[aria-label="Published"]'),
+    claimedParagraph: textOf('p[aria-label="Claimed"]'),
+    consentSection: Boolean(root.querySelector('section[aria-label="Remote consent"]')),
+    consentGranted: paragraphs.some((text) => /consent granted\\.$/.test(text)),
+    confirmedNote: paragraphs.includes('Confirmed for this handoff.'),
+    received: Boolean(root.querySelector('section[aria-label="Received handoff"]')),
+    sent: rowsOf('Sent handoff list'),
+    remote: rowsOf('Remote handoff list'),
+    claimedList: rowsOf('Claimed handoff list'),
+    claimedUnavailable: textOf('p[aria-label="Claimed handoffs unavailable"]'),
+    buttons: Array.from(root.querySelectorAll('button')).map((node) => ({
+      text: node.textContent.trim(),
+      aria: node.getAttribute('aria-label'),
+      disabled: node.disabled,
+    })),
+  };
+`;
+
+const SELECT_ADAPTER_SCRIPT = `
+  const select = document.querySelector('#agent-adapter');
+  if (!select) { return null; }
+  const values = Array.from(select.options).map((option) => option.value).filter((value) => value !== '');
+  if (values.length === 0) { return null; }
+  select.value = values.includes('claude-code') ? 'claude-code' : values[0];
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+  return select.value;
+`;
+
+// An XPath-addressed scroll: a button below the fold is not interactable for a
+// WebDriver click (the VP-S16 lesson), and an element reference is not
+// needed to find it again.
+const SCROLL_XPATH_SCRIPT = `
+  const node = document.evaluate(arguments[0], document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+  if (!node) { return false; }
+  node.scrollIntoView({ block: 'center' });
+  return true;
+`;
+
+const CLICK_XPATH_IN_PAGE_SCRIPT = `
+  const node = document.evaluate(arguments[0], document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+  if (!node) { return false; }
+  node.click();
+  return true;
+`;
+
+// `window.__TAURI_INTERNALS__.invoke` cannot be wrapped (non-writable, VP-S16);
+// calling it is fine. The result is read back by name.
+const DIRECT_CALL_SCRIPT = `
+  const name = arguments[0];
+  window.__vpS17Direct = window.__vpS17Direct || {};
+  const entry = { settled: 'pending', startedAt: Date.now() };
+  window.__vpS17Direct[name] = entry;
+  try {
+    window.__TAURI_INTERNALS__.invoke(arguments[1], arguments[2]).then(
+      (value) => { entry.settled = 'resolved'; entry.value = value; },
+      (error) => { entry.settled = 'rejected'; entry.error = error; },
+    );
+  } catch (error) { entry.settled = 'threw'; entry.error = String(error); }
+  return true;
+`;
+
+const READ_DIRECT_CALL_SCRIPT = `
+  const entry = window.__vpS17Direct && window.__vpS17Direct[arguments[0]];
+  return entry ? { settled: entry.settled, value: entry.value, error: entry.error } : null;
+`;
+
+// -- Fixture and process helpers (the harness's own reads; the product is never asked). --
+
+let fixture = null; // { baseUrl, applicationPath, sender, receiver, bare, marks, bookmarks }
+
+function git(dir, args) {
+  return execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', timeout: 20_000 });
+}
+
+/** The managed refs the bare remote holds, as handoff ids. */
+function remoteRefIds() {
+  return parseManagedRefIds(git(fixture.bare, ['for-each-ref', '--format=%(objectname) %(refname)', 'refs/omnifrons/handoffs/']));
+}
+
+function localRefIds(dir) {
+  return parseManagedRefIds(git(dir, ['for-each-ref', '--format=%(objectname) %(refname)', 'refs/omnifrons/handoffs/']));
+}
+
+/** Removes every managed ref from the bare remote, so the next phase starts from a known remote. */
+function resetRemoteRefs() {
+  const refs = git(fixture.bare, ['for-each-ref', '--format=%(refname)', 'refs/omnifrons/']).split('\n').filter(Boolean);
+  for (const ref of refs) git(fixture.bare, ['update-ref', '-d', ref]);
+  emit('gate', `fixture-remote-reset removed=${refs.length}`);
+}
+
+/** Whether `id` is a registered worktree of the receiver whose directory exists. */
+function receiverWorktreePresent(id) {
+  const path = join(dirname(fixture.receiver), `${basename(fixture.receiver)}-handoffs`, id);
+  const listed = git(fixture.receiver, ['worktree', 'list', '--porcelain'])
+    .split('\n')
+    .some((line) => line === `worktree ${path}`);
+  return listed && existsSync(path);
+}
+
+function standinEvents() {
+  const path = join(fixture.marks, 'standin.log');
+  return existsSync(path) ? parseStandinLog(readFileSync(path, 'utf8')) : [];
+}
+
+function arm(kind, service) {
+  writeFileSync(join(fixture.marks, `${kind}-${service}`), '');
+  emit('gate', `standin-armed marker=${kind}-${service}`);
+}
+
+function disarmAll() {
+  for (const name of readdirSync(fixture.marks)) {
+    if (name.startsWith('hang-')) rmSync(join(fixture.marks, name), { force: true });
+  }
+}
+
+/** Every process whose `comm` is `name`, read from /proc (no pattern is matched against a command line). */
+function pidsByComm(name) {
+  const pids = [];
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/u.test(entry)) continue;
+    try {
+      if (readFileSync(`/proc/${entry}/comm`, 'utf8').trim() === name) pids.push(Number(entry));
+    } catch {
+      // The process ended between the listing and the read.
+    }
+  }
+  return pids;
+}
+
+/** SIGKILL the packaged app. Returns what was observed; never throws. */
+async function killApp(label) {
+  const pids = pidsByComm(SHELL_COMM);
+  for (const pid of pids) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // Already gone.
+    }
+  }
+  const gone = pids.length > 0 && (await pollUntil(() => (pids.every((pid) => !existsSync(`/proc/${pid}`)) ? true : null), KILL_GONE_TIMEOUT_MS)) === true;
+  emit('observation', `${label}_app_killed pids=${json(pids)} signal=SIGKILL gone=${gone}`);
+  return { killed: pids.length > 0 && gone };
+}
+
+/** Ends the stand-in processes left hanging by the kill: only pids the stand-in itself recorded, and only while still `sleep`. */
+function reapStandins(label) {
+  let ended = 0;
+  for (const name of readdirSync(fixture.marks)) {
+    if (!/^standin-\d+\.pid$/u.test(name)) continue;
+    const pid = Number(readFileSync(join(fixture.marks, name), 'utf8').trim());
+    try {
+      if (readFileSync(`/proc/${pid}/comm`, 'utf8').trim() === 'sleep') {
+        process.kill(pid, 'SIGKILL');
+        ended += 1;
+      }
+    } catch {
+      // Not running any more.
+    }
+    rmSync(join(fixture.marks, name), { force: true });
+  }
+  disarmAll();
+  emit('observation', `${label}_standin_hangs_ended value=${ended}`);
+}
+
+// -- One WebDriver session's helpers. --
+
+function makeUi(baseUrl, sessionId) {
+  const script = (label, source, args = []) => withDeadline(executeScript(baseUrl, sessionId, source, args), label);
+  const wait = (xpath, ms = ELEMENT_READY_TIMEOUT_MS) => pollUntil(() => findElement(baseUrl, sessionId, 'xpath', xpath), ms);
+
+  const ui = {
+    script,
+    wait,
+    snapshot: () => script('snapshot', SNAPSHOT_SCRIPT),
+    /** Polls the panel snapshot until `predicate(snapshot)` returns something truthy. */
+    until: (predicate, ms = STEP_TIMEOUT_MS) =>
+      pollUntil(async () => {
+        const snap = await script('snapshot', SNAPSHOT_SCRIPT);
+        return snap === null ? null : predicate(snap);
+      }, ms),
+    /** Scrolled WebDriver click; an in-page click if the WebDriver one is refused. Returns the strategy used, or null. */
+    async click(xpath) {
+      const element = await wait(xpath);
+      if (element === null) return null;
+      await script('scroll', SCROLL_XPATH_SCRIPT, [xpath]);
+      try {
+        await withDeadline(clickElement(baseUrl, sessionId, element), 'click');
+        return 'webdriver';
+      } catch {
+        return (await script('click-in-page', CLICK_XPATH_IN_PAGE_SCRIPT, [xpath])) ? 'in-page' : null;
+      }
+    },
+    async direct(name, command, args, timeoutMs = DIRECT_CALL_TIMEOUT_MS) {
+      await script('direct-start', DIRECT_CALL_SCRIPT, [name, command, args]);
+      const settled = await pollUntil(async () => {
+        const read = await script('direct-read', READ_DIRECT_CALL_SCRIPT, [name]);
+        return read !== null && read.settled !== 'pending' ? read : null;
+      }, timeoutMs);
+      return settled ?? { settled: 'pending', error: 'no answer within the bound' };
+    },
+  };
+  return ui;
+}
+
+const button = (text) => `${HANDOFF}//button[normalize-space(.)='${text}']`;
+const buttonStarting = (text) => `${HANDOFF}//button[starts-with(normalize-space(.), '${text}')]`;
+const buttonLabelled = (label) => `${HANDOFF}//button[@aria-label='${label}']`;
+
+/** An error as the page saw it: the shell's `{ code, message }` or a plain string. */
+function errorCode(error) {
+  if (error === null || error === undefined) return null;
+  if (typeof error === 'string') return error;
+  return error.code ?? error.message ?? json(error);
+}
+
+async function setBookmark(dir) {
+  if (fixture.bookmarks === null) return;
+  writeFileSync(fixture.bookmarks, `file://${dir}\n`);
+}
+
+async function pickWorkspace(ui, dir) {
+  const pick = await ui.wait(`${AGENT_SECTION}//button[text()='Pick workspace']`);
+  if (pick === null) return 'pick-workspace-button-not-found';
+  await setBookmark(dir);
+  if ((await ui.click(`${AGENT_SECTION}//button[text()='Pick workspace']`)) === null) return 'pick-workspace-click-failed';
+  driveChooserWithPath('Select Folder', dir, CHOOSER_TIMEOUT_MS, { emit, strategies: WORKSPACE_CHOOSER_STRATEGIES });
+  const confirmed = await ui.wait(`${AGENT_SECTION}//p[starts-with(normalize-space(.), 'Workspace:')]`, CHOOSER_TIMEOUT_MS);
+  return confirmed === null ? 'workspace-chooser-timeout' : null;
+}
+
+/** Makes `dir` the workspace and selects an adapter; returns a blocker name or null. */
+async function openWorkspace(ui, baseUrl, sessionId, dir, label) {
+  const shown = await ui.wait(`${AGENT_SECTION}//p[starts-with(normalize-space(.), 'Workspace:')]`, 4_000);
+  const text = shown === null ? null : await getElementText(baseUrl, sessionId, shown);
+  emit('observation', `${label}_workspace_on_launch value=${json(text)}`);
+  if (text === null || !text.includes(dir)) {
+    const blocker = await pickWorkspace(ui, dir);
+    if (blocker !== null) return blocker;
+  }
+  const adapter = await pollUntil(() => ui.script('select-adapter', SELECT_ADAPTER_SCRIPT), ELEMENT_READY_TIMEOUT_MS);
+  if (adapter === null) return 'adapter-select-not-found';
+  emit('gate', `workspace-ready label=${label} adapter=${adapter}`);
+  const handoffReady = await ui.wait(button('Prepare handoff'));
+  if (handoffReady === null) return 'handoff-section-not-found';
+  await sleep(SETTLE_MS); // the claimed list is read when the section mounts
+  return null;
+}
+
+// -- Handoff panel flows. Each returns `{ blocker }` (a name) or its result. --
+
+/** Writes a new line into the sender's tracked file so each handoff carries its own change. */
+function changeSenderFile(label) {
+  writeFileSync(join(fixture.sender, 'a.txt'), `a\nchange for ${label}\n`);
+}
+
+async function prepareAndApprove(ui) {
+  if ((await ui.click(button('Prepare handoff'))) === null) return { blocker: 'prepare-click-failed' };
+  const ready = await ui.until((snap) =>
+    snap.preview && snap.buttons.some((b) => b.text === 'Approve handoff' && !b.disabled)
+      ? { ok: true }
+      : snap.alert
+        ? { alert: snap.alert }
+        : null,
+  );
+  if (ready === null) return { blocker: 'prepare-timeout' };
+  if (ready.alert !== undefined) return { blocker: `prepare-alert: ${ready.alert}` };
+  if ((await ui.click(button('Approve handoff'))) === null) return { blocker: 'approve-click-failed' };
+  const approved = await ui.until((snap) => (snap.approval ? { text: snap.approval } : snap.alert ? { alert: snap.alert } : null));
+  if (approved === null) return { blocker: 'approve-timeout' };
+  if (approved.alert !== undefined) return { blocker: `approve-alert: ${approved.alert}` };
+  const id = parseApprovedId(approved.text);
+  return id === null ? { blocker: `approve-unparsed: ${approved.text}` } : { id };
+}
+
+/** Grants the remote consent if the panel asks, then confirms the public remote for this handoff. */
+async function consentAndConfirm(ui) {
+  let snap = await ui.snapshot();
+  if (snap !== null && !snap.consentGranted) {
+    if (snap.buttons.some((b) => b.text === 'Check remote consent')) {
+      await ui.click(button('Check remote consent'));
+      snap = await ui.until((s) => (s.consentSection || s.consentGranted ? s : null), STEP_TIMEOUT_MS);
+    }
+    if (snap !== null && snap.consentSection) {
+      await ui.click(buttonStarting('Allow Git to reach'));
+      snap = await ui.until((s) => (s.consentGranted ? s : null), STEP_TIMEOUT_MS);
+    }
+  }
+  if (snap === null || !snap.consentGranted) return { blocker: 'consent-not-granted' };
+  if ((await ui.click(buttonStarting('Confirm publishing to'))) === null) return { blocker: 'confirm-click-failed' };
+  const confirmed = await ui.until((s) => (s.confirmedNote ? s : null), STEP_TIMEOUT_MS);
+  return confirmed === null ? { blocker: 'confirm-timeout' } : {};
+}
+
+/** Prepares, approves, grants consent and confirms: a handoff ready for the Publish click. */
+async function readyToPublish(ui, label) {
+  changeSenderFile(label);
+  const prepared = await prepareAndApprove(ui);
+  if (prepared.blocker !== undefined) return prepared;
+  const confirmed = await consentAndConfirm(ui);
+  if (confirmed.blocker !== undefined) return confirmed;
+  const publishable = await ui.until((s) => s.buttons.some((b) => b.text === 'Publish handoff' && !b.disabled), STEP_TIMEOUT_MS);
+  if (publishable === null) return { blocker: 'publish-button-not-enabled' };
+  return { id: prepared.id };
+}
+
+async function publishAndWait(ui) {
+  if ((await ui.click(button('Publish handoff'))) === null) return { blocker: 'publish-click-failed' };
+  const done = await ui.until((s) => (s.published ? { text: s.published } : s.alert ? { alert: s.alert } : null), REMOTE_STEP_TIMEOUT_MS);
+  if (done === null) return { blocker: 'publish-timeout' };
+  return done.alert === undefined ? { text: done.text } : { blocker: `publish-alert: ${done.alert}` };
+}
+
+async function readSentRows(ui) {
+  await ui.click(button('Show sent handoffs'));
+  await sleep(300);
+  await ui.until((s) => (s.busy === null && s.sent !== null ? s : null), STEP_TIMEOUT_MS);
+  const snap = await ui.snapshot();
+  return snap?.sent ?? null;
+}
+
+/** The remote list; grants the consent the panel asks for and lists again. Returns `{ rows, alert }`. */
+async function readRemoteRows(ui) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await ui.click(button('List remote handoffs'));
+    await sleep(300);
+    const snap = await ui.until((s) => (s.busy === null ? s : null), STEP_TIMEOUT_MS);
+    if (snap !== null && snap.consentSection && attempt === 0) {
+      await ui.click(buttonStarting('Allow Git to reach'));
+      await ui.until((s) => (s.consentGranted ? s : null), STEP_TIMEOUT_MS);
+      continue;
+    }
+    return { rows: snap?.remote ?? null, alert: snap?.alert ?? null };
+  }
+  return { rows: null, alert: null };
+}
+
+async function readClaimedRows(ui) {
+  await sleep(SETTLE_MS);
+  const snap = await ui.until((s) => (s.busy === null ? s : null), STEP_TIMEOUT_MS);
+  return { rows: snap?.claimedList ?? null, unavailable: snap?.claimedUnavailable ?? null };
+}
+
+// -- Phases. --
+
+/** Waits for the stand-in's own line proving the step was in flight, then reads how far the remote had got. */
+async function landInterruption({ label, variant, id, service, since, expectRemoteRefAfter }) {
+  const event = `hang-${variant}`;
+  const hangLogged = (await pollUntil(() => (standinEventSeen(standinEvents(), service, event, since) ? true : null), HANG_LOG_TIMEOUT_MS)) === true;
+  const remoteRefPresent = remoteRefIds().includes(id);
+  const landed = windowLanded(variant, { hangLogged, remoteRefPresent, expectRemoteRefAfter });
+  const events = standinEvents().slice(since).map((entry) => `${entry.service}:${entry.event}`);
+  emit('observation', `${label}_standin_events value=${json(events)}`);
+  emit('observation', `${label}_remote_ref_at_kill value=${remoteRefPresent}`);
+  emit('observation', `${label}_interruption_landed value=${landed}`);
+  return { hangLogged, remoteRefPresent, landed };
+}
+
+/** Publish, interrupted: prepare, approve, consent and confirm, arm the stand-in, click Publish, kill the app. */
+async function interruptPublish(ui, variant, run) {
+  const label = `publish_${variant}`;
+  const ready = await readyToPublish(ui, label);
+  if (ready.blocker !== undefined) return { blocker: ready.blocker };
+  const since = standinEvents().length;
+  arm(`hang-${variant}`, 'receive-pack');
+  if ((await ui.click(button('Publish handoff'))) === null) return { blocker: 'publish-click-failed' };
+  const landing = await landInterruption({ label, variant, id: ready.id, service: 'receive-pack', since, expectRemoteRefAfter: true });
+  const panel = await ui.snapshot().catch(() => null);
+  emit('observation', `${label}_panel_before_kill value=${json({ busy: panel?.busy ?? null, published: panel?.published ?? null })}`);
+  run.killed = true;
+  await killApp(label);
+  reapStandins(label);
+  return { id: ready.id, variant, ...landing };
+}
+
+async function retryPublish(ui, id, label) {
+  const record = (name, read) =>
+    emit('observation', `${label}_${name} value=${json({ settled: read.settled, value: read.value ?? null, error: errorCode(read.error) })}`);
+  emit('observation', `${label}_retry_path value=direct-ipc`);
+  let read = await ui.direct(`${label}-publish-1`, 'handoff_publish', { handoffId: id });
+  record('retry_publish_1', read);
+  let code = read.settled === 'rejected' ? errorCode(read.error) : null;
+  if (code === 'public-remote-unconfirmed') {
+    const confirm = await ui.direct(`${label}-confirm`, 'handoff_confirm_public_remote', { handoffId: id }, 30_000);
+    record('retry_confirm', confirm);
+    read = await ui.direct(`${label}-publish-2`, 'handoff_publish', { handoffId: id });
+    record('retry_publish_2', read);
+    code = read.settled === 'rejected' ? errorCode(read.error) : null;
+  }
+  return { attempted: true, settled: read.settled, errorCode: code };
+}
+
+async function observePublish(ui, rec) {
+  const label = `publish_${rec.variant}`;
+  const readBack = async (stage) => {
+    const rows = await readSentRows(ui);
+    const row = findSentRow(rows, rec.id);
+    const remoteRefPresent = remoteRefIds().includes(rec.id);
+    emit('observation', `${label}_${stage}_row value=${json(row === null ? null : { state: row.state, reason: row.reason, buttons: row.buttons, text: row.text })}`);
+    emit('observation', `${label}_${stage}_remote_ref_present value=${remoteRefPresent}`);
+    emit('observation', `${label}_${stage}_local_ref_present value=${localRefIds(fixture.sender).includes(rec.id)}`);
+    return { read: rows !== null, row, remoteRefPresent };
+  };
+  const afterRelaunch = await readBack('after_relaunch');
+  const retry = await retryPublish(ui, rec.id, label);
+  const afterRetry = await readBack('after_retry');
+  const reading = classifyPublish({ landed: rec.landed, afterRelaunch, retry, afterRetry });
+  emit('observation', `${label}_reading value=${json(reading)}`);
+  return reading;
+}
+
+/** Claim, interrupted: list, preview, arm the stand-in, click Claim, kill the app. */
+async function interruptClaim(ui, variant, id, run) {
+  const label = `claim_${variant}`;
+  const listed = await readRemoteRows(ui);
+  if (!(listed.rows ?? []).some((row) => row.text.startsWith(id))) return { blocker: `claim-handoff-not-listed alert=${json(listed.alert)}` };
+  if ((await ui.click(buttonLabelled(`Preview ${id}`))) === null) return { blocker: 'preview-click-failed' };
+  const previewed = await ui.until((s) => (s.received ? s : s.alert ? { alert: s.alert } : null), STEP_TIMEOUT_MS);
+  if (previewed === null || previewed.alert !== undefined) return { blocker: `preview-failed alert=${json(previewed?.alert ?? null)}` };
+  const since = standinEvents().length;
+  arm(`hang-${variant}`, 'receive-pack');
+  if ((await ui.click(button('Claim handoff'))) === null) return { blocker: 'claim-click-failed' };
+  const landing = await landInterruption({ label, variant, id, service: 'receive-pack', since, expectRemoteRefAfter: false });
+  emit('observation', `${label}_worktree_present_at_kill value=${receiverWorktreePresent(id)}`);
+  run.killed = true;
+  await killApp(label);
+  reapStandins(label);
+  return { id, variant, ...landing };
+}
+
+async function observeClaim(ui, rec) {
+  const label = `claim_${rec.variant}`;
+  const id = rec.id;
+  const readBack = async (stage, extraTexts = []) => {
+    const claimed = await readClaimedRows(ui);
+    const claimedRow = hasClaimedRow(claimed.rows, id);
+    const remote = await readRemoteRows(ui);
+    const remoteRow = (remote.rows ?? []).find((row) => row.text.startsWith(id)) ?? null;
+    const remoteRefPresent = remoteRefIds().includes(id);
+    const worktreePresent = receiverWorktreePresent(id);
+    const texts = [...extraTexts, remote.alert, remoteRow?.text, ...(claimed.rows ?? []).filter((row) => row.text.startsWith(id)).map((row) => row.text)].filter(Boolean);
+    emit('observation', `${label}_${stage}_claimed_list value=${json({ listed: claimedRow, unavailable: claimed.unavailable })}`);
+    emit('observation', `${label}_${stage}_remote_row value=${json(remoteRow === null ? null : { text: remoteRow.text, buttons: remoteRow.buttons })}`);
+    emit('observation', `${label}_${stage}_remote_ref_present value=${remoteRefPresent}`);
+    emit('observation', `${label}_${stage}_worktree_present value=${worktreePresent}`);
+    return { read: claimed.rows !== null && remote.rows !== null, claimedRow, remoteRefPresent, worktreePresent, texts, hasRemoteRow: remoteRow !== null };
+  };
+  const afterRelaunch = await readBack('after_relaunch');
+  let retryTexts = [];
+  if (afterRelaunch.hasRemoteRow) {
+    emit('observation', `${label}_retry_path value=panel-preview-then-claim`);
+    const previewed = (await ui.click(buttonLabelled(`Preview ${id}`))) !== null && (await ui.until((s) => (s.received ? s : s.alert ? { alert: s.alert } : null), STEP_TIMEOUT_MS));
+    if (previewed && previewed.alert === undefined && (await ui.click(button('Claim handoff'))) !== null) {
+      const result = await ui.until((s) => (s.claimedParagraph ? { text: s.claimedParagraph } : s.alert ? { alert: s.alert } : null), REMOTE_STEP_TIMEOUT_MS);
+      retryTexts = [result?.text ?? result?.alert ?? 'no answer within the bound'];
+      emit('observation', `${label}_retry_answer value=${json(retryTexts[0])}`);
+    } else {
+      emit('observation', `${label}_retry_answer value=${json(previewed?.alert ?? 'preview-or-claim-not-reachable')}`);
+    }
+  } else {
+    emit('observation', `${label}_retry_path value=none-the-remote-lists-no-row`);
+  }
+  const afterRetry = await readBack('after_retry', retryTexts);
+  const reading = classifyClaim({ landed: rec.landed, afterRelaunch, afterRetry });
+  emit('observation', `${label}_reading value=${json(reading)}`);
+  return reading;
+}
+
+// -- Sessions. A kill ends a session without a clean DELETE; the next segment
+// creates a NEW session, which is the relaunch under test. --
+
+async function segment(name, run, body) {
+  emit('gate', `segment-start name=${name}`);
+  run.killed = false;
+  const webdriver = {
+    createSession,
+    deleteSession: async (baseUrl, sessionId) => {
+      try {
+        return await deleteSession(baseUrl, sessionId);
+      } catch (error) {
+        // After a SIGKILL the driver may refuse the delete of a session whose
+        // app is gone; that is the expected shape of the kill, not a blocker.
+        if (!run.killed) throw error;
+        emit('observation', `${name}_session_delete_after_kill value=${json(error instanceof Error ? error.message : String(error))}`);
+        return undefined;
+      }
+    },
+  };
+  const status = await runScenarioSession({
+    baseUrl: fixture.baseUrl,
+    applicationPath: fixture.applicationPath,
+    emit,
+    webdriver,
+    body: async (sessionId) => {
+      const ui = makeUi(fixture.baseUrl, sessionId);
+      const opened = await openWorkspace(ui, fixture.baseUrl, sessionId, run.workspace, name);
+      if (opened !== null) {
+        run.blocker = opened;
+        return;
+      }
+      await body(ui);
+    },
+  });
+  emit('gate', `segment-end name=${name} status=${status}`);
+  if (status !== 0) {
+    run.sessionFailed = true;
+    if (run.blocker === null) run.blocker = `${name}-session-failed`;
+  }
+  return status;
+}
+
+async function main() {
+  const [baseUrl, applicationPath, sender, receiver, bare, marks] = process.argv.slice(2);
+  if (!baseUrl || !applicationPath || !sender || !receiver || !bare || !marks) {
+    process.stderr.write('usage: vp-s17-scenario.mjs <baseUrl> <applicationPath> <senderDir> <receiverDir> <bareDir> <marksDir>\n');
+    process.exitCode = 2;
+    return;
+  }
+  fixture = { baseUrl, applicationPath, sender, receiver, bare, marks, bookmarks: process.env.VP001_S17_BOOKMARKS_FILE ?? null };
+
+  const run = { killed: false, blocker: null, sessionFailed: false, workspace: sender };
+  const proof = { relaunchProven: false };
+  const publish = [];
+  const claim = [];
+  const handoffs = {};
+
+  const settle = (result) => {
+    if (result?.blocker !== undefined) run.blocker = result.blocker;
+    return result?.blocker === undefined;
+  };
+
+  try {
+    // AV1/AV2 already gated in vp-s17-linux.sh before this script was invoked.
+    // 1. Kill-and-relaunch proof: a prepared handoff is persisted, the app is killed, a new session reads it back.
+    let proofId = null;
+    await segment('proof-kill', run, async (ui) => {
+      changeSenderFile('proof');
+      const prepared = await prepareAndApprove(ui);
+      if (!settle(prepared)) return;
+      proofId = prepared.id;
+      emit('observation', `proof_handoff_id value=${proofId}`);
+      run.killed = true;
+      const result = await killApp('proof');
+      if (!result.killed) run.blocker = 'proof-app-not-killed';
+    });
+    if (run.blocker !== null || proofId === null) return;
+
+    let pendingPublish = null;
+    await segment('proof-relaunch', run, async (ui) => {
+      const row = findSentRow(await readSentRows(ui), proofId);
+      proof.relaunchProven = row !== null && row.state === 'prepared';
+      emit('observation', `relaunch_persisted_row value=${json(row === null ? null : { state: row.state, text: row.text })}`);
+      emit('observation', `relaunch_proven value=${proof.relaunchProven}`);
+      if (!proof.relaunchProven) {
+        run.blocker = 'relaunch-not-proven';
+        return;
+      }
+      // 2. Publish, interrupted while the push is in flight (the remote is untouched).
+      const result = await interruptPublish(ui, 'before', run);
+      if (settle(result)) pendingPublish = result;
+    });
+    if (run.blocker !== null || pendingPublish === null) return;
+
+    // 3. Publish, interrupted after the push completed (the remote holds the ref, the answer never ends).
+    let secondPublish = null;
+    await segment('publish-before-relaunch', run, async (ui) => {
+      publish.push(await observePublish(ui, pendingPublish));
+      resetRemoteRefs();
+      const result = await interruptPublish(ui, 'after', run);
+      if (settle(result)) secondPublish = result;
+    });
+    if (run.blocker !== null || secondPublish === null) return;
+
+    // 4. Observe it, then publish two handoffs cleanly for the claim phase.
+    await segment('publish-after-relaunch', run, async (ui) => {
+      publish.push(await observePublish(ui, secondPublish));
+      resetRemoteRefs();
+      for (const key of ['claimBefore', 'claimAfter']) {
+        const ready = await readyToPublish(ui, key);
+        if (!settle(ready)) return;
+        const published = await publishAndWait(ui);
+        if (!settle(published)) return;
+        handoffs[key] = ready.id;
+        emit('observation', `${key}_handoff_published id=${ready.id} panel=${json(published.text)}`);
+      }
+    });
+    if (run.blocker !== null || !handoffs.claimBefore || !handoffs.claimAfter) return;
+
+    // 5. Claim on the receiving clone, interrupted before the remote delete ran, then after it ran.
+    run.workspace = receiver;
+    let firstClaim = null;
+    await segment('claim-before-kill', run, async (ui) => {
+      const result = await interruptClaim(ui, 'before', handoffs.claimBefore, run);
+      if (settle(result)) firstClaim = result;
+    });
+    if (run.blocker !== null || firstClaim === null) return;
+    let secondClaim = null;
+    await segment('claim-before-relaunch', run, async (ui) => {
+      claim.push(await observeClaim(ui, firstClaim));
+      const result = await interruptClaim(ui, 'after', handoffs.claimAfter, run);
+      if (settle(result)) secondClaim = result;
+    });
+    if (run.blocker !== null || secondClaim === null) return;
+    await segment('claim-after-relaunch', run, async (ui) => {
+      claim.push(await observeClaim(ui, secondClaim));
+    });
+  } finally {
+    if (run.blocker !== null) emit('blocker', run.blocker);
+    disarmAll();
+    emit('observation', 'identity_gated value=true');
+    emit('observation', `relaunch_proven value=${proof.relaunchProven}`);
+    const readings = {
+      publish: publish.length === 2 ? combineVariants(publish) : unobservedPhase(),
+      claim: claim.length === 2 ? combineVariants(claim) : unobservedPhase(),
+    };
+    for (const line of matrixLines(readings)) emit('observation', line);
+    emit('observation', 'handoff_phases_not_run value=prepare,import,switch,cleanup');
+    // A blocker is printed, never an exit code of its own (as VP-S16); only a failed session is one.
+    process.exitCode = run.sessionFailed ? 1 : 0;
+  }
+}
+
+main().catch((error) => {
+  emit('blocker', `unexpected-error: ${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
+});

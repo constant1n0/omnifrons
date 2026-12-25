@@ -32,7 +32,7 @@ jobs:
   package:
     name: package (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -464,6 +464,49 @@ jobs:
             "${GITHUB_WORKSPACE}/target/release/vp-s16-agent" \
             | tee "${transcript}"
 
+      - name: VP-001 VP-S17 scenario (evidence run)
+        # desktop-stack-verification-plan.md, catalog row VP-S17 (handoff
+        # interruption on each OS): the publish and claim phases, each
+        # interrupted before and after the remote service ran by a stand-in
+        # SSH transport (vp-s17-standin.sh) that vp-s17-linux.sh sets up with
+        # a bare repository and two clones, then the packaged app killed
+        # (SIGKILL) and relaunched through a new WebDriver session. Same shape
+        # and condition as the VP-S16 scenario step above (the workspace
+        # picker is a native GTK chooser, so this wraps with-webdriver.sh in
+        # with-openbox.sh); the app is launched seven times, hence the longer
+        # bound. derive_handoff_interruption (tools/evidence-validator) is the
+        # only place a result is decided; any observation still exits 0
+        # (vp-s17-linux.sh header). A failed lookup still leaves its gate line
+        # in the transcript, same as that step.
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.vp001_scenario && hashFiles('rust-toolchain.toml') != '' && hashFiles('src-tauri/tauri.conf.json') != ''
+        timeout-minutes: 35
+        env:
+          VP001_DIGEST_PATHS: ${{ steps.digest.outputs.paths }}
+          VP001_DIGEST_FILE: ${{ runner.temp }}/vp-001-artifact-digest.txt
+        run: |
+          set -euo pipefail
+          transcript="${RUNNER_TEMP}/vp-001-vp-s17-transcript.txt"
+          artifact_path="$(printf '%s\n' "${VP001_DIGEST_PATHS}" | grep -m1 '\.AppImage$' || true)"
+          if [[ -z "${artifact_path}" ]]; then
+            echo "gate=artifact-not-found" | tee "${transcript}"
+            exit 1
+          fi
+          build_channel_digest="$(
+            awk -v name="$(basename "${artifact_path}")" '$2 == name { print $1 }' "${VP001_DIGEST_FILE}"
+          )"
+          if [[ -z "${build_channel_digest}" ]]; then
+            echo "gate=digest-lookup-failed artifact=$(basename "${artifact_path}")" | tee "${transcript}"
+            exit 1
+          fi
+          # with-webdriver.sh owns tauri-driver (start, /status wait, stop);
+          # a driver that never answers or exits early fails this step. The
+          # driver outlives the killed app: only the app is killed here.
+          xvfb-run --auto-servernum -- bash -c '
+            set -euo pipefail
+            docs/evidence/VP-001/procedures/with-openbox.sh docs/evidence/VP-001/procedures/with-webdriver.sh docs/evidence/VP-001/procedures/vp-s17-linux.sh "$1" "$2"
+          ' vp-s17-scenario "${artifact_path}" "${build_channel_digest}" \
+            | tee "${transcript}"
+
       - name: VP-001 VP-S3 static protocol inventory (evidence run)
         # The static half of VP-S3's evidence (static_inventory_pinned):
         # src-tauri/tests/protocol_inventory.rs on this job's own head commit,
@@ -641,6 +684,7 @@ jobs:
             ${{ runner.temp }}/vp-001-vp-s13-transcript.txt
             ${{ runner.temp }}/vp-001-vp-s14-transcript.txt
             ${{ runner.temp }}/vp-001-vp-s16-transcript.txt
+            ${{ runner.temp }}/vp-001-vp-s17-transcript.txt
             ${{ runner.temp }}/vp-001-vp-s3-static-inventory.txt
             ${{ runner.temp }}/vp-001-vp-s13-static-boundary.txt
             ${{ runner.temp }}/vp-001-vp-s14-static-identity.txt

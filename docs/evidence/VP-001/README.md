@@ -149,6 +149,96 @@ step does not set `RUST_LOG`. A `pass` is the
 Linux packaged-build half of VP-S16 only: Windows (`pty-unsupported`) and
 macOS are separate evidence.
 
+## VP-S17 procedure (handoff interruption)
+
+`procedures/vp-s17-linux.sh <artifact-path> <build-channel-digest>` runs on the
+pinned Linux baseline as the `VP-001 VP-S17 scenario (evidence run)` step of
+`.github/workflows/tauri-build.yml` (`workflow_dispatch` with
+`vp001_scenario=true`). It reuses the AV1/AV2 gate, `with-openbox.sh`,
+`with-webdriver.sh`, the GTK chooser driving and the session lifecycle of the
+other procedures, and prints observations only: the transcript is retained as
+`vp-001-vp-s17-transcript.txt` in the `vp-001-transcripts` artifact. The
+catalog row is "interrupt at prepare, publish, claim, import, switch and
+cleanup"; this step covers **publish and claim**, and prints the other four
+phases as unobserved (`handoff_phases_not_run`), so a run of this step alone
+derives `uncertain` by construction. The import, switch, prepare and stale
+cleanup phases are later steps of the same harness.
+
+The fixture is built inside the job (`vp-s17-linux.sh`): a bare repository,
+a sender clone with an upstream branch and a receiver clone. The product
+allows only `https` and `ssh` remotes and strips `GIT_SSH`/`GIT_SSH_COMMAND`,
+so both clones carry an `ssh://example.invalid/<path>` remote and a repo-level
+`core.sshCommand` naming `vp-s17-standin.sh <marks-dir>`. The stand-in runs
+`git-upload-pack` or `git-receive-pack` locally and logs `start`, `done rc=<n>`
+and the hangs to `<marks-dir>/standin.log`. While `hang-before-<service>` exists it
+hangs before the service runs (the remote is untouched); while
+`hang-after-<service>` exists it lets the service finish and then hangs (the
+remote changed, the answer never ends). `<service>` is `receive-pack` (a push or
+a ref delete) or `upload-pack` (a fetch). The scenario creates and removes the
+markers, and ends a hung stand-in only by the pid it recorded itself.
+
+One interruption, as the transcript shows it:
+
+1. the scenario arms a marker and clicks the panel's button (Publish, or Claim
+   after List remote and Preview);
+2. it waits for the stand-in's own `hang-before`/`hang-after` log line and reads
+   the bare repository's managed refs: `<phase>_interruption_landed` is true only
+   when the log and the remote agree on how far the step had got;
+3. it SIGKILLs the packaged app (`omnifrons-shell`) and ends the hung stand-in;
+4. it creates a **new** WebDriver session, which relaunches the packaged app,
+   re-picks the clone through the GTK chooser if the app does not show it, and
+   reads what the panel says: the Sent list row (state and reason) for a
+   publish, the Claimed list and the Remote list row for a claim, beside the
+   remote's and the clone's refs and the receiver's registered worktrees;
+5. it retries and reads again. A claim is retried through the panel (List
+   remote, Preview, Claim). A publish cannot be: after a restart the preview
+   that carries the Publish button is gone and the Sent list offers Cancel
+   only, so the retry is a **diagnostic direct `handoff_publish` call** from the
+   page (`retry_path value=direct-ipc`, with a direct `handoff_confirm_public_remote`
+   first if the answer is `public-remote-unconfirmed`), the command the panel's
+   "publish again to resume it" sentence refers to. A diagnostic call is not a
+   panel path and the record must say so.
+
+Before any phase, a **kill-and-relaunch proof** prepares and approves a
+handoff, kills the app, relaunches it and reads the persisted `prepared` row
+back (`relaunch_proven`); if that fails the run stops with `blocker=relaunch-
+not-proven` and no phase is reported. After the kill the old session is
+deleted tolerantly (`session_delete_after_kill`): tauri-driver may refuse to
+delete a session whose app is gone.
+
+The scenario's **phase lines** carry exactly the fields of
+`tools/evidence-validator`'s `HandoffPhaseObservation`, per phase
+(`handoff_phase_<phase>_{observed,recoverable,explicitly_uncertain,false_completion}`),
+beside `identity_gated` and `relaunch_proven`:
+
+- `observed`: the interruption landed in its window (above) and the state was
+  read back after the relaunch. A phase with two variants (before and after the
+  remote step) is observed only when both are.
+- `recoverable`: after the retry, the ledger, the remote and the worktree agree
+  on a finished handoff (publish: the Sent row is `published-unverified` and the
+  remote holds the ref; claim: the handoff is in the Claimed list, its worktree
+  is registered and the remote ref is gone).
+- `explicitly_uncertain`: not recoverable, and the row or the retry's answer
+  names `uncertain` (`needs review`, `handoff-uncertain`, `claim-raced`).
+- `false_completion`: a row says `published-unverified` while the remote lacks
+  the ref, or a handoff is listed as claimed while its remote ref remains or its
+  worktree is missing, at any read.
+
+`derive_handoff_interruption` is the only place a result exists: `fail` if any
+observed phase shows a false completion; `pass` only if identity is gated, the
+relaunch is proven and all six phases are observed and each is recoverable or
+explicitly `uncertain`; otherwise `uncertain`. An observed phase that is
+neither (a handoff left pending with no uncertainty named) is `uncertain`, and
+the printed rows are the evidence to read. A `pass` is the Linux packaged-build
+matrix only; Windows and macOS are separate evidence.
+
+Limits stated up front: the stand-in is a local transport (a real network
+loss mid-push is not made, only a hang the harness controls); the claim's
+interruption window is the remote delete (`receive-pack`), the one remote
+write of a claim, not the earlier fetch, `ls-remote` or worktree creation; the
+sender's handoff is an uncommitted change to a tracked file, which is what
+prepare snapshots.
+
 ## `record_id` uniqueness
 
 Every record's `record_id` MUST be unique across both files. A reused id is
