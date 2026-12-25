@@ -1778,6 +1778,19 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
       expect(calls.map((call) => call.cmd)).toEqual(['handoff_list_claimed'])
     })
 
+    const interruptedClaim = (id: string): HandoffInterruptedEntry => ({
+      kind: 'interrupted',
+      handoffId: id,
+      agent: 'claude-code',
+      managedRef: `refs/omnifrons/handoffs/claude-code/${id}`,
+      worktreeDisplayPath: `/home/u/repo-handoffs/${id}`,
+      worktreePresent: true,
+      state: 'uncertain',
+      reason: 'claim-raced',
+      recordedState: 'published-unverified',
+      createdUnixSeconds: 1_795_165_200,
+    })
+
     describe('a claim that did not finish (#353)', () => {
       const ID_HALF = '20261201T130000Z-00000000000000d1'
       const ID_RACED = '20261201T130000Z-00000000000000d2'
@@ -1841,6 +1854,29 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
         expect(rows).toHaveLength(1)
         expect(rows[0]).toContain(ID_RACED)
       })
+    })
+
+    it('shows an interrupted claim again once a clean up deleted its remote ref', async () => {
+      mount(
+        answers({
+          handoff_list_remote: REMOTE_LIST,
+          handoff_list_claimed: { ...LISTED, handoffs: [interruptedClaim(OLD_HID)] },
+          handoff_cleanup_stale: { schema: 'omnifrons.handoff-cleanup/1', managedRef: OLD_REF, result: 'deleted' },
+        }),
+      )
+      await screen.findByRole('region', { name: 'Claimed handoffs' })
+      expect(items('Claimed handoff list')).toHaveLength(1)
+
+      fireEvent.click(button('List remote handoffs'))
+      await screen.findByRole('button', { name: `Clean up ${OLD_HID}` })
+      expect(within(screen.getByRole('list', { name: 'Claimed handoff list' })).queryAllByRole('listitem')).toHaveLength(0)
+
+      fireEvent.click(button(`Clean up ${OLD_HID}`))
+
+      await waitFor(() => expect(items('Remote handoff list')[0]).toContain('deleted from the remote'))
+      const rows = items('Claimed handoff list')
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toContain('uncertain (reason: claim-raced)')
     })
 
     it('shows an unreadable claimed record as a row with its reason and a Discard button, and the other rows work', async () => {

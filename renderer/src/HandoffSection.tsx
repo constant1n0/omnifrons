@@ -1604,8 +1604,8 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
           <FactList label="Claimed handoff list">
             {claimedList.handoffs.map((entry) =>
               entry.kind === 'interrupted' ? (
-                /* A claim stopped before its delete was journaled whose ref the remote still advertises is retried from the remote list. */
-                entry.recordedState !== 'uncertain' && remoteList?.handoffs.some((remote) => remote.handoffId === entry.handoffId) ? null : (
+                /* A claim stopped before its delete was journaled whose ref the remote still advertises (not deleted by a clean up since) is retried from the remote list. */
+                entry.recordedState !== 'uncertain' && remoteList?.handoffs.some((remote) => remote.handoffId === entry.handoffId && cleanups[remote.managedRef] !== 'deleted') ? null : (
                   <InterruptedRow key={entry.handoffId} entry={entry} />
                 )
               ) : entry.kind === 'unreadable' ? (
