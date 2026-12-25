@@ -159,10 +159,10 @@ pinned Linux baseline as the `VP-001 VP-S17 scenario (evidence run)` step of
 other procedures, and prints observations only: the transcript is retained as
 `vp-001-vp-s17-transcript.txt` in the `vp-001-transcripts` artifact. The
 catalog row is "interrupt at prepare, publish, claim, import, switch and
-cleanup"; this step covers **publish and claim**, and prints the other four
-phases as unobserved (`handoff_phases_not_run`), so a run of this step alone
-derives `uncertain` by construction. The import, switch, prepare and stale
-cleanup phases are later steps of the same harness.
+cleanup"; this step covers **publish, claim, import and switch**, and prints
+prepare and cleanup as unobserved (`handoff_phases_not_run`), so a run of this
+step alone derives `uncertain` by construction. Prepare and stale cleanup are
+a later step of the same harness.
 
 The fixture is built inside the job (`vp-s17-linux.sh`): a bare repository,
 a sender clone with an upstream branch and a receiver clone. The product
@@ -219,6 +219,41 @@ ledger file names. The Claimed list shows only handoffs whose terminal state is
 `claimed`; a half-done claim (worktree created, remote delete done or not,
 terminal state not written) is in none of the panel's lists once the remote ref
 is gone, which is a reading the record must keep as it is.
+
+**Import.** The Memory section's Receive is interrupted while Engram's import
+runs. The Engram is `omnifrons-test-fakes`'s `fake-engram` (the workflow builds
+it; a real `engram` is never run), chosen and approved through the Memory
+section's file chooser like any program. Its behaviour is its `mode` file under
+`$ENGRAM_DATA_DIR`, which the workflow step sets (the packaged app inherits it
+and passes it to the approved program); its `calls.jsonl` shows when the import
+started. The memory repository is a local clone one commit behind its bare
+remote (another device pushed `.engram/manifest.json`), configured through the
+section's fields. The scenario sets `import-hang`, clicks Receive memory, waits
+for the import call, checks the repository was already fast-forwarded and no
+`imported` marker exists, and kills the app. After the relaunch it prints the
+Memory section (state token, pending import, notes), then sets
+`import-count=1`/`import-clears-pending` and clicks Receive memory again.
+`recoverable` needs the `Memory received.` note, the fake's `imported` marker
+and nothing pending; `false_completion` is a `current` state while no import
+ran, or a received note without one; a refusal naming `uncertain` or `incomplete`
+is `explicitly_uncertain`. Without the fake or the data directory the phase prints
+`import_phase_skipped` and stays unobserved.
+
+**Switch.** A checkpoint is prepared (`Prepare switch`, no run live) and the app
+is killed before any restart. The packaged runner has no harness to restart
+into, so a restart interruption (during the spawn) is not made; this is the
+interruption between a saved checkpoint and its restart. After the relaunch the
+scenario prints the Pending switches list and the product's own
+`switch_list_pending`, then retries through the panel (Resume, then Cancel
+switch) and reads the list again: `recoverable` is a listed checkpoint that
+cancels away into a recorded outcome; a row that reads as started or claimed
+without a restart is a `false_completion`. A prepare the panel refuses is printed
+with its alert and leaves the phase unobserved.
+
+A claim whose row in the Claimed list reads `uncertain (reason: ...). The claim
+did not finish and is not claimed` (the interrupted row the panel shows since
+#354) is never read as a claim: it sets `explicitly_uncertain`, leaves
+`recoverable` and `false_completion` false, and its text is printed.
 
 Before any phase, a **kill-and-relaunch proof** prepares and approves a
 handoff, kills the app, relaunches it and reads the persisted `prepared` row

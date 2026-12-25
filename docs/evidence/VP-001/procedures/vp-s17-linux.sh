@@ -25,9 +25,16 @@
 # manager must already be running on the target X display (the workflow step
 # wraps this script in with-openbox.sh).
 #
-# Usage: vp-s17-linux.sh <artifact-path> <build-channel-digest>
+# Usage: vp-s17-linux.sh <artifact-path> <build-channel-digest> [<fake-engram-path>]
+# The optional fake Engram (omnifrons-test-fakes' fake-engram, never a real
+# `engram`) enables the import phase: with it and ENGRAM_DATA_DIR in the
+# environment (the app must inherit that variable, so the workflow step sets
+# it) the driver also builds a memory repository one commit behind its bare
+# remote and hands the scenario VP001_S17_MEMORY_REPO, VP001_S17_MEMORY_REMOTE
+# and VP001_S17_FAKE_ENGRAM. Without it the import phase prints
+# `import_phase_skipped` and stays unobserved.
 # Env: VP001_WEBDRIVER_BASE_URL (default: http://127.0.0.1:4444),
-# VP001_AV_TIMEOUT (default: 120s), VP001_SCENARIO_TIMEOUT (default: 1800s)
+# VP001_AV_TIMEOUT (default: 120s), VP001_SCENARIO_TIMEOUT (default: 3000s)
 # Exit: 0, 1, or 2 (a usage error, including a non-64-hex digest). Each
 # `timeout`-wrapped leg's status is mapped through leg-status.sh's
 # `map_leg_status`, for leg=av-feasibility-check/scenario. A scenario that
@@ -37,12 +44,13 @@
 
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-  echo "usage: vp-s17-linux.sh <artifact-path> <build-channel-digest>" >&2
+if [[ $# -ne 2 && $# -ne 3 ]]; then
+  echo "usage: vp-s17-linux.sh <artifact-path> <build-channel-digest> [<fake-engram-path>]" >&2
   exit 2
 fi
 artifact_path="$1"
 build_channel_digest="$2"
+fake_engram_path="${3:-}"
 
 if [[ ! -f "${artifact_path}" ]]; then
   echo "vp-s17-linux.sh: artifact not found: ${artifact_path}" >&2
@@ -53,9 +61,14 @@ if [[ ! "${build_channel_digest}" =~ ^[0-9a-f]{64}$ ]]; then
   exit 2
 fi
 
-# Wall-clock bounds. The scenario launches the app seven times and waits on
+if [[ -n "${fake_engram_path}" && ! -x "${fake_engram_path}" ]]; then
+  echo "vp-s17-linux.sh: fake engram not found or not executable: ${fake_engram_path}" >&2
+  exit 2
+fi
+
+# Wall-clock bounds. The scenario launches the app eleven times and waits on
 # real pushes, so its bound is longer than the single-session scenarios'.
-SCENARIO_TIMEOUT="${VP001_SCENARIO_TIMEOUT:-1800s}"
+SCENARIO_TIMEOUT="${VP001_SCENARIO_TIMEOUT:-3000s}"
 AV_TIMEOUT="${VP001_AV_TIMEOUT:-120s}"
 
 webdriver_base_url="${VP001_WEBDRIVER_BASE_URL:-http://127.0.0.1:4444}"
@@ -145,6 +158,52 @@ if ! setup_fixture; then
   exit 1
 fi
 echo "gate=fixture-prepared remote_url=${ssh_url}"
+
+# The memory repository for the import phase: a local clone one commit behind
+# its bare remote (another device pushed a manifest), so a receive fetches and
+# fast-forwards before Engram's import runs. A plain local-path remote, as the
+# product's own memory tests use; the stand-in is for the handoff remote only.
+setup_memory_fixture() {
+  local remote="${scratch_root}/memory-remote.git"
+  local repo="${scratch_root}/memory"
+  local other="${scratch_root}/memory-other"
+  fixture_git init -q --bare -b main "${remote}"
+  fixture_git init -q -b main "${repo}"
+  for dir in "${repo}"; do
+    git -C "${dir}" config user.name "vp-s17"
+    git -C "${dir}" config user.email "vp-s17@example.invalid"
+    git -C "${dir}" config commit.gpgsign false
+  done
+  printf 'memory\n' > "${repo}/README.md"
+  git -C "${repo}" add -A
+  fixture_git -C "${repo}" commit -q -m "initial"
+  git -C "${repo}" remote add origin "${remote}"
+  fixture_git -C "${repo}" push -q -u origin main
+  fixture_git clone -q "${remote}" "${other}"
+  git -C "${other}" config user.name "vp-s17-other"
+  git -C "${other}" config user.email "vp-s17-other@example.invalid"
+  git -C "${other}" config commit.gpgsign false
+  mkdir -p "${other}/.engram"
+  printf '{"version":1,"chunks":[{"id":"e5f6a7b8"}]}\n' > "${other}/.engram/manifest.json"
+  git -C "${other}" add -A
+  fixture_git -C "${other}" commit -q -m "another device"
+  fixture_git -C "${other}" push -q origin main
+  mkdir -p "${ENGRAM_DATA_DIR}/fake"
+  rm -f "${ENGRAM_DATA_DIR}/fake/mode" "${ENGRAM_DATA_DIR}/fake/calls.jsonl" "${ENGRAM_DATA_DIR}/fake/imported"
+  export VP001_S17_MEMORY_REPO="${repo}"
+  export VP001_S17_MEMORY_REMOTE="${remote}"
+  export VP001_S17_FAKE_ENGRAM="${fake_engram_path}"
+}
+if [[ -n "${fake_engram_path}" && -n "${ENGRAM_DATA_DIR:-}" ]]; then
+  if setup_memory_fixture; then
+    echo "gate=memory-fixture-prepared"
+  else
+    echo "gate=memory-fixture-setup-failed"
+    exit 1
+  fi
+else
+  echo "gate=memory-fixture-skipped reason=fake-engram-or-data-dir-missing"
+fi
 
 # `bookmarks_backup` is assigned only once `cp -p` has succeeded -- never
 # from the bare `mktemp` result -- so a failed backup can never leave the

@@ -464,6 +464,14 @@ jobs:
             "${GITHUB_WORKSPACE}/target/release/vp-s16-agent" \
             | tee "${transcript}"
 
+      - name: Build VP-S17 fake engram
+        # crates/omnifrons-test-fakes' fake-engram: the stand-in the VP-S17
+        # import phase approves through the Memory section (a real `engram`
+        # is never run). Its behaviour comes from a mode file under
+        # ENGRAM_DATA_DIR, set on the scenario step below.
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.vp001_scenario && hashFiles('rust-toolchain.toml') != '' && hashFiles('src-tauri/tauri.conf.json') != ''
+        run: cargo build --release -p omnifrons-test-fakes --bin fake-engram
+
       - name: VP-001 VP-S17 scenario (evidence run)
         # desktop-stack-verification-plan.md, catalog row VP-S17 (handoff
         # interruption on each OS): the publish and claim phases, each
@@ -473,16 +481,19 @@ jobs:
         # (SIGKILL) and relaunched through a new WebDriver session. Same shape
         # and condition as the VP-S16 scenario step above (the workspace
         # picker is a native GTK chooser, so this wraps with-webdriver.sh in
-        # with-openbox.sh); the app is launched seven times, hence the longer
+        # with-openbox.sh); the app is launched eleven times, hence the longer
         # bound. derive_handoff_interruption (tools/evidence-validator) is the
         # only place a result is decided; any observation still exits 0
         # (vp-s17-linux.sh header). A failed lookup still leaves its gate line
         # in the transcript, same as that step.
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.vp001_scenario && hashFiles('rust-toolchain.toml') != '' && hashFiles('src-tauri/tauri.conf.json') != ''
-        timeout-minutes: 35
+        timeout-minutes: 55
         env:
           VP001_DIGEST_PATHS: ${{ steps.digest.outputs.paths }}
           VP001_DIGEST_FILE: ${{ runner.temp }}/vp-001-artifact-digest.txt
+          # Inherited by tauri-driver and so by the packaged app, which passes
+          # it on to the approved Engram: where the fake keeps its mode file.
+          ENGRAM_DATA_DIR: ${{ runner.temp }}/vp-s17-engram-data
         run: |
           set -euo pipefail
           transcript="${RUNNER_TEMP}/vp-001-vp-s17-transcript.txt"
@@ -503,8 +514,9 @@ jobs:
           # driver outlives the killed app: only the app is killed here.
           xvfb-run --auto-servernum -- bash -c '
             set -euo pipefail
-            docs/evidence/VP-001/procedures/with-openbox.sh docs/evidence/VP-001/procedures/with-webdriver.sh docs/evidence/VP-001/procedures/vp-s17-linux.sh "$1" "$2"
+            docs/evidence/VP-001/procedures/with-openbox.sh docs/evidence/VP-001/procedures/with-webdriver.sh docs/evidence/VP-001/procedures/vp-s17-linux.sh "$1" "$2" "$3"
           ' vp-s17-scenario "${artifact_path}" "${build_channel_digest}" \
+            "${GITHUB_WORKSPACE}/target/release/fake-engram" \
             | tee "${transcript}"
 
       - name: VP-001 VP-S3 static protocol inventory (evidence run)

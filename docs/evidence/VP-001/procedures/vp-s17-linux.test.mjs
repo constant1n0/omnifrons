@@ -45,6 +45,16 @@ out('stub=bare-is-bare value=' + git(bare, 'rev-parse', '--is-bare-repository'))
 out('stub=sender-clean value=' + (git(sender, 'status', '--porcelain') === ''));
 out('stub=bookmarks-env value=' + (process.env.VP001_S17_BOOKMARKS_FILE === join(process.env.HOME, '.config', 'gtk-3.0', 'bookmarks')));
 out('stub=bookmark-seeded value=' + (readFileSync(process.env.VP001_S17_BOOKMARKS_FILE, 'utf8') === 'file://' + sender + '\\n'));
+out('stub=memory-env value=' + (process.env.VP001_S17_MEMORY_REPO ? 'set' : 'unset'));
+if (process.env.VP001_S17_MEMORY_REPO) {
+  const repo = process.env.VP001_S17_MEMORY_REPO;
+  const remote = process.env.VP001_S17_MEMORY_REMOTE;
+  out('stub=memory-behind-by value=' + git(remote, 'rev-list', '--count', git(repo, 'rev-parse', 'HEAD') + '..main'));
+  out('stub=memory-remote-has-manifest value=' + git(remote, 'ls-tree', '-r', '--name-only', 'main').includes('.engram/manifest.json'));
+  out('stub=memory-upstream value=' + git(repo, 'rev-parse', '--abbrev-ref', '@{upstream}'));
+  out('stub=fake-engram-is-file value=' + statSync(process.env.VP001_S17_FAKE_ENGRAM).isFile());
+  out('stub=engram-data-dir-clean value=' + (!existsSync(join(process.env.ENGRAM_DATA_DIR, 'fake', 'mode'))));
+}
 out('stub=sender-path value=' + sender);
 `;
 
@@ -53,7 +63,7 @@ process.on('SIGTERM', () => {});
 setTimeout(() => {}, 30_000);
 `;
 
-function run({ args = null, avBody = AV_PASS, scenarioBody = REPORT_SCENARIO_BODY, scenarioTimeout = '60s', bookmarks = null }) {
+function run({ args = null, avBody = AV_PASS, scenarioBody = REPORT_SCENARIO_BODY, scenarioTimeout = '60s', bookmarks = null, withFakeEngram = false }) {
   const dir = mkdtempSync(join(tmpdir(), 'vp-s17-linux-'));
   try {
     for (const name of ['vp-s17-linux.sh', 'leg-status.sh', 'vp-s17-standin.sh']) copyFileSync(join(HERE, name), join(dir, name));
@@ -66,10 +76,14 @@ function run({ args = null, avBody = AV_PASS, scenarioBody = REPORT_SCENARIO_BOD
       mkdirSync(dirname(bookmarksPath), { recursive: true });
       writeFileSync(bookmarksPath, bookmarks);
     }
-    const argv = args ?? [join(dir, 'artifact.AppImage'), DIGEST];
+    const dataDir = join(dir, 'engram-data');
+    mkdirSync(join(dataDir, 'fake'), { recursive: true });
+    writeFileSync(join(dataDir, 'fake', 'mode'), 'stale-from-an-earlier-run\n');
+    writeFileSync(join(dir, 'fake-engram'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const argv = args ?? [join(dir, 'artifact.AppImage'), DIGEST, ...(withFakeEngram ? [join(dir, 'fake-engram')] : [])];
     const result = spawnSync('bash', [join(dir, 'vp-s17-linux.sh'), ...argv], {
       encoding: 'utf8',
-      env: { ...process.env, HOME: dir, VP001_AV_TIMEOUT: '1s', VP001_SCENARIO_TIMEOUT: scenarioTimeout },
+      env: { ...process.env, HOME: dir, VP001_AV_TIMEOUT: '1s', VP001_SCENARIO_TIMEOUT: scenarioTimeout, ...(withFakeEngram ? { ENGRAM_DATA_DIR: dataDir } : {}) },
       timeout: 120_000,
     });
     const sender = /stub=sender-path value=(.*)/.exec(result.stdout)?.[1] ?? null;
@@ -123,6 +137,8 @@ test('the scenario is handed two clones behind an ssh remote reached through the
   assert.match(result.stdout, /stub=sender-clean value=true/);
   assert.match(result.stdout, /stub=bookmarks-env value=true/);
   assert.match(result.stdout, /stub=bookmark-seeded value=true/);
+  assert.match(result.stdout, /gate=memory-fixture-skipped/);
+  assert.match(result.stdout, /stub=memory-env value=unset/);
   assert.equal(result.fixtureRemoved, true);
   assert.equal(result.bookmarksAfter, null, 'a bookmark file the script created is removed again');
 });
@@ -146,4 +162,22 @@ test('a scenario that outlives its bound becomes gate=scenario-killed, never a s
   const result = run({ scenarioBody: WEDGE_SCENARIO_BODY, scenarioTimeout: '1s' });
   assert.equal(result.status, 1);
   assert.match(result.stdout, /gate=scenario-(timeout|killed)/);
+});
+
+test('with a fake engram and a data dir the scenario is also handed a memory repository one commit behind its remote', LINUX_ONLY, () => {
+  const result = run({ withFakeEngram: true });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /gate=memory-fixture-prepared/);
+  assert.match(result.stdout, /stub=memory-env value=set/);
+  assert.match(result.stdout, /stub=memory-behind-by value=1/);
+  assert.match(result.stdout, /stub=memory-remote-has-manifest value=true/);
+  assert.match(result.stdout, /stub=memory-upstream value=origin\/main/);
+  assert.match(result.stdout, /stub=fake-engram-is-file value=true/);
+  assert.match(result.stdout, /stub=engram-data-dir-clean value=true/);
+});
+
+test('a fake engram that is not an executable file is a usage error', LINUX_ONLY, () => {
+  const result = run({ args: [join(HERE, 'vp-s17-linux.sh'), DIGEST, '/nonexistent/fake-engram'] });
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /fake engram not found or not executable/);
 });

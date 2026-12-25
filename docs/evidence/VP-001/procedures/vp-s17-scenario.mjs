@@ -36,7 +36,7 @@
 // right clone; unset when the driver skipped seeding).
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
 import { runScenarioSession, withDeadline } from './scenario-session.mjs';
@@ -47,17 +47,22 @@ import {
   executeScript,
   findElement,
   getElementText,
+  sendKeysToElement,
 } from './webdriver-session.mjs';
 import { driveChooserWithPath, WORKSPACE_CHOOSER_STRATEGIES } from './vp-s6-xdotool.mjs';
 import {
+  claimedRowKind,
   classifyClaim,
+  classifyImport,
   classifyPublish,
+  classifySwitch,
   combineVariants,
   findSentRow,
-  hasClaimedRow,
-  matrixLines,
+    matrixLines,
   parseApprovedId,
   parseManagedRefIds,
+  parseMemoryState,
+  parsePendingImport,
   parseStandinLog,
   standinEventSeen,
   unobservedPhase,
@@ -704,17 +709,20 @@ async function observeClaim(ui, rec) {
   const id = rec.id;
   const readBack = async (stage, extraTexts = []) => {
     const claimed = await readClaimedRows(ui);
-    const claimedRow = hasClaimedRow(claimed.rows, id);
+    const rowKind = claimedRowKind(claimed.rows, id);
+    const claimedRow = rowKind?.kind === 'claimed';
+    const interruptedReason = rowKind?.kind === 'interrupted' ? rowKind.reason : null;
+    if (rowKind?.kind === 'interrupted') emit('observation', `${label}_${stage}_interrupted_row value=${json({ reason: rowKind.reason, text: rowKind.text })}`);
     const remote = await readRemoteRows(ui);
     const remoteRow = (remote.rows ?? []).find((row) => row.text.startsWith(id)) ?? null;
     const remoteRefPresent = remoteRefIds().includes(id);
     const worktreePresent = receiverWorktreePresent(id);
     const texts = [...extraTexts, remote.alert, remoteRow?.text, ...(claimed.rows ?? []).filter((row) => row.text.startsWith(id)).map((row) => row.text)].filter(Boolean);
-    emit('observation', `${label}_${stage}_claimed_list value=${json({ listed: claimedRow, rows: (claimed.rows ?? []).map((row) => row.text), unavailable: claimed.unavailable })}`);
+    emit('observation', `${label}_${stage}_claimed_list value=${json({ listed: claimedRow, interrupted: interruptedReason !== null, rows: (claimed.rows ?? []).map((row) => row.text), unavailable: claimed.unavailable })}`);
     emit('observation', `${label}_${stage}_remote_row value=${json(remoteRow === null ? null : { text: remoteRow.text, buttons: remoteRow.buttons })}`);
     emit('observation', `${label}_${stage}_remote_ref_present value=${remoteRefPresent}`);
     emit('observation', `${label}_${stage}_worktree_present value=${worktreePresent}`);
-    return { read: claimed.rows !== null && remote.rows !== null, claimedRow, remoteRefPresent, worktreePresent, texts, hasRemoteRow: remoteRow !== null };
+    return { read: claimed.rows !== null && remote.rows !== null, claimedRow, interruptedReason, remoteRefPresent, worktreePresent, texts, hasRemoteRow: remoteRow !== null };
   };
   const afterRelaunch = await readBack('after_relaunch');
   await describePanel(ui, `${label}_after_relaunch`);
@@ -753,6 +761,308 @@ async function observeClaim(ui, rec) {
   return reading;
 }
 
+// -- Import phase: a memory receive interrupted while Engram's import runs. --
+//
+// The fixture is `omnifrons-test-fakes`'s fake-engram (never a real `engram`),
+// approved through the Memory section like any program; the memory repository
+// is a local clone one commit behind its bare remote, so a receive fetches and
+// fast-forwards before it imports. The fake's behaviour is its `mode` file
+// under $ENGRAM_DATA_DIR (the packaged app inherits that variable from the
+// workflow step); its `calls.jsonl` shows when the import was started.
+
+const MEMORY = "//section[@aria-label='Memory']";
+
+const MEMORY_SNAPSHOT_SCRIPT = `
+  const root = document.querySelector('section[aria-label="Memory"]');
+  if (!root) { return null; }
+  const textOf = (selector) => { const node = root.querySelector(selector); return node ? node.textContent : null; };
+  const statusNode = root.querySelector('[role="status"]');
+  const alertNode = root.querySelector('[role="alert"]');
+  return {
+    state: textOf('p[aria-label="Memory state"]'),
+    posture: textOf('p[aria-label="Memory posture"]'),
+    details: textOf('[aria-label="Memory details"]'),
+    status: statusNode ? statusNode.textContent : null,
+    alert: alertNode ? alertNode.textContent : null,
+    chosen: Boolean(root.querySelector('[aria-label="Chosen program"]')),
+    buttons: Array.from(root.querySelectorAll('button')).map((node) => ({ text: node.textContent.trim(), disabled: node.disabled })),
+  };
+`;
+
+function memoryFixture() {
+  const repo = process.env.VP001_S17_MEMORY_REPO ?? null;
+  const remote = process.env.VP001_S17_MEMORY_REMOTE ?? null;
+  const engram = process.env.VP001_S17_FAKE_ENGRAM ?? null;
+  const data = process.env.ENGRAM_DATA_DIR ?? null;
+  return repo && remote && engram && data ? { repo, remote, engram, data } : null;
+}
+
+function engramModes(memory, modes) {
+  mkdirSync(join(memory.data, 'fake'), { recursive: true });
+  writeFileSync(join(memory.data, 'fake', 'mode'), `${modes.join('\n')}\n`);
+  emit('gate', `fake-engram-modes value=${json(modes)}`);
+}
+
+function importCalls(memory) {
+  const path = join(memory.data, 'fake', 'calls.jsonl');
+  if (!existsSync(path)) return 0;
+  return readFileSync(path, 'utf8')
+    .split('\n')
+    .filter((line) => line.includes('"--import"')).length;
+}
+
+function memoryFacts(memory) {
+  const head = git(memory.repo, ['rev-parse', 'HEAD']).trim();
+  const remoteHead = git(memory.remote, ['rev-parse', 'main']).trim();
+  return { head, remoteHead, fastForwarded: head === remoteHead, importedMarker: existsSync(join(memory.data, 'fake', 'imported')) };
+}
+
+async function memorySnapshot(ui, label) {
+  const snap = await ui.script('memory', MEMORY_SNAPSHOT_SCRIPT).catch(() => null);
+  emit('observation', `${label}_memory_panel value=${json(snap)}`);
+  return snap;
+}
+
+/** Chooses and approves the fake Engram, then saves the repository and project. Returns a blocker name or null. */
+async function setUpMemory(ui, baseUrl, sessionId, memory) {
+  engramModes(memory, ['counts=0,1,1']);
+  if ((await ui.click(`${MEMORY}//button[starts-with(normalize-space(.), 'Choose')]`)) === null) return 'memory-choose-click-failed';
+  driveChooserWithPath('Open File', memory.engram, CHOOSER_TIMEOUT_MS, { emit });
+  if ((await ui.wait(`${MEMORY}//div[@aria-label='Chosen program']`, CHOOSER_TIMEOUT_MS)) === null) return 'memory-chooser-timeout';
+  if ((await ui.click(`${MEMORY}//button[normalize-space(.)='Approve and pin this program']`)) === null) return 'memory-approve-click-failed';
+  const pinned = await pollUntil(async () => {
+    const snap = await ui.script('memory', MEMORY_SNAPSHOT_SCRIPT);
+    return snap?.details?.includes('pinned by its SHA-256') ? snap : snap?.alert ? { alert: snap.alert } : null;
+  }, STEP_TIMEOUT_MS);
+  if (pinned === null || pinned.alert !== undefined) return `memory-approve-failed alert=${json(pinned?.alert ?? null)}`;
+  for (const [label, value] of [['Memory repository', memory.repo], ['Engram project', 'omnifrons']]) {
+    const input = await ui.wait(`${MEMORY}//label[contains(normalize-space(.), '${label}')]//input`);
+    if (input === null) return 'memory-input-not-found';
+    await sendKeysToElement(baseUrl, sessionId, input, value);
+  }
+  if ((await ui.click(`${MEMORY}//button[normalize-space(.)='Save memory settings']`)) === null) return 'memory-save-click-failed';
+  const saved = await pollUntil(async () => {
+    const snap = await ui.script('memory', MEMORY_SNAPSHOT_SCRIPT);
+    return snap?.details?.includes('Repository:') ? snap : snap?.alert ? { alert: snap.alert } : null;
+  }, STEP_TIMEOUT_MS);
+  if (saved === null || saved.alert !== undefined) return `memory-save-failed alert=${json(saved?.alert ?? null)}`;
+  return null;
+}
+
+async function interruptImport(ui, baseUrl, sessionId, memory, run) {
+  const blocker = await setUpMemory(ui, baseUrl, sessionId, memory);
+  if (blocker !== null) return { blocker };
+  await memorySnapshot(ui, 'import_before_receive');
+  emit('observation', `import_facts_before value=${json(memoryFacts(memory))}`);
+  engramModes(memory, ['counts=0,1,1', 'import-hang']);
+  const callsBefore = importCalls(memory);
+  const ready = await pollUntil(async () => {
+    const snap = await ui.script('memory', MEMORY_SNAPSHOT_SCRIPT);
+    return snap?.buttons.some((b) => b.text === 'Receive memory' && !b.disabled) ? true : null;
+  }, STEP_TIMEOUT_MS);
+  if (ready === null) return { blocker: 'memory-receive-not-enabled' };
+  if ((await ui.click(`${MEMORY}//button[normalize-space(.)='Receive memory']`)) === null) return { blocker: 'memory-receive-click-failed' };
+  const started = (await pollUntil(() => (importCalls(memory) > callsBefore ? true : null), HANG_LOG_TIMEOUT_MS)) === true;
+  const facts = memoryFacts(memory);
+  // In the window: the pull is done (the repository holds the upstream head) and the import was started but never ended.
+  const landed = started && facts.fastForwarded && !facts.importedMarker;
+  emit('observation', `import_standin_import_started value=${started}`);
+  emit('observation', `import_facts_at_kill value=${json(facts)}`);
+  emit('observation', `import_interruption_landed value=${landed}`);
+  await memorySnapshot(ui, 'import_at_kill');
+  run.killed = true;
+  await killApp('import');
+  return { landed };
+}
+
+async function observeImport(ui, memory, rec) {
+  const readBack = async (stage, note = null) => {
+    const snap = await memorySnapshot(ui, `import_${stage}`);
+    const facts = memoryFacts(memory);
+    emit('observation', `import_${stage}_facts value=${json(facts)}`);
+    return {
+      read: snap !== null && parseMemoryState(snap.state) !== null,
+      state: parseMemoryState(snap?.state)?.state ?? null,
+      pendingImport: parsePendingImport(snap?.details),
+      importedMarker: facts.importedMarker,
+      note,
+    };
+  };
+  const afterRelaunch = await readBack('after_relaunch');
+  engramModes(memory, ['counts=0,1,1', 'import-count=1', 'import-clears-pending']);
+  emit('observation', 'import_retry_path value=panel-receive-memory');
+  const enabled = await pollUntil(async () => {
+    const snap = await ui.script('memory', MEMORY_SNAPSHOT_SCRIPT);
+    return snap?.buttons.some((b) => b.text === 'Receive memory' && !b.disabled) ? true : null;
+  }, STEP_TIMEOUT_MS);
+  let retry = { note: null, alert: null };
+  if (enabled !== null && (await ui.click(`${MEMORY}//button[normalize-space(.)='Receive memory']`)) !== null) {
+    const answer = await pollUntil(async () => {
+      const snap = await ui.script('memory', MEMORY_SNAPSHOT_SCRIPT);
+      if (snap?.status === 'Memory received.') return { note: 'received', alert: null };
+      return snap?.alert ? { note: null, alert: snap.alert } : null;
+    }, REMOTE_STEP_TIMEOUT_MS);
+    retry = answer ?? { note: null, alert: null };
+  }
+  emit('observation', `import_retry_answer value=${json(retry)}`);
+  const afterRetry = await readBack('after_retry');
+  const reading = classifyImport({ landed: rec.landed, afterRelaunch, retry, afterRetry });
+  emit('observation', `import_reading value=${json(reading)}`);
+  return reading;
+}
+
+async function importStage(run, readings) {
+  const memory = memoryFixture();
+  if (memory === null) {
+    emit('observation', 'import_phase_skipped value="no fake engram, memory repository or ENGRAM_DATA_DIR was handed over"');
+    return;
+  }
+  let interrupted = null;
+  await segment('import-kill', run, async (ui, baseUrl, sessionId) => {
+    const result = await interruptImport(ui, baseUrl, sessionId, memory, run);
+    if (result.blocker !== undefined) run.blocker = result.blocker;
+    else interrupted = result;
+  });
+  if (run.blocker !== null || interrupted === null) return;
+  await segment('import-relaunch', run, async (ui) => {
+    readings.import = await observeImport(ui, memory, interrupted);
+  });
+}
+
+// -- Switch phase: a checkpoint prepared, the app killed before any restart. --
+//
+// The restart itself needs an approved executable the packaged app does not
+// have here (no harness is installed on the runner), so the interruption is the
+// kill between `Prepare switch` and `Restart`: a saved checkpoint with no
+// outcome. The relaunch reads the Pending switches list; the retry is Resume
+// (the panel's own path back into the preview) and then Cancel switch.
+
+const SWITCH = "//section[@aria-label='Model switch']";
+
+const SWITCH_SNAPSHOT_SCRIPT = `
+  const root = document.querySelector('section[aria-label="Model switch"]');
+  if (!root) { return null; }
+  const textOf = (selector) => { const node = root.querySelector(selector); return node ? node.textContent : null; };
+  const list = root.querySelector('ul[aria-label="Pending switches"]');
+  const alertNode = root.querySelector('[role="alert"]');
+  const statusNode = root.querySelector('[role="status"]');
+  return {
+    alert: alertNode ? alertNode.textContent : null,
+    busy: statusNode ? statusNode.textContent : null,
+    preview: Boolean(root.querySelector('section[aria-label="Switch preview"]')),
+    checkpointState: textOf('p[aria-label="Checkpoint state"]'),
+    pending: list ? Array.from(list.children).map((item) => ({
+      text: item.textContent,
+      buttons: Array.from(item.querySelectorAll('button')).map((node) => node.getAttribute('aria-label') || node.textContent.trim()),
+    })) : null,
+    outcome: textOf('section[aria-label="Switch outcome"]'),
+    cancelled: textOf('p[aria-label="Cancelled checkpoint"]'),
+    buttons: Array.from(root.querySelectorAll('button')).map((node) => ({ text: node.textContent.trim(), aria: node.getAttribute('aria-label'), disabled: node.disabled })),
+  };
+`;
+
+async function switchSnapshot(ui, label) {
+  const snap = await ui.script('switch', SWITCH_SNAPSHOT_SCRIPT).catch(() => null);
+  emit('observation', `${label}_switch_panel value=${json(snap)}`);
+  return snap;
+}
+
+/** The pending checkpoint ids the product itself lists, by a read-only direct call. */
+async function listPendingDirect(ui, label) {
+  const read = await ui.direct(`${label}-list-pending`, 'switch_list_pending', {}, 30_000);
+  emit('observation', `${label}_direct_switch_list_pending value=${json({ settled: read.settled, value: read.value ?? null, error: read.error ?? null })}`);
+  return read;
+}
+
+function pendingRows(read) {
+  const rows = read?.settled === 'resolved' ? (Array.isArray(read.value) ? read.value : (read.value?.rows ?? read.value?.pending ?? [])) : [];
+  return Array.isArray(rows) ? rows : [];
+}
+
+async function interruptSwitch(ui, run) {
+  if ((await ui.click(`${SWITCH}//button[normalize-space(.)='Prepare switch']`)) === null) return { blocker: 'switch-prepare-click-failed' };
+  const prepared = await pollUntil(async () => {
+    const snap = await ui.script('switch', SWITCH_SNAPSHOT_SCRIPT);
+    return snap?.preview ? { ok: true } : snap?.alert ? { alert: snap.alert } : null;
+  }, STEP_TIMEOUT_MS);
+  await switchSnapshot(ui, 'switch_after_prepare');
+  if (prepared === null || prepared.alert !== undefined) return { blocker: `switch-prepare-failed alert=${json(prepared?.alert ?? null)}` };
+  const listed = pendingRows(await listPendingDirect(ui, 'switch_before_kill'));
+  const landed = listed.length > 0;
+  emit('observation', `switch_interruption_landed value=${landed}`);
+  run.killed = true;
+  await killApp('switch');
+  return { landed, checkpointIds: listed.map((row) => row.checkpointId).filter(Boolean) };
+}
+
+async function observeSwitch(ui, rec) {
+  const rowFor = (snap) => {
+    const pending = snap?.pending ?? [];
+    if (rec.checkpointIds.length === 0) return pending[0] ?? null;
+    const row = pending.find((candidate) => rec.checkpointIds.some((id) => candidate.text.includes(id) || candidate.buttons.some((b) => b.includes(id))));
+    return row ?? null;
+  };
+  const describe = (snap) => {
+    const row = rowFor(snap);
+    const state = row === null ? null : (/, ([a-z-]+)(?: \(|\.)/u.exec(row.text)?.[1] ?? null);
+    return { read: snap !== null && snap.pending !== null, listed: row !== null, state, started: row !== null && row.text.includes('earlier restart was interrupted'), row };
+  };
+  await listPendingDirect(ui, 'switch_after_relaunch');
+  const first = await switchSnapshot(ui, 'switch_after_relaunch');
+  const afterRelaunch = describe(first);
+  emit('observation', `switch_after_relaunch_row value=${json(afterRelaunch.row)}`);
+  let cancel = { attempted: false, outcomeText: null };
+  if (afterRelaunch.listed) {
+    emit('observation', 'switch_retry_path value=panel-resume-then-cancel');
+    const resumeLabel = afterRelaunch.row.buttons.find((name) => name.startsWith('Resume switch '));
+    if (resumeLabel !== undefined && (await ui.click(`${SWITCH}//button[@aria-label='${resumeLabel}']`)) !== null) {
+      await sleep(SETTLE_MS);
+      const previewed = await switchSnapshot(ui, 'switch_after_resume');
+      emit('observation', `switch_resume_preview value=${json({ preview: previewed?.preview ?? null, checkpointState: previewed?.checkpointState ?? null, alert: previewed?.alert ?? null })}`);
+    } else {
+      emit('observation', 'switch_resume_preview value="resume-button-not-reachable"');
+    }
+    const cancelLabel = afterRelaunch.row.buttons.find((name) => name.startsWith('Cancel pending switch '));
+    const previewCancel = `${SWITCH}//button[normalize-space(.)='Cancel switch']`;
+    const cancelXpath =
+      (await ui.wait(previewCancel, 1_000)) !== null
+        ? previewCancel
+        : cancelLabel === undefined
+          ? null
+          : `${SWITCH}//button[@aria-label='${cancelLabel}']`;
+    if (cancelXpath !== null && (await ui.click(cancelXpath)) !== null) {
+      await sleep(SETTLE_MS);
+      const done = await pollUntil(async () => {
+        const snap = await ui.script('switch', SWITCH_SNAPSHOT_SCRIPT);
+        return snap?.busy === null && (snap.outcome !== null || snap.alert !== null) ? snap : null;
+      }, STEP_TIMEOUT_MS);
+      cancel = { attempted: true, outcomeText: done?.cancelled ?? done?.outcome ?? done?.alert ?? null };
+    }
+  } else {
+    emit('observation', 'switch_retry_path value=none-the-pending-list-has-no-row');
+  }
+  emit('observation', `switch_cancel_answer value=${json(cancel)}`);
+  const afterCancelSnap = await switchSnapshot(ui, 'switch_after_cancel');
+  const afterCancel = describe(afterCancelSnap);
+  await listPendingDirect(ui, 'switch_after_cancel');
+  const reading = classifySwitch({ landed: rec.landed, afterRelaunch, cancel, afterCancel });
+  emit('observation', `switch_reading value=${json(reading)}`);
+  return reading;
+}
+
+async function switchStage(run, readings) {
+  let interrupted = null;
+  await segment('switch-kill', run, async (ui) => {
+    const result = await interruptSwitch(ui, run);
+    if (result.blocker !== undefined) run.blocker = result.blocker;
+    else interrupted = result;
+  });
+  if (run.blocker !== null || interrupted === null) return;
+  await segment('switch-relaunch', run, async (ui) => {
+    readings.switch = await observeSwitch(ui, interrupted);
+  });
+}
+
 // -- Sessions. A kill ends a session without a clean DELETE; the next segment
 // creates a NEW session, which is the relaunch under test. --
 
@@ -785,7 +1095,7 @@ async function segment(name, run, body) {
         run.blocker = opened;
         return;
       }
-      await body(ui);
+      await body(ui, fixture.baseUrl, sessionId);
     },
   });
   emit('gate', `segment-end name=${name} status=${status}`);
@@ -811,6 +1121,11 @@ async function main() {
   const claim = [];
   const handoffs = {};
 
+  const readings = {};
+  const clearBlocker = (stage) => {
+    if (run.blocker !== null) emit('observation', `${stage}_stage_blocker value=${json(run.blocker)}`);
+    run.blocker = null;
+  };
   const settle = (result) => {
     if (result?.blocker !== undefined) run.blocker = result.blocker;
     return result?.blocker === undefined;
@@ -832,6 +1147,7 @@ async function main() {
     });
     if (run.blocker !== null || proofId === null) return;
 
+    publishClaim: {
     let pendingPublish = null;
     await segment('proof-relaunch', run, async (ui) => {
       const row = findSentRow(await readSentRows(ui), proofId);
@@ -846,7 +1162,7 @@ async function main() {
       const result = await interruptPublish(ui, 'before', run);
       if (settle(result)) pendingPublish = result;
     });
-    if (run.blocker !== null || pendingPublish === null) return;
+    if (run.blocker !== null || pendingPublish === null) break publishClaim;
 
     // 3. Publish, interrupted after the push completed (the remote holds the ref, the answer never ends).
     let secondPublish = null;
@@ -856,7 +1172,7 @@ async function main() {
       const result = await interruptPublish(ui, 'after', run);
       if (settle(result)) secondPublish = result;
     });
-    if (run.blocker !== null || secondPublish === null) return;
+    if (run.blocker !== null || secondPublish === null) break publishClaim;
 
     // 4. Observe it, then publish two handoffs cleanly for the claim phase.
     await segment('publish-after-relaunch', run, async (ui) => {
@@ -871,7 +1187,7 @@ async function main() {
         emit('observation', `${key}_handoff_published id=${ready.id} panel=${json(published.text)}`);
       }
     });
-    if (run.blocker !== null || !handoffs.claimBefore || !handoffs.claimAfter) return;
+    if (run.blocker !== null || !handoffs.claimBefore || !handoffs.claimAfter) break publishClaim;
 
     // 5. Claim on the receiving clone, interrupted before the remote delete ran, then after it ran.
     run.workspace = receiver;
@@ -880,28 +1196,35 @@ async function main() {
       const result = await interruptClaim(ui, 'before', handoffs.claimBefore, run);
       if (settle(result)) firstClaim = result;
     });
-    if (run.blocker !== null || firstClaim === null) return;
+    if (run.blocker !== null || firstClaim === null) break publishClaim;
     let secondClaim = null;
     await segment('claim-before-relaunch', run, async (ui) => {
       claim.push(await observeClaim(ui, firstClaim));
       const result = await interruptClaim(ui, 'after', handoffs.claimAfter, run);
       if (settle(result)) secondClaim = result;
     });
-    if (run.blocker !== null || secondClaim === null) return;
+    if (run.blocker !== null || secondClaim === null) break publishClaim;
     await segment('claim-after-relaunch', run, async (ui) => {
       claim.push(await observeClaim(ui, secondClaim));
     });
+    }
+    // The later phases stand on the relaunch proof alone, not on how the earlier ones ended.
+    if (!proof.relaunchProven) return;
+    clearBlocker('publish-and-claim');
+    run.workspace = sender;
+    await importStage(run, readings);
+    clearBlocker('import');
+    await switchStage(run, readings);
   } finally {
     if (run.blocker !== null) emit('blocker', run.blocker);
     disarmAll();
     emit('observation', 'identity_gated value=true');
     emit('observation', `relaunch_proven value=${proof.relaunchProven}`);
-    const readings = {
-      publish: publish.length === 2 ? combineVariants(publish) : unobservedPhase(),
-      claim: claim.length === 2 ? combineVariants(claim) : unobservedPhase(),
-    };
+    readings.publish = publish.length === 2 ? combineVariants(publish) : unobservedPhase();
+    readings.claim = claim.length === 2 ? combineVariants(claim) : unobservedPhase();
     for (const line of matrixLines(readings)) emit('observation', line);
-    emit('observation', 'handoff_phases_not_run value=prepare,import,switch,cleanup');
+    const notRun = ['prepare', 'import', 'switch', 'cleanup'].filter((phase) => readings[phase]?.observed !== true);
+    emit('observation', `handoff_phases_not_run value=${notRun.join(',')}`);
     // A blocker is printed, never an exit code of its own (as VP-S16); only a failed session is one.
     process.exitCode = run.sessionFailed ? 1 : 0;
   }

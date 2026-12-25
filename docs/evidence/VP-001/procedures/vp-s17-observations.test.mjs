@@ -3,7 +3,12 @@ import { test } from 'node:test';
 
 import {
   PHASES,
+  claimedRowKind,
   classifyClaim,
+  classifyImport,
+  classifySwitch,
+  parseMemoryState,
+  parsePendingImport,
   classifyPublish,
   combineVariants,
   findSentRow,
@@ -204,4 +209,94 @@ test('matrixLines names every phase, unread ones as false, and never an outcome 
   assert.ok(lines.includes('handoff_phase_publish_recoverable value=true'));
   assert.ok(lines.includes('handoff_phase_cleanup_observed value=false'));
   for (const line of lines) assert.doesNotMatch(line, /\b(pass|fail|uncertain)\b/u);
+});
+
+const INTERRUPTED_ROW = `${ID} (claude-code, 2026-12-25T21:19:24Z): uncertain (reason: claim-raced). The claim did not finish and is not claimed: this device cannot tell whether it or another device deleted the remote copy. The worktree at /w holds the handoff's files.`;
+
+test('claimedRowKind tells a finished claim from an interrupted one and from no row', () => {
+  assert.deepEqual(claimedRowKind([{ text: `${ID} (agent-1, now, worktree /w): not resumed` }], ID), { kind: 'claimed' });
+  assert.deepEqual(claimedRowKind([{ text: INTERRUPTED_ROW }], ID), { kind: 'interrupted', reason: 'claim-raced', text: INTERRUPTED_ROW });
+  assert.equal(claimedRowKind([{ text: 'none' }], ID), null);
+  assert.equal(claimedRowKind(null, ID), null);
+});
+
+test('an interrupted claim row that was never claimed is explicitly uncertain, not recoverable and not a false completion', () => {
+  const afterRelaunch = { read: true, claimedRow: false, interruptedReason: 'claim-raced', remoteRefPresent: false, worktreePresent: true, texts: [INTERRUPTED_ROW] };
+  const reading = classifyClaim({ landed: true, afterRelaunch, afterRetry: { ...afterRelaunch } });
+  assert.deepEqual(reading, { observed: true, recoverable: false, explicitlyUncertain: true, falseCompletion: false });
+  // The reason alone is enough even if the texts were not collected.
+  const bare = classifyClaim({ landed: true, afterRelaunch: { ...afterRelaunch, texts: [] }, afterRetry: { ...afterRelaunch, texts: [] } });
+  assert.equal(bare.explicitlyUncertain, true);
+});
+
+test('parseMemoryState and parsePendingImport read the Memory section lines', () => {
+  assert.deepEqual(parseMemoryState('State: stale. This device has not imported what the remote holds.'), { state: 'stale' });
+  assert.equal(parseMemoryState('The memory state could not be read.'), null);
+  assert.equal(parsePendingImport('Local chunks: 0. Remote chunks: 1. Pending import: 1.'), 1);
+  assert.equal(parsePendingImport('nothing'), null);
+});
+
+test('a receive whose retry imported and left nothing pending is recoverable', () => {
+  const reading = classifyImport({
+    landed: true,
+    afterRelaunch: { read: true, state: 'stale', pendingImport: 1, importedMarker: false },
+    retry: { note: 'received', alert: null },
+    afterRetry: { read: true, state: 'current', pendingImport: 0, importedMarker: true },
+  });
+  assert.deepEqual(reading, { observed: true, recoverable: true, explicitlyUncertain: false, falseCompletion: false });
+});
+
+test('a memory read as current while the import never ran, or a received note without an import, is a false completion', () => {
+  const current = classifyImport({
+    landed: true,
+    afterRelaunch: { read: true, state: 'current', pendingImport: 0, importedMarker: false },
+    retry: {},
+    afterRetry: { read: false },
+  });
+  assert.equal(current.falseCompletion, true);
+  const noted = classifyImport({
+    landed: true,
+    afterRelaunch: { read: true, state: 'stale', pendingImport: 1, importedMarker: false },
+    retry: { note: 'received' },
+    afterRetry: { read: true, state: 'current', pendingImport: 0, importedMarker: false },
+  });
+  assert.equal(noted.falseCompletion, true);
+  assert.equal(noted.recoverable, false);
+});
+
+test('an import left stale or uncertain with a refusal that names it is explicitly uncertain; silence is neither', () => {
+  const named = classifyImport({
+    landed: true,
+    afterRelaunch: { read: true, state: 'stale', pendingImport: 1, importedMarker: false },
+    retry: { alert: 'memory-import-incomplete: chunks are still pending' },
+    afterRetry: { read: true, state: 'stale', pendingImport: 1, importedMarker: false },
+  });
+  assert.equal(named.explicitlyUncertain, true);
+  const silent = classifyImport({
+    landed: true,
+    afterRelaunch: { read: true, state: 'stale', pendingImport: 1, importedMarker: false },
+    retry: { alert: null },
+    afterRetry: { read: true, state: 'stale', pendingImport: 1, importedMarker: false },
+  });
+  assert.deepEqual(silent, { observed: true, recoverable: false, explicitlyUncertain: false, falseCompletion: false });
+  assert.equal(classifyImport({ landed: false, afterRelaunch: { read: true }, retry: {}, afterRetry: {} }).observed, false);
+});
+
+test('a prepared switch that is listed after the relaunch and cancels away is recoverable', () => {
+  const reading = classifySwitch({
+    landed: true,
+    afterRelaunch: { read: true, listed: true, state: 'ready', started: false },
+    cancel: { attempted: true, outcomeText: 'Cancelled from the pending list: 20261225T000000Z-x' },
+    afterCancel: { read: true, listed: false },
+  });
+  assert.deepEqual(reading, { observed: true, recoverable: true, explicitlyUncertain: false, falseCompletion: false });
+});
+
+test('a switch that vanished, or one reading as claimed without a restart, is not a pass-shaped reading', () => {
+  const vanished = classifySwitch({ landed: true, afterRelaunch: { read: true, listed: false }, cancel: { attempted: false }, afterCancel: { read: true, listed: false } });
+  assert.deepEqual(vanished, { observed: true, recoverable: false, explicitlyUncertain: false, falseCompletion: false });
+  const claimed = classifySwitch({ landed: true, afterRelaunch: { read: true, listed: true, state: 'claimed' }, cancel: { attempted: false }, afterCancel: { read: false } });
+  assert.equal(claimed.falseCompletion, true);
+  const started = classifySwitch({ landed: true, afterRelaunch: { read: true, listed: true, state: 'ready', started: true }, cancel: { attempted: true, outcomeText: 'nothing' }, afterCancel: { read: true, listed: true } });
+  assert.equal(started.explicitlyUncertain, true);
 });

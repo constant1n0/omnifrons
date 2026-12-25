@@ -40,6 +40,21 @@ export function hasClaimedRow(rows, handoffId) {
   return Array.isArray(rows) && rows.some((row) => typeof row.text === 'string' && row.text.startsWith(handoffId));
 }
 
+/**
+ * A Claimed-list row of `handoffId`: `{ kind: 'claimed' }` for a finished
+ * claim, `{ kind: 'interrupted', reason, text }` for the row of a claim that
+ * did not finish (`<id> (...): uncertain (reason: <reason>). The claim did not
+ * finish and is not claimed: ...`), or `null` when the list has no such row.
+ * An interrupted row is never read as a claim.
+ */
+export function claimedRowKind(rows, handoffId) {
+  if (!Array.isArray(rows)) return null;
+  const row = rows.find((candidate) => typeof candidate.text === 'string' && candidate.text.startsWith(handoffId));
+  if (row === undefined) return null;
+  const interrupted = /: uncertain \(reason: ([a-z-]+)\)\. The claim did not finish/u.exec(row.text);
+  return interrupted === null ? { kind: 'claimed' } : { kind: 'interrupted', reason: interrupted[1], text: row.text };
+}
+
 /** The handoff id from the panel's `Approved: handoff <id>, base ...` line, or `null`. */
 export function parseApprovedId(text) {
   const match = /^Approved: handoff (\d{8}T\d{6}Z-[0-9a-f]{16}),/u.exec(typeof text === 'string' ? text : '');
@@ -123,7 +138,9 @@ export function classifyClaim({ landed, afterRelaunch, afterRetry }) {
     afterRetry.claimedRow === true &&
     afterRetry.remoteRefPresent === false &&
     afterRetry.worktreePresent === true;
-  const uncertainSeen = readings.some((reading) => (reading.texts ?? []).some((text) => UNCERTAIN_TEXT.test(text)));
+  const uncertainSeen =
+    readings.some((reading) => (reading.texts ?? []).some((text) => UNCERTAIN_TEXT.test(text))) ||
+    readings.some((reading) => typeof reading.interruptedReason === 'string');
   return {
     observed: landed === true && afterRelaunch?.read === true,
     recoverable: recoverable && !contradicted,
@@ -162,4 +179,70 @@ export function phaseLines(phase, reading) {
 /** The whole matrix, every phase named whether or not this run reached it. */
 export function matrixLines(readings) {
   return PHASES.flatMap((phase) => phaseLines(phase, readings[phase] ?? unobservedPhase()));
+}
+
+/** The Memory section's state line, `State: <token>. <sentence>`, as `{ state }`; `null` when it says anything else. */
+export function parseMemoryState(text) {
+  const match = /^State: ([a-z-]+)\./u.exec(typeof text === 'string' ? text : '');
+  return match === null ? null : { state: match[1] };
+}
+
+/** `Pending import: <n>` from the Memory details, or `null`. */
+export function parsePendingImport(text) {
+  const match = /Pending import:\s*(\d+)/u.exec(typeof text === 'string' ? text : '');
+  return match === null ? null : Number(match[1]);
+}
+
+/**
+ * One interrupted memory receive (the import step of the catalog row).
+ * `afterRelaunch` and `afterRetry` are `{ read, state, pendingImport,
+ * importedMarker }`; `retry` is `{ note, alert }` (the section's own
+ * `Memory received.` status or its refusal text).
+ */
+export function classifyImport({ landed, afterRelaunch, retry, afterRetry }) {
+  const readings = [afterRelaunch, afterRetry].filter((reading) => reading?.read === true);
+  // `current` while the import never ran, or the receive reported done with chunks still pending.
+  const contradicted =
+    afterRelaunch?.read === true && afterRelaunch.state === 'current' && afterRelaunch.importedMarker !== true
+      ? true
+      : retry?.note === 'received' && afterRetry?.read === true && afterRetry.importedMarker !== true;
+  const recoverable =
+    afterRetry?.read === true &&
+    retry?.note === 'received' &&
+    afterRetry.importedMarker === true &&
+    afterRetry.pendingImport === 0;
+  const uncertainSeen =
+    readings.some((reading) => reading.state === 'uncertain') ||
+    /uncertain|incomplete/iu.test(retry?.alert ?? '');
+  return {
+    observed: landed === true && afterRelaunch?.read === true,
+    recoverable: recoverable && !contradicted,
+    explicitlyUncertain: !recoverable && !contradicted && uncertainSeen,
+    falseCompletion: contradicted,
+  };
+}
+
+/**
+ * One interrupted switch, killed with a checkpoint prepared and no outcome.
+ * `afterRelaunch` is `{ read, listed, state, started }` (the pending-list row),
+ * `cancel` is `{ attempted, outcomeText }` and `afterCancel` is `{ read, listed }`.
+ */
+export function classifySwitch({ landed, afterRelaunch, cancel, afterCancel }) {
+  // A pending checkpoint that reads as started or claimed ran a restart nobody asked for.
+  const contradicted =
+    afterRelaunch?.read === true && (afterRelaunch.state === 'claimed' || /\bclaimed\b/u.test(cancel?.outcomeText ?? ''));
+  const recoverable =
+    afterRelaunch?.read === true &&
+    afterRelaunch.listed === true &&
+    cancel?.attempted === true &&
+    /cancel/iu.test(cancel.outcomeText ?? '') &&
+    afterCancel?.read === true &&
+    afterCancel.listed === false;
+  const uncertainSeen = afterRelaunch?.read === true && afterRelaunch.listed === true && (afterRelaunch.started === true || afterRelaunch.state === 'uncertain');
+  return {
+    observed: landed === true && afterRelaunch?.read === true,
+    recoverable: recoverable && !contradicted,
+    explicitlyUncertain: !recoverable && !contradicted && uncertainSeen,
+    falseCompletion: contradicted,
+  };
 }
