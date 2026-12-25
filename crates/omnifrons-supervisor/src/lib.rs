@@ -1103,7 +1103,8 @@ impl SelfExitReaper {
             }
             match reap_after_exit_census(child, exit) {
                 Ok(Some((status, members))) => {
-                    let state = reaped_state(self.id, status, contained);
+                    let state =
+                        reaped_or_killed(self.id, status, contained, self.recorded.kill_sent());
                     // Registered in the same critical section as the flip,
                     // so no `observe`/`stop` can see the `Terminal` entry
                     // without also seeing that its verdict is still owed.
@@ -2176,6 +2177,46 @@ static GATED_STOPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 #[cfg(all(test, unix))]
 static HELD_STOPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
+/// Pids whose next `stop` a unit test pauses right after it sent `SIGKILL`
+/// (#347), before it polls for the reap; only the first thread to reach it
+/// is paused. The window in which another reaper can win.
+#[cfg(all(test, unix))]
+static GATED_KILLS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Pids whose paused `stop` waits in [`gate_stop_after_sigkill`].
+#[cfg(all(test, unix))]
+static HELD_KILLS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Pause the first `stop` of an id in [`GATED_KILLS`] until a unit test
+/// removes it from [`HELD_KILLS`].
+#[cfg(all(test, unix))]
+fn gate_stop_after_sigkill(id: ProcessId) {
+    let claimed = {
+        let mut gated = GATED_KILLS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match gated.iter().position(|armed| *armed == id.0) {
+            Some(at) => {
+                gated.remove(at);
+                HELD_KILLS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(id.0);
+                true
+            }
+            None => false,
+        }
+    };
+    while claimed
+        && HELD_KILLS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&id.0)
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Pause the first `stop` of an id in [`GATED_STOPS`] until a unit test
 /// removes it from [`HELD_STOPS`].
 #[cfg(all(test, unix))]
@@ -2445,10 +2486,6 @@ enum Tracked {
     Running(
         Box<Child>,
         ChildStart,
-        #[cfg_attr(
-            not(unix),
-            expect(dead_code, reason = "only `unix::stop` reads the recorded census")
-        )]
         RecordedCensus,
         #[cfg_attr(
             unix,
@@ -2485,6 +2522,14 @@ type RecordedCensus = Arc<Recorded>;
 /// nothing is awaited while the table `children` is held.
 #[derive(Default)]
 struct Recorded {
+    /// Set by a `stop` just before it sends `SIGKILL` after its deadline
+    /// (#347), under no lock, and read by whoever reaps the child -- that
+    /// stop's own poll, a concurrent stop's graceful poll, the self-exit
+    /// reaper or `observe` -- so the reap-derived state is `Killed`, not the
+    /// bare signal exit. Held by the child's entry like the census, so it
+    /// ends with the run and a pid recycled for a later child starts with a
+    /// fresh, unset flag.
+    kill_sent: std::sync::atomic::AtomicBool,
     census: Mutex<Option<Census>>,
     /// How many refreshes of this child are in flight ([`Refreshing`]).
     refreshing: Mutex<usize>,
@@ -2498,6 +2543,27 @@ struct Recorded {
 struct Refreshing(RecordedCensus);
 
 impl Recorded {
+    /// Record that `SIGKILL` is about to be sent to this child by a stop
+    /// that escalated after its deadline (#347); [`Self::clear_kill_sent`]
+    /// takes it back when the signal was not delivered.
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only `unix::stop` escalates"))]
+    fn set_kill_sent(&self) {
+        self.kill_sent
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Take [`Self::set_kill_sent`] back: the signal is not known delivered.
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only `unix::stop` escalates"))]
+    fn clear_kill_sent(&self) {
+        self.kill_sent
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a stop sent `SIGKILL` to this child after its deadline.
+    fn kill_sent(&self) -> bool {
+        self.kill_sent.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Mark a refresh as in flight, before its task is queued.
     fn begin_refresh(self: &Arc<Self>) -> Refreshing {
         *lock_recovery::lock(&self.refreshing, "recorded_refreshing") += 1;
@@ -2644,6 +2710,23 @@ fn reaped_state(
         ProcessTerminalState::Exited {
             code: status.code(),
         }
+    }
+}
+
+/// [`reaped_state`], except that a child a stop killed after its deadline
+/// (`kill_sent`, [`Recorded::set_kill_sent`]) is `Killed`, whoever reaped it
+/// (#347): without it the reap sees only the bare signal exit. A child whose
+/// job still held a process stays `OrphanRiskUncertain`, as before.
+#[cfg_attr(not(windows), allow(clippy::trivially_copy_pass_by_ref))]
+fn reaped_or_killed(
+    id: ProcessId,
+    status: std::process::ExitStatus,
+    contained: &Contained,
+    kill_sent: bool,
+) -> ProcessTerminalState {
+    match reaped_state(id, status, contained) {
+        ProcessTerminalState::Exited { .. } if kill_sent => ProcessTerminalState::Killed,
+        state => state,
     }
 }
 
@@ -3805,10 +3888,10 @@ impl ProcessSupervisor for TokioProcessSupervisor {
             }
             Tracked::Running(..) if reaper_active => Some(ProcessStatus::Running),
             // Without a census taken above, nothing is reaped.
-            Tracked::Running(child, .., contained) => {
+            Tracked::Running(child, _, kept, .., contained) => {
                 match reap_after_exit_census(child, exit.take().unwrap_or(ExitCensus::Running)) {
                     Ok(Some((status, members))) => {
-                        let state = reaped_state(id, status, contained);
+                        let state = reaped_or_killed(id, status, contained, kept.kill_sent());
                         // Confirmed reaped: evict now, so nothing ever touches
                         // this pid/pgid again.
                         *tracked = Tracked::Terminal(state);
@@ -4117,9 +4200,9 @@ mod unix {
         let census = Census::take_at_stop(
             pgid,
             || {
-                kept.and_then(|kept| {
+                kept.as_deref().and_then(|kept| {
                     let wait = in_flight_wait.min(deadline);
-                    let (census, finished) = recorded_after_refresh(id, &kept, wait);
+                    let (census, finished) = recorded_after_refresh(id, kept, wait);
                     walk_unfinished = !finished;
                     census
                 })
@@ -4173,9 +4256,7 @@ mod unix {
             ?deadline,
             "deadline elapsed; escalating to SIGKILL"
         );
-        if let SignalOutcome::Uncertain(errno) =
-            classify_killpg_result(killpg(pgid, Signal::SIGKILL))
-        {
+        if let SignalOutcome::Uncertain(errno) = send_sigkill(kept.as_deref(), pgid, id) {
             tracing::warn!(
                 pid = id.0,
                 %errno,
@@ -4211,6 +4292,30 @@ mod unix {
             "SIGKILL sent but reap unconfirmed; orphan-risk/uncertain"
         );
         Ok(ProcessTerminalState::OrphanRiskUncertain)
+    }
+
+    /// Send `SIGKILL` to the group after the deadline. Marked first
+    /// ([`Recorded::set_kill_sent`]), so whoever reaps the child after the
+    /// signal -- this stop, a concurrent one, the self-exit reaper or an
+    /// `observe` -- records `Killed`, not the bare signal exit it would
+    /// otherwise see (#347). Taken back when the signal is not known
+    /// delivered. The flag lives in the child's entry, so it ends with the
+    /// run.
+    fn send_sigkill(kept: Option<&crate::Recorded>, pgid: Pid, id: ProcessId) -> SignalOutcome {
+        if let Some(kept) = kept {
+            kept.set_kill_sent();
+        }
+        let outcome = classify_killpg_result(killpg(pgid, Signal::SIGKILL));
+        #[cfg(test)]
+        crate::gate_stop_after_sigkill(id);
+        #[cfg(not(test))]
+        let _ = id;
+        if matches!(outcome, SignalOutcome::Uncertain(_))
+            && let Some(kept) = kept
+        {
+            kept.clear_kill_sent();
+        }
+        outcome
     }
 
     /// What `stop` finds under `id` on entry: the recorded state and the
@@ -4659,7 +4764,7 @@ mod unix {
             {
                 let mut guard = crate::lock_recovery::lock(children, "children");
                 let tracked = guard.get_mut(&id).expect("checked present by the caller");
-                let Tracked::Running(child, ..) = tracked else {
+                let Tracked::Running(child, _, kept, ..) = tracked else {
                     // Reaped and recorded by the self-exit reaper (or an
                     // `observe`) after this call's own `Running` check:
                     // report that same recorded state.
@@ -4669,7 +4774,13 @@ mod unix {
                     return Some((*state, None));
                 };
                 if let Ok(Some(status)) = child.try_wait() {
+                    // A stop that killed after its deadline marked it before
+                    // the signal (#347): this poll may be a concurrent
+                    // stop's graceful one, and still reaps a killed child.
                     let state = match on_reap {
+                        ProcessTerminalState::Exited { .. } if kept.kill_sent() => {
+                            ProcessTerminalState::Killed
+                        }
                         ProcessTerminalState::Exited { .. } => ProcessTerminalState::Exited {
                             code: status.code(),
                         },
@@ -8993,5 +9104,322 @@ mod program_log_name_tests {
             "claude.exe"
         );
         assert_eq!(program_log_name("C:/tools/claude.exe"), "claude.exe");
+    }
+}
+
+/// #347: a stop that escalated to `SIGKILL` after its deadline reports
+/// `Killed` -- its return value, the recorded state and the one `State`
+/// frame -- whoever reaps the child, and a child that was not killed by a
+/// stop keeps the state its reap shows.
+#[cfg(all(test, unix))]
+mod stop_killed_tests {
+    use std::time::{Duration, Instant};
+
+    use omnifrons_app::{
+        FramePayload, OutputFrame, ProcessId, ProcessOutput, ProcessSpec, ProcessStatus,
+        ProcessSupervisor, ProcessTerminalState,
+    };
+
+    use super::{ReapPacing, TokioProcessSupervisor};
+
+    /// A reaper that polls once and then never again, whose claim `observe`
+    /// stops honouring after 100 ms: an `observe` then reaps for itself.
+    const STALLED: ReapPacing = ReapPacing {
+        fast_poll: Duration::from_secs(3600),
+        fast_window: Duration::from_secs(3600),
+        slow_poll: Duration::from_secs(3600),
+        slow_window: Duration::from_secs(7200),
+        idle_poll: Duration::from_secs(3600),
+        census_refresh: Duration::from_secs(3600),
+        census_idle_refresh: Duration::from_secs(3600),
+        census_bound: super::CENSUS_SIGHTINGS_BOUND,
+        exit_grace: Duration::from_secs(2),
+        stall_grace: Duration::from_millis(100),
+        settle_wait: Duration::from_secs(5),
+        in_flight_wait: super::IN_FLIGHT_REFRESH_WAIT,
+    };
+
+    /// Prints `ready` once SIGTERM is ignored, then idles in short sleeps
+    /// (every one of them ignores SIGTERM too).
+    const IGNORES_SIGTERM: &str = "trap '' TERM; echo ready; while :; do sleep 0.05; done";
+
+    /// Kills the child's process group when dropped, so a failed assertion
+    /// leaves nothing running.
+    struct KillGroupOnDrop(u32);
+
+    impl Drop for KillGroupOnDrop {
+        fn drop(&mut self) {
+            if let Ok(pid) = i32::try_from(self.0) {
+                let _ = nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
+    }
+
+    /// Pauses the first `stop` of `pid` right after its `SIGKILL`
+    /// ([`super::GATED_KILLS`]) until opened or dropped.
+    struct GatedKill(u32);
+
+    impl GatedKill {
+        fn new(pid: u32) -> Self {
+            super::HELD_KILLS
+                .lock()
+                .expect("held kills poisoned")
+                .retain(|held| *held != pid);
+            super::GATED_KILLS
+                .lock()
+                .expect("gated kills poisoned")
+                .push(pid);
+            Self(pid)
+        }
+
+        /// Wait, at most 10 s, until a stop is paused at the gate.
+        fn wait_until_reached(&self) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !super::HELD_KILLS
+                .lock()
+                .expect("held kills poisoned")
+                .contains(&self.0)
+            {
+                assert!(Instant::now() < deadline, "the stop must reach the gate");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn open(&self) {
+            super::HELD_KILLS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|held| *held != self.0);
+        }
+    }
+
+    impl Drop for GatedKill {
+        fn drop(&mut self) {
+            self.open();
+            super::GATED_KILLS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|armed| *armed != self.0);
+        }
+    }
+
+    fn spawn_sh(
+        supervisor: &mut TokioProcessSupervisor,
+        script: &str,
+    ) -> (
+        ProcessId,
+        std::sync::mpsc::Receiver<OutputFrame>,
+        KillGroupOnDrop,
+    ) {
+        let id = supervisor
+            .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", script]))
+            .expect("spawning sh must succeed");
+        let group = KillGroupOnDrop(id.0);
+        let frames = supervisor.subscribe(id).expect("subscribe must succeed");
+        (id, frames, group)
+    }
+
+    /// Block until the child printed `ready`, its SIGTERM disposition set.
+    fn wait_for_ready(frames: &std::sync::mpsc::Receiver<OutputFrame>) {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match frames.recv_timeout(left) {
+                Ok(OutputFrame {
+                    payload: FramePayload::Text { text, .. },
+                    ..
+                }) if text == "ready" => return,
+                Ok(_) => {}
+                Err(error) => panic!("no ready frame: {error}"),
+            }
+        }
+    }
+
+    /// Every `State` frame the receiver yields until its channel closes.
+    fn drain_states(frames: &std::sync::mpsc::Receiver<OutputFrame>) -> Vec<ProcessTerminalState> {
+        let mut states = Vec::new();
+        while let Ok(frame) = frames.recv_timeout(Duration::from_secs(5)) {
+            if let FramePayload::State(state) = frame.payload {
+                states.push(state);
+            }
+        }
+        states
+    }
+
+    /// `observe` until the child is terminal, at most 10 s.
+    fn observe_until_terminal(
+        supervisor: &TokioProcessSupervisor,
+        id: ProcessId,
+    ) -> ProcessTerminalState {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            match supervisor.observe(id) {
+                Some(ProcessStatus::Terminal(state)) => return state,
+                other => assert!(Instant::now() < end, "never terminal: {other:?}"),
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The reaper stalls, so an `observe` reaps the `SIGKILLed` child before
+    /// the stop's own poll does: it records `Killed`, and so do the stop,
+    /// the entry and the one `State` frame. Before, `observe` recorded the
+    /// bare signal exit and the stop returned it.
+    #[test]
+    fn an_observe_that_reaps_the_killed_child_first_records_killed() {
+        let mut supervisor = TokioProcessSupervisor::build_with(None, STALLED);
+        let (id, frames, _group) = spawn_sh(&mut supervisor, IGNORES_SIGTERM);
+        wait_for_ready(&frames);
+        let gate = GatedKill::new(id.0);
+
+        let mut killer = supervisor.clone();
+        let stop = std::thread::spawn(move || killer.stop(id, Duration::from_millis(200)));
+        gate.wait_until_reached();
+
+        // The stop has sent SIGKILL and is paused before its own poll.
+        let observed = observe_until_terminal(&supervisor, id);
+        assert_eq!(
+            observed,
+            ProcessTerminalState::Killed,
+            "the observe that reaped the killed child"
+        );
+
+        gate.open();
+        let stopped = stop
+            .join()
+            .expect("the stop must not panic")
+            .expect("stop must return a result");
+        assert_eq!(stopped, ProcessTerminalState::Killed, "the stop's report");
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Terminal(ProcessTerminalState::Killed)),
+            "the recorded state"
+        );
+        assert_eq!(
+            drain_states(&frames),
+            vec![ProcessTerminalState::Killed],
+            "exactly one State frame"
+        );
+    }
+
+    /// A second stop, still inside its graceful budget, reaps the child the
+    /// first stop `SIGKILL`ed: its graceful poll must not record the bare
+    /// signal exit either.
+    #[test]
+    fn a_concurrent_stops_graceful_poll_that_reaps_the_killed_child_records_killed() {
+        let mut supervisor = TokioProcessSupervisor::new();
+        let stopping = std::sync::Arc::clone(&supervisor.inner.stopping);
+        let (id, frames, _group) = spawn_sh(&mut supervisor, IGNORES_SIGTERM);
+        wait_for_ready(&frames);
+        let gate = GatedKill::new(id.0);
+
+        let mut first = supervisor.clone();
+        let first = std::thread::spawn(move || first.stop(id, Duration::from_millis(500)));
+        let end = Instant::now() + Duration::from_secs(10);
+        while !stopping.lock().expect("stopping poisoned").contains(&id) {
+            assert!(Instant::now() < end, "the first stop must register");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut second = supervisor.clone();
+        let second = std::thread::spawn(move || second.stop(id, Duration::from_secs(20)));
+
+        // The first stop kills at its deadline and pauses; the second, still
+        // polling for a graceful end, reaps the dead child meanwhile.
+        gate.wait_until_reached();
+        let end = Instant::now() + Duration::from_secs(10);
+        while !second.is_finished() {
+            assert!(Instant::now() < end, "the second stop must reap the child");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let second = second
+            .join()
+            .expect("the second stop must not panic")
+            .expect("the second stop must return a result");
+        assert_eq!(second, ProcessTerminalState::Killed, "the reaping stop");
+
+        gate.open();
+        let first = first
+            .join()
+            .expect("the first stop must not panic")
+            .expect("the first stop must return a result");
+        assert_eq!(first, ProcessTerminalState::Killed, "the killing stop");
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Terminal(ProcessTerminalState::Killed)),
+            "the recorded state"
+        );
+        assert_eq!(
+            drain_states(&frames),
+            vec![ProcessTerminalState::Killed],
+            "exactly one State frame"
+        );
+    }
+
+    /// The reaper's own reap of a child a stop killed is `Killed` too.
+    #[test]
+    fn the_reaper_records_killed_for_a_child_a_stop_killed() {
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "kill -9 $$"])
+            .status()
+            .expect("running sh");
+        assert_eq!(status.code(), None, "a signal exit has no code");
+        let id = ProcessId(1);
+        assert_eq!(
+            super::reaped_or_killed(id, status, &(), true),
+            ProcessTerminalState::Killed
+        );
+        assert_eq!(
+            super::reaped_or_killed(id, status, &(), false),
+            ProcessTerminalState::Exited { code: None },
+            "without a kill, the bare signal exit stands"
+        );
+    }
+
+    /// Unchanged: a child that ends on the stop's SIGTERM within the
+    /// deadline is `Exited`, with its code when the OS reports one.
+    #[test]
+    fn a_child_that_ends_on_sigterm_within_the_deadline_still_reports_exited() {
+        let mut supervisor = TokioProcessSupervisor::new();
+        let script = "trap 'exit 3' TERM; echo ready; while :; do sleep 0.05; done";
+        let (id, frames, _group) = spawn_sh(&mut supervisor, script);
+        wait_for_ready(&frames);
+
+        let stopped = supervisor
+            .stop(id, Duration::from_secs(10))
+            .expect("stop must return a result");
+        assert_eq!(stopped, ProcessTerminalState::Exited { code: Some(3) });
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Terminal(ProcessTerminalState::Exited {
+                code: Some(3)
+            }))
+        );
+        assert_eq!(
+            drain_states(&frames),
+            vec![ProcessTerminalState::Exited { code: Some(3) }]
+        );
+    }
+
+    /// Unchanged: a child killed from outside with no stop in progress keeps
+    /// the bare signal exit its reap shows.
+    #[test]
+    fn a_self_exit_with_no_stop_is_unchanged() {
+        let mut supervisor = TokioProcessSupervisor::new();
+        let (id, frames, _group) = spawn_sh(&mut supervisor, IGNORES_SIGTERM);
+        wait_for_ready(&frames);
+
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(id.0).expect("pid fits in i32"));
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).expect("kill the child");
+        assert_eq!(
+            observe_until_terminal(&supervisor, id),
+            ProcessTerminalState::Exited { code: None }
+        );
+        assert_eq!(
+            drain_states(&frames),
+            vec![ProcessTerminalState::Exited { code: None }]
+        );
     }
 }
