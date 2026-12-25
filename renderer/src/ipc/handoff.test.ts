@@ -623,6 +623,49 @@ describe('handoffListClaimed', () => {
     await expect(handoffListClaimed()).resolves.toEqual(listed)
   })
 
+  it('reads a claim that did not finish as an uncertain row with its reason', async () => {
+    const row = {
+      kind: 'interrupted',
+      handoffId: HID,
+      agent: 'claude-code',
+      managedRef: REF,
+      worktreeDisplayPath: '/home/u/repo-handoffs/half',
+      worktreePresent: true,
+      state: 'uncertain',
+      reason: 'claim-raced',
+      recordedState: 'published-unverified',
+      createdUnixSeconds: 1_796_126_400,
+    }
+    const listed = { ...CLAIMED_LIST, handoffs: [row] }
+    answer('handoff_list_claimed', listed)
+
+    await expect(handoffListClaimed()).resolves.toEqual(listed)
+  })
+
+  it.each([
+    ['state', 'claimed'],
+    ['reason', 'nope'],
+    ['recordedState', 'claimed'],
+    ['worktreePresent', 'yes'],
+  ])('refuses a claim that did not finish with a bad %s', async (field, value) => {
+    const row = {
+      kind: 'interrupted',
+      handoffId: HID,
+      agent: 'claude-code',
+      managedRef: REF,
+      worktreeDisplayPath: '/home/u/repo-handoffs/half',
+      worktreePresent: true,
+      state: 'uncertain',
+      reason: 'claim-raced',
+      recordedState: 'uncertain',
+      createdUnixSeconds: 1_796_126_400,
+      [field]: value,
+    }
+    answer('handoff_list_claimed', { ...CLAIMED_LIST, handoffs: [row] })
+
+    expect(await malformedField(handoffListClaimed())).toBe(`handoffs[0].${field}`)
+  })
+
   it('invokes handoff_list_claimed with no arguments and returns every claimed handoff', async () => {
     const calls = answer('handoff_list_claimed', CLAIMED_LIST)
 

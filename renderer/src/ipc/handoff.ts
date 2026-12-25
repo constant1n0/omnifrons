@@ -343,9 +343,30 @@ export interface HandoffUnreadableEntry {
   reason: HandoffUnreadableReason
 }
 
+/**
+ * A claim that began on this device and did not finish (#353): never a claimed handoff. It is always `uncertain`
+ * with its `reason`; `recordedState` is what the record says (`published-unverified` for a claim stopped before it
+ * was journaled further, or `uncertain`). Nothing in the panel completes or discards it.
+ */
+export interface HandoffInterruptedEntry {
+  kind: 'interrupted'
+  handoffId: string
+  agent: string
+  managedRef: string
+  /** The worktree the claim created, for display only. */
+  worktreeDisplayPath: string
+  /** The worktree is still there. */
+  worktreePresent: boolean
+  state: 'uncertain'
+  reason: HandoffUncertainReason
+  recordedState: 'published-unverified' | 'uncertain'
+  /** When the handoff was prepared. */
+  createdUnixSeconds: number
+}
+
 export interface HandoffClaimedList {
   schema: 'omnifrons.handoff-claimed/1'
-  handoffs: (HandoffClaimedEntry | HandoffUnreadableEntry)[]
+  handoffs: (HandoffClaimedEntry | HandoffInterruptedEntry | HandoffUnreadableEntry)[]
 }
 
 /** One handoff ref the upstream remote advertises; `stale` past the 7-day cleanup age (S8). */
@@ -1149,7 +1170,21 @@ export async function handoffListClaimed(): Promise<HandoffClaimedList> {
       schema: 'omnifrons.handoff-claimed/1' as const,
       handoffs: r.list(body.handoffs, 'handoffs', (value, field) => {
         const claimed = r.object(value, field)
-        const kind = r.token(claimed.kind, at(field, 'kind'), ['claimed', 'unreadable'] as const)
+        const kind = r.token(claimed.kind, at(field, 'kind'), ['claimed', 'interrupted', 'unreadable'] as const)
+        if (kind === 'interrupted') {
+          return {
+            kind,
+            handoffId: r.text(claimed.handoffId, at(field, 'handoffId'), isHandoffId),
+            agent: r.text(claimed.agent, at(field, 'agent'), isAgent),
+            managedRef: r.text(claimed.managedRef, at(field, 'managedRef'), isManagedRef),
+            worktreeDisplayPath: r.text(claimed.worktreeDisplayPath, at(field, 'worktreeDisplayPath')),
+            worktreePresent: r.flag(claimed.worktreePresent, at(field, 'worktreePresent')),
+            state: r.token(claimed.state, at(field, 'state'), ['uncertain'] as const),
+            reason: r.token(claimed.reason, at(field, 'reason'), HANDOFF_UNCERTAIN_REASONS),
+            recordedState: r.token(claimed.recordedState, at(field, 'recordedState'), ['published-unverified', 'uncertain'] as const),
+            createdUnixSeconds: r.count(claimed.createdUnixSeconds, at(field, 'createdUnixSeconds')),
+          }
+        }
         if (kind === 'unreadable') {
           return {
             kind,

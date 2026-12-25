@@ -28,6 +28,7 @@ use omnifrons_domain::handoff::ids::{
     GitObjectId, HandoffId, LogicalAgentId, ManagedRef, ProjectIdentity,
 };
 use omnifrons_domain::handoff::manifest::ChangeKind;
+use omnifrons_domain::handoff::state::HandoffState;
 use omnifrons_domain::handoff::vector::StateVector;
 use omnifrons_domain::switch_brief::{WorktreeCondition, compose_prompt, render_resume_brief};
 
@@ -39,7 +40,7 @@ use crate::switch_check::{SwitchCheck, switch_check};
 use super::git_port::{CandidateBuild, GitFailure, StatusFacts, WorktreeEntry};
 use super::message;
 use super::receiver::{Received, advertised_on_remote, read_received, received_ref, validate};
-use super::record::{ReceivedRecord, ReleasedMark, ResumeMark, ResumeRelease};
+use super::record::{ReceivedRecord, ReleasedMark, ResumeMark, ResumeRelease, UncertainReason};
 use super::store::{Role, Terminal};
 use super::{HandoffError, HandoffPorts, InvalidHandoff, project_of, repository};
 
@@ -300,11 +301,41 @@ pub struct UnreadableClaim {
     pub reason: UnreadableReason,
 }
 
+/// A claim that began on this device and never ended: its record names the
+/// worktree the claim created and no terminal `claimed` marker was written.
+/// It is not a claimed handoff. The claim's remote delete may have landed
+/// (or been another device's) with its answer lost, and this device cannot
+/// tell which, so the row is `uncertain` with the reason `claim-raced`
+/// (HTP-001-R15) and is never completed from here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedClaim {
+    /// The handoff.
+    pub handoff: HandoffId,
+    /// The logical agent that handed off.
+    pub agent: LogicalAgentId,
+    /// The worktree the claim created.
+    pub worktree: PathBuf,
+    /// Whether Git still finds a checkout at `worktree`.
+    pub worktree_present: bool,
+    /// The state the record holds: `published-unverified` for a claim that
+    /// stopped before the record said more (a kill after the remote delete
+    /// and before it was journaled), or `uncertain` once a retry found the
+    /// ref gone or elsewhere.
+    pub recorded: HandoffState,
+    /// Why the claim is `uncertain`: what the record names, else
+    /// [`UncertainReason::ClaimRaced`].
+    pub reason: UncertainReason,
+    /// When the handoff was prepared, from its id.
+    pub created_unix_seconds: u64,
+}
+
 /// One row of [`list_claimed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimedItem {
     /// A claimed handoff of this project.
     Ready(ClaimedSummary),
+    /// A claim that did not finish: shown as `uncertain`, never as claimed.
+    Interrupted(InterruptedClaim),
     /// A claimed record that cannot be used.
     Unreadable(UnreadableClaim),
 }
@@ -335,6 +366,18 @@ pub fn list_claimed(
     for handoff in ports.store.list(Role::Receiver)? {
         let (record, worktree) = match classify_claimed(ports, &project, &handoff) {
             Classification::Skipped => continue,
+            Classification::Interrupted(record, worktree) => {
+                out.push(ClaimedItem::Interrupted(InterruptedClaim {
+                    created_unix_seconds: handoff.unix_seconds(),
+                    worktree_present: matches!(ports.git.worktree_head(&worktree), Ok(Some(_))),
+                    handoff,
+                    agent: record.agent,
+                    worktree,
+                    recorded: record.state,
+                    reason: record.reason.unwrap_or(UncertainReason::ClaimRaced),
+                }));
+                continue;
+            }
             Classification::Unreadable(reason, _) => {
                 out.push(ClaimedItem::Unreadable(UnreadableClaim { handoff, reason }));
                 continue;
@@ -369,6 +412,8 @@ enum Classification {
     Skipped,
     /// A claimed record that cannot be used, and why.
     Unreadable(UnreadableReason, Cause),
+    /// A claim that began and never ended, with the worktree it names.
+    Interrupted(Box<ReceivedRecord>, PathBuf),
     /// A claimed record of this project, with the worktree it names.
     Readable(Box<ReceivedRecord>, PathBuf),
 }
@@ -415,7 +460,9 @@ fn classify_claimed(
     };
     match ports.store.terminal(Role::Receiver, handoff) {
         Ok(Some(Terminal::Claimed)) => {}
-        Ok(_) | Err(super::HandoffStoreError::NotFound) => return Classification::Skipped,
+        // No terminal marker: a claim that began is an interrupted one.
+        Ok(None) => return interrupted(text.as_deref(), project),
+        Ok(Some(_)) | Err(super::HandoffStoreError::NotFound) => return Classification::Skipped,
         Err(error) => {
             io_failed |= error == super::HandoffStoreError::Unavailable;
             return unreadable(io_failed);
@@ -430,6 +477,27 @@ fn classify_claimed(
     match record.worktree.take() {
         Some(worktree) => Classification::Readable(Box::new(record), worktree),
         None => Classification::Unreadable(UnreadableReason::WorktreeNotRecorded, Cause::Content),
+    }
+}
+
+/// A received record with no terminal marker is a row of the claimed list
+/// only when its claim began (it names the worktree the claim created) and
+/// it is still `published-unverified` or `uncertain`: a preview alone names
+/// no worktree, and a record that does not read is the Remote list's to
+/// flag. Nothing is written.
+fn interrupted(text: Option<&str>, project: &ProjectIdentity) -> Classification {
+    let Some(Ok(mut record)) = text.map(ReceivedRecord::decode) else {
+        return Classification::Skipped;
+    };
+    let begun = matches!(
+        record.state,
+        HandoffState::PublishedUnverified | HandoffState::Uncertain
+    );
+    match record.worktree.take() {
+        Some(worktree) if begun && record.project == *project => {
+            Classification::Interrupted(Box::new(record), worktree)
+        }
+        _ => Classification::Skipped,
     }
 }
 
@@ -468,7 +536,9 @@ pub fn discard_unreadable(
         Classification::Unreadable(_, Cause::StoreIo) => {
             return Err(HandoffError::Store(super::HandoffStoreError::Unavailable));
         }
-        Classification::Readable(..) => return Err(ResumeRefusal::NotDiscardable.into()),
+        Classification::Readable(..) | Classification::Interrupted(..) => {
+            return Err(ResumeRefusal::NotDiscardable.into());
+        }
         Classification::Skipped => discard_unclaimed(ports, repo, &project, handoff)?,
     }
     Ok(())

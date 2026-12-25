@@ -32,6 +32,7 @@ import {
   type HandoffClaim,
   type HandoffClaimedEntry,
   type HandoffClaimedList,
+  type HandoffInterruptedEntry,
   type HandoffCleanupResult,
   type HandoffConsent,
   type HandoffConsentCheck,
@@ -261,6 +262,25 @@ function claimedSentence(entry: HandoffClaimedEntry): string {
     return `${RESUME_SENTENCES[entry.resume]}${history}`
   }
   return entry.worktreePresent ? 'not resumed' : 'not resumed; the worktree is gone (handoff-worktree-missing), so it cannot be resumed'
+}
+
+/** What an interrupted claim cannot tell, by the reason its row carries (HTP-001-R15). */
+const INTERRUPTED_SENTENCES: Record<HandoffUncertainReason, string> = {
+  ...UNCERTAIN_SENTENCES,
+  'claim-raced': 'this device cannot tell whether it or another device deleted the remote copy',
+}
+
+/** The row of a claim that did not finish: uncertain with its reason, where the work is, and that nothing here settles it. */
+function InterruptedRow({ entry }: { entry: HandoffInterruptedEntry }) {
+  return (
+    <li>
+      {`${entry.handoffId} (${entry.agent}, ${formatInstant(entry.createdUnixSeconds)}): ${entry.state} (reason: ${entry.reason}). The claim did not finish and is not claimed: ${INTERRUPTED_SENTENCES[entry.reason]}. The worktree at `}
+      <PlainTextLine text={entry.worktreeDisplayPath} />
+      {entry.worktreePresent
+        ? " holds the handoff's files: keep working there, or leave it. Nothing here completes or discards this claim."
+        : ' is gone.'}
+    </li>
+  )
 }
 
 /** A claimed handoff is resumed from its row only while it was never resumed, its worktree is still there and it is not known to lack a resume vector. */
@@ -1583,7 +1603,12 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
         {claimedList !== null && (
           <FactList label="Claimed handoff list">
             {claimedList.handoffs.map((entry) =>
-              entry.kind === 'unreadable' ? (
+              entry.kind === 'interrupted' ? (
+                /* A claim stopped before its delete was journaled whose ref the remote still advertises is retried from the remote list. */
+                entry.recordedState !== 'uncertain' && remoteList?.handoffs.some((remote) => remote.handoffId === entry.handoffId) ? null : (
+                  <InterruptedRow key={entry.handoffId} entry={entry} />
+                )
+              ) : entry.kind === 'unreadable' ? (
                 <li key={entry.handoffId}>
                   {`${entry.handoffId}: ${UNREADABLE_SENTENCES[entry.reason]}.`}
                   {/* A read that failed right now may pass later, so the store refuses to set the record aside. */}

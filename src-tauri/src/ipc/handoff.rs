@@ -3706,6 +3706,53 @@ mod tests {
         );
     }
 
+    /// A claim that did not finish is a row of its own on the wire: always
+    /// `uncertain`, with its reason and what the record says, never `claimed`.
+    #[test]
+    fn an_interrupted_claim_is_an_uncertain_row_with_its_reason() {
+        use omnifrons_app::handoff::record::UncertainReason;
+        use omnifrons_app::handoff::{ClaimedItem, InterruptedClaim};
+        use omnifrons_domain::handoff::ids::LogicalAgentId;
+        use omnifrons_domain::handoff::state::HandoffState;
+
+        use crate::ipc::dto::HandoffClaimedListDto;
+
+        let row = |recorded| {
+            ClaimedItem::Interrupted(InterruptedClaim {
+                handoff: handoff_id(),
+                agent: LogicalAgentId::new("claude-code").expect("agent"),
+                worktree: std::path::PathBuf::from("/work/claimed"),
+                worktree_present: true,
+                recorded,
+                reason: UncertainReason::ClaimRaced,
+                created_unix_seconds: 1_790_000_000,
+            })
+        };
+        let wire = json_of(&HandoffClaimedListDto::from_claimed(&[
+            row(HandoffState::PublishedUnverified),
+            row(HandoffState::Uncertain),
+        ]));
+        let ref_name = format!("refs/omnifrons/handoffs/claude-code/{}", handoff_id());
+        let expected = |recorded: &str| {
+            json!({
+                "kind": "interrupted",
+                "handoffId": handoff_id().as_str(),
+                "agent": "claude-code",
+                "managedRef": ref_name,
+                "worktreeDisplayPath": "/work/claimed",
+                "worktreePresent": true,
+                "state": "uncertain",
+                "reason": "claim-raced",
+                "recordedState": recorded,
+                "createdUnixSeconds": 1_790_000_000,
+            })
+        };
+        assert_eq!(
+            wire["handoffs"],
+            json!([expected("published-unverified"), expected("uncertain")])
+        );
+    }
+
     /// A handoff whose received record this version cannot use is still a
     /// row of the remote listing: no `received` state, its `unreadable`
     /// reason, and nothing that carries a path.

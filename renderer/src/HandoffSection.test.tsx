@@ -13,6 +13,7 @@ import { HandoffSection, type HandoffResumeAnswer, type HandoffResumeRequest } f
 import type {
   HandoffApprove,
   HandoffClaimedEntry,
+  HandoffInterruptedEntry,
   HandoffClaimedList,
   HandoffConsent,
   HandoffPrepare,
@@ -1775,6 +1776,71 @@ describe('HandoffSection resume after a claim (S3, S2)', () => {
       expect(rows[4]).toContain('resume cancelled')
       expect(rows[5]).toContain('the worktree is gone (handoff-worktree-missing)')
       expect(calls.map((call) => call.cmd)).toEqual(['handoff_list_claimed'])
+    })
+
+    describe('a claim that did not finish (#353)', () => {
+      const ID_HALF = '20261201T130000Z-00000000000000d1'
+      const ID_RACED = '20261201T130000Z-00000000000000d2'
+      const interrupted = (id: string, recordedState: HandoffInterruptedEntry['recordedState'], present = true): HandoffInterruptedEntry => ({
+        kind: 'interrupted',
+        handoffId: id,
+        agent: 'claude-code',
+        managedRef: `refs/omnifrons/handoffs/claude-code/${id}`,
+        worktreeDisplayPath: `/home/u/repo-handoffs/${id}`,
+        worktreePresent: present,
+        state: 'uncertain',
+        reason: 'claim-raced',
+        recordedState,
+        createdUnixSeconds: 1_796_126_400,
+      })
+
+      it('shows it as uncertain with its reason, where the work is and what can be done, never as claimed', async () => {
+        mount(
+          answers({
+            handoff_list_claimed: {
+              ...LISTED,
+              handoffs: [entry(HID, null), interrupted(ID_HALF, 'published-unverified'), interrupted(ID_RACED, 'uncertain', false)],
+            },
+          }),
+        )
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+
+        const rows = items('Claimed handoff list')
+        expect(rows).toHaveLength(3)
+        expect(rows[0]).toContain('not resumed')
+        expect(rows[1]).toBe(
+          `${ID_HALF} (claude-code, 2026-12-01T12:00:00Z): uncertain (reason: claim-raced). The claim did not finish and is not claimed: ` +
+            'this device cannot tell whether it or another device deleted the remote copy. ' +
+            `The worktree at /home/u/repo-handoffs/${ID_HALF} holds the handoff's files: keep working there, or leave it. ` +
+            'Nothing here completes or discards this claim.',
+        )
+        expect(rows[2]).toContain('uncertain (reason: claim-raced). The claim did not finish and is not claimed')
+        expect(rows[2]).toContain(`The worktree at /home/u/repo-handoffs/${ID_RACED} is gone.`)
+        expect(screen.queryByRole('button', { name: new RegExp(ID_HALF) })).toBeNull()
+        expect(screen.queryByRole('button', { name: new RegExp(ID_RACED) })).toBeNull()
+        expect(screen.getAllByRole('button', { name: /with claude-code$/ })).toHaveLength(1)
+      })
+
+      it('leaves a claim whose remote copy is still advertised to the Remote list, which retries it', async () => {
+        mount(
+          answers({
+            handoff_list_remote: REMOTE_LIST,
+            handoff_list_claimed: {
+              ...LISTED,
+              handoffs: [interrupted(HID, 'published-unverified'), interrupted(ID_RACED, 'uncertain')],
+            },
+          }),
+        )
+        await screen.findByRole('region', { name: 'Claimed handoffs' })
+        expect(items('Claimed handoff list')).toHaveLength(2)
+
+        fireEvent.click(button('List remote handoffs'))
+        await screen.findByRole('button', { name: `Preview ${HID}` })
+
+        const rows = items('Claimed handoff list')
+        expect(rows).toHaveLength(1)
+        expect(rows[0]).toContain(ID_RACED)
+      })
     })
 
     it('shows an unreadable claimed record as a row with its reason and a Discard button, and the other rows work', async () => {

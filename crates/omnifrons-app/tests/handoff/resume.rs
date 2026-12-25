@@ -700,7 +700,7 @@ fn ready(items: Vec<ClaimedItem>) -> Vec<omnifrons_app::handoff::ClaimedSummary>
         .into_iter()
         .map(|item| match item {
             ClaimedItem::Ready(summary) => summary,
-            ClaimedItem::Unreadable(entry) => panic!("unexpected unreadable entry {entry:?}"),
+            other => panic!("unexpected entry {other:?}"),
         })
         .collect()
 }
@@ -991,7 +991,7 @@ fn one_unreadable_claimed_record_is_a_row_and_the_others_are_still_listed() {
         .iter()
         .filter_map(|item| match item {
             ClaimedItem::Unreadable(entry) => Some((entry.handoff.clone(), entry.reason)),
-            ClaimedItem::Ready(_) => None,
+            ClaimedItem::Ready(_) | ClaimedItem::Interrupted(_) => None,
         })
         .collect();
     assert_eq!(
@@ -1052,7 +1052,7 @@ fn unreadable_ids(pair: &Pair) -> Vec<HandoffId> {
         .into_iter()
         .filter_map(|item| match item {
             ClaimedItem::Unreadable(entry) => Some(entry.handoff),
-            ClaimedItem::Ready(_) => None,
+            ClaimedItem::Ready(_) | ClaimedItem::Interrupted(_) => None,
         })
         .collect()
 }

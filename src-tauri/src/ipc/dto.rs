@@ -5203,6 +5203,22 @@ pub enum HandoffClaimedDto {
         carries_vector: Option<bool>,
         created_unix_seconds: u64,
     },
+    /// A claim that began on this device and did not finish. It is never a
+    /// claimed handoff: `state` is always `uncertain` with the `reason` the
+    /// record names or `claim-raced`, and `recorded_state` is what the
+    /// record says (`published-unverified` for a claim stopped before it was
+    /// journaled further, or `uncertain`).
+    Interrupted {
+        handoff_id: String,
+        agent: String,
+        managed_ref: String,
+        worktree_display_path: String,
+        worktree_present: bool,
+        state: &'static str,
+        reason: &'static str,
+        recorded_state: &'static str,
+        created_unix_seconds: u64,
+    },
     Unreadable {
         handoff_id: String,
         reason: &'static str,
@@ -5249,6 +5265,18 @@ impl HandoffClaimedListDto {
                             .map(|released| released.previous.as_str()),
                         carries_vector: summary.carries_vector,
                         created_unix_seconds: summary.created_unix_seconds,
+                    },
+                    ClaimedItem::Interrupted(claim) => HandoffClaimedDto::Interrupted {
+                        handoff_id: claim.handoff.as_str().to_string(),
+                        agent: claim.agent.as_str().to_string(),
+                        managed_ref: ManagedRef::new(claim.agent.clone(), claim.handoff.clone())
+                            .to_string(),
+                        worktree_display_path: claim.worktree.to_string_lossy().into_owned(),
+                        worktree_present: claim.worktree_present,
+                        state: omnifrons_domain::handoff::state::HandoffState::Uncertain.as_str(),
+                        reason: claim.reason.as_str(),
+                        recorded_state: claim.recorded.as_str(),
+                        created_unix_seconds: claim.created_unix_seconds,
                     },
                     ClaimedItem::Unreadable(entry) => HandoffClaimedDto::Unreadable {
                         handoff_id: entry.handoff.as_str().to_string(),

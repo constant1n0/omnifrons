@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use omnifrons_app::handoff::record::{ReceivedRecord, UncertainReason};
 use omnifrons_app::handoff::store::{Role, Terminal};
 use omnifrons_app::handoff::{
-    ClaimRequest, HandoffError, HandoffStore, HandoffStoreError, InvalidHandoff, RemoteRejection,
-    ResumeRefusal, StaleCleanup, UnreadableReason, claim, cleanup_stale, discard_unreadable,
-    list_remote, publish, receive_preview,
+    ClaimRequest, ClaimedItem, HandoffError, HandoffStore, HandoffStoreError, InvalidHandoff,
+    RemoteRejection, ResumeRefusal, StaleCleanup, UnreadableReason, claim, cleanup_stale,
+    discard_unreadable, list_claimed, list_remote, publish, receive_preview,
 };
 use omnifrons_domain::handoff::ids::{GitObjectId, HandoffId, ManagedRef, ProjectIdentity};
 use omnifrons_domain::handoff::state::HandoffState;
@@ -857,6 +857,121 @@ fn a_lost_answer_to_the_remote_delete_ends_uncertain_not_claimed() {
     );
     let key = ("received", pair.id.clone());
     assert_eq!(pair.receiver.store.terminals.borrow().get(&key), None);
+}
+
+/// The receiver's claimed list, as rows.
+fn claimed_rows(pair: &Pair) -> Vec<ClaimedItem> {
+    list_claimed(&pair.receiver.ports(), pair.receiver.repo()).expect("list claimed")
+}
+
+#[test]
+fn a_claim_killed_after_the_remote_delete_is_listed_as_uncertain_never_as_claimed() {
+    // The kill lands after the remote ref is deleted and before the record
+    // says so: a worktree, `remote_deleted=false`, no terminal marker, and
+    // no remote ref for the Remote list to show (#353).
+    let pair = Pair::new();
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+    pair.receiver
+        .git
+        .fail_once("delete_remote_ref", When::After);
+    assert!(matches!(
+        claim(&pair.receiver.ports(), pair.claim_request()),
+        Err(HandoffError::Git(_))
+    ));
+    assert_eq!(pair.on_remote(), None, "the remote ref is gone");
+    let record = received(&pair);
+    assert!(record.worktree.is_some() && !record.remote_deleted);
+    let before = pair
+        .receiver
+        .store
+        .records
+        .borrow()
+        .get(&("received", pair.id.clone()))
+        .cloned();
+
+    let rows = claimed_rows(&pair);
+
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let ClaimedItem::Interrupted(row) = &rows[0] else {
+        panic!("not listed as an interrupted claim: {rows:?}");
+    };
+    assert_eq!(row.handoff, pair.id);
+    assert_eq!(Some(&row.worktree), record.worktree.as_ref());
+    assert!(row.worktree_present);
+    assert_eq!(row.recorded, HandoffState::PublishedUnverified);
+    assert_eq!(row.reason, UncertainReason::ClaimRaced);
+    assert_eq!(
+        pair.receiver
+            .store
+            .records
+            .borrow()
+            .get(&("received", pair.id.clone()))
+            .cloned(),
+        before,
+        "listing writes nothing"
+    );
+}
+
+#[test]
+fn a_claim_that_ended_claim_raced_is_listed_as_uncertain_with_its_reason() {
+    let pair = Pair::new();
+    receive_preview(
+        &pair.receiver.ports(),
+        pair.receiver.repo(),
+        &pair.managed(),
+    )
+    .expect("preview");
+    pair.receiver
+        .git
+        .reject_once("delete_remote_ref", RemoteRejection::StaleLease);
+    assert_eq!(
+        claim(&pair.receiver.ports(), pair.claim_request()),
+        Err(HandoffError::Uncertain(UncertainReason::ClaimRaced))
+    );
+
+    let rows = claimed_rows(&pair);
+
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let ClaimedItem::Interrupted(row) = &rows[0] else {
+        panic!("not listed as an interrupted claim: {rows:?}");
+    };
+    assert_eq!(row.handoff, pair.id);
+    assert_eq!(row.recorded, HandoffState::Uncertain);
+    assert_eq!(row.reason, UncertainReason::ClaimRaced);
+    assert_eq!(
+        pair.receiver
+            .store
+            .terminals
+            .borrow()
+            .get(&("received", pair.id.clone())),
+        None,
+        "still not terminal"
+    );
+}
+
+#[test]
+fn only_a_finished_claim_is_listed_as_claimed_and_a_previewed_handoff_is_not_listed() {
+    let previewed = Pair::new();
+    receive_preview(
+        &previewed.receiver.ports(),
+        previewed.receiver.repo(),
+        &previewed.managed(),
+    )
+    .expect("preview");
+    assert_eq!(claimed_rows(&previewed), Vec::new(), "a preview only");
+
+    claim(&previewed.receiver.ports(), previewed.claim_request()).expect("claim");
+    let rows = claimed_rows(&previewed);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        matches!(&rows[0], ClaimedItem::Ready(summary) if summary.handoff == previewed.id),
+        "{rows:?}"
+    );
 }
 
 #[test]
