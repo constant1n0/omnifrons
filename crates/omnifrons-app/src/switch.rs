@@ -620,7 +620,8 @@ pub fn prepare(
 /// cannot be read,
 /// [`SwitchError::CheckpointConcluded`] for a switch that already has an
 /// outcome, checked first, so a concluded switch is never planned, and so
-/// never spawned, again; [`SwitchError::CheckpointUnverified`] when the
+/// never spawned, again (its outcome is synced again first, and a store
+/// that cannot is [`SwitchError::Store`]); [`SwitchError::CheckpointUnverified`] when the
 /// integrity digest does not match, [`SwitchError::CheckpointMalformed`]
 /// for a text that is not a sealed checkpoint,
 /// [`SwitchError::ProjectMismatch`] for a workspace whose switch project
@@ -639,7 +640,17 @@ pub fn restart(
         prompt,
     } = request;
     if let Some(outcome) = ports.store.outcome(&id).map_err(SwitchError::Store)? {
-        return Err(SwitchError::CheckpointConcluded(outcome));
+        // Recording the outcome again is the store's idempotent sync of its
+        // entry: one whose directory sync failed when it was recorded is
+        // made durable by this next touch, and while it still cannot be
+        // the refusal is the store's own error (#333).
+        return match ports.store.record_outcome(&id, outcome) {
+            Ok(()) => Err(SwitchError::CheckpointConcluded(outcome)),
+            Err(CheckpointStoreError::Concluded(existing)) => {
+                Err(SwitchError::CheckpointConcluded(existing))
+            }
+            Err(error) => Err(SwitchError::Store(error)),
+        };
     }
     let started = ports.store.is_started(&id).map_err(SwitchError::Store)?;
     let text = ports.store.load(&id).map_err(SwitchError::Store)?;

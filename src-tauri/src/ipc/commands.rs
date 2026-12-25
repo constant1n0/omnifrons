@@ -36,11 +36,11 @@ use omnifrons_app::run_outbox::{
     validate_outbox_declaration,
 };
 use omnifrons_app::{
-    ApprovalStore, ApprovalStoreError, EnvPlan, ExecutableProber, FramePayload, GateDecision,
-    HarnessKind, HarnessRequest, InvalidRequest, LaunchPlan, LaunchPlanError, LaunchRequest,
-    LineAssembler, OutputFrame, ProbedExecutable, ProcessId, ProcessOutput, ProcessSupervisor,
-    ProcessTerminalState, StdinPlan, SupervisorError, TerminalChunk, TerminalNormalizer,
-    WorkspaceRoot,
+    AdapterCatalog, ApprovalStore, ApprovalStoreError, EnvPlan, ExecutableProber, FramePayload,
+    GateDecision, HarnessKind, HarnessRequest, InvalidRequest, LaunchPlan, LaunchPlanError,
+    LaunchRequest, LineAssembler, OutputFrame, ProbedExecutable, ProcessId, ProcessOutput,
+    ProcessSupervisor, ProcessTerminalState, StdinPlan, SupervisorError, TerminalChunk,
+    TerminalNormalizer, WorkspaceRoot,
 };
 use omnifrons_domain::adapter::{
     AdapterEvent, AdapterId, AgentPrompt, PromptError, TransportClass,
@@ -1589,6 +1589,16 @@ fn take_launch_ticket(
 /// these, so the answer a switch's preflight gives is the one the launch
 /// would. `progress` records the launch's stages.
 ///
+/// A switch's restart runs them twice: in its preflight, before the started
+/// mark, and again here, in the launch's own path, after it. Nothing holds
+/// the gate's answer or the launch build between the two. If the executable
+/// is replaced or revoked, or the launch no longer builds, in that narrow
+/// window, the second run refuses after the mark, and the restart records
+/// that as a failed spawn: `uncertain`, never `claimed`, which is what a
+/// refusal on the single run of the baseline gave (#333). The window is
+/// accepted, not closed: the mark must precede the spawn, and the second
+/// run is the one the spawn depends on.
+///
 /// # Errors
 ///
 /// The mapped [`DenialReason`] if the gate denies the launch; the mapped
@@ -1601,22 +1611,60 @@ async fn check_adapter_launch(
     workspace: &WorkspaceRoot,
     progress: &LaunchProgress,
 ) -> Result<(ProbedExecutable, LaunchPlan), ShellError> {
-    progress.reach("gate");
-    let decision = with_gate(
-        app.clone(),
-        || progress.failed("panicked"),
+    let state = app.state::<AdapterState>();
+    check_adapter_launch_with(
+        &state.catalog,
+        |approval_id| decide_through_gate(app.clone(), progress.clone(), approval_id),
+        adapter_id,
+        approval_id,
+        prompt,
+        workspace,
+        progress,
+    )
+    .await
+}
+
+/// The managed `LaunchGate`'s decision on `approval_id`, on a blocking
+/// thread ([`with_gate`]); a panicking task answers the launch's own
+/// `launch-panicked`.
+async fn decide_through_gate(
+    app: AppHandle,
+    progress: LaunchProgress,
+    approval_id: ApprovalId,
+) -> Result<GateDecision, ShellError> {
+    with_gate(
+        app,
+        move || progress.failed("panicked"),
         move |gate| gate.decide(approval_id),
     )
-    .await?;
-    let executable = match decision {
+    .await
+}
+
+/// [`check_adapter_launch`] over the pieces it uses instead of the app
+/// handle: the adapter `catalog` and `decide`, the gate's decision on an
+/// approval id. The shell's tests run the production steps through it with
+/// a real gate and catalog, as no `AppHandle` can be built there.
+pub(crate) async fn check_adapter_launch_with<Decide, DecideFut>(
+    catalog: &AdapterCatalog,
+    decide: Decide,
+    adapter_id: &AdapterId,
+    approval_id: ApprovalId,
+    prompt: AgentPrompt,
+    workspace: &WorkspaceRoot,
+    progress: &LaunchProgress,
+) -> Result<(ProbedExecutable, LaunchPlan), ShellError>
+where
+    Decide: FnOnce(ApprovalId) -> DecideFut,
+    DecideFut: std::future::Future<Output = Result<GateDecision, ShellError>>,
+{
+    progress.reach("gate");
+    let executable = match decide(approval_id).await? {
         GateDecision::Allowed { executable, .. } => executable,
         GateDecision::Denied(reason) => return Err(ShellError::from(reason)),
     };
 
     progress.reach("launch-plan");
-    let state = app.state::<AdapterState>();
-    let adapter = state
-        .catalog
+    let adapter = catalog
         .get(adapter_id)
         .expect("adapter_id was already validated via AdapterId::parse against the catalog");
     let request = LaunchRequest {
@@ -1646,25 +1694,61 @@ pub(crate) async fn preflight_adapter_launch(
     prompt: AgentPrompt,
 ) -> Result<(), ShellError> {
     bounded_preflight(LAUNCH_BUDGET, move |progress| async move {
-        let workspace = active_workspace(&app)?;
-        check_adapter_launch(
-            &app,
+        let adapter_state = app.state::<AdapterState>();
+        let policy_store = app.state::<OutboxState>().policy_store;
+        run_launch_preflight(
+            &adapter_state,
+            policy_store,
+            |approval_id| decide_through_gate(app.clone(), progress.clone(), approval_id),
             &adapter_id,
             approval_id,
             prompt,
-            &workspace,
             &progress,
         )
-        .await?;
-        let store = app.state::<OutboxState>().policy_store;
-        run_blocking(
-            || progress.failed("panicked"),
-            move || load_outbox_policy(&store, &workspace),
-        )
-        .await?
-        .map(|_policy| ())
+        .await
     })
     .await
+}
+
+/// The body of [`preflight_adapter_launch`] over the pieces it uses
+/// instead of the app handle: the managed `adapter_state`, the outbox's
+/// `policy_store` and `decide`, the gate's decision on an approval id. It
+/// holds no state and creates nothing: the run subdirectory is prepared
+/// only by the launch.
+///
+/// # Errors
+///
+/// As [`preflight_adapter_launch`], within no budget of its own.
+pub(crate) async fn run_launch_preflight<Decide, DecideFut>(
+    adapter_state: &AdapterState,
+    policy_store: JsonOutboxPolicyStore,
+    decide: Decide,
+    adapter_id: &AdapterId,
+    approval_id: ApprovalId,
+    prompt: AgentPrompt,
+    progress: &LaunchProgress,
+) -> Result<(), ShellError>
+where
+    Decide: FnOnce(ApprovalId) -> DecideFut,
+    DecideFut: std::future::Future<Output = Result<GateDecision, ShellError>>,
+{
+    let workspace = active_workspace_in(adapter_state)?;
+    check_adapter_launch_with(
+        &adapter_state.catalog,
+        decide,
+        adapter_id,
+        approval_id,
+        prompt,
+        &workspace,
+        progress,
+    )
+    .await?;
+    run_blocking(
+        || progress.failed("panicked"),
+        move || load_outbox_policy(&policy_store, &workspace),
+    )
+    .await?
+    .map(|_policy| ())
 }
 
 /// Runs `check`, a preflight of a launch, under the launch's own watchdog
@@ -1740,6 +1824,9 @@ async fn spawn_adapter_harness(
     let workspace = active_workspace(&app)?;
     let run_workspace = workspace.clone();
 
+    // The second run of these checks for a switch's restart (its preflight
+    // ran them before the started mark): a refusal here comes after the
+    // mark and is recorded as a failed spawn, `uncertain` (#333).
     let (executable, plan) =
         check_adapter_launch(&app, &adapter_id, approval_id, prompt, &workspace, progress).await?;
 

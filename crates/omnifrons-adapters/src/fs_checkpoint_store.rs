@@ -29,8 +29,11 @@
 //! fails after a whole write keeps it, since another recorder may already
 //! have been answered from it, and only tells this recorder `Unavailable`.
 //! So does a directory sync that fails once the outcome is linked: the
-//! link stays, the same outcome again syncs the directory again before it
-//! is acknowledged, and a different one is refused with `Concluded`.
+//! link stays, and any later record, the same outcome or a different one,
+//! syncs the directory again before it is answered: the same one is then
+//! acknowledged and a different one refused with `Concluded`, and while the
+//! sync still fails both are `Unavailable`, so an outcome the store
+//! reported is eventually durable (#333).
 //! A crash during that write, or on Windows a reader holding the file open
 //! when a failed write removes it, leaves a partial token, which reads as
 //! `Unavailable` until the checkpoint is pruned. A link or create that
@@ -378,7 +381,11 @@ impl FsCheckpointStore {
         }
         match read_outcome(&target)? {
             Some(existing) if existing == outcome => durable(),
-            Some(existing) => Err(CheckpointStoreError::Concluded(existing)),
+            // The first outcome stands, but the refusal is answered only
+            // once its entry is durable too: whoever touches an outcome
+            // whose directory sync failed (#333) syncs it again, so it is
+            // eventually durable. Until then the refusal is `Unavailable`.
+            Some(existing) => durable().and(Err(CheckpointStoreError::Concluded(existing))),
             // Taken when linked or created, gone since: a prune, or a
             // fallback create whose write failed, removed it, so what it
             // held is unknown.
@@ -914,6 +921,15 @@ mod tests {
         assert_eq!(store.mark_started(&id), Ok(()), "a working sync");
     }
 
+    /// How many times [`counting_dir_sync`] ran.
+    static SYNCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A directory sync that works and counts itself.
+    fn counting_dir_sync(dir: &Path) -> std::io::Result<()> {
+        SYNCS.fetch_add(1, Ordering::SeqCst);
+        super::try_sync_dir(dir)
+    }
+
     /// A directory sync that fails.
     fn failing_dir_sync(_: &Path) -> std::io::Result<()> {
         Err(ErrorKind::Other.into())
@@ -1062,9 +1078,9 @@ mod tests {
             "the same outcome again, still not durable"
         );
         assert_eq!(
-            store.record_outcome_with(&id, SwitchOutcome::Claimed, failing),
+            store.record_outcome(&id, SwitchOutcome::Claimed),
             Err(CheckpointStoreError::Concluded(SwitchOutcome::Aborted)),
-            "a different outcome is refused with the first one, whatever the sync"
+            "a different outcome is refused with the first one once its entry is durable"
         );
         assert_eq!(
             store.record_outcome(&id, SwitchOutcome::Aborted),
@@ -1072,6 +1088,55 @@ mod tests {
             "a retry with a working sync answers the same outcome"
         );
         assert_eq!(store.outcome(&id), Ok(Some(SwitchOutcome::Aborted)));
+    }
+
+    /// #333: an outcome whose directory entry was never synced is synced
+    /// by whatever touches it next, a different outcome included. While the
+    /// sync still fails the answer is `Unavailable`, not `Concluded`: the
+    /// refusal stands, but the entry is not yet known to survive a power
+    /// loss. The first outcome stays, and the next touch with a working
+    /// sync both syncs it and answers the first-wins refusal.
+    #[test]
+    fn a_different_outcome_syncs_an_unsynced_entry_before_it_is_refused() {
+        let temp = TempDir::new("outcome-dir-sync-on-conclude");
+        let store = temp.store();
+        let id = store.save("sealed").expect("save");
+        let failing = OutcomeSteps {
+            sync_dir: failing_dir_sync,
+            ..OutcomeSteps::REAL
+        };
+        assert_eq!(
+            store.record_outcome_with(&id, SwitchOutcome::Claimed, failing),
+            Err(CheckpointStoreError::Unavailable),
+            "the first outcome is linked but not durable"
+        );
+
+        assert_eq!(
+            store.record_outcome_with(&id, SwitchOutcome::Aborted, failing),
+            Err(CheckpointStoreError::Unavailable),
+            "a different outcome whose first one cannot be synced"
+        );
+        assert_eq!(
+            store.outcome(&id),
+            Ok(Some(SwitchOutcome::Claimed)),
+            "the first outcome stays"
+        );
+
+        let counting = OutcomeSteps {
+            sync_dir: counting_dir_sync,
+            ..OutcomeSteps::REAL
+        };
+        assert_eq!(
+            store.record_outcome_with(&id, SwitchOutcome::Aborted, counting),
+            Err(CheckpointStoreError::Concluded(SwitchOutcome::Claimed)),
+            "a working sync answers the first-wins refusal"
+        );
+        assert_eq!(
+            SYNCS.load(Ordering::SeqCst),
+            1,
+            "the refusal synced the directory once"
+        );
+        assert_eq!(store.outcome(&id), Ok(Some(SwitchOutcome::Claimed)));
     }
 
     /// An id counts as future-dated only beyond the margin: up to

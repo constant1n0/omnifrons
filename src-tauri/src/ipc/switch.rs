@@ -3508,4 +3508,352 @@ mod tests {
             assert_eq!(error.message, "the pending switches could not be listed");
         }
     }
+    /// #333: the production preflight, run over a real launch gate, the
+    /// real adapter catalog and the real outbox policy store, as
+    /// `preflight_adapter_launch` runs it (the `AppHandle` it takes cannot
+    /// be built in a test, so [`run_launch_preflight`] and the launch's own
+    /// [`check_adapter_launch_with`] are the pieces it is made of).
+    mod launch_preflight {
+        use super::*;
+        use crate::adapter_state::AdapterState;
+        use crate::executable_state::ExecutableState;
+        use crate::ipc::commands::{
+            LaunchProgress, check_adapter_launch_with, run_launch_preflight,
+        };
+        use omnifrons_adapters::{FsExecutableProber, JsonOutboxPolicyStore};
+        use omnifrons_app::outbox_policy::POLICY_FILE_PATH;
+        use omnifrons_app::{ExecutableProber, GateDecision, ProbeOutcome};
+        use omnifrons_domain::executable::{ApprovalId, DenialReason};
+        use omnifrons_domain::outbox::OutboxPath;
+
+        /// The approved executable, the managed launch gate over it and the
+        /// adapter state with the fixture's workspace active.
+        struct Launch {
+            fixture: Fixture,
+            executable: PathBuf,
+            gate: ExecutableState,
+            adapters: AdapterState,
+            approval: ApprovalId,
+        }
+
+        impl Launch {
+            fn new(label: &str) -> Self {
+                let fixture = Fixture::new(label);
+                let executable = fixture
+                    .root
+                    .join(if cfg!(windows) { "tool.cmd" } else { "tool" });
+                std::fs::write(&executable, b"#!/bin/sh\n").expect("executable");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+                        .expect("mode");
+                }
+                let gate = ExecutableState::open(fixture.root.join("approvals")).expect("gate");
+                let ProbeOutcome::Identity(probed) = FsExecutableProber::new().probe(&executable)
+                else {
+                    panic!("the executable probes");
+                };
+                let approval = gate
+                    .gate()
+                    .approve_candidate(probed.identity)
+                    .expect("approved")
+                    .approval_id;
+                let adapters = AdapterState::new();
+                *adapters.active_workspace.lock().expect("workspace slot") =
+                    Some(fixture.workspace());
+                Self {
+                    fixture,
+                    executable,
+                    gate,
+                    adapters,
+                    approval,
+                }
+            }
+
+            /// The gate's decision, as `decide_through_gate` takes it
+            /// without the blocking pool.
+            fn decide(
+                &self,
+                id: ApprovalId,
+            ) -> std::future::Ready<Result<GateDecision, ShellError>> {
+                std::future::ready(Ok(self.gate.gate().decide(id)))
+            }
+
+            /// The production preflight for `adapter` and `prompt`.
+            async fn preflight(
+                &self,
+                approval: ApprovalId,
+                adapter: &AdapterId,
+                prompt: &AgentPrompt,
+            ) -> Result<(), ShellError> {
+                run_launch_preflight(
+                    &self.adapters,
+                    JsonOutboxPolicyStore::new(),
+                    |id| self.decide(id),
+                    adapter,
+                    approval,
+                    prompt.clone(),
+                    &LaunchProgress::new(),
+                )
+                .await
+            }
+
+            /// The launch's own checks, as its spawn path runs them first.
+            async fn second_check(
+                &self,
+                adapter: &AdapterId,
+                prompt: &AgentPrompt,
+            ) -> Result<(), ShellError> {
+                check_adapter_launch_with(
+                    &self.adapters.catalog,
+                    |id| self.decide(id),
+                    adapter,
+                    self.approval,
+                    prompt.clone(),
+                    &self.fixture.workspace(),
+                    &LaunchProgress::new(),
+                )
+                .await
+                .map(|_| ())
+            }
+
+            /// Every path under the workspace, sorted: what a launch's
+            /// preparation would add to.
+            fn workspace_entries(&self) -> Vec<String> {
+                fn walk(dir: &std::path::Path, out: &mut Vec<String>) {
+                    for entry in std::fs::read_dir(dir).expect("dir").filter_map(Result::ok) {
+                        out.push(entry.path().display().to_string());
+                        if entry.path().is_dir() {
+                            walk(&entry.path(), out);
+                        }
+                    }
+                }
+                let mut out = Vec::new();
+                walk(&self.fixture.workspace_path(), &mut out);
+                out.sort();
+                out
+            }
+
+            fn outbox_exists(&self) -> bool {
+                self.fixture
+                    .workspace_path()
+                    .join(OutboxPath::default_path().as_path())
+                    .exists()
+            }
+        }
+
+        fn mark_file(fixture: &Fixture, id: &str) -> PathBuf {
+            fixture
+                .store
+                .dir()
+                .join(format!("{id}.{}", FsCheckpointStore::STARTED_EXTENSION))
+        }
+
+        /// A prepared switch to `target`.
+        fn prepared_to(fixture: &Fixture, target: &str) -> String {
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+            let log: Log = Log::default();
+            let tracker = RunTracker::default();
+            tracker.record_live(outgoing_run(fixture));
+            tracker.record_finished(
+                &outgoing_run(fixture).run_id,
+                Some(ProcessTerminalState::Killed),
+            );
+            let mut supervisor = FakeSupervisor::new(&log, &tracker, fixture);
+            prepare(
+                &mut supervisor,
+                &tracker,
+                &fixture.ports(&inventory),
+                SwitchRequest {
+                    workspace: fixture.workspace(),
+                    target: AdapterId::parse(target).expect("adapter"),
+                    chosen_host: None,
+                },
+                BOUNDS,
+            )
+            .expect("prepared")
+            .checkpoint_id
+        }
+
+        /// A restart of `id` whose preflight is the production one. Its
+        /// spawn step runs `window` (what changes between the preflight and
+        /// the spawn), then the launch's own checks, as the launch's spawn
+        /// path does first; it answers a process when they pass. Returns
+        /// the result and how many spawn steps ran.
+        fn restart_through(
+            launch: &Launch,
+            id: &str,
+            prompt: &str,
+            window: &dyn Fn(&Launch),
+        ) -> (Result<crate::ipc::dto::SwitchRestartDto, ShellError>, usize) {
+            let fixture = &launch.fixture;
+            let inventory = FsWorkspaceInventory::new(OutboxPath::default_path());
+            let ports = fixture.ports(&inventory);
+            let plan =
+                plan_restart(&Idle, &ports, restart_request(fixture, id, prompt)).expect("plan");
+            let spawns = RefCell::new(0_usize);
+            let tracker = RunTracker::default();
+            let slot = begin_step(&tracker).expect("slot");
+            let result = tauri::async_runtime::block_on(conclude_restart(
+                plan,
+                false,
+                slot,
+                AgentPrompt::new(prompt).expect("prompt"),
+                |adapter, prompt| {
+                    let (adapter, prompt) = (adapter.clone(), prompt.clone());
+                    async move { launch.preflight(launch.approval, &adapter, &prompt).await }
+                },
+                |plan| std::future::ready(mark_spawn(&ports, &plan)),
+                |adapter, prompt, _origin| {
+                    *spawns.borrow_mut() += 1;
+                    async move {
+                        window(launch);
+                        launch
+                            .second_check(&adapter, &prompt)
+                            .await
+                            .map(|()| ProcessIdDto(7))
+                    }
+                },
+                |plan, started| std::future::ready(record_spawn(&ports, &plan, started)),
+            ));
+            assert!(tracker.begin_switch().is_ok(), "the slot is free");
+            (result, spawns.into_inner())
+        }
+
+        /// A real gate denial, a `build_launch` error and an outbox policy
+        /// that cannot be loaded each reach `switch_restart` as their own
+        /// code, with no started mark, no outcome and no run subdirectory,
+        /// and the checkpoint stays restartable.
+        #[test]
+        fn each_real_refusal_keeps_its_own_code_and_writes_nothing() {
+            for label in ["unapproved", "changed", "launch", "outbox"] {
+                let launch = Launch::new(label);
+                let target = if label == "launch" {
+                    "pty-cli"
+                } else {
+                    "claude-code"
+                };
+                let prompt = if label == "launch" { "go\u{3}" } else { "go" };
+                let id = prepared_to(&launch.fixture, target);
+                let expected = match label {
+                    "unapproved" => ShellError::from(DenialReason::Unapproved).code,
+                    "changed" => {
+                        std::fs::write(&launch.executable, b"#!/bin/sh\nexit 1\n")
+                            .expect("replaced");
+                        ShellErrorCode::ChangedSinceApproval
+                    }
+                    "launch" => ShellErrorCode::PromptNotTypeable,
+                    _ => {
+                        let policy = launch.fixture.workspace_path().join(POLICY_FILE_PATH);
+                        std::fs::create_dir_all(policy.parent().expect("parent")).expect("dir");
+                        std::fs::write(policy, b"not a policy").expect("policy");
+                        ShellErrorCode::OutboxUnavailable
+                    }
+                };
+                let approval = if label == "unapproved" {
+                    ApprovalId(launch.approval.0 + 1000)
+                } else {
+                    launch.approval
+                };
+                let before = launch.workspace_entries();
+
+                let preflight_launch = Launch { approval, ..launch };
+                let (result, spawns) = restart_through(&preflight_launch, &id, prompt, &|_| {});
+
+                let error = result.expect_err("refused");
+                assert_eq!(error.code, expected, "{label}: its own code");
+                assert_eq!(spawns, 0, "{label}: nothing was spawned");
+                assert!(
+                    !mark_file(&preflight_launch.fixture, &id).exists(),
+                    "{label}: no started mark"
+                );
+                assert_eq!(
+                    preflight_launch.fixture.outcome(&id),
+                    None,
+                    "{label}: no outcome"
+                );
+                assert_eq!(
+                    preflight_launch.workspace_entries(),
+                    before,
+                    "{label}: nothing created in the workspace"
+                );
+                assert!(
+                    !preflight_launch.outbox_exists(),
+                    "{label}: no run subdirectory"
+                );
+            }
+        }
+
+        /// A launchable adapter passes the preflight, which holds no state
+        /// and creates nothing: no run subdirectory, the launch slot free,
+        /// and the same answer again.
+        #[test]
+        fn a_passing_real_preflight_creates_no_run_subdirectory_and_holds_no_state() {
+            let launch = Launch::new("passes");
+            let adapter = AdapterId::parse("claude-code").expect("adapter");
+            let prompt = AgentPrompt::new("go").expect("prompt");
+            let before = launch.workspace_entries();
+
+            for attempt in 0..2 {
+                let answer = tauri::async_runtime::block_on(launch.preflight(
+                    launch.approval,
+                    &adapter,
+                    &prompt,
+                ));
+                assert_eq!(answer, Ok(()), "attempt {attempt}");
+            }
+
+            assert_eq!(launch.workspace_entries(), before, "nothing created");
+            assert!(!launch.outbox_exists(), "no run subdirectory");
+            assert!(
+                launch.adapters.runs.begin_switch().is_ok(),
+                "no launch or switch slot is held"
+            );
+        }
+
+        /// #333: the launch's own checks run again after the mark. A gate
+        /// answer that changes between the preflight and the spawn (the
+        /// executable replaced, the approval revoked) refuses after the
+        /// started mark, which the restart records as a failed spawn:
+        /// `uncertain`, never `claimed`, as a refusal at the baseline's one
+        /// check did.
+        #[test]
+        fn a_gate_answer_that_changes_before_the_spawn_records_uncertain_never_claimed() {
+            for label in ["replaced", "revoked"] {
+                let launch = Launch::new(label);
+                let id = prepared_to(&launch.fixture, "claude-code");
+
+                let (result, spawns) = restart_through(&launch, &id, "go", &|launch| {
+                    // The window: the preflight passed, the launch's own
+                    // checks are about to run.
+                    if label == "replaced" {
+                        std::fs::write(&launch.executable, b"#!/bin/sh\nexit 1\n")
+                            .expect("replaced");
+                    } else {
+                        launch.gate.gate().revoke(launch.approval).expect("revoked");
+                    }
+                });
+
+                let dto = result.expect("the restart was cleared to spawn");
+                let SwitchRestartResultDto::SpawnFailed { outcome, error } = dto.result else {
+                    panic!("{label}: the refusal after the mark is a failed spawn");
+                };
+                let expected = if label == "replaced" {
+                    ShellErrorCode::ChangedSinceApproval
+                } else {
+                    ShellErrorCode::Revoked
+                };
+                assert_eq!(error.code, expected, "{label}: the launch's own refusal");
+                assert_eq!(outcome, SwitchOutcomeTag::Uncertain, "{label}");
+                assert_eq!(spawns, 1, "{label}: the spawn step ran once");
+                assert!(mark_file(&launch.fixture, &id).exists(), "{label}: marked");
+                assert_eq!(
+                    launch.fixture.outcome(&id).as_deref(),
+                    Some("uncertain"),
+                    "{label}: recorded uncertain, never claimed"
+                );
+            }
+        }
+    }
 }

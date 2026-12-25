@@ -68,6 +68,10 @@ struct Faults {
     /// cannot be loaded (invalid UTF-8, too large, not openable) would
     /// answer: its outcome and mark stay readable.
     text: bool,
+    /// The directory sync of an outcome already recorded: a record that
+    /// finds its outcome there (the same one or another) answers
+    /// `Unavailable`, as the filesystem store does when that sync fails.
+    outcome_sync: bool,
 }
 
 impl MemoryStore {
@@ -127,6 +131,7 @@ impl CheckpointStore for MemoryStore {
                 self.outcomes.borrow_mut().push((id.clone(), outcome));
                 Ok(())
             }
+            Some(_) if self.faults.borrow().outcome_sync => Err(CheckpointStoreError::Unavailable),
             Some(existing) if existing == outcome => Ok(()),
             Some(existing) => Err(CheckpointStoreError::Concluded(existing)),
         }
@@ -722,6 +727,41 @@ fn a_concluded_checkpoint_is_not_restarted() {
         );
         assert_eq!(fixture.store.outcome(&prepared.id), Ok(Some(outcome)));
     }
+}
+
+/// #333: a restart that finds its switch concluded syncs the recorded
+/// outcome again before it refuses, so an outcome whose directory sync
+/// failed when it was recorded becomes durable on the next touch. While the
+/// sync still fails the restart is refused all the same, as a store error,
+/// and a working sync gives the usual `checkpoint-concluded`.
+#[test]
+fn a_restart_of_a_concluded_checkpoint_syncs_the_outcome_before_refusing() {
+    let fixture = Fixture::new(unchanged(2));
+    let prepared = fixture.prepare(stopped());
+    let plan = fixture.restart(&prepared.id, "Go.").expect("restart");
+    assert_eq!(
+        record_outcome(&fixture.ports(), RestartEnd::Spawned(&plan)),
+        Ok(SwitchOutcome::Claimed)
+    );
+
+    fixture.store.faults.borrow_mut().outcome_sync = true;
+    assert_eq!(
+        fixture.restart(&prepared.id, "Go again."),
+        Err(SwitchError::Store(CheckpointStoreError::Unavailable)),
+        "refused, with the unsynced outcome reported"
+    );
+    assert_eq!(
+        fixture.store.outcome(&prepared.id),
+        Ok(Some(SwitchOutcome::Claimed)),
+        "the outcome stays"
+    );
+
+    fixture.store.faults.borrow_mut().outcome_sync = false;
+    assert_eq!(
+        fixture.restart(&prepared.id, "Go again."),
+        Err(SwitchError::CheckpointConcluded(SwitchOutcome::Claimed)),
+        "a working sync gives the first-wins refusal"
+    );
 }
 
 #[test]
