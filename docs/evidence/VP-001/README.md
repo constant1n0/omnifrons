@@ -210,6 +210,16 @@ diagnostic only, the settle state of a direct `handoff_list_remote` and
 shows and stops with `workspace-not-target` if it is not the clone the step
 needs.
 
+After a claim interruption the scenario also prints the product's own answers
+to `handoff_list_claimed` and `handoff_list_remote` (direct calls, read-only).
+When the panel cannot retry the claim (the remote no longer lists the handoff)
+it then calls `handoff_claim` directly, **after** the phase reading is taken and
+never as part of it, and prints the answer, the Claimed list and the receiver's
+ledger file names. The Claimed list shows only handoffs whose terminal state is
+`claimed`; a half-done claim (worktree created, remote delete done or not,
+terminal state not written) is in none of the panel's lists once the remote ref
+is gone, which is a reading the record must keep as it is.
+
 Before any phase, a **kill-and-relaunch proof** prepares and approves a
 handoff, kills the app, relaunches it and reads the persisted `prepared` row
 back (`relaunch_proven`); if that fails the run stops with `blocker=relaunch-

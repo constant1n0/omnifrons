@@ -236,6 +236,27 @@ function receiverWorktreePresent(id) {
   return listed && existsSync(path);
 }
 
+/** The receiver-side store files naming this handoff (file names only; the content is the product's). */
+function receiverLedger(id) {
+  const found = [];
+  const walk = (dir, depth) => {
+    if (depth > 6) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path, depth + 1);
+      else if (entry.name.includes(id)) found.push(path.replace(`${process.env.HOME}/`, '~/'));
+    }
+  };
+  walk(join(process.env.HOME ?? '', '.local', 'share'), 0);
+  return found;
+}
+
 function standinEvents() {
   const path = join(fixture.marks, 'standin.log');
   return existsSync(path) ? parseStandinLog(readFileSync(path, 'utf8')) : [];
@@ -667,7 +688,15 @@ async function interruptClaim(ui, variant, handoff, run) {
   run.killed = true;
   await killApp(label);
   reapStandins(label);
-  return { id, variant, ...landing };
+  return { id, managedRef, variant, ...landing };
+}
+
+/** Read-only direct calls after a relaunch: what the product's own list commands answer, beside what the panel drew. */
+async function diagnoseClaimLists(ui, label, stage) {
+  for (const [name, command] of [['list_claimed', 'handoff_list_claimed'], ['list_remote', 'handoff_list_remote']]) {
+    const read = await ui.direct(`${label}-${stage}-${name}`, command, {}, 60_000);
+    emit('observation', `${label}_${stage}_direct_${name} value=${json({ settled: read.settled, value: read.value ?? null, error: read.error ?? null })}`);
+  }
 }
 
 async function observeClaim(ui, rec) {
@@ -681,23 +710,29 @@ async function observeClaim(ui, rec) {
     const remoteRefPresent = remoteRefIds().includes(id);
     const worktreePresent = receiverWorktreePresent(id);
     const texts = [...extraTexts, remote.alert, remoteRow?.text, ...(claimed.rows ?? []).filter((row) => row.text.startsWith(id)).map((row) => row.text)].filter(Boolean);
-    emit('observation', `${label}_${stage}_claimed_list value=${json({ listed: claimedRow, unavailable: claimed.unavailable })}`);
+    emit('observation', `${label}_${stage}_claimed_list value=${json({ listed: claimedRow, rows: (claimed.rows ?? []).map((row) => row.text), unavailable: claimed.unavailable })}`);
     emit('observation', `${label}_${stage}_remote_row value=${json(remoteRow === null ? null : { text: remoteRow.text, buttons: remoteRow.buttons })}`);
     emit('observation', `${label}_${stage}_remote_ref_present value=${remoteRefPresent}`);
     emit('observation', `${label}_${stage}_worktree_present value=${worktreePresent}`);
     return { read: claimed.rows !== null && remote.rows !== null, claimedRow, remoteRefPresent, worktreePresent, texts, hasRemoteRow: remoteRow !== null };
   };
   const afterRelaunch = await readBack('after_relaunch');
+  await describePanel(ui, `${label}_after_relaunch`);
+  await diagnoseClaimLists(ui, label, 'after_relaunch');
   let retryTexts = [];
+  let uiRetryReached = false;
   if (afterRelaunch.hasRemoteRow) {
     emit('observation', `${label}_retry_path value=panel-preview-then-claim`);
-    const previewed = (await ui.click(buttonLabelled(`Preview ${id}`))) !== null && (await ui.until((s) => (s.received ? s : s.alert ? { alert: s.alert } : null), STEP_TIMEOUT_MS));
-    if (previewed && previewed.alert === undefined && (await ui.click(button('Claim handoff'))) !== null) {
+    const clicked = (await ui.click(buttonLabelled(`Preview ${id}`))) !== null;
+    const previewed = clicked ? await waitForPreview(ui, `${label}_retry`) : null;
+    if (previewed?.ok === true && (await ui.click(button('Claim handoff'))) !== null) {
       const result = await ui.until((s) => (s.claimedParagraph ? { text: s.claimedParagraph } : s.alert ? { alert: s.alert } : null), REMOTE_STEP_TIMEOUT_MS);
       retryTexts = [result?.text ?? result?.alert ?? 'no answer within the bound'];
+      uiRetryReached = true;
       emit('observation', `${label}_retry_answer value=${json(retryTexts[0])}`);
     } else {
       emit('observation', `${label}_retry_answer value=${json(previewed?.alert ?? 'preview-or-claim-not-reachable')}`);
+      await describePanel(ui, `${label}_retry_unreachable`);
     }
   } else {
     emit('observation', `${label}_retry_path value=none-the-remote-lists-no-row`);
@@ -705,6 +740,16 @@ async function observeClaim(ui, rec) {
   const afterRetry = await readBack('after_retry', retryTexts);
   const reading = classifyClaim({ landed: rec.landed, afterRelaunch, afterRetry });
   emit('observation', `${label}_reading value=${json(reading)}`);
+  // Diagnostics after the reading, never part of it: the commands the panel cannot reach. A direct claim
+  // is the one a restart would need when the remote no longer lists the handoff; it can write the record.
+  if (rec.managedRef !== undefined && !uiRetryReached) {
+    const read = await ui.direct(`${label}-direct-claim`, 'handoff_claim', { managedRef: rec.managedRef }, 130_000);
+    emit('observation', `${label}_direct_claim value=${json({ settled: read.settled, value: read.value ?? null, error: read.error ?? null })}`);
+    await diagnoseClaimLists(ui, label, 'after_direct_claim');
+    const finalClaimed = await readClaimedRows(ui);
+    emit('observation', `${label}_after_direct_claim_panel_claimed_list value=${json((finalClaimed.rows ?? []).map((row) => row.text))}`);
+    emit('observation', `${label}_after_direct_claim_receiver_ledger value=${json(receiverLedger(id))}`);
+  }
   return reading;
 }
 
