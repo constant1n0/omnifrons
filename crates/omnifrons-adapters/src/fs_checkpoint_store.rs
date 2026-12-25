@@ -368,18 +368,26 @@ impl FsCheckpointStore {
     ) -> Result<(), CheckpointStoreError> {
         std::fs::metadata(self.file(id, Self::EXTENSION)).map_err(|error| not_found_or(&error))?;
         let target = self.file(id, Self::OUTCOME_EXTENSION);
-        let linked = link_owner_only(&self.dir, &target, outcome.as_str().as_bytes(), steps)
-            .map_err(|_| CheckpointStoreError::Unavailable)?;
         // An outcome is answered once its entry is durable: a directory that
         // cannot be synced answers `Unavailable`, as a started mark's does,
         // so a power loss never takes away an outcome that was reported. The
         // link stays, and the same outcome again is synced again, then
         // acknowledged.
         let durable = || (steps.sync_dir)(&self.dir).map_err(|_| CheckpointStoreError::Unavailable);
-        if linked {
-            return durable();
+        // An outcome already recorded is found by reading alone, so a
+        // directory that takes no new file (a full or read-only volume)
+        // still answers it; only a missing one is linked, and a recorder
+        // that loses the race finds the winner's below.
+        let mut existing = read_outcome(&target)?;
+        if existing.is_none() {
+            let linked = link_owner_only(&self.dir, &target, outcome.as_str().as_bytes(), steps)
+                .map_err(|_| CheckpointStoreError::Unavailable)?;
+            if linked {
+                return durable();
+            }
+            existing = read_outcome(&target)?;
         }
-        match read_outcome(&target)? {
+        match existing {
             Some(existing) if existing == outcome => durable(),
             // The first outcome stands, but the refusal is answered only
             // once its entry is durable too: whoever touches an outcome
@@ -1096,6 +1104,44 @@ mod tests {
     /// refusal stands, but the entry is not yet known to survive a power
     /// loss. The first outcome stays, and the next touch with a working
     /// sync both syncs it and answers the first-wins refusal.
+    /// A directory that takes no new file (a full or read-only volume)
+    /// still answers an outcome already recorded: finding it writes
+    /// nothing, so a restart of a concluded switch is refused as concluded
+    /// with its outcome, not as an unavailable store (review of #333).
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_outcome_is_answered_without_writing_in_a_directory_that_takes_no_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new("outcome-read-only-dir");
+        let store = temp.store();
+        let id = store.save("sealed").expect("save");
+        assert_eq!(store.record_outcome(&id, SwitchOutcome::Claimed), Ok(()));
+        let before = names(&store);
+        let mode = std::fs::metadata(store.dir()).expect("mode").permissions();
+        std::fs::set_permissions(store.dir(), std::fs::Permissions::from_mode(0o500))
+            .expect("read-only");
+        let probe = store.dir().join("probe");
+        if std::fs::File::create(&probe).is_ok() {
+            // Running as root, the mode stops no write, so the case cannot
+            // be built here.
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(store.dir(), mode).expect("restore");
+            return;
+        }
+
+        let different = store.record_outcome(&id, SwitchOutcome::Aborted);
+        let same = store.record_outcome(&id, SwitchOutcome::Claimed);
+        std::fs::set_permissions(store.dir(), mode).expect("restore");
+
+        assert_eq!(
+            different,
+            Err(CheckpointStoreError::Concluded(SwitchOutcome::Claimed)),
+            "a different outcome is refused with the recorded one"
+        );
+        assert_eq!(same, Ok(()), "the same outcome is acknowledged");
+        assert_eq!(names(&store), before, "nothing was written");
+    }
+
     #[test]
     fn a_different_outcome_syncs_an_unsynced_entry_before_it_is_refused() {
         let temp = TempDir::new("outcome-dir-sync-on-conclude");
