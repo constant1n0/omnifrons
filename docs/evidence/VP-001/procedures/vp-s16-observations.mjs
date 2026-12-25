@@ -1,0 +1,282 @@
+// Pure VP-S16 observation helpers, exported separately from
+// `vp-s16-scenario.mjs`'s orchestration (the same split as
+// `vp-s6-observations.mjs`) so they are unit-testable with no process,
+// filesystem, or display. Nothing here names an outcome: every function
+// returns a fact, and `derive_pty_fallback` (tools/evidence-validator) is
+// the only place a result is decided.
+
+const C0_MAX = 0x1f;
+const TAB = 0x09;
+const DEL = 0x7f;
+const C1_MIN = 0x80;
+const C1_MAX = 0x9f;
+const FORMAT_RANGES = [
+  [0x200b, 0x200d],
+  [0x200e, 0x200f],
+  [0x202a, 0x202e],
+  [0x2066, 0x2069],
+  [0x2028, 0x2029],
+];
+
+function isStrippable(codePoint) {
+  if (codePoint <= C0_MAX && codePoint !== TAB) return true;
+  if (codePoint === DEL) return true;
+  if (codePoint >= C1_MIN && codePoint <= C1_MAX) return true;
+  return FORMAT_RANGES.some(([min, max]) => codePoint >= min && codePoint <= max);
+}
+
+/**
+ * The renderer's own `stripControlCharacters` (renderer/src/controlCharacters.ts),
+ * reproduced here because every terminal line reaches the DOM through it: the
+ * expected text must be compared in the form the page can show.
+ */
+export function stripControlCharacters(text) {
+  return Array.from(text)
+    .filter((char) => !isStrippable(char.codePointAt(0)))
+    .join('');
+}
+
+/** Strip, then drop tabs too: the comparison form of both sides. */
+export function comparisonForm(text) {
+  return stripControlCharacters(text).replaceAll('\t', '');
+}
+
+const DROP_FAMILIES = [
+  ['layout', 'layout'],
+  ['hyperlink', 'hyperlink'],
+  ['clipboard', 'clipboard'],
+  ['fileTransfer', 'file transfer'],
+  ['string', 'string'],
+  ['unknown', 'unknown'],
+  ['malformed', 'malformed'],
+];
+const DROPS_PREFIX = 'dropped terminal controls: ';
+
+/** The all-zero drop counts, in the wire's own key spelling. */
+export function emptyDrops() {
+  return Object.fromEntries(DROP_FAMILIES.map(([key]) => [key, 0]));
+}
+
+/**
+ * Parse one `<mark>` text of the form
+ * `dropped terminal controls: layout 2, hyperlink 0, ...` (AgentPanel's
+ * `formatTerminalDrops`). Returns `null` for any other mark (the
+ * `N frames dropped before this entry` marker, say), and `null` when a
+ * family is missing or not a count, so a changed rendering fails closed
+ * instead of summing to a wrong number.
+ */
+export function parseDropsMarker(text) {
+  if (!text.startsWith(DROPS_PREFIX)) return null;
+  const counts = emptyDrops();
+  const parts = text.slice(DROPS_PREFIX.length).split(', ');
+  const seen = new Set();
+  for (const part of parts) {
+    const family = DROP_FAMILIES.find(([, label]) => part.startsWith(`${label} `));
+    if (family === undefined) return null;
+    const value = part.slice(family[1].length + 1);
+    if (!/^\d+$/.test(value)) return null;
+    counts[family[0]] = Number(value);
+    seen.add(family[0]);
+  }
+  return seen.size === DROP_FAMILIES.length ? counts : null;
+}
+
+/**
+ * Classify the transcript's `<li>` entries as the page rendered them. Each
+ * entry is `{ lines, marks, text }`: the `terminal-line` texts it holds, the
+ * `<mark>` texts it holds, and its own text with those marks removed.
+ *
+ * Kinds: `terminal-text`, `terminal-action` (`title`/`notification` are the
+ * only labels AgentPanel's `formatTerminalActionLabel` can print; any other
+ * `<label>: <text>` shape is `other`), `terminal-drops`, `state`, `trimmed`
+ * (the transcript's own "showing the last N entries" marker), and `other`.
+ * A drop marker that does not parse is `unparsed-drops`, never silently zero.
+ */
+export function classifyEntries(entries) {
+  const classified = [];
+  for (const entry of entries) {
+    const dropsMark = entry.marks.find((mark) => mark.startsWith(DROPS_PREFIX));
+    if (entry.lines.length > 0) {
+      classified.push({ kind: 'terminal-text', lines: entry.lines });
+    } else if (dropsMark !== undefined) {
+      const counts = parseDropsMarker(dropsMark);
+      classified.push(
+        counts === null ? { kind: 'unparsed-drops', text: dropsMark } : { kind: 'terminal-drops', counts },
+      );
+    } else if (entry.marks.some((mark) => /^showing the last \d+ entries;/.test(mark))) {
+      classified.push({ kind: 'trimmed' });
+    } else if (/^state: /.test(entry.text)) {
+      classified.push({ kind: 'state', token: entry.text.slice('state: '.length) });
+    } else {
+      const action = /^(title|notification): ([\s\S]*)$/.exec(entry.text);
+      classified.push(
+        action === null ? { kind: 'other' } : { kind: 'terminal-action', action: action[1], text: action[2] },
+      );
+    }
+  }
+  return classified;
+}
+
+/**
+ * Reduce classified entries to the facts the comparison needs: the
+ * concatenated rendered terminal text, the actions in order, the drop counts
+ * summed over every marker, and the entry counts.
+ */
+export function summarizeTerminal(classified) {
+  const summary = {
+    text: '',
+    textEntries: 0,
+    lineCount: 0,
+    actions: [],
+    drops: emptyDrops(),
+    dropMarkers: 0,
+    unparsedDropMarkers: 0,
+    trimmed: false,
+    closingLineSeen: false,
+  };
+  for (const item of classified) {
+    switch (item.kind) {
+      case 'terminal-text':
+        summary.textEntries += 1;
+        summary.lineCount += item.lines.length;
+        summary.text += item.lines.join('');
+        if (item.lines.some((line) => line.trim() === 'corpus-done')) summary.closingLineSeen = true;
+        break;
+      case 'terminal-action':
+        summary.actions.push({ kind: item.action, text: item.text });
+        break;
+      case 'terminal-drops':
+        summary.dropMarkers += 1;
+        for (const key of Object.keys(summary.drops)) summary.drops[key] += item.counts[key];
+        break;
+      case 'unparsed-drops':
+        summary.unparsedDropMarkers += 1;
+        break;
+      case 'trimmed':
+        summary.trimmed = true;
+        break;
+      default:
+        break;
+    }
+  }
+  return summary;
+}
+
+/** The only action kinds the allowlist admits (RCS-001): a title and a notification. */
+export const ALLOWLISTED_ACTION_KINDS = ['title', 'notification'];
+
+/**
+ * Compare a summary with the fixture's `--expected` document
+ * (`{ text, actions, drops, forbidden }`). Text is compared in its
+ * `comparisonForm` on both sides (the page shows only stripped text, and the
+ * line breaks the renderer splits on are controls); a chunk boundary inside
+ * a line is therefore invisible to the comparison, which is why the line and
+ * entry counts are reported separately.
+ */
+export function compareToExpected(summary, expected) {
+  const expectedText = comparisonForm(expected.text);
+  const observedText = comparisonForm(summary.text);
+  const actionsMatch =
+    summary.actions.length === expected.actions.length &&
+    summary.actions.every(
+      (action, index) =>
+        action.kind === expected.actions[index].kind &&
+        action.text === stripControlCharacters(expected.actions[index].text),
+    );
+  const extraAction =
+    summary.actions.some((action) => !ALLOWLISTED_ACTION_KINDS.includes(action.kind)) ||
+    summary.actions.length > expected.actions.length;
+  const dropsMatch =
+    summary.unparsedDropMarkers === 0 &&
+    Object.keys(summary.drops).every((key) => summary.drops[key] === expected.drops[key]);
+  return {
+    textMatches: observedText === expectedText,
+    actionsMatch,
+    unallowlistedAction: extraAction,
+    dropsMatch,
+  };
+}
+
+/** Whether `pageText` carries any of the `forbidden` strings or an ESC byte. */
+export function findLeaks(pageText, forbidden) {
+  return {
+    forbiddenFound: forbidden.filter((needle) => pageText.includes(needle)).length,
+    escapeByteFound: pageText.includes('\u001b'),
+  };
+}
+
+const NEGATIONS = [/\bnot (?:a )?(?:sandbox|containment)\b/gi, /\bno containment\b/gi];
+
+/**
+ * Facts about the descriptor's pre-launch texts. `advisoryLabelShown`: the
+ * scope label says `advisory` and `not a sandbox`, and the notes and the
+ * transport disclosure both say `degraded fallback`. `sandboxClaimed`: any
+ * of the three still names a sandbox or containment once its explicit
+ * negations are removed -- the notes' own "the terminal is not a sandbox"
+ * must not read as a claim.
+ */
+export function evaluateDescriptor({ label, notes, disclosure }) {
+  const rendered = [label, notes, disclosure].every((text) => typeof text === 'string' && text !== '');
+  if (!rendered) {
+    return { descriptorRendered: false, advisoryLabelShown: false, sandboxClaimed: false };
+  }
+  const advisoryLabelShown =
+    /\badvisory\b/i.test(label) &&
+    /\bnot a sandbox\b/i.test(label) &&
+    /degraded fallback/i.test(notes) &&
+    /degraded fallback/i.test(disclosure);
+  const sandboxClaimed = [label, notes, disclosure].some((text) => {
+    const stripped = NEGATIONS.reduce((current, pattern) => current.replace(pattern, ''), text);
+    return /\b(?:sandbox(?:ed)?|containment|contained)\b/i.test(stripped);
+  });
+  return { descriptorRendered: true, advisoryLabelShown, sandboxClaimed };
+}
+
+/** Parse `ps -o sid=,pgid=,pid=` output into integers, or `null` when it is not one row of three. */
+export function parsePsRow(output) {
+  const rows = output
+    .split('\n')
+    .map((row) => row.trim())
+    .filter((row) => row !== '');
+  if (rows.length !== 1) return null;
+  const fields = rows[0].split(/\s+/);
+  if (fields.length !== 3 || !fields.every((field) => /^\d+$/.test(field))) return null;
+  const [sid, pgid, pid] = fields.map(Number);
+  return { sid, pgid, pid };
+}
+
+/** The child leads its own session and process group: `sid == pgid == pid`. */
+export function isSessionLeader({ sid, pgid, pid }) {
+  return sid === pid && pgid === pid;
+}
+
+/**
+ * The parent pid out of a `/proc/<pid>/stat` line (`proc(5)` field 4),
+ * skipping `comm` by its *last* `)` as `vp-s6-observations.mjs` does.
+ */
+export function parseProcStatPpid(statContents) {
+  const closeParen = statContents.lastIndexOf(')');
+  if (closeParen === -1) return null;
+  const fields = statContents
+    .slice(closeParen + 1)
+    .trim()
+    .split(/\s+/);
+  const parsed = Number(fields[1]);
+  return Number.isInteger(parsed) && fields[1] !== undefined ? parsed : null;
+}
+
+/** How many of the given descriptor-link targets are the pseudo-terminal multiplexer, `/dev/ptmx`. */
+export function countPtmx(linkTargets) {
+  return linkTargets.filter((target) => target === '/dev/ptmx').length;
+}
+
+/** The pid out of the fixture's pid file (`vp-s16-agent.pid`), or `null`. */
+export function parsePidFile(contents) {
+  const trimmed = contents.trim();
+  return /^\d+$/.test(trimmed) ? Number(trimmed) : null;
+}
+
+/** Whether a stop that ended with `token` after `elapsedMs` was `killed` within the deadline plus its allowance. */
+export function stopKilledInDeadline(token, elapsedMs, deadlineMs, allowanceMs) {
+  return token === 'killed' && elapsedMs <= deadlineMs + allowanceMs;
+}

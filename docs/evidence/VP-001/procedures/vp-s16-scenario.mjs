@@ -1,0 +1,536 @@
+#!/usr/bin/env node
+// VP-S16 scenario orchestrator (desktop-stack-verification-plan.md, catalog
+// row VP-S16: "PTY per-OS behavior as declared degraded fallback";
+// docs/spike-log.md "Procedure notes for VP-S16"). Drives the retained
+// packaged artifact's own GUI end to end through `tauri-driver` -- pick a
+// scratch workspace, approve the `vp-s16-agent` fixture, select the
+// `pty-cli` adapter and the approval, read the descriptor's advisory label
+// and degraded-fallback notes BEFORE launch, Start, let the fixture write the
+// shared terminal corpus into its terminal, read the transcript's
+// `terminal-text` / `terminal-action` / `terminal-drops` entries, read the
+// child's `ps -o sid,pgid,pid` row and the shell's `/dev/ptmx` descriptors,
+// Stop the SIGTERM-ignoring child, and read the descriptors again after the
+// terminal `state` -- and emits a `key=value` transcript of OBSERVATIONS
+// ONLY, one per line.
+//
+// This script never names an outcome: `derive_pty_fallback`
+// (`tools/evidence-validator/src/derive.rs`) is the sole place a
+// `result`/`observed_state` exists. The `observation=<field> value=<bool>`
+// lines below carry exactly the fields of its `PtyFallbackObservations`,
+// each defaulted to "not proven" and flipped only by a bounded, positive
+// check; the detail lines (`label`, `terminal_drops`, `stop_elapsed_ms`, ...)
+// are the evidence a reviewer reads behind each boolean.
+//
+// What the comparison is made against: the fixture's own `--expected`
+// document (`tools/vp-s16-agent`), which reads the same shared corpus module
+// the shell test
+// `pty_forwarder_maps_the_corpus_to_the_expected_chunks_actions_and_drops`
+// pins, so the expected text, actions and drop counts have one source.
+//
+// Honest limits, stated here so a row built on this transcript can repeat
+// them: the transcript shows the text the renderer drew, after its own
+// control stripping, so text is compared with line breaks removed from both
+// sides (a chunk boundary inside a line is invisible; `terminal_text_entries`
+// and `terminal_text_lines` are reported beside the match); the transcript
+// keeps at most 2000 entries (`transcript_trimmed` says whether any were
+// dropped); and `ps` is read while the child is live, before Stop.
+//
+// Invoked as `node vp-s16-scenario.mjs <baseUrl> <applicationPath>
+// <fixturePath> <workspaceDir>` by `vp-s16-linux.sh`, after its AV1/AV2 gate
+// (identity is therefore always gated by the time this script's session
+// exists). The session lifecycle is `runScenarioSession`'s, as in VP-S13 and
+// VP-S14.
+
+import { execFileSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, readlinkSync } from 'node:fs';
+
+import { runScenarioSession, withDeadline } from './scenario-session.mjs';
+import {
+  clickElement,
+  executeScript,
+  findElement,
+  getElementText,
+  refreshPage,
+  sendKeysToElement,
+} from './webdriver-session.mjs';
+import { driveChooserWithPath, WORKSPACE_CHOOSER_STRATEGIES } from './vp-s6-xdotool.mjs';
+import {
+  classifyEntries,
+  compareToExpected,
+  countPtmx,
+  evaluateDescriptor,
+  findLeaks,
+  isSessionLeader,
+  parsePidFile,
+  parseProcStatPpid,
+  parsePsRow,
+  stopKilledInDeadline,
+  summarizeTerminal,
+} from './vp-s16-observations.mjs';
+
+function emit(key, value) {
+  process.stdout.write(`${key}=${value}\n`);
+}
+
+// -- Bounds. Nothing here retries; each is one bounded wait per observation. --
+
+const POLL_INTERVAL_MS = 250;
+const ELEMENT_READY_TIMEOUT_MS = 10_000;
+const CHOOSER_TIMEOUT_MS = 15_000;
+const START_TIMEOUT_MS = 15_000;
+const PID_FILE_TIMEOUT_MS = 15_000;
+const CORPUS_TIMEOUT_MS = 20_000;
+/** Time for any entry still in flight after `corpus-done` to land. */
+const CORPUS_SETTLE_MS = 1_000;
+const STOP_CONFIRM_TIMEOUT_MS = 15_000;
+const PTMX_CLOSE_TIMEOUT_MS = 3_000;
+const EXPECTED_TIMEOUT_MS = 5_000;
+/** The deadline AgentPanel asks `harness_stop` to honour (AgentPanel.tsx's STOP_DEADLINE_MS). */
+const STOP_DEADLINE_MS = 2_000;
+/** Poll interval, IPC round trip and render, on top of the deadline itself. */
+const STOP_ALLOWANCE_MS = 1_000;
+
+const PID_FILE_NAME = 'vp-s16-agent.pid';
+const AGENT_SECTION = "//section[@aria-label='Agent']";
+const STATE_BADGE = `${AGENT_SECTION}//p[starts-with(normalize-space(.), 'State:')]/strong`;
+
+async function pollUntil(checkFn, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    // A rejection (e.g. "no such element" while the page renders) means "not
+    // ready yet": swallowed like a falsy result; the bound turns a stuck
+    // check into a blocker.
+    let result;
+    try {
+      result = await checkFn();
+    } catch {
+      result = null;
+    }
+    if (result) return result;
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+  }
+}
+
+function waitForElement(baseUrl, sessionId, using, value, timeoutMs) {
+  return pollUntil(() => findElement(baseUrl, sessionId, using, value), timeoutMs);
+}
+
+const SELECT_CONTROLS_SCRIPT = `
+  const adapterSelect = document.querySelector('#agent-adapter');
+  adapterSelect.value = arguments[0];
+  adapterSelect.dispatchEvent(new Event('change', { bubbles: true }));
+  const approvalSelect = document.querySelector('#agent-approval');
+  if (approvalSelect.options.length === 0) { return 'no-approval-option'; }
+  approvalSelect.selectedIndex = approvalSelect.options.length - 1;
+  approvalSelect.dispatchEvent(new Event('change', { bubbles: true }));
+  return approvalSelect.value;
+`;
+
+// The three pre-launch texts and a page-wide count of sandbox/containment
+// mentions in the Agent section (informational only: other copy may
+// legitimately say "not containment").
+const DESCRIPTOR_SCRIPT = `
+  const section = document.querySelector('section[aria-label="Agent"]');
+  if (!section) { return null; }
+  const disclosure = document.querySelector('[data-testid="agent-transport-disclosure"]');
+  const labelNode = Array.from(section.querySelectorAll('span')).find((node) => node.textContent.includes('advisory scope'));
+  const notesNode = Array.from(section.querySelectorAll('p')).find((node) => node.textContent.includes('degraded fallback with no structured events'));
+  return {
+    label: labelNode ? labelNode.textContent : null,
+    notes: notesNode ? notesNode.textContent : null,
+    disclosure: disclosure ? disclosure.textContent : null,
+    sectionMentions: (section.textContent.match(/sandbox|containment/gi) || []).length,
+  };
+`;
+
+const TRANSCRIPT_SCRIPT = `
+  const list = document.querySelector('ul[aria-label="Agent transcript"]');
+  if (!list) { return null; }
+  return Array.from(list.children).map((item) => {
+    const lines = Array.from(item.querySelectorAll('[data-testid="terminal-line"]')).map((node) => node.textContent);
+    const marks = Array.from(item.querySelectorAll('mark')).map((node) => node.textContent);
+    const clone = item.cloneNode(true);
+    clone.querySelectorAll('mark').forEach((node) => node.remove());
+    return { lines, marks, text: clone.textContent };
+  });
+`;
+
+const PAGE_TEXT_SCRIPT = 'return document.body.textContent;';
+
+async function readBadge(baseUrl, sessionId) {
+  const element = await findElement(baseUrl, sessionId, 'xpath', STATE_BADGE);
+  return getElementText(baseUrl, sessionId, element);
+}
+
+async function pickWorkspace(baseUrl, sessionId, workspaceDir) {
+  const pickButton = await waitForElement(
+    baseUrl,
+    sessionId,
+    'xpath',
+    `${AGENT_SECTION}//button[text()='Pick workspace']`,
+    ELEMENT_READY_TIMEOUT_MS,
+  );
+  if (pickButton === null) return { ok: false, blocker: 'pick-workspace-button-not-found' };
+  await clickElement(baseUrl, sessionId, pickButton);
+  // Not branched on: a chooser that never closes still falls through to the
+  // wait below, which raises its own blocker (as in vp-s6-scenario.mjs).
+  driveChooserWithPath('Select Folder', workspaceDir, CHOOSER_TIMEOUT_MS, {
+    emit,
+    strategies: WORKSPACE_CHOOSER_STRATEGIES,
+  });
+  const confirmed = await waitForElement(
+    baseUrl,
+    sessionId,
+    'xpath',
+    `${AGENT_SECTION}//p[starts-with(normalize-space(.), 'Workspace:')]`,
+    CHOOSER_TIMEOUT_MS,
+  );
+  return confirmed === null ? { ok: false, blocker: 'workspace-chooser-timeout' } : { ok: true };
+}
+
+async function approveFixture(baseUrl, sessionId, fixturePath) {
+  const pickButton = await waitForElement(
+    baseUrl,
+    sessionId,
+    'xpath',
+    "//section[@aria-label='Executable approval']//button[text()='Pick executable']",
+    ELEMENT_READY_TIMEOUT_MS,
+  );
+  if (pickButton === null) return { ok: false, blocker: 'pick-executable-button-not-found' };
+  await clickElement(baseUrl, sessionId, pickButton);
+  driveChooserWithPath('Open File', fixturePath, CHOOSER_TIMEOUT_MS, { emit });
+
+  const candidatePanel = await waitForElement(
+    baseUrl,
+    sessionId,
+    'xpath',
+    "//div[@aria-label='Candidate evidence']",
+    CHOOSER_TIMEOUT_MS,
+  );
+  if (candidatePanel === null) return { ok: false, blocker: 'executable-chooser-timeout' };
+
+  const digestElement = await findElement(
+    baseUrl,
+    sessionId,
+    'xpath',
+    "//div[@aria-label='Candidate evidence']//p[contains(., 'SHA-256 (short)')]/span",
+  );
+  const sha256Short = await getElementText(baseUrl, sessionId, digestElement);
+  const confirmInput = await findElement(baseUrl, sessionId, 'css selector', '#approval-confirm-input');
+  await sendKeysToElement(baseUrl, sessionId, confirmInput, sha256Short);
+  const approveButton = await findElement(
+    baseUrl,
+    sessionId,
+    'xpath',
+    "//div[@aria-label='Candidate evidence']//button[text()='Approve']",
+  );
+  await clickElement(baseUrl, sessionId, approveButton);
+
+  const approved = await waitForElement(
+    baseUrl,
+    sessionId,
+    'xpath',
+    "//ul[@aria-label='Approvals list']/li",
+    CHOOSER_TIMEOUT_MS,
+  );
+  return approved === null ? { ok: false, blocker: 'approval-confirmation-timeout' } : { ok: true };
+}
+
+// -- Process-side reads (Linux only, like the rest of this procedure). --
+
+function readPpidOrNull(pid) {
+  try {
+    return parseProcStatPpid(readFileSync(`/proc/${pid}/stat`, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function readPsRowOrNull(pid) {
+  try {
+    return parsePsRow(execFileSync('ps', ['-o', 'sid=,pgid=,pid=', '-p', String(pid)], { encoding: 'utf8' }));
+  } catch {
+    return null; // `ps` exits 1 for a pid that does not exist.
+  }
+}
+
+/** `/dev/ptmx` descriptors open in `pid`, or `null` when its fd table cannot be read. */
+function ptmxCountOrNull(pid) {
+  let names;
+  try {
+    names = readdirSync(`/proc/${pid}/fd`);
+  } catch {
+    return null;
+  }
+  const targets = [];
+  for (const name of names) {
+    try {
+      targets.push(readlinkSync(`/proc/${pid}/fd/${name}`));
+    } catch {
+      // The descriptor closed between the listing and this read.
+    }
+  }
+  return countPtmx(targets);
+}
+
+function pidExists(pid) {
+  return existsSync(`/proc/${pid}`);
+}
+
+function readExpected(fixturePath) {
+  try {
+    const output = execFileSync(fixturePath, ['--expected'], { encoding: 'utf8', timeout: EXPECTED_TIMEOUT_MS });
+    const expected = JSON.parse(output);
+    for (const key of ['text', 'actions', 'drops', 'forbidden']) {
+      if (!(key in expected)) return null;
+    }
+    return expected;
+  } catch {
+    return null;
+  }
+}
+
+async function main() {
+  const [baseUrl, applicationPath, fixturePath, workspaceDir] = process.argv.slice(2);
+  if (!baseUrl || !applicationPath || !fixturePath || !workspaceDir) {
+    process.stderr.write('usage: vp-s16-scenario.mjs <baseUrl> <applicationPath> <fixturePath> <workspaceDir>\n');
+    process.exitCode = 2;
+    return;
+  }
+
+  // Every fact defaults to "not proven" (the `PtyFallbackObservations`
+  // fields, one for one).
+  const facts = {
+    identity_gated: true, // AV1/AV2 already ran in vp-s16-linux.sh before this script was invoked.
+    descriptor_rendered: false,
+    advisory_label_shown: false,
+    sandbox_claimed: false,
+    corpus_run_observed: false,
+    text_matches_expected: false,
+    actions_match_expected: false,
+    unallowlisted_action_observed: false,
+    drops_match_expected: false,
+    control_leaked: false,
+    stop_killed_in_deadline: false,
+    child_identity_read: false,
+    child_session_leader: false,
+    ptmx_observable: false,
+    ptmx_lingering: false,
+  };
+  let blocker = null;
+
+  process.exitCode = await runScenarioSession({
+    baseUrl,
+    applicationPath,
+    emit,
+    body: async (sessionId) => {
+      const call = (label, promise) => withDeadline(promise, label);
+      try {
+        const expected = readExpected(fixturePath);
+        if (expected === null) {
+          blocker = 'expected-document-unavailable';
+          return;
+        }
+
+        const workspaceResult = await pickWorkspace(baseUrl, sessionId, workspaceDir);
+        if (!workspaceResult.ok) {
+          blocker = workspaceResult.blocker;
+          return;
+        }
+        const approvalResult = await approveFixture(baseUrl, sessionId, fixturePath);
+        if (!approvalResult.ok) {
+          blocker = approvalResult.blocker;
+          return;
+        }
+
+        // The approvals list fetches once on mount: reload so the new
+        // approval appears in #agent-approval (as in vp-s6-scenario.mjs).
+        await refreshPage(baseUrl, sessionId);
+        const adapterSelectReady = await waitForElement(
+          baseUrl,
+          sessionId,
+          'css selector',
+          '#agent-adapter',
+          ELEMENT_READY_TIMEOUT_MS,
+        );
+        if (adapterSelectReady === null) {
+          blocker = 'adapter-select-not-found-after-refresh';
+          return;
+        }
+
+        const selectedApproval = await call(
+          'select-controls',
+          executeScript(baseUrl, sessionId, SELECT_CONTROLS_SCRIPT, ['pty-cli']),
+        );
+        if (selectedApproval === 'no-approval-option') {
+          blocker = 'no-approval-option-after-refresh';
+          return;
+        }
+        emit('gate', `controls-selected adapter=pty-cli approval_id=${selectedApproval}`);
+
+        // -- Before launch: the descriptor as a user reads it. --
+        const descriptor = await pollUntil(async () => {
+          const read = await executeScript(baseUrl, sessionId, DESCRIPTOR_SCRIPT, []);
+          return read && read.label !== null && read.notes !== null && read.disclosure !== null ? read : null;
+        }, ELEMENT_READY_TIMEOUT_MS);
+        if (descriptor === null) {
+          blocker = 'pty-descriptor-not-rendered';
+          return;
+        }
+        const evaluated = evaluateDescriptor(descriptor);
+        facts.descriptor_rendered = evaluated.descriptorRendered;
+        facts.advisory_label_shown = evaluated.advisoryLabelShown;
+        facts.sandbox_claimed = evaluated.sandboxClaimed;
+        emit('observation', `label value=${JSON.stringify(descriptor.label)}`);
+        emit('observation', `notes value=${JSON.stringify(descriptor.notes)}`);
+        emit('observation', `transport_disclosure value=${JSON.stringify(descriptor.disclosure)}`);
+        emit('observation', `agent_section_sandbox_or_containment_mentions value=${descriptor.sectionMentions}`);
+
+        const startButton = await waitForElement(
+          baseUrl,
+          sessionId,
+          'xpath',
+          `${AGENT_SECTION}//button[text()='Start']`,
+          ELEMENT_READY_TIMEOUT_MS,
+        );
+        if (startButton === null) {
+          blocker = 'start-button-not-found';
+          return;
+        }
+        await clickElement(baseUrl, sessionId, startButton);
+        const runningBadge = await pollUntil(async () => {
+          const badge = await readBadge(baseUrl, sessionId);
+          return badge === 'running' ? badge : null;
+        }, START_TIMEOUT_MS);
+        if (runningBadge === null) {
+          blocker = 'start-timeout';
+          return;
+        }
+        emit('observation', 'started value=true');
+
+        // -- The live child: its own pid, session and the shell's master. --
+        const pidFilePath = `${workspaceDir}/${PID_FILE_NAME}`;
+        const pidFileAppeared = await pollUntil(
+          () => (existsSync(pidFilePath) && parsePidFile(readFileSync(pidFilePath, 'utf8')) !== null ? true : null),
+          PID_FILE_TIMEOUT_MS,
+        );
+        if (pidFileAppeared === null) {
+          blocker = 'pid-file-timeout';
+          return;
+        }
+        const childPid = parsePidFile(readFileSync(pidFilePath, 'utf8'));
+        const psRow = readPsRowOrNull(childPid);
+        if (psRow !== null) {
+          facts.child_identity_read = true;
+          facts.child_session_leader = isSessionLeader(psRow);
+          emit('observation', `child_ps sid=${psRow.sid} pgid=${psRow.pgid} pid=${psRow.pid}`);
+        } else {
+          emit('observation', `child_ps unreadable pid=${childPid}`);
+        }
+        const shellPid = readPpidOrNull(childPid);
+        emit('observation', `shell_pid value=${shellPid}`);
+        const ptmxDuringRun = shellPid === null ? null : ptmxCountOrNull(shellPid);
+        facts.ptmx_observable = ptmxDuringRun !== null && ptmxDuringRun >= 1;
+        emit('observation', `ptmx_during_run value=${ptmxDuringRun}`);
+
+        // -- The corpus as the renderer drew it. --
+        const readTranscript = async () => {
+          const entries = await call('read-transcript', executeScript(baseUrl, sessionId, TRANSCRIPT_SCRIPT, []));
+          return entries === null ? null : summarizeTerminal(classifyEntries(entries));
+        };
+        const closing = await pollUntil(async () => {
+          const summary = await readTranscript();
+          return summary !== null && summary.closingLineSeen ? summary : null;
+        }, CORPUS_TIMEOUT_MS);
+        if (closing === null) {
+          blocker = 'corpus-done-timeout';
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, CORPUS_SETTLE_MS));
+        const summary = await readTranscript();
+        facts.corpus_run_observed = summary !== null && summary.closingLineSeen;
+        if (summary !== null) {
+          const comparison = compareToExpected(summary, expected);
+          facts.text_matches_expected = comparison.textMatches;
+          facts.actions_match_expected = comparison.actionsMatch;
+          facts.unallowlisted_action_observed = comparison.unallowlistedAction;
+          facts.drops_match_expected = comparison.dropsMatch;
+          const actionCounts = { title: 0, notification: 0, other: 0 };
+          for (const action of summary.actions) {
+            actionCounts[action.kind in actionCounts ? action.kind : 'other'] += 1;
+          }
+          emit('observation', `terminal_text_entries value=${summary.textEntries}`);
+          emit('observation', `terminal_text_lines value=${summary.lineCount}`);
+          emit(
+            'observation',
+            `terminal_actions title=${actionCounts.title} notification=${actionCounts.notification} other=${actionCounts.other}`,
+          );
+          emit('observation', `terminal_action_texts value=${JSON.stringify(summary.actions)}`);
+          emit(
+            'observation',
+            `terminal_drops layout=${summary.drops.layout} hyperlink=${summary.drops.hyperlink} clipboard=${summary.drops.clipboard}` +
+              ` fileTransfer=${summary.drops.fileTransfer} string=${summary.drops.string} unknown=${summary.drops.unknown}` +
+              ` malformed=${summary.drops.malformed} markers=${summary.dropMarkers} unparsed=${summary.unparsedDropMarkers}`,
+          );
+          emit('observation', `transcript_trimmed value=${summary.trimmed}`);
+        }
+        const pageText = await call('read-page-text', executeScript(baseUrl, sessionId, PAGE_TEXT_SCRIPT, []));
+        const leaks = findLeaks(String(pageText), expected.forbidden);
+        facts.control_leaked = leaks.forbiddenFound > 0 || leaks.escapeByteFound;
+        emit('observation', `forbidden_strings_in_page value=${leaks.forbiddenFound}`);
+        emit('observation', `escape_byte_in_page value=${leaks.escapeByteFound}`);
+
+        // -- Stop the SIGTERM-ignoring child. --
+        const stopButton = await waitForElement(
+          baseUrl,
+          sessionId,
+          'xpath',
+          `${AGENT_SECTION}//button[text()='Stop']`,
+          ELEMENT_READY_TIMEOUT_MS,
+        );
+        if (stopButton === null) {
+          blocker = 'stop-button-not-found';
+          return;
+        }
+        const stopStartedAt = Date.now();
+        await clickElement(baseUrl, sessionId, stopButton);
+        const terminalBadge = await pollUntil(async () => {
+          const badge = await readBadge(baseUrl, sessionId);
+          return badge !== 'running' && badge !== 'idle' ? badge : null;
+        }, STOP_CONFIRM_TIMEOUT_MS);
+        const stopElapsedMs = Date.now() - stopStartedAt;
+        facts.stop_killed_in_deadline =
+          terminalBadge !== null && stopKilledInDeadline(terminalBadge, stopElapsedMs, STOP_DEADLINE_MS, STOP_ALLOWANCE_MS);
+        emit('gate', `stop-badge value=${terminalBadge ?? 'unconfirmed'}`);
+        emit('observation', `stop_elapsed_ms value=${stopElapsedMs}`);
+        emit('observation', `stop_deadline_ms value=${STOP_DEADLINE_MS} allowance_ms=${STOP_ALLOWANCE_MS}`);
+
+        // -- After the terminal state: the child is gone and the master closed. --
+        emit('observation', `child_after_stop value=${pidExists(childPid) ? 'present' : 'gone'}`);
+        if (shellPid !== null && terminalBadge !== null) {
+          const ptmxAfter = await pollUntil(async () => {
+            const count = ptmxCountOrNull(shellPid);
+            return count === 0 ? { count } : null;
+          }, PTMX_CLOSE_TIMEOUT_MS);
+          const finalCount = ptmxAfter === null ? ptmxCountOrNull(shellPid) : 0;
+          facts.ptmx_lingering = finalCount !== null && finalCount > 0;
+          emit('observation', `ptmx_after_state value=${finalCount}`);
+        }
+      } catch (error) {
+        blocker = `unexpected-error: ${error instanceof Error ? error.message : String(error)}`;
+        if (process.env.VP001_DEBUG) console.error(error);
+      } finally {
+        for (const [key, value] of Object.entries(facts)) {
+          emit('observation', `${key} value=${value}`);
+        }
+        if (blocker !== null) emit('blocker', blocker);
+      }
+    },
+  });
+}
+
+// Only run when executed directly, never when imported.
+if (import.meta.url === `file://${process.argv[1]}`) {
+  await main();
+}

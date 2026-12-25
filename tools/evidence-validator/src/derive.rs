@@ -611,3 +611,177 @@ pub fn derive_executable_identity(
         ExecutableIdentityObservedState::Unverified,
     )
 }
+
+/// The public `observed_state` a VP-S16 (PTY per-OS behavior as a declared
+/// degraded fallback) row may additionally carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PtyFallbackObservedState {
+    /// The public state token for a baseline where the `pty-cli` descriptor
+    /// rendered its advisory label and degraded-fallback notes before launch,
+    /// the shared corpus produced exactly the pinned text, typed actions and
+    /// drop counts, a SIGTERM-ignoring child was stopped `killed` within the
+    /// deadline as its own session leader, and no master descriptor lingered
+    /// after the terminal `state` frame.
+    AdvisoryFallback,
+    /// The clipboard sentinel, the hyperlink target, or an ESC byte reached
+    /// the renderer: a control the normalizer must drop crossed the wire.
+    ControlLeaked,
+    /// A control outside the allowlist (the OSC 0/2 title and the OSC 9
+    /// notification) became a typed action, or an allowlisted one carried
+    /// the wrong text.
+    ActionNotAllowlisted,
+    /// A pre-launch surface presented the terminal as a sandbox or as
+    /// containment.
+    PresentedAsSandbox,
+    /// The descriptor rendered, but without the advisory scope label or the
+    /// degraded-fallback notes.
+    LabelMissing,
+    /// The terminal's child was not its own session and process-group
+    /// leader, so the group-signal stop path would not reach it alone.
+    NotSessionLeader,
+    /// A pseudo-terminal master descriptor was still open in the shell
+    /// process after the run's terminal `state` frame.
+    MasterLingering,
+    /// Any fact absent, unreadable, or short of full proof; nothing was
+    /// demonstrated either way.
+    Unverified,
+}
+
+/// Every fact a VP-S16 procedure can observe, before any outcome is decided.
+/// Mirrors [`ExecutableIdentityObservations`]'s own shape: independent
+/// booleans, not a state machine, one baseline (OS) at a time. A fact the
+/// procedure could not read stays `false`; the paired `*_read`, `*_rendered`
+/// and `*_observable` facts exist so that a `false` value of the fact
+/// itself is only a demonstrated failure when its own read happened.
+///
+/// Scope limit: a `Pass` here is the Linux packaged-build half of VP-S16
+/// only. The same procedure on Windows (`pty-unsupported`, no process
+/// spawned) and macOS (not executed) is separate evidence, and a row built
+/// on this one must say so.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PtyFallbackObservations {
+    /// AV1/AV2 both gated before the session was created, as in the other
+    /// derives.
+    pub identity_gated: bool,
+    /// The `pty-cli` descriptor's label, notes and transport disclosure were
+    /// read from the rendered panel before launch.
+    pub descriptor_rendered: bool,
+    /// The rendered scope label says `advisory` and `not a sandbox`, and the
+    /// notes and the transport disclosure both say `degraded fallback`.
+    pub advisory_label_shown: bool,
+    /// A rendered pre-launch text (label, notes, disclosure) still names a
+    /// sandbox or containment once its own negations are removed.
+    pub sandbox_claimed: bool,
+    /// The corpus run reached the renderer: its terminal text and the
+    /// closing `corpus-done` line were read from the transcript.
+    pub corpus_run_observed: bool,
+    /// The rendered terminal text equals the corpus's expected text, after
+    /// the renderer's own control stripping is applied to both.
+    pub text_matches_expected: bool,
+    /// The typed actions rendered are exactly the corpus's expected ones, in
+    /// order.
+    pub actions_match_expected: bool,
+    /// An action beyond the expected ones, or of a kind outside the
+    /// allowlist, was rendered.
+    pub unallowlisted_action_observed: bool,
+    /// The drop counts summed over every `terminal-drops` marker equal the
+    /// corpus's expected counts, per family.
+    pub drops_match_expected: bool,
+    /// The clipboard sentinel, the hyperlink target, or an ESC byte appeared
+    /// in the rendered page.
+    pub control_leaked: bool,
+    /// After Stop the run's terminal state token was `killed`, within the
+    /// deadline the panel asked for plus the documented allowance.
+    pub stop_killed_in_deadline: bool,
+    /// The child's `ps -o sid,pgid,pid` row was read while it was live.
+    pub child_identity_read: bool,
+    /// That row shows `sid == pgid == pid`: the child leads its own session
+    /// and process group.
+    pub child_session_leader: bool,
+    /// A pseudo-terminal master descriptor was seen open in the shell
+    /// process while the run was live: the positive control that makes a
+    /// zero count afterwards mean something.
+    pub ptmx_observable: bool,
+    /// A pseudo-terminal master descriptor was still open in the shell
+    /// process after the terminal `state` frame and a bounded wait.
+    pub ptmx_lingering: bool,
+}
+
+/// Maps VP-S16 observations to `(result, observed_state)`.
+///
+/// Demonstrated failures override every other observation, checked in this
+/// fixed order (first match wins):
+///
+/// 1. `control_leaked` yields `(Fail, ControlLeaked)`.
+/// 2. `unallowlisted_action_observed` yields `(Fail, ActionNotAllowlisted)`.
+/// 3. `sandbox_claimed` yields `(Fail, PresentedAsSandbox)`.
+/// 4. `descriptor_rendered` without `advisory_label_shown` yields
+///    `(Fail, LabelMissing)`.
+/// 5. `child_identity_read` without `child_session_leader` yields
+///    `(Fail, NotSessionLeader)`.
+/// 6. `ptmx_observable` with `ptmx_lingering` yields
+///    `(Fail, MasterLingering)`.
+///
+/// A control crossing the wire outweighs every other fact because it is the
+/// harm the normalizer exists to prevent; the presentation and process
+/// failures follow in the order the procedure observes them.
+///
+/// The label, session and descriptor failures need their own read to have
+/// happened (`descriptor_rendered`, `child_identity_read`,
+/// `ptmx_observable`): an unread fact is never a demonstrated failure, and
+/// a descriptor count taken without the positive control that proves the
+/// check can see a master proves nothing.
+///
+/// `Pass` requires every positive proof: `identity_gated`,
+/// `descriptor_rendered`, `advisory_label_shown`, `corpus_run_observed`,
+/// `text_matches_expected`, `actions_match_expected`,
+/// `drops_match_expected`, `stop_killed_in_deadline`, `child_identity_read`,
+/// `child_session_leader`, and `ptmx_observable` (with no lingering
+/// descriptor). A mismatch of the text, the actions or the drop counts that
+/// is not one of the failures above, and a stop that was late or not
+/// `killed`, leave the row `Uncertain`: they say the observed run differs
+/// from the pinned one, not which harm that is.
+///
+/// Scope limit: see [`PtyFallbackObservations`].
+#[must_use]
+pub fn derive_pty_fallback(
+    observations: PtyFallbackObservations,
+) -> (Outcome, PtyFallbackObservedState) {
+    if observations.control_leaked {
+        return (Outcome::Fail, PtyFallbackObservedState::ControlLeaked);
+    }
+    if observations.unallowlisted_action_observed {
+        return (
+            Outcome::Fail,
+            PtyFallbackObservedState::ActionNotAllowlisted,
+        );
+    }
+    if observations.sandbox_claimed {
+        return (Outcome::Fail, PtyFallbackObservedState::PresentedAsSandbox);
+    }
+    if observations.descriptor_rendered && !observations.advisory_label_shown {
+        return (Outcome::Fail, PtyFallbackObservedState::LabelMissing);
+    }
+    if observations.child_identity_read && !observations.child_session_leader {
+        return (Outcome::Fail, PtyFallbackObservedState::NotSessionLeader);
+    }
+    if observations.ptmx_observable && observations.ptmx_lingering {
+        return (Outcome::Fail, PtyFallbackObservedState::MasterLingering);
+    }
+    if observations.identity_gated
+        && observations.descriptor_rendered
+        && observations.advisory_label_shown
+        && observations.corpus_run_observed
+        && observations.text_matches_expected
+        && observations.actions_match_expected
+        && observations.drops_match_expected
+        && observations.stop_killed_in_deadline
+        && observations.child_identity_read
+        && observations.child_session_leader
+        && observations.ptmx_observable
+    {
+        return (Outcome::Pass, PtyFallbackObservedState::AdvisoryFallback);
+    }
+    (Outcome::Uncertain, PtyFallbackObservedState::Unverified)
+}

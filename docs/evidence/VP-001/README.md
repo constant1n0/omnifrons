@@ -70,6 +70,53 @@ present together, or neither -- a digest with no retained artifact is
 refused as `dev-mode-only` (packaged-build-evidence spec, Packaged-Build-Only
 Admissibility).
 
+## VP-S16 procedure (PTY as a declared degraded fallback)
+
+`procedures/vp-s16-linux.sh <artifact-path> <build-channel-digest>
+<fixture-path>` runs on the pinned Linux baseline as the `VP-001 VP-S16
+scenario (evidence run)` step of `.github/workflows/tauri-build.yml`
+(`workflow_dispatch` with `vp001_scenario=true`), after the `Build VP-S16
+fixture agent` step. It reuses the AV1/AV2 gate, `with-openbox.sh`,
+`with-webdriver.sh`, the GTK chooser driving and the session lifecycle of the
+other procedures, and prints observations only: the transcript is retained as
+`vp-001-vp-s16-transcript.txt` in the `vp-001-transcripts` artifact.
+
+The fixture is `tools/vp-s16-agent`. With no arguments it writes the shared
+terminal corpus (byte for byte what `fake-agent --pty-corpus` writes; both
+read `omnifrons_app::terminal_normalizer::corpus`) and then ignores `SIGTERM`
+until it is killed, so one launch covers the normalizer's wire output and the
+stop path. `vp-s16-agent --expected` prints the expected text, typed actions
+and drop counts from the same module; the procedure compares against that,
+never against a copy.
+
+What one run shows, as `observation=<key> value=<v>` lines (the fifteen
+boolean ones carry exactly the field names of
+`tools/evidence-validator`'s `PtyFallbackObservations`):
+
+- before launch: the `pty-cli` descriptor's `advisory scope` label, notes and
+  `transport: pty` disclosure, and whether any of them names a sandbox
+  without negating it;
+- the terminal text, typed actions (only the OSC 0/2 title and the OSC 9
+  notification are allowlisted) and per-family drop counts the renderer drew
+  from the corpus, and whether the clipboard sentinel, the hyperlink target or
+  an ESC byte reached the page;
+- the child's `ps -o sid,pgid,pid` row, the shell's `/dev/ptmx` descriptor
+  count while the run is live (the positive control) and after the terminal
+  `state` frame, and the stop result and its elapsed time against the 2000 ms
+  deadline the panel asks for plus a documented 1000 ms allowance.
+
+`derive_pty_fallback` is the only place a result exists. `pass` needs every
+fact above proven; `fail` needs a demonstrated harm (a control crossed the
+wire, an action outside the allowlist, a sandbox claim, a missing advisory
+label on a rendered descriptor, a child that is not its own session leader,
+or a master still open after the `state` frame); everything else, including a
+late or non-`killed` stop and any unread fact, is `uncertain`. The text is
+compared with line breaks removed from both sides, because the renderer shows
+only stripped text; the transcript also reports entry and line counts and
+whether the 2000-entry transcript cap trimmed anything. A `pass` is the
+Linux packaged-build half of VP-S16 only: Windows (`pty-unsupported`) and
+macOS are separate evidence.
+
 ## `record_id` uniqueness
 
 Every record's `record_id` MUST be unique across both files. A reused id is

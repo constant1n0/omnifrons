@@ -1,0 +1,220 @@
+// `node --test` unit tests for `vp-s16-observations.mjs`'s pure helpers. No
+// process, filesystem, or display: `vp-s16-scenario.mjs`'s own orchestration
+// (WebDriver calls, `/proc` and `ps` reads) is the CI-only path.
+
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import {
+  classifyEntries,
+  comparisonForm,
+  compareToExpected,
+  countPtmx,
+  emptyDrops,
+  evaluateDescriptor,
+  findLeaks,
+  isSessionLeader,
+  parseDropsMarker,
+  parsePidFile,
+  parseProcStatPpid,
+  parsePsRow,
+  stopKilledInDeadline,
+  stripControlCharacters,
+  summarizeTerminal,
+} from './vp-s16-observations.mjs';
+
+const DROPS_TEXT = (c) =>
+  `dropped terminal controls: layout ${c.layout}, hyperlink ${c.hyperlink}, clipboard ${c.clipboard}, ` +
+  `file transfer ${c.fileTransfer}, string ${c.string}, unknown ${c.unknown}, malformed ${c.malformed}`;
+
+const EXPECTED = {
+  text: 'plain text line\nafter title\ncorpus-done\n',
+  actions: [
+    { kind: 'title', text: 'Title rev' },
+    { kind: 'notification', text: 'Deploy done' },
+  ],
+  drops: { layout: 3, hyperlink: 1, clipboard: 0, fileTransfer: 0, string: 0, unknown: 0, malformed: 1 },
+  forbidden: ['clipboard-sentinel-7b2d', 'example.invalid'],
+};
+
+const entry = (over) => ({ lines: [], marks: [], text: '', ...over });
+
+function goodEntries() {
+  return [
+    entry({ lines: ['', 'plain text line'] }),
+    entry({ text: 'title: Title rev' }),
+    entry({ lines: ['after title'] }),
+    entry({ text: 'notification: Deploy done' }),
+    entry({ marks: [DROPS_TEXT({ layout: 2, hyperlink: 1, clipboard: 0, fileTransfer: 0, string: 0, unknown: 0, malformed: 0 })] }),
+    entry({ marks: [DROPS_TEXT({ layout: 1, hyperlink: 0, clipboard: 0, fileTransfer: 0, string: 0, unknown: 0, malformed: 1 })] }),
+    entry({ lines: ['corpus-done'] }),
+    entry({ text: 'you: ' }),
+  ];
+}
+
+test('stripControlCharacters matches the renderer: C0 except tab, DEL, C1 and bidi/zero-width controls go', () => {
+  assert.equal(stripControlCharacters('a\u0001b\tc\u007fd\u0085e‮f\r\ng'), 'ab\tcdefg');
+  assert.equal(comparisonForm('a\tb\n'), 'ab');
+});
+
+test('parseDropsMarker reads every family and fails closed', () => {
+  const counts = { layout: 21, hyperlink: 2, clipboard: 2, fileTransfer: 3, string: 3, unknown: 1, malformed: 3 };
+  assert.deepEqual(parseDropsMarker(DROPS_TEXT(counts)), counts);
+  assert.equal(parseDropsMarker('3 frames dropped before this entry'), null);
+  assert.equal(parseDropsMarker('dropped terminal controls: layout 1'), null);
+  assert.equal(parseDropsMarker(DROPS_TEXT(counts).replace('layout 21', 'layout x')), null);
+});
+
+test('classifyEntries and summarizeTerminal rebuild text, actions and summed drops', () => {
+  const summary = summarizeTerminal(classifyEntries(goodEntries()));
+  assert.equal(summary.textEntries, 3);
+  assert.equal(summary.lineCount, 4);
+  assert.equal(summary.text, 'plain text lineafter titlecorpus-done');
+  assert.deepEqual(summary.actions, [
+    { kind: 'title', text: 'Title rev' },
+    { kind: 'notification', text: 'Deploy done' },
+  ]);
+  assert.deepEqual(summary.drops, EXPECTED.drops);
+  assert.equal(summary.dropMarkers, 2);
+  assert.equal(summary.closingLineSeen, true);
+  assert.equal(summary.trimmed, false);
+});
+
+test('a trimmed transcript is reported, and an action label outside the allowlist is classified as such', () => {
+  const classified = classifyEntries([
+    entry({ marks: ['showing the last 2000 entries; 5 earlier entries are not shown'] }),
+    entry({ text: 'title: A' }),
+    entry({ text: 'clipboard: x' }),
+    entry({ text: 'state: killed' }),
+  ]);
+  assert.deepEqual(classified.map((item) => item.kind), ['trimmed', 'terminal-action', 'other', 'state']);
+  assert.equal(summarizeTerminal(classified).trimmed, true);
+});
+
+test('compareToExpected: the good run matches on text, actions and drops', () => {
+  const result = compareToExpected(summarizeTerminal(classifyEntries(goodEntries())), EXPECTED);
+  assert.deepEqual(result, { textMatches: true, actionsMatch: true, unallowlistedAction: false, dropsMatch: true });
+});
+
+test('compareToExpected: an extra or non-allowlisted action is flagged and no longer matches', () => {
+  const entries = [...goodEntries(), entry({ text: 'title: Injected' })];
+  const result = compareToExpected(summarizeTerminal(classifyEntries(entries)), EXPECTED);
+  assert.equal(result.unallowlistedAction, true);
+  assert.equal(result.actionsMatch, false);
+
+  const wrongKind = summarizeTerminal([{ kind: 'terminal-action', action: 'hyperlink', text: 'x' }]);
+  assert.equal(compareToExpected(wrongKind, EXPECTED).unallowlistedAction, true);
+});
+
+test('compareToExpected: a missing action is a mismatch but not an extra action', () => {
+  const entries = goodEntries().filter((item) => item.text !== 'notification: Deploy done');
+  const result = compareToExpected(summarizeTerminal(classifyEntries(entries)), EXPECTED);
+  assert.equal(result.actionsMatch, false);
+  assert.equal(result.unallowlistedAction, false);
+});
+
+test('compareToExpected: different drop counts, different text, or an unparsed marker mismatch', () => {
+  const drift = goodEntries();
+  drift[4] = entry({ marks: [DROPS_TEXT({ layout: 9, hyperlink: 1, clipboard: 0, fileTransfer: 0, string: 0, unknown: 0, malformed: 0 })] });
+  assert.equal(compareToExpected(summarizeTerminal(classifyEntries(drift)), EXPECTED).dropsMatch, false);
+
+  const text = goodEntries();
+  text[0] = entry({ lines: ['plain text lineX'] });
+  assert.equal(compareToExpected(summarizeTerminal(classifyEntries(text)), EXPECTED).textMatches, false);
+
+  const unparsed = goodEntries();
+  unparsed.push(entry({ marks: ['dropped terminal controls: layout banana'] }));
+  assert.equal(compareToExpected(summarizeTerminal(classifyEntries(unparsed)), EXPECTED).dropsMatch, false);
+});
+
+test('compareToExpected: an expected action with controls is compared as the page renders it', () => {
+  const expected = { ...EXPECTED, actions: [{ kind: 'title', text: 'Ti\u0001t' }] };
+  const summary = summarizeTerminal([{ kind: 'terminal-action', action: 'title', text: 'Tit' }]);
+  assert.equal(compareToExpected(summary, expected).actionsMatch, true);
+});
+
+test('findLeaks counts forbidden strings and notices an ESC byte', () => {
+  assert.deepEqual(findLeaks('all clear', EXPECTED.forbidden), { forbiddenFound: 0, escapeByteFound: false });
+  assert.deepEqual(findLeaks('x clipboard-sentinel-7b2d y\u001b', EXPECTED.forbidden), {
+    forbiddenFound: 1,
+    escapeByteFound: true,
+  });
+});
+
+test('evaluateDescriptor: the shipped copy shows the advisory label and claims no sandbox', () => {
+  const result = evaluateDescriptor({
+    label: 'advisory scope — not a sandbox',
+    notes: 'degraded fallback with no structured events; the terminal is not a sandbox and grants no authority',
+    disclosure: 'transport: pty — degraded fallback; plain text, layout controls dropped',
+  });
+  assert.deepEqual(result, { descriptorRendered: true, advisoryLabelShown: true, sandboxClaimed: false });
+});
+
+test('evaluateDescriptor: a missing label, a missing note and an unread text are told apart', () => {
+  const base = {
+    label: 'advisory scope — not a sandbox',
+    notes: 'degraded fallback; the terminal is not a sandbox',
+    disclosure: 'transport: pty — degraded fallback',
+  };
+  assert.equal(evaluateDescriptor({ ...base, label: 'scope: enforced' }).advisoryLabelShown, false);
+  assert.equal(evaluateDescriptor({ ...base, notes: 'plain text only' }).advisoryLabelShown, false);
+  assert.deepEqual(evaluateDescriptor({ ...base, disclosure: null }), {
+    descriptorRendered: false,
+    advisoryLabelShown: false,
+    sandboxClaimed: false,
+  });
+});
+
+test('evaluateDescriptor: a text that names a sandbox or containment without negating it is a claim', () => {
+  const base = {
+    label: 'advisory scope — not a sandbox',
+    notes: 'degraded fallback',
+    disclosure: 'transport: pty — degraded fallback',
+  };
+  assert.equal(evaluateDescriptor({ ...base, notes: 'degraded fallback; runs sandboxed' }).sandboxClaimed, true);
+  assert.equal(evaluateDescriptor({ ...base, disclosure: 'degraded fallback inside containment' }).sandboxClaimed, true);
+  assert.equal(evaluateDescriptor({ ...base, notes: 'degraded fallback; there is no containment' }).sandboxClaimed, false);
+});
+
+test('parsePsRow and isSessionLeader', () => {
+  assert.deepEqual(parsePsRow('  4242  4242  4242\n'), { sid: 4242, pgid: 4242, pid: 4242 });
+  assert.equal(isSessionLeader({ sid: 4242, pgid: 4242, pid: 4242 }), true);
+  assert.equal(isSessionLeader({ sid: 1, pgid: 4242, pid: 4242 }), false);
+  assert.equal(isSessionLeader({ sid: 4242, pgid: 1, pid: 4242 }), false);
+  assert.equal(parsePsRow(''), null);
+  assert.equal(parsePsRow('1 2\n'), null);
+  assert.equal(parsePsRow('1 2 3\n4 5 6\n'), null);
+  assert.equal(parsePsRow('a b c'), null);
+});
+
+test('parseProcStatPpid skips a comm with spaces and parens', () => {
+  assert.equal(parseProcStatPpid('77 (cmd) with ) parens) S 1234 77 77 0'), 1234);
+  assert.equal(parseProcStatPpid('no parens'), null);
+  assert.equal(parseProcStatPpid('1 (x)'), null);
+});
+
+test('countPtmx counts only /dev/ptmx descriptors', () => {
+  assert.equal(countPtmx(['/dev/ptmx', '/dev/pts/3', 'socket:[1]', '/dev/ptmx']), 2);
+  assert.equal(countPtmx([]), 0);
+});
+
+test('parsePidFile and stopKilledInDeadline', () => {
+  assert.equal(parsePidFile('2952969\n'), 2952969);
+  assert.equal(parsePidFile('x'), null);
+  assert.equal(parsePidFile(''), null);
+  assert.equal(stopKilledInDeadline('killed', 2100, 2000, 1000), true);
+  assert.equal(stopKilledInDeadline('killed', 3500, 2000, 1000), false);
+  assert.equal(stopKilledInDeadline('exited', 100, 2000, 1000), false);
+});
+
+test('emptyDrops has the seven wire families at zero', () => {
+  assert.deepEqual(Object.keys(emptyDrops()), [
+    'layout',
+    'hyperlink',
+    'clipboard',
+    'fileTransfer',
+    'string',
+    'unknown',
+    'malformed',
+  ]);
+});
