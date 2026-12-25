@@ -421,3 +421,20 @@ export function parsePidFile(contents) {
 export function stopKilledInDeadline(token, elapsedMs, deadlineMs, allowanceMs) {
   return token === 'killed' && elapsedMs <= deadlineMs + allowanceMs;
 }
+
+/** Whether the invoke record shows at least one `harness_stop` call: the click reached the product. */
+export function stopCallRecorded(record) {
+  return record !== null && record !== undefined && Array.isArray(record.calls) && record.calls.some((call) => call.cmd === 'harness_stop');
+}
+
+/** Which click produced the recorded `harness_stop` call (`webdriver`, `in-page`, or `none`). */
+export function stopClickStrategy({ webdriverRecorded, inPageRecorded }) {
+  if (webdriverRecorded) return 'webdriver';
+  return inPageRecorded ? 'in-page' : 'none';
+}
+
+/** When the stop began: the recorded call's own start (page clock) when present, else the click time. */
+export function stopStartedAtMs(record, clickedAtMs) {
+  const call = record?.calls?.find((candidate) => candidate.cmd === 'harness_stop' && Number.isFinite(candidate.startedAt));
+  return call === undefined ? clickedAtMs : call.startedAt;
+}

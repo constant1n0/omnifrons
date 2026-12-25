@@ -62,6 +62,9 @@ import {
   formatInvokeRecord,
   formatSample,
   parseStatState,
+  stopCallRecorded,
+  stopClickStrategy,
+  stopStartedAtMs,
   ptmxTargets,
   findLeaks,
   isControlLeaked,
@@ -89,6 +92,8 @@ const PID_FILE_TIMEOUT_MS = 15_000;
 const CORPUS_TIMEOUT_MS = 20_000;
 /** Time for any entry still in flight after `corpus-done` to land. */
 const CORPUS_SETTLE_MS = 1_000;
+/** How long a click is given to show up as a recorded `harness_stop` call. */
+const STOP_CALL_WAIT_MS = 1_000;
 const STOP_CONFIRM_TIMEOUT_MS = 15_000;
 const PTMX_CLOSE_TIMEOUT_MS = 3_000;
 const EXPECTED_TIMEOUT_MS = 5_000;
@@ -196,7 +201,7 @@ const INSTALL_INVOKE_RECORD_SCRIPT = `
     const result = original.apply(this, arguments);
     if (command !== 'harness_stop') { return result; }
     const startedAt = Date.now();
-    const call = { cmd: command, args: JSON.stringify(args), settled: 'pending', elapsedMs: 0 };
+    const call = { cmd: command, args: JSON.stringify(args), settled: 'pending', elapsedMs: 0, startedAt };
     record.calls.push(call);
     result.then(
       (value) => { call.settled = 'resolved'; call.value = JSON.stringify(value); call.elapsedMs = Date.now() - startedAt; },
@@ -212,6 +217,23 @@ const READ_INVOKE_RECORD_SCRIPT = `
   const record = window.__vpS16Record;
   if (!record) { return null; }
   return { installed: true, calls: record.calls.map((call) => ({ ...call })) };
+`;
+
+// Scroll the Agent section's Stop button to the middle of the viewport, and
+// click it from inside the page (the fallback when a WebDriver click is not
+// delivered to the button's onClick).
+const SCROLL_STOP_SCRIPT = `
+  const stop = Array.from(document.querySelectorAll('section[aria-label="Agent"] button')).find((node) => node.textContent.trim() === 'Stop');
+  if (!stop) { return false; }
+  stop.scrollIntoView({ block: 'center' });
+  return true;
+`;
+
+const CLICK_STOP_IN_PAGE_SCRIPT = `
+  const stop = Array.from(document.querySelectorAll('section[aria-label="Agent"] button')).find((node) => node.textContent.trim() === 'Stop');
+  if (!stop) { return false; }
+  stop.click();
+  return true;
 `;
 
 const STOP_SAMPLE_SCRIPT = `
@@ -608,6 +630,9 @@ async function main() {
         emit('observation', `forbidden_strings_in_transcript_attributes value=${domLeaks === null ? 'unread' : domLeaks.forbiddenInAttributes}`);
 
         // -- Stop the SIGTERM-ignoring child. --
+        // Bring the button into view in-page, then locate it again: a click on
+        // an off-screen or covered element can return without reaching it.
+        await call('scroll-stop', executeScript(baseUrl, sessionId, SCROLL_STOP_SCRIPT, [])).catch(() => false);
         const stopButton = await waitForElement(
           baseUrl,
           sessionId,
@@ -624,8 +649,34 @@ async function main() {
           executeScript(baseUrl, sessionId, INSTALL_INVOKE_RECORD_SCRIPT, []),
         ).catch(() => false);
         emit('observation', `invoke_record_installed value=${recordInstalled}`);
-        const stopStartedAt = Date.now();
+        const readRecord = () =>
+          call('read-invoke-record', executeScript(baseUrl, sessionId, READ_INVOKE_RECORD_SCRIPT, [])).catch(() => null);
+        const waitForStopCall = async () => {
+          const recorded = await pollUntil(async () => ((await readRecord().then(stopCallRecorded)) ? true : null), STOP_CALL_WAIT_MS);
+          return recorded === true;
+        };
+
+        // First the WebDriver element click; if the product never saw a
+        // harness_stop call, the same click from inside the page.
+        const webdriverClickedAt = Date.now();
         await clickElement(baseUrl, sessionId, stopButton);
+        const webdriverRecorded = await waitForStopCall();
+        let inPageRecorded = false;
+        let inPageClickedAt = null;
+        if (!webdriverRecorded) {
+          inPageClickedAt = Date.now();
+          await call('click-stop-in-page', executeScript(baseUrl, sessionId, CLICK_STOP_IN_PAGE_SCRIPT, [])).catch(() => false);
+          inPageRecorded = await waitForStopCall();
+        }
+        const strategy = stopClickStrategy({ webdriverRecorded, inPageRecorded });
+        emit('observation', `stop_click_strategy value=${strategy}`);
+        if (strategy === 'none') {
+          for (const line of formatInvokeRecord(await readRecord())) emit('observation', line);
+          blocker = 'stop-click-not-delivered';
+          return;
+        }
+        const clickedAt = strategy === 'webdriver' ? webdriverClickedAt : inPageClickedAt;
+        const stopStartedAt = stopStartedAtMs(await readRecord(), clickedAt);
         // Poll for a terminal badge, and once a second print what the page
         // and the child look like: badge, error banner, Stop's disabled flag,
         // and the child's process state (Z = zombie, gone = no /proc entry).

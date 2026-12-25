@@ -16,6 +16,9 @@ import {
   formatInvokeRecord,
   formatSample,
   parseStatState,
+  stopCallRecorded,
+  stopClickStrategy,
+  stopStartedAtMs,
   ptmxTargets,
   findLeaks,
   isControlLeaked,
@@ -390,4 +393,26 @@ test('formatSample prints one badge/banner/stop/child line with the banner bound
   const long = formatSample({ badge: 'running', banner: 'x'.repeat(500), stopDisabled: true, childState: null });
   assert.match(long, /child_state=gone$/);
   assert.ok(long.length < 400);
+});
+
+test('stopCallRecorded: only a recorded harness_stop call counts', () => {
+  assert.equal(stopCallRecorded(null), false);
+  assert.equal(stopCallRecorded({ installed: true, calls: [] }), false);
+  assert.equal(stopCallRecorded({ installed: true, calls: [{ cmd: 'other', startedAt: 1 }] }), false);
+  assert.equal(stopCallRecorded({ installed: true, calls: [{ cmd: 'harness_stop', startedAt: 1 }] }), true);
+});
+
+test('stopClickStrategy names the click that produced the call', () => {
+  assert.equal(stopClickStrategy({ webdriverRecorded: true, inPageRecorded: false }), 'webdriver');
+  assert.equal(stopClickStrategy({ webdriverRecorded: true, inPageRecorded: true }), 'webdriver');
+  assert.equal(stopClickStrategy({ webdriverRecorded: false, inPageRecorded: true }), 'in-page');
+  assert.equal(stopClickStrategy({ webdriverRecorded: false, inPageRecorded: false }), 'none');
+});
+
+test('stopStartedAtMs prefers the recorded call start over the click time', () => {
+  const record = { installed: true, calls: [{ cmd: 'harness_stop', startedAt: 5000 }] };
+  assert.equal(stopStartedAtMs(record, 4000), 5000);
+  assert.equal(stopStartedAtMs({ installed: true, calls: [] }, 4000), 4000);
+  assert.equal(stopStartedAtMs(null, 4000), 4000);
+  assert.equal(stopStartedAtMs({ installed: true, calls: [{ cmd: 'harness_stop' }] }, 4000), 4000);
 });
