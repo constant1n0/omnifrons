@@ -494,6 +494,9 @@ jobs:
           # Inherited by tauri-driver and so by the packaged app, which passes
           # it on to the approved Engram: where the fake keeps its mode file.
           ENGRAM_DATA_DIR: ${{ runner.temp }}/vp-s17-engram-data
+          # The switch phase needs a run to switch from: the VP-S16 fixture agent
+          # (built by the 'Build VP-S16 fixture agent' step above), no credentials.
+          VP001_S17_RUN_FIXTURE: ${{ github.workspace }}/target/release/vp-s16-agent
         run: |
           set -euo pipefail
           transcript="${RUNNER_TEMP}/vp-001-vp-s17-transcript.txt"

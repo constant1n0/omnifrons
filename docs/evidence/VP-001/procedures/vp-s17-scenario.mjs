@@ -36,7 +36,7 @@
 // right clone; unset when the driver skipped seeding).
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
 import { runScenarioSession, withDeadline } from './scenario-session.mjs';
@@ -47,6 +47,7 @@ import {
   executeScript,
   findElement,
   getElementText,
+  refreshPage,
   sendKeysToElement,
 } from './webdriver-session.mjs';
 import { driveChooserWithPath, WORKSPACE_CHOOSER_STRATEGIES } from './vp-s6-xdotool.mjs';
@@ -823,18 +824,68 @@ async function memorySnapshot(ui, label) {
   return snap;
 }
 
+/** The fake's own record of what ran: how many calls, their argv, and whether the app's environment reached it. */
+function fakeCalls(memory) {
+  const path = join(memory.data, 'fake', 'calls.jsonl');
+  if (!existsSync(path)) return { calls: 0, argv: [], dataDirSeen: [] };
+  const calls = readFileSync(path, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean);
+  return { calls: calls.length, argv: calls.map((call) => call.argv), dataDirSeen: calls.map((call) => call.env?.ENGRAM_DATA_DIR ?? null) };
+}
+
+/** What the Memory section shows, the alerts anywhere in the page, and what the fake saw. */
+async function memoryDump(ui, memory, label) {
+  const alerts = await ui.script('alerts', ALERTS_SCRIPT).catch(() => null);
+  emit('observation', `${label}_memory_alerts value=${json((alerts ?? []).filter((entry) => entry.role === 'alert' || /rror/u.test(entry.label ?? '')))}`);
+  const snap = await memorySnapshot(ui, label);
+  emit('observation', `${label}_fake_calls value=${json(fakeCalls(memory))}`);
+  return snap;
+}
+
+async function directMemoryStatus(ui, label) {
+  const read = await ui.direct(`${label}-memory-status`, 'memory_status', {}, 60_000);
+  emit('observation', `${label}_direct_memory_status value=${json({ settled: read.settled, value: read.value ?? null, error: read.error ?? null })}`);
+}
+
 /** Chooses and approves the fake Engram, then saves the repository and project. Returns a blocker name or null. */
 async function setUpMemory(ui, baseUrl, sessionId, memory) {
   engramModes(memory, ['counts=0,1,1']);
+  try {
+    const stat = statSync(memory.engram);
+    emit('observation', `memory_fake_file value=${json({ mode: (stat.mode & 0o777).toString(8), size: stat.size, uid: stat.uid, processUid: process.getuid?.() })}`);
+  } catch (error) {
+    emit('observation', `memory_fake_file value=${json(String(error))}`);
+  }
+  await memoryDump(ui, memory, 'memory_before_chooser');
   if ((await ui.click(`${MEMORY}//button[starts-with(normalize-space(.), 'Choose')]`)) === null) return 'memory-choose-click-failed';
   driveChooserWithPath('Open File', memory.engram, CHOOSER_TIMEOUT_MS, { emit });
-  if ((await ui.wait(`${MEMORY}//div[@aria-label='Chosen program']`, CHOOSER_TIMEOUT_MS)) === null) return 'memory-chooser-timeout';
+  if ((await ui.wait(`${MEMORY}//div[@aria-label='Chosen program']`, CHOOSER_TIMEOUT_MS)) === null) {
+    await memoryDump(ui, memory, 'memory_chooser_timeout');
+    return 'memory-chooser-timeout';
+  }
+  await memoryDump(ui, memory, 'memory_after_chooser');
   if ((await ui.click(`${MEMORY}//button[normalize-space(.)='Approve and pin this program']`)) === null) return 'memory-approve-click-failed';
-  const pinned = await pollUntil(async () => {
+  // Approval is settled when the chosen-program block is gone (a success clears it) or the section refused it.
+  const settled = await pollUntil(async () => {
     const snap = await ui.script('memory', MEMORY_SNAPSHOT_SCRIPT);
-    return snap?.details?.includes('pinned by its SHA-256') ? snap : snap?.alert ? { alert: snap.alert } : null;
-  }, STEP_TIMEOUT_MS);
-  if (pinned === null || pinned.alert !== undefined) return `memory-approve-failed alert=${json(pinned?.alert ?? null)}`;
+    if (snap === null) return null;
+    if (snap.alert !== null) return { alert: snap.alert, snap };
+    return snap.chosen ? null : { snap };
+  }, 30_000);
+  await memoryDump(ui, memory, 'memory_after_approve');
+  await directMemoryStatus(ui, 'memory_after_approve');
+  if (settled === null) return 'memory-approve-did-not-settle';
+  if (settled.alert !== undefined) return `memory-approve-refused alert=${json(settled.alert)}`;
+  if (!(settled.snap.details ?? '').includes('is pinned by its SHA-256')) return `memory-approved-but-not-pinned details=${json(settled.snap.details)}`;
   for (const [label, value] of [['Memory repository', memory.repo], ['Engram project', 'omnifrons']]) {
     const input = await ui.wait(`${MEMORY}//label[contains(normalize-space(.), '${label}')]//input`);
     if (input === null) return 'memory-input-not-found';
@@ -845,6 +896,7 @@ async function setUpMemory(ui, baseUrl, sessionId, memory) {
     const snap = await ui.script('memory', MEMORY_SNAPSHOT_SCRIPT);
     return snap?.details?.includes('Repository:') ? snap : snap?.alert ? { alert: snap.alert } : null;
   }, STEP_TIMEOUT_MS);
+  await memoryDump(ui, memory, 'memory_after_save');
   if (saved === null || saved.alert !== undefined) return `memory-save-failed alert=${json(saved?.alert ?? null)}`;
   return null;
 }
@@ -979,7 +1031,75 @@ function pendingRows(read) {
   return Array.isArray(rows) ? rows : [];
 }
 
-async function interruptSwitch(ui, run) {
+// A switch leaves a run, so the phase first starts one with a fixture that needs no credentials: the
+// VP-S16 fixture agent through `pty-cli` (approved like VP-S16 approves it), stopped before the switch,
+// which then leaves "the workspace's last finished run".
+
+const STATE_BADGE = `${AGENT_SECTION}//p[starts-with(normalize-space(.), 'State:')]/strong`;
+
+const SELECT_PTY_SCRIPT = `
+  const adapterSelect = document.querySelector('#agent-adapter');
+  adapterSelect.value = 'pty-cli';
+  adapterSelect.dispatchEvent(new Event('change', { bubbles: true }));
+  const approvalSelect = document.querySelector('#agent-approval');
+  if (approvalSelect.options.length === 0) { return 'no-approval-option'; }
+  approvalSelect.selectedIndex = approvalSelect.options.length - 1;
+  approvalSelect.dispatchEvent(new Event('change', { bubbles: true }));
+  return approvalSelect.value;
+`;
+
+const SELECT_OTHER_ADAPTER_SCRIPT = `
+  const select = document.querySelector('#agent-adapter');
+  const values = Array.from(select.options).map((option) => option.value).filter((value) => value !== '' && value !== 'pty-cli');
+  if (values.length === 0) { return null; }
+  select.value = values.includes('claude-code') ? 'claude-code' : values[0];
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+  return select.value;
+`;
+
+async function readBadge(ui, baseUrl, sessionId) {
+  const element = await ui.wait(STATE_BADGE, 2_000);
+  return element === null ? null : getElementText(baseUrl, sessionId, element);
+}
+
+/** Approves the fixture, starts it through `pty-cli`, stops it, and leaves another adapter picked. Returns a blocker name or null. */
+async function startAndStopFixtureRun(ui, baseUrl, sessionId, fixturePath) {
+  if ((await ui.click("//section[@aria-label='Executable approval']//button[text()='Pick executable']")) === null) return 'pick-executable-button-not-found';
+  driveChooserWithPath('Open File', fixturePath, CHOOSER_TIMEOUT_MS, { emit });
+  if ((await ui.wait("//div[@aria-label='Candidate evidence']", CHOOSER_TIMEOUT_MS)) === null) return 'executable-chooser-timeout';
+  const digest = await ui.wait("//div[@aria-label='Candidate evidence']//p[contains(., 'SHA-256 (short)')]/span");
+  const input = await ui.wait('//*[@id="approval-confirm-input"]');
+  if (digest === null || input === null) return 'approval-evidence-not-found';
+  await sendKeysToElement(baseUrl, sessionId, input, await getElementText(baseUrl, sessionId, digest));
+  if ((await ui.click("//div[@aria-label='Candidate evidence']//button[text()='Approve']")) === null) return 'approve-click-failed';
+  if ((await ui.wait("//ul[@aria-label='Approvals list']/li", CHOOSER_TIMEOUT_MS)) === null) return 'approval-confirmation-timeout';
+  await refreshPage(baseUrl, sessionId);
+  if ((await ui.wait('//*[@id="agent-adapter"]')) === null) return 'adapter-select-not-found-after-refresh';
+  const approval = await pollUntil(() => ui.script('select-pty', SELECT_PTY_SCRIPT), ELEMENT_READY_TIMEOUT_MS);
+  if (approval === null || approval === 'no-approval-option') return 'no-approval-option-after-refresh';
+  emit('gate', `switch-run-controls adapter=pty-cli approval_id=${approval}`);
+  if ((await ui.click(`${AGENT_SECTION}//button[text()='Start']`)) === null) return 'start-click-failed';
+  const running = await pollUntil(async () => ((await readBadge(ui, baseUrl, sessionId)) === 'running' ? true : null), STEP_TIMEOUT_MS / 4);
+  if (running === null) return 'run-did-not-start';
+  emit('observation', 'switch_run_started value=true');
+  if ((await ui.click(`${AGENT_SECTION}//button[text()='Stop']`)) === null) return 'stop-click-failed';
+  const stopped = await pollUntil(async () => {
+    const badge = await readBadge(ui, baseUrl, sessionId);
+    return badge !== null && badge !== 'running' ? badge : null;
+  }, STEP_TIMEOUT_MS / 2);
+  emit('observation', `switch_run_state_after_stop value=${json(stopped)}`);
+  if (stopped === null) return 'run-did-not-stop';
+  const other = await ui.script('select-other-adapter', SELECT_OTHER_ADAPTER_SCRIPT);
+  emit('observation', `switch_target_adapter value=${json(other)}`);
+  return other === null ? 'no-other-adapter-for-the-switch' : null;
+}
+
+async function interruptSwitch(ui, baseUrl, sessionId, run) {
+  const fixturePath = process.env.VP001_S17_RUN_FIXTURE ?? null;
+  if (fixturePath === null) return { blocker: 'switch-run-fixture-not-handed-over' };
+  const runBlocker = await startAndStopFixtureRun(ui, baseUrl, sessionId, fixturePath);
+  if (runBlocker !== null) return { blocker: `switch-run-setup-failed: ${runBlocker}` };
+
   if ((await ui.click(`${SWITCH}//button[normalize-space(.)='Prepare switch']`)) === null) return { blocker: 'switch-prepare-click-failed' };
   const prepared = await pollUntil(async () => {
     const snap = await ui.script('switch', SWITCH_SNAPSHOT_SCRIPT);
@@ -1052,8 +1172,8 @@ async function observeSwitch(ui, rec) {
 
 async function switchStage(run, readings) {
   let interrupted = null;
-  await segment('switch-kill', run, async (ui) => {
-    const result = await interruptSwitch(ui, run);
+  await segment('switch-kill', run, async (ui, baseUrl, sessionId) => {
+    const result = await interruptSwitch(ui, baseUrl, sessionId, run);
     if (result.blocker !== undefined) run.blocker = result.blocker;
     else interrupted = result;
   });

@@ -239,16 +239,27 @@ ran, or a received note without one; a refusal naming `uncertain` or `incomplete
 is `explicitly_uncertain`. Without the fake or the data directory the phase prints
 `import_phase_skipped` and stays unobserved.
 
-**Switch.** A checkpoint is prepared (`Prepare switch`, no run live) and the app
-is killed before any restart. The packaged runner has no harness to restart
-into, so a restart interruption (during the spawn) is not made; this is the
+**Switch.** `Prepare switch` leaves a run, and refuses with `no-run-to-switch`
+without one, so the phase first starts one: the VP-S16 fixture agent
+(`tools/vp-s16-agent`, built by the existing VP-S16 build step, handed over as
+`VP001_S17_RUN_FIXTURE`) is approved through the Executable approval section,
+started through `pty-cli`, and stopped; another adapter is then picked as the
+switch target, and `Prepare switch` runs against the finished run. The app is
+killed before any restart. The packaged runner has no harness to restart into,
+so a restart interruption (during the spawn) is not made; this is the
 interruption between a saved checkpoint and its restart. After the relaunch the
 scenario prints the Pending switches list and the product's own
 `switch_list_pending`, then retries through the panel (Resume, then Cancel
 switch) and reads the list again: `recoverable` is a listed checkpoint that
 cancels away into a recorded outcome; a row that reads as started or claimed
-without a restart is a `false_completion`. A prepare the panel refuses is printed
-with its alert and leaves the phase unobserved.
+without a restart is a `false_completion`. A setup or prepare the panel refuses
+is printed with its alert and leaves the phase unobserved.
+
+The import phase prints, around the Engram approval, the Memory section and every
+alert in the page (`memory_before_chooser`, `memory_after_chooser`,
+`memory_after_approve`, `memory_after_save`), the fake's own call log (argv, and
+whether `ENGRAM_DATA_DIR` reached it), the fake binary's mode and owner, and a
+direct `memory_status` answer.
 
 A claim whose row in the Claimed list reads `uncertain (reason: ...). The claim
 did not finish and is not claimed` (the interrupted row the panel shows since
