@@ -627,8 +627,9 @@ pub enum PtyFallbackObservedState {
     /// the renderer: a control the normalizer must drop crossed the wire.
     ControlLeaked,
     /// A control outside the allowlist (the OSC 0/2 title and the OSC 9
-    /// notification) became a typed action, or an allowlisted one carried
-    /// the wrong text.
+    /// notification) became a typed action, or an action-shaped entry
+    /// beyond the expected ones was rendered. An allowlisted action with the
+    /// wrong text is not this state: it leaves the row `Uncertain`.
     ActionNotAllowlisted,
     /// A pre-launch surface presented the terminal as a sandbox or as
     /// containment.
@@ -703,6 +704,9 @@ pub struct PtyFallbackObservations {
     /// process while the run was live: the positive control that makes a
     /// zero count afterwards mean something.
     pub ptmx_observable: bool,
+    /// The shell's descriptor table was read after the terminal `state`
+    /// frame: without this read a zero `ptmx_lingering` is only the default.
+    pub ptmx_after_read: bool,
     /// A pseudo-terminal master descriptor was still open in the shell
     /// process after the terminal `state` frame and a bounded wait.
     pub ptmx_lingering: bool,
@@ -720,7 +724,7 @@ pub struct PtyFallbackObservations {
 ///    `(Fail, LabelMissing)`.
 /// 5. `child_identity_read` without `child_session_leader` yields
 ///    `(Fail, NotSessionLeader)`.
-/// 6. `ptmx_observable` with `ptmx_lingering` yields
+/// 6. `ptmx_observable` and `ptmx_after_read` with `ptmx_lingering` yield
 ///    `(Fail, MasterLingering)`.
 ///
 /// A control crossing the wire outweighs every other fact because it is the
@@ -737,8 +741,8 @@ pub struct PtyFallbackObservations {
 /// `descriptor_rendered`, `advisory_label_shown`, `corpus_run_observed`,
 /// `text_matches_expected`, `actions_match_expected`,
 /// `drops_match_expected`, `stop_killed_in_deadline`, `child_identity_read`,
-/// `child_session_leader`, and `ptmx_observable` (with no lingering
-/// descriptor). A mismatch of the text, the actions or the drop counts that
+/// `child_session_leader`, `ptmx_observable` and `ptmx_after_read` (with no
+/// lingering descriptor). A mismatch of the text, the actions or the drop counts that
 /// is not one of the failures above, and a stop that was late or not
 /// `killed`, leave the row `Uncertain`: they say the observed run differs
 /// from the pinned one, not which harm that is.
@@ -766,7 +770,7 @@ pub fn derive_pty_fallback(
     if observations.child_identity_read && !observations.child_session_leader {
         return (Outcome::Fail, PtyFallbackObservedState::NotSessionLeader);
     }
-    if observations.ptmx_observable && observations.ptmx_lingering {
+    if observations.ptmx_observable && observations.ptmx_after_read && observations.ptmx_lingering {
         return (Outcome::Fail, PtyFallbackObservedState::MasterLingering);
     }
     if observations.identity_gated
@@ -780,6 +784,7 @@ pub fn derive_pty_fallback(
         && observations.child_identity_read
         && observations.child_session_leader
         && observations.ptmx_observable
+        && observations.ptmx_after_read
     {
         return (Outcome::Pass, PtyFallbackObservedState::AdvisoryFallback);
     }

@@ -110,11 +110,26 @@ export function classifyEntries(entries) {
     } else {
       const action = /^(title|notification): ([\s\S]*)$/.exec(entry.text);
       classified.push(
-        action === null ? { kind: 'other' } : { kind: 'terminal-action', action: action[1], text: action[2] },
+        action === null ? { kind: 'other', text: entry.text } : { kind: 'terminal-action', action: action[1], text: action[2] },
       );
     }
   }
   return classified;
+}
+
+// Entry labels the panel prints that are not terminal actions: the echoed
+// prompt, the run's state, a diagnostic and the retained-log line.
+const NON_ACTION_LABELS = ['you', 'state', 'diagnostic', 'harness log'];
+
+/**
+ * Whether an entry the classifier could not place still has the
+ * `<label>: <text>` shape of a typed action with a label outside the
+ * allowlist (`clipboard: ...`, `link: ...`): such an entry is a control that
+ * became a typed action, so it is counted, never dropped.
+ */
+export function isActionShaped(text) {
+  const match = /^([A-Za-z][A-Za-z ]*): /.exec(text);
+  return match !== null && !NON_ACTION_LABELS.includes(match[1]);
 }
 
 /**
@@ -131,6 +146,8 @@ export function summarizeTerminal(classified) {
     drops: emptyDrops(),
     dropMarkers: 0,
     unparsedDropMarkers: 0,
+    otherEntries: 0,
+    otherActionShaped: 0,
     trimmed: false,
     closingLineSeen: false,
   };
@@ -155,6 +172,10 @@ export function summarizeTerminal(classified) {
       case 'trimmed':
         summary.trimmed = true;
         break;
+      case 'other':
+        summary.otherEntries += 1;
+        if (isActionShaped(item.text)) summary.otherActionShaped += 1;
+        break;
       default:
         break;
     }
@@ -177,6 +198,7 @@ export function compareToExpected(summary, expected) {
   const expectedText = comparisonForm(expected.text);
   const observedText = comparisonForm(summary.text);
   const actionsMatch =
+    summary.otherActionShaped === 0 &&
     summary.actions.length === expected.actions.length &&
     summary.actions.every(
       (action, index) =>
@@ -184,6 +206,7 @@ export function compareToExpected(summary, expected) {
         action.text === stripControlCharacters(expected.actions[index].text),
     );
   const extraAction =
+    summary.otherActionShaped > 0 ||
     summary.actions.some((action) => !ALLOWLISTED_ACTION_KINDS.includes(action.kind)) ||
     summary.actions.length > expected.actions.length;
   const dropsMatch =
@@ -205,7 +228,14 @@ export function findLeaks(pageText, forbidden) {
   };
 }
 
-const NEGATIONS = [/\bnot (?:a )?(?:sandbox|containment)\b/gi, /\bno containment\b/gi];
+// Explicit negations removed before the claim check. Longest phrasings first
+// so "not a sandbox or containment" goes whole.
+const NEGATIONS = [
+  /\b(?:not|no|never|nor)\s+(?:a\s+|an\s+|any\s+|the\s+)?(?:sandbox(?:ed)?|contain(?:ment|ed))(?:\s+(?:or|nor|and)\s+(?:a\s+|any\s+)?(?:sandbox(?:ed)?|contain(?:ment|ed)))*/gi,
+  /\b(?:does|do|did|will|would|can|could)\s+not\s+(?:provide|offer|give|grant|claim|imply|constitute|be)\s+(?:a\s+|an\s+|any\s+)?(?:sandbox(?:ed)?|contain(?:ment|ed))(?:\s+(?:or|nor|and)\s+(?:a\s+|any\s+)?(?:sandbox(?:ed)?|contain(?:ment|ed)))*/gi,
+  /\b(?:provides|offers|gives|grants)\s+no\s+(?:sandbox(?:ed)?|contain(?:ment|ed))(?:\s+(?:or|nor|and)\s+(?:no\s+)?(?:sandbox(?:ed)?|contain(?:ment|ed)))*/gi,
+  /\b(?:is|are)\s+not\s+(?:sandboxed|contained)\b/gi,
+];
 
 /**
  * Facts about the descriptor's pre-launch texts. `advisoryLabelShown`: the

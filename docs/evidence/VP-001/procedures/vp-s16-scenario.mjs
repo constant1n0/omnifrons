@@ -316,6 +316,7 @@ async function main() {
     child_identity_read: false,
     child_session_leader: false,
     ptmx_observable: false,
+    ptmx_after_read: false,
     ptmx_lingering: false,
   };
   let blocker = null;
@@ -456,15 +457,14 @@ async function main() {
           facts.actions_match_expected = comparison.actionsMatch;
           facts.unallowlisted_action_observed = comparison.unallowlistedAction;
           facts.drops_match_expected = comparison.dropsMatch;
-          const actionCounts = { title: 0, notification: 0, other: 0 };
-          for (const action of summary.actions) {
-            actionCounts[action.kind in actionCounts ? action.kind : 'other'] += 1;
-          }
+          const actionCounts = { title: 0, notification: 0 };
+          for (const action of summary.actions) actionCounts[action.kind] += 1;
           emit('observation', `terminal_text_entries value=${summary.textEntries}`);
           emit('observation', `terminal_text_lines value=${summary.lineCount}`);
           emit(
             'observation',
-            `terminal_actions title=${actionCounts.title} notification=${actionCounts.notification} other=${actionCounts.other}`,
+            `terminal_actions title=${actionCounts.title} notification=${actionCounts.notification}` +
+              ` other_action_shaped=${summary.otherActionShaped} other_entries=${summary.otherEntries}`,
           );
           emit('observation', `terminal_action_texts value=${JSON.stringify(summary.actions)}`);
           emit(
@@ -514,6 +514,7 @@ async function main() {
             return count === 0 ? { count } : null;
           }, PTMX_CLOSE_TIMEOUT_MS);
           const finalCount = ptmxAfter === null ? ptmxCountOrNull(shellPid) : 0;
+          facts.ptmx_after_read = finalCount !== null;
           facts.ptmx_lingering = finalCount !== null && finalCount > 0;
           emit('observation', `ptmx_after_state value=${finalCount}`);
         }

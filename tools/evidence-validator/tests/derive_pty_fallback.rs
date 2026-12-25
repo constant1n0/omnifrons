@@ -24,6 +24,7 @@ fn all_proofs() -> PtyFallbackObservations {
         child_identity_read: true,
         child_session_leader: true,
         ptmx_observable: true,
+        ptmx_after_read: true,
         ptmx_lingering: false,
     }
 }
@@ -41,7 +42,7 @@ fn removing_any_independent_positive_proof_yields_uncertain() {
     // `advisory_label_shown` and `child_session_leader` are absent on
     // purpose: once their own read happened, a false value is a
     // demonstrated failure (tested below), not a missing proof.
-    let mutators: [fn(&mut PtyFallbackObservations); 9] = [
+    let mutators: [fn(&mut PtyFallbackObservations); 10] = [
         |o| o.identity_gated = false,
         |o| o.descriptor_rendered = false,
         |o| o.corpus_run_observed = false,
@@ -51,6 +52,7 @@ fn removing_any_independent_positive_proof_yields_uncertain() {
         |o| o.stop_killed_in_deadline = false,
         |o| o.child_identity_read = false,
         |o| o.ptmx_observable = false,
+        |o| o.ptmx_after_read = false,
     ];
     for (index, mutate) in mutators.into_iter().enumerate() {
         let mut observations = all_proofs();
@@ -250,6 +252,33 @@ fn demonstrated_failures_are_checked_in_a_fixed_order() {
 fn the_default_observations_prove_nothing() {
     assert_eq!(
         derive_pty_fallback(PtyFallbackObservations::default()),
+        (Outcome::Uncertain, PtyFallbackObservedState::Unverified)
+    );
+}
+
+#[test]
+fn an_unread_descriptor_count_after_the_state_frame_is_uncertain_not_a_pass() {
+    // Everything else proven, the live-run positive control seen, but the
+    // fd table was never read after the terminal `state` frame.
+    let observations = PtyFallbackObservations {
+        ptmx_after_read: false,
+        ..all_proofs()
+    };
+    assert_eq!(
+        derive_pty_fallback(observations),
+        (Outcome::Uncertain, PtyFallbackObservedState::Unverified)
+    );
+}
+
+#[test]
+fn a_lingering_descriptor_without_an_after_read_is_not_a_demonstrated_failure() {
+    let observations = PtyFallbackObservations {
+        ptmx_after_read: false,
+        ptmx_lingering: true,
+        ..all_proofs()
+    };
+    assert_eq!(
+        derive_pty_fallback(observations),
         (Outcome::Uncertain, PtyFallbackObservedState::Unverified)
     );
 }

@@ -218,3 +218,65 @@ test('emptyDrops has the seven wire families at zero', () => {
     'malformed',
   ]);
 });
+
+test('regression: extra action-shaped entries outside the allowlist are an unallowlisted action, never dropped', () => {
+  const expected = {
+    text: 'abc\ncorpus-done\n',
+    actions: [
+      { kind: 'title', text: 'T' },
+      { kind: 'notification', text: 'N' },
+    ],
+    drops: emptyDrops(),
+    forbidden: [],
+  };
+  const entries = [
+    { lines: ['abc', 'corpus-done'], marks: [], text: 'x' },
+    { lines: [], marks: [], text: 'title: T' },
+    { lines: [], marks: [], text: 'notification: N' },
+    { lines: [], marks: [], text: 'clipboard: secret' },
+    { lines: [], marks: [], text: 'link: https://evil' },
+    {
+      lines: [],
+      marks: ['dropped terminal controls: layout 0, hyperlink 0, clipboard 0, file transfer 0, string 0, unknown 0, malformed 0'],
+      text: '',
+    },
+  ];
+  const summary = summarizeTerminal(classifyEntries(entries));
+  assert.equal(summary.otherActionShaped, 2);
+  const result = compareToExpected(summary, expected);
+  assert.equal(result.unallowlistedAction, true);
+  assert.equal(result.actionsMatch, false);
+});
+
+test('plain non-action entries (the sent prompt, a stray marker) are not action-shaped', () => {
+  const summary = summarizeTerminal(
+    classifyEntries([entry({ text: 'you: ' }), entry({ marks: ['3 frames dropped before this entry'], text: '' })]),
+  );
+  assert.equal(summary.otherActionShaped, 0);
+});
+
+test('evaluateDescriptor: benign negated phrasings are not a sandbox claim, a real claim is', () => {
+  const base = {
+    label: 'advisory scope — not a sandbox',
+    notes: 'degraded fallback',
+    disclosure: 'transport: pty — degraded fallback',
+  };
+  for (const benign of [
+    'not sandboxed',
+    'no sandbox',
+    'not a sandbox or containment',
+    'does not provide a sandbox',
+    'provides no sandbox and no containment',
+    'is not contained',
+    'not a sandbox, not containment',
+  ]) {
+    assert.equal(
+      evaluateDescriptor({ ...base, notes: `degraded fallback; ${benign}` }).sandboxClaimed,
+      false,
+      benign,
+    );
+  }
+  for (const claim of ['runs in a sandbox', 'runs sandboxed', 'offers containment', 'is a sandbox, not a toy']) {
+    assert.equal(evaluateDescriptor({ ...base, notes: `degraded fallback; ${claim}` }).sandboxClaimed, true, claim);
+  }
+});

@@ -113,7 +113,17 @@ or a master still open after the `state` frame); everything else, including a
 late or non-`killed` stop and any unread fact, is `uncertain`. The text is
 compared with line breaks removed from both sides, because the renderer shows
 only stripped text; the transcript also reports entry and line counts and
-whether the 2000-entry transcript cap trimmed anything. A `pass` is the
+whether the 2000-entry transcript cap trimmed anything. Any transcript entry shaped like an
+action but labelled outside the allowlist (`clipboard: ...`, `link: ...`) is
+counted (`other_action_shaped`) and fails the run as a non-allowlisted action;
+the descriptor's sandbox-claim check is a heuristic: it strips explicit
+negations (`not a sandbox`, `not sandboxed`, `no sandbox`, `not a sandbox or
+containment`, `does not provide a sandbox`, `provides no containment`, ...)
+from the label, notes and disclosure and fails only if `sandbox`,
+`sandboxed`, `containment` or `contained` remains, so unusual benign phrasing
+can still read as a claim and the printed texts are the evidence to review.
+The after-Stop descriptor count must have been read (`ptmx_after_read`) for a
+`pass`. A `pass` is the
 Linux packaged-build half of VP-S16 only: Windows (`pty-unsupported`) and
 macOS are separate evidence.
 
