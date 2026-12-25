@@ -427,10 +427,37 @@ export function stopCallRecorded(record) {
   return record !== null && record !== undefined && Array.isArray(record.calls) && record.calls.some((call) => call.cmd === 'harness_stop');
 }
 
-/** Which click produced the recorded `harness_stop` call (`webdriver`, `in-page`, or `none`). */
-export function stopClickStrategy({ webdriverRecorded, inPageRecorded }) {
+/**
+ * Which click produced the recorded `harness_stop` call (`webdriver`,
+ * `in-page`, or `none`). A recorder that is not installed sees nothing, so it
+ * can never support `none`: that is `unknown`.
+ */
+export function stopClickStrategy({ recorderInstalled = true, webdriverRecorded, inPageRecorded }) {
+  if (!recorderInstalled) return 'unknown';
   if (webdriverRecorded) return 'webdriver';
   return inPageRecorded ? 'in-page' : 'none';
+}
+
+/** The `invoke_record_installed` line: whether the wrapper really took, and the descriptor flags that explain it. */
+export function formatInstallResult(result) {
+  if (result === null || result === undefined) {
+    return 'invoke_record_installed value=false descriptor=unread writable=unknown configurable=unknown';
+  }
+  const flag = (value) => (typeof value === 'boolean' ? String(value) : 'unknown');
+  return (
+    `invoke_record_installed value=${result.installed === true} descriptor=${result.hasDescriptor ? 'present' : 'absent'}` +
+    ` writable=${flag(result.writable)} configurable=${flag(result.configurable)}`
+  );
+}
+
+/** One diagnostic direct-call line (`{ settled, value?, error?, elapsedMs }`, or `null` when unread). */
+export function formatDirectCall(label, outcome) {
+  if (outcome === null || outcome === undefined) return `${label} settled=unread`;
+  let line = `${label} settled=${outcome.settled}`;
+  if (outcome.elapsedMs !== undefined) line += ` elapsed_ms=${outcome.elapsedMs}`;
+  if (outcome.value !== undefined) line += ` value=${JSON.stringify(bounded(String(outcome.value)))}`;
+  if (outcome.error !== undefined) line += ` error=${JSON.stringify(bounded(String(outcome.error)))}`;
+  return line;
 }
 
 /** When the stop began: the recorded call's own start (page clock) when present, else the click time. */

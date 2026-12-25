@@ -59,6 +59,8 @@ import {
   compareToExpected,
   evaluateDescriptor,
   evaluatePtmx,
+  formatDirectCall,
+  formatInstallResult,
   formatInvokeRecord,
   formatSample,
   parseStatState,
@@ -94,6 +96,8 @@ const CORPUS_TIMEOUT_MS = 20_000;
 const CORPUS_SETTLE_MS = 1_000;
 /** How long a click is given to show up as a recorded `harness_stop` call. */
 const STOP_CALL_WAIT_MS = 1_000;
+/** How long a diagnostic direct call is given to settle. */
+const DIRECT_CALL_WAIT_MS = 6_000;
 const STOP_CONFIRM_TIMEOUT_MS = 15_000;
 const PTMX_CLOSE_TIMEOUT_MS = 3_000;
 const EXPECTED_TIMEOUT_MS = 5_000;
@@ -193,11 +197,11 @@ const TRANSCRIPT_DOM_SCRIPT = `
 // unchanged. Returns whether the wrapper is in place.
 const INSTALL_INVOKE_RECORD_SCRIPT = `
   const internals = window.__TAURI_INTERNALS__;
-  if (!internals || typeof internals.invoke !== 'function') { return false; }
-  if (window.__vpS16Record) { return true; }
+  if (!internals || typeof internals.invoke !== 'function') { return { installed: false, hasDescriptor: false }; }
+  if (window.__vpS16Record) { return { installed: true, hasDescriptor: true }; }
   const record = { installed: true, calls: [] };
   const original = internals.invoke;
-  internals.invoke = function (command, args, options) {
+  const wrapper = function (command, args, options) {
     const result = original.apply(this, arguments);
     if (command !== 'harness_stop') { return result; }
     const startedAt = Date.now();
@@ -209,8 +213,47 @@ const INSTALL_INVOKE_RECORD_SCRIPT = `
     );
     return result;
   };
-  window.__vpS16Record = record;
+  // The assignment can silently do nothing (a non-writable property), so the
+  // outcome is checked, not assumed; a configurable property gets a second try.
+  const descriptor = Object.getOwnPropertyDescriptor(internals, 'invoke');
+  try { internals.invoke = wrapper; } catch (error) { /* checked below */ }
+  if (internals.invoke !== wrapper && descriptor && descriptor.configurable) {
+    try { Object.defineProperty(internals, 'invoke', { value: wrapper, writable: true, configurable: true }); } catch (error) { /* checked below */ }
+  }
+  const installed = internals.invoke === wrapper;
+  if (installed) { window.__vpS16Record = record; }
+  return {
+    installed,
+    hasDescriptor: Boolean(descriptor),
+    writable: descriptor ? descriptor.writable : undefined,
+    configurable: descriptor ? descriptor.configurable : undefined,
+  };
+`;
+
+// Diagnostic only: call a command straight from the page and keep how it
+// settled, so a stop the UI never delivered can be told from one the product
+// cannot perform.
+const DIRECT_CALL_SCRIPT = `
+  const name = arguments[0];
+  const command = arguments[1];
+  const args = arguments[2];
+  window.__vpS16Direct = window.__vpS16Direct || {};
+  const startedAt = Date.now();
+  const entry = { settled: 'pending', startedAt };
+  window.__vpS16Direct[name] = entry;
+  try {
+    window.__TAURI_INTERNALS__.invoke(command, args).then(
+      (value) => { entry.settled = 'resolved'; entry.value = JSON.stringify(value); entry.endedAt = Date.now(); },
+      (error) => { entry.settled = 'rejected'; entry.error = (error && (error.code || error.message)) || String(error); entry.endedAt = Date.now(); },
+    );
+  } catch (error) { entry.settled = 'threw'; entry.error = String(error); entry.endedAt = Date.now(); }
   return true;
+`;
+
+const READ_DIRECT_CALL_SCRIPT = `
+  const entry = window.__vpS16Direct && window.__vpS16Direct[arguments[0]];
+  if (!entry) { return null; }
+  return { settled: entry.settled, value: entry.value, error: entry.error, elapsedMs: (entry.endedAt || Date.now()) - entry.startedAt };
 `;
 
 const READ_INVOKE_RECORD_SCRIPT = `
@@ -644,11 +687,12 @@ async function main() {
           blocker = 'stop-button-not-found';
           return;
         }
-        const recordInstalled = await call(
+        const installResult = await call(
           'install-invoke-record',
           executeScript(baseUrl, sessionId, INSTALL_INVOKE_RECORD_SCRIPT, []),
-        ).catch(() => false);
-        emit('observation', `invoke_record_installed value=${recordInstalled}`);
+        ).catch(() => null);
+        const recorderInstalled = installResult?.installed === true;
+        emit('observation', formatInstallResult(installResult));
         const readRecord = () =>
           call('read-invoke-record', executeScript(baseUrl, sessionId, READ_INVOKE_RECORD_SCRIPT, [])).catch(() => null);
         const waitForStopCall = async () => {
@@ -668,14 +712,12 @@ async function main() {
           await call('click-stop-in-page', executeScript(baseUrl, sessionId, CLICK_STOP_IN_PAGE_SCRIPT, [])).catch(() => false);
           inPageRecorded = await waitForStopCall();
         }
-        const strategy = stopClickStrategy({ webdriverRecorded, inPageRecorded });
+        const strategy = stopClickStrategy({ recorderInstalled, webdriverRecorded, inPageRecorded });
         emit('observation', `stop_click_strategy value=${strategy}`);
-        if (strategy === 'none') {
-          for (const line of formatInvokeRecord(await readRecord())) emit('observation', line);
-          blocker = 'stop-click-not-delivered';
-          return;
-        }
-        const clickedAt = strategy === 'webdriver' ? webdriverClickedAt : inPageClickedAt;
+        // The confirm window below always runs. Only an installed recorder
+        // that saw no call supports "not delivered"; a blind one proves nothing.
+        if (strategy === 'none') blocker = 'stop-click-not-delivered';
+        const clickedAt = strategy === 'in-page' ? inPageClickedAt : webdriverClickedAt;
         const stopStartedAt = stopStartedAtMs(await readRecord(), clickedAt);
         // Poll for a terminal badge, and once a second print what the page
         // and the child look like: badge, error banner, Stop's disabled flag,
@@ -709,6 +751,27 @@ async function main() {
           await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
         }
         const stopElapsedMs = Date.now() - stopStartedAt;
+
+        // Diagnostic only, never counted as the UI stop: when the badge never
+        // left `running`, call the product directly from the page. The
+        // process id is the child's OS pid (the supervisor's ProcessId is the
+        // child's pid; the panel passes it unchanged as `{ id }`).
+        if (terminalBadge === null) {
+          emit('observation', `diagnostic_process_id value=${childPid} basis=os-pid`);
+          const direct = async (name, command, args) => {
+            await call('direct-call', executeScript(baseUrl, sessionId, DIRECT_CALL_SCRIPT, [name, command, args])).catch(() => false);
+            const settled = await pollUntil(async () => {
+              const outcome = await call('direct-read', executeScript(baseUrl, sessionId, READ_DIRECT_CALL_SCRIPT, [name]));
+              return outcome !== null && outcome.settled !== 'pending' ? outcome : null;
+            }, DIRECT_CALL_WAIT_MS);
+            const outcome =
+              settled ?? (await call('direct-read', executeScript(baseUrl, sessionId, READ_DIRECT_CALL_SCRIPT, [name])).catch(() => null));
+            emit('observation', formatDirectCall(`diagnostic_direct_${name}`, outcome));
+          };
+          await direct('observe', 'harness_observe', { id: childPid });
+          await direct('stop', 'harness_stop', { id: childPid, deadlineMs: STOP_DEADLINE_MS });
+          emit('observation', `diagnostic_child_state value=${childStateOrNull(childPid) ?? 'gone'}`);
+        }
         const invokeRecord = await call('read-invoke-record', executeScript(baseUrl, sessionId, READ_INVOKE_RECORD_SCRIPT, [])).catch(
           () => null,
         );

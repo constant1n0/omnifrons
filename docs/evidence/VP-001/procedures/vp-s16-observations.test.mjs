@@ -13,6 +13,8 @@ import {
   emptyDrops,
   evaluateDescriptor,
   evaluatePtmx,
+  formatDirectCall,
+  formatInstallResult,
   formatInvokeRecord,
   formatSample,
   parseStatState,
@@ -415,4 +417,42 @@ test('stopStartedAtMs prefers the recorded call start over the click time', () =
   assert.equal(stopStartedAtMs({ installed: true, calls: [] }, 4000), 4000);
   assert.equal(stopStartedAtMs(null, 4000), 4000);
   assert.equal(stopStartedAtMs({ installed: true, calls: [{ cmd: 'harness_stop' }] }, 4000), 4000);
+});
+
+test('stopClickStrategy: a blind recorder never claims none', () => {
+  assert.equal(stopClickStrategy({ recorderInstalled: false, webdriverRecorded: false, inPageRecorded: false }), 'unknown');
+  assert.equal(stopClickStrategy({ recorderInstalled: true, webdriverRecorded: false, inPageRecorded: false }), 'none');
+  assert.equal(stopClickStrategy({ recorderInstalled: true, webdriverRecorded: true, inPageRecorded: false }), 'webdriver');
+});
+
+test('formatInstallResult prints the real outcome and the descriptor flags', () => {
+  assert.equal(
+    formatInstallResult({ installed: false, hasDescriptor: true, writable: false, configurable: false }),
+    'invoke_record_installed value=false descriptor=present writable=false configurable=false',
+  );
+  assert.equal(
+    formatInstallResult({ installed: true, hasDescriptor: true, writable: true, configurable: true }),
+    'invoke_record_installed value=true descriptor=present writable=true configurable=true',
+  );
+  assert.equal(
+    formatInstallResult({ installed: false, hasDescriptor: false }),
+    'invoke_record_installed value=false descriptor=absent writable=unknown configurable=unknown',
+  );
+  assert.equal(formatInstallResult(null), 'invoke_record_installed value=false descriptor=unread writable=unknown configurable=unknown');
+});
+
+test('formatDirectCall prints settle state, value or error, and elapsed ms', () => {
+  assert.equal(
+    formatDirectCall('diagnostic_direct_stop', { settled: 'resolved', value: '"killed"', elapsedMs: 2003 }),
+    'diagnostic_direct_stop settled=resolved elapsed_ms=2003 value="\\"killed\\""',
+  );
+  assert.equal(
+    formatDirectCall('diagnostic_direct_observe', { settled: 'rejected', error: 'unknown-process', elapsedMs: 3 }),
+    'diagnostic_direct_observe settled=rejected elapsed_ms=3 error="unknown-process"',
+  );
+  assert.equal(formatDirectCall('diagnostic_direct_stop', null), 'diagnostic_direct_stop settled=unread');
+  assert.equal(
+    formatDirectCall('diagnostic_direct_stop', { settled: 'pending', elapsedMs: 5000 }),
+    'diagnostic_direct_stop settled=pending elapsed_ms=5000',
+  );
 });
