@@ -197,7 +197,18 @@ One interruption, as the transcript shows it:
    page (`retry_path value=direct-ipc`, with a direct `handoff_confirm_public_remote`
    first if the answer is `public-remote-unconfirmed`), the command the panel's
    "publish again to resume it" sentence refers to. A diagnostic call is not a
-   panel path and the record must say so.
+   panel path and the record must say so. When the Sent row offers a `Publish
+   again <id>` button, the scenario clicks it instead and prints
+   `retry_path value=panel-publish-again`;
+
+A claim that cannot reach its preview prints the panel at each step
+(`<phase>_panel`: busy text, every alert in the document, enabled and disabled
+buttons, the list rows), the receiver clone's configuration
+(`<phase>_receiver_git`), the stand-in events during the preview, and, as a
+diagnostic only, the settle state of a direct `handoff_list_remote` and
+`handoff_receive_preview`. Every session also prints the workspace the app
+shows and stops with `workspace-not-target` if it is not the clone the step
+needs.
 
 Before any phase, a **kill-and-relaunch proof** prepares and approves a
 handoff, kills the app, relaunches it and reads the persisted `prepared` row

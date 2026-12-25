@@ -148,6 +148,13 @@ const SNAPSHOT_SCRIPT = `
   };
 `;
 
+// Every alert, status and error-banner text in the whole document, not only
+// the Handoff section: a refusal the panel shows elsewhere is still evidence.
+const ALERTS_SCRIPT = `
+  const nodes = Array.from(document.querySelectorAll('[role="alert"], [role="status"], [data-testid*="error"], [aria-label*="rror"]'));
+  return nodes.map((node) => ({ role: node.getAttribute('role'), label: node.getAttribute('aria-label'), text: node.textContent.slice(0, 300) }));
+`;
+
 const SELECT_ADAPTER_SCRIPT = `
   const select = document.querySelector('#agent-adapter');
   if (!select) { return null; }
@@ -338,6 +345,27 @@ const button = (text) => `${HANDOFF}//button[normalize-space(.)='${text}']`;
 const buttonStarting = (text) => `${HANDOFF}//button[starts-with(normalize-space(.), '${text}')]`;
 const buttonLabelled = (label) => `${HANDOFF}//button[@aria-label='${label}']`;
 
+/** What the panel shows right now: busy text, alerts anywhere, which controls are enabled, and the rows of each list. */
+async function describePanel(ui, label) {
+  const snap = await ui.snapshot().catch(() => null);
+  const alerts = await ui.script('alerts', ALERTS_SCRIPT).catch(() => null);
+  emit(
+    'observation',
+    `${label}_panel value=${json({
+      busy: snap?.busy ?? null,
+      alert: snap?.alert ?? null,
+      alertsAnywhere: alerts,
+      received: snap?.received ?? null,
+      consentSection: snap?.consentSection ?? null,
+      remoteRows: snap?.remote?.map((row) => ({ text: row.text, buttons: row.buttons })) ?? null,
+      claimedRows: snap?.claimedList?.map((row) => row.text) ?? null,
+      enabledButtons: snap?.buttons?.filter((b) => !b.disabled).map((b) => b.aria ?? b.text) ?? null,
+      disabledButtons: snap?.buttons?.filter((b) => b.disabled).map((b) => b.aria ?? b.text) ?? null,
+    })}`,
+  );
+  return snap;
+}
+
 /** An error as the page saw it: the shell's `{ code, message }` or a plain string. */
 function errorCode(error) {
   if (error === null || error === undefined) return null;
@@ -371,6 +399,11 @@ async function openWorkspace(ui, baseUrl, sessionId, dir, label) {
   }
   const adapter = await pollUntil(() => ui.script('select-adapter', SELECT_ADAPTER_SCRIPT), ELEMENT_READY_TIMEOUT_MS);
   if (adapter === null) return 'adapter-select-not-found';
+  const workspaceNode = await ui.wait(`${AGENT_SECTION}//p[starts-with(normalize-space(.), 'Workspace:')]`, ELEMENT_READY_TIMEOUT_MS);
+  const shownWorkspace = workspaceNode === null ? null : await getElementText(baseUrl, sessionId, workspaceNode);
+  const isTarget = shownWorkspace !== null && shownWorkspace.includes(dir);
+  emit('observation', `${label}_workspace_shown value=${json(shownWorkspace)} is_target=${isTarget}`);
+  if (!isTarget) return 'workspace-not-target';
   emit('gate', `workspace-ready label=${label} adapter=${adapter}`);
   const handoffReady = await ui.wait(button('Prepare handoff'));
   if (handoffReady === null) return 'handoff-section-not-found';
@@ -504,9 +537,30 @@ async function interruptPublish(ui, variant, run) {
   return { id: ready.id, variant, ...landing };
 }
 
+/**
+ * Resumes an interrupted publish. When the Sent row offers a `Publish again
+ * <id>` button (the panel's own path, once it exists) it is clicked and the
+ * answer read from the panel; otherwise the command is called directly as a
+ * diagnostic. Either way the path used is printed.
+ */
 async function retryPublish(ui, id, label) {
   const record = (name, read) =>
     emit('observation', `${label}_${name} value=${json({ settled: read.settled, value: read.value ?? null, error: errorCode(read.error) })}`);
+  const rows = await readSentRows(ui);
+  const offered = findSentRow(rows, id)?.buttons.find((name) => name === `Publish again ${id}`) ?? null;
+  if (offered !== null) {
+    emit('observation', `${label}_retry_path value=panel-publish-again`);
+    if ((await ui.click(buttonLabelled(offered))) === null) return { attempted: false, settled: 'not-clicked', errorCode: 'publish-again-click-failed' };
+    await sleep(300);
+    const snap = await ui.until((s) => (s.busy === null ? s : null), REMOTE_STEP_TIMEOUT_MS);
+    const alert = snap?.alert ?? null;
+    emit('observation', `${label}_retry_answer value=${json({ alert, busy: snap === null ? 'still busy' : null })}`);
+    return {
+      attempted: true,
+      settled: snap === null ? 'pending' : alert === null ? 'resolved' : 'rejected',
+      errorCode: alert === null ? null : /uncertain|needs review/iu.test(alert) ? 'handoff-uncertain' : alert,
+    };
+  }
   emit('observation', `${label}_retry_path value=direct-ipc`);
   let read = await ui.direct(`${label}-publish-1`, 'handoff_publish', { handoffId: id });
   record('retry_publish_1', read);
@@ -541,17 +595,74 @@ async function observePublish(ui, rec) {
 }
 
 /** Claim, interrupted: list, preview, arm the stand-in, click Claim, kill the app. */
-async function interruptClaim(ui, variant, id, run) {
+/** The receiving clone as Git sees it: what the preview's fetch depends on. */
+function describeReceiver(label) {
+  const read = (...args) => {
+    try {
+      return git(fixture.receiver, args).trim();
+    } catch (error) {
+      return `unreadable: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`;
+    }
+  };
+  emit(
+    'observation',
+    `${label}_receiver_git value=${json({
+      toplevel: read('rev-parse', '--show-toplevel'),
+      remoteUrl: read('remote', 'get-url', 'origin'),
+      sshCommandUsesStandin: read('config', '--get', 'core.sshCommand').includes('vp-s17-standin.sh'),
+      sshVariant: read('config', '--get', 'ssh.variant'),
+      upstream: read('rev-parse', '--abbrev-ref', '@{upstream}'),
+      receivedRefs: read('for-each-ref', '--format=%(refname)', 'refs/omnifrons/received/'),
+    })}`,
+  );
+}
+
+/** Diagnostic only: the two commands the panel's Preview rests on, called directly and polled in the page. */
+async function diagnoseDirect(ui, label, managedRef) {
+  const record = (name, read) =>
+    emit('observation', `${label}_direct_${name} value=${json({ settled: read.settled, value: read.value ?? null, error: read.error ?? null })}`);
+  record('list_remote', await ui.direct(`${label}-list-remote`, 'handoff_list_remote', {}, 60_000));
+  if (managedRef !== undefined) {
+    record('receive_preview', await ui.direct(`${label}-receive-preview`, 'handoff_receive_preview', { managedRef }, 130_000));
+  }
+}
+
+/** Waits for the Received handoff section, printing the panel every few seconds so a stall shows where it is. */
+async function waitForPreview(ui, label) {
+  const deadline = Date.now() + STEP_TIMEOUT_MS;
+  for (let sample = 0; Date.now() < deadline; sample += 1) {
+    const snap = await ui.snapshot().catch(() => null);
+    if (snap !== null && (snap.received || snap.alert)) return snap.received ? { ok: true } : { alert: snap.alert };
+    if (sample % 20 === 0) await describePanel(ui, `${label}_preview_wait_${sample / 20}`);
+    await sleep(POLL_INTERVAL_MS);
+  }
+  await describePanel(ui, `${label}_preview_wait_end`);
+  return null;
+}
+
+/** Claim, interrupted: list, preview, arm the stand-in, click Claim, kill the app. */
+async function interruptClaim(ui, variant, handoff, run) {
   const label = `claim_${variant}`;
+  const { id, managedRef } = handoff;
+  describeReceiver(label);
   const listed = await readRemoteRows(ui);
+  await describePanel(ui, `${label}_after_list_remote`);
   if (!(listed.rows ?? []).some((row) => row.text.startsWith(id))) return { blocker: `claim-handoff-not-listed alert=${json(listed.alert)}` };
-  if ((await ui.click(buttonLabelled(`Preview ${id}`))) === null) return { blocker: 'preview-click-failed' };
-  const previewed = await ui.until((s) => (s.received ? s : s.alert ? { alert: s.alert } : null), STEP_TIMEOUT_MS);
-  if (previewed === null || previewed.alert !== undefined) return { blocker: `preview-failed alert=${json(previewed?.alert ?? null)}` };
   const since = standinEvents().length;
+  if ((await ui.click(buttonLabelled(`Preview ${id}`))) === null) return { blocker: 'preview-click-failed' };
+  const previewed = await waitForPreview(ui, label);
+  emit('observation', `${label}_standin_events_during_preview value=${json(standinEvents().slice(since).map((entry) => `${entry.service}:${entry.event}`))}`);
+  if (previewed === null || previewed.alert !== undefined) {
+    await describePanel(ui, `${label}_preview_failed`);
+    await diagnoseDirect(ui, label, managedRef);
+    emit('observation', `${label}_standin_events_after_diagnostics value=${json(standinEvents().slice(since).map((entry) => `${entry.service}:${entry.event}`))}`);
+    return { blocker: `preview-failed alert=${json(previewed?.alert ?? null)}` };
+  }
+  await describePanel(ui, `${label}_after_preview`);
+  const claimSince = standinEvents().length;
   arm(`hang-${variant}`, 'receive-pack');
   if ((await ui.click(button('Claim handoff'))) === null) return { blocker: 'claim-click-failed' };
-  const landing = await landInterruption({ label, variant, id, service: 'receive-pack', since, expectRemoteRefAfter: false });
+  const landing = await landInterruption({ label, variant, id, service: 'receive-pack', since: claimSince, expectRemoteRefAfter: false });
   emit('observation', `${label}_worktree_present_at_kill value=${receiverWorktreePresent(id)}`);
   run.killed = true;
   await killApp(label);
@@ -711,7 +822,7 @@ async function main() {
         if (!settle(ready)) return;
         const published = await publishAndWait(ui);
         if (!settle(published)) return;
-        handoffs[key] = ready.id;
+        handoffs[key] = { id: ready.id, managedRef: /^Published: (\S+) at commit/u.exec(published.text)?.[1] };
         emit('observation', `${key}_handoff_published id=${ready.id} panel=${json(published.text)}`);
       }
     });
