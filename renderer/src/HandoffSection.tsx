@@ -840,6 +840,10 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
   const [grantedRemote, setGrantedRemote] = useState<string | null>(null)
   const [sent, setSent] = useState<HandoffSentList | null>(null)
   const [sentCancel, setSentCancel] = useState<HandoffCancel | null>(null)
+  /** A resumed publication of a sent handoff that succeeded, shown under the list. */
+  const [sentPublished, setSentPublished] = useState<HandoffPublish | null>(null)
+  /** The sent handoff whose resume the backend refused for want of the public-remote confirmation (#350). */
+  const [sentUnconfirmed, setSentUnconfirmed] = useState<string | null>(null)
   const [remoteList, setRemoteList] = useState<HandoffRemoteList | null>(null)
   /** Remote rows whose discard was refused as out of date: no Discard until the remote is listed again. */
   const [staleDiscards, setStaleDiscards] = useState<string[]>([])
@@ -1028,6 +1032,47 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
     )
   }
 
+  /**
+   * Resumes the interrupted publication of a sent handoff (#350): the same
+   * `handoff_publish` the open handoff uses, so the backend's consent and
+   * public-remote gates answer; a refusal shows its reason and, for the
+   * confirmation, offers it on the row.
+   */
+  function handleResume(handoffId: string) {
+    void run(
+      'publishing',
+      () => handoffPublish(handoffId),
+      (published) => {
+        setSentUnconfirmed(null)
+        setSentPublished(published)
+        updateOpen(handoffId, (current) => ({ ...current, published }))
+        setSent((list) =>
+          list === null
+            ? null
+            : {
+                ...list,
+                handoffs: list.handoffs.map((row) =>
+                  row.kind === 'sent' && row.handoffId === published.handoffId
+                    ? { ...row, state: published.state, reason: undefined, commit: published.commit }
+                    : row,
+                ),
+              },
+        )
+      },
+      (read) => {
+        if (read.kind === 'handoff' && read.error.code === 'public-remote-unconfirmed') setSentUnconfirmed(handoffId)
+      },
+    )
+  }
+
+  function handleConfirmSent(handoffId: string) {
+    void run(
+      'confirming',
+      () => handoffConfirmPublicRemote(handoffId),
+      () => setSentUnconfirmed(null),
+    )
+  }
+
   /** Cancels `handoffId` (S8); the open handoff closes when it is the one cancelled, and the sent list shows its new state. */
   function handleCancel(handoffId: string, fromList: boolean) {
     void run(
@@ -1057,6 +1102,8 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
     void run('listing sent handoffs', handoffListSent, (list) => {
       setSent(list)
       setSentCancel(null)
+      setSentPublished(null)
+      setSentUnconfirmed(null)
     })
   }
 
@@ -1411,6 +1458,28 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
                   }): ${handoff.state} — ${STATE_SENTENCES[handoff.state]}${
                     handoff.reason === undefined ? '' : `; ${UNCERTAIN_SENTENCES[handoff.reason]} (${handoff.reason})`
                   }`}
+                  {handoff.state === 'publication-pending' && (
+                    <>
+                      <button
+                        type="button"
+                        aria-label={`Publish again ${handoff.handoffId}`}
+                        onClick={() => handleResume(handoff.handoffId)}
+                        disabled={busy || runActive}
+                      >
+                        Publish again
+                      </button>
+                      {sentUnconfirmed === handoff.handoffId && (
+                        <button
+                          type="button"
+                          aria-label={`Confirm publishing ${handoff.handoffId} to a possibly public remote`}
+                          onClick={() => handleConfirmSent(handoff.handoffId)}
+                          disabled={busy || runActive}
+                        >
+                          Confirm public remote
+                        </button>
+                      )}
+                    </>
+                  )}
                   {!ENDED.has(handoff.state) && (
                     <button
                       type="button"
@@ -1426,6 +1495,11 @@ export function HandoffSection({ adapterId, runActive, approvalId, chosenHost, r
             )}
           </FactList>
           {sentCancel !== null && <CancelledLine cancelled={sentCancel} />}
+          {sentPublished !== null && (
+            <p aria-label="Published">
+              {`Published: ${sentPublished.managedRef} at commit ${sentPublished.commit}; state ${sentPublished.state}.`}
+            </p>
+          )}
         </section>
       )}
 

@@ -21,6 +21,7 @@ import type {
   HandoffRemoteList,
   HandoffResumePrepare,
   HandoffResumeStart,
+  HandoffSent,
   HandoffSentList,
   HandoffVector,
 } from './ipc/handoff'
@@ -613,6 +614,85 @@ describe('HandoffSection sent handoffs', () => {
     expect(within(sent).getByLabelText('Cancelled').textContent).toBe(
       `Cancelled ${HID}: local ref deleted, remote ref deleted; state aborted.`,
     )
+  })
+})
+
+describe('HandoffSection resuming an interrupted publication (#350)', () => {
+  const PENDING_LIST: HandoffSentList = {
+    ...SENT,
+    handoffs: [{ ...(SENT.handoffs[1] as HandoffSent), state: 'publication-pending', reason: undefined }, SENT.handoffs[0] as HandoffSent],
+  }
+
+  async function listPending(table: Record<string, unknown | ((args: Record<string, unknown>) => unknown)>): Promise<{ calls: Call[]; sent: HTMLElement }> {
+    const calls = mount(answers({ handoff_list_sent: PENDING_LIST, ...table }))
+    fireEvent.click(button('Show sent handoffs'))
+    const sent = await screen.findByRole('region', { name: 'Sent handoffs' })
+    return { calls, sent }
+  }
+
+  it('offers Publish again on a publication-pending row only, and publishes that handoff', async () => {
+    const { calls, sent } = await listPending({ handoff_publish: PUBLISHED })
+    expect(items('Sent handoff list', sent)[0]).toContain('publishing started; publish again to resume it')
+    expect(within(sent).queryByRole('button', { name: `Publish again ${OLD_HID}` })).toBeNull()
+
+    fireEvent.click(button(`Publish again ${HID}`))
+
+    await waitFor(() => expect(items('Sent handoff list', sent)[0]).toContain(': published-unverified — published; not verified'))
+    expect(argsOf(calls, 'handoff_publish')).toEqual([{ handoffId: HID }])
+    expect(within(sent).queryByRole('button', { name: `Publish again ${HID}` })).toBeNull()
+    expect(within(sent).getByLabelText('Published').textContent).toBe(`Published: ${REF} at commit ${COMMIT}; state published-unverified.`)
+  })
+
+  it('offers no publish control on rows in any other state', async () => {
+    mount(answers({ handoff_list_sent: SENT }))
+    fireEvent.click(button('Show sent handoffs'))
+    const sent = await screen.findByRole('region', { name: 'Sent handoffs' })
+    expect(within(sent).queryAllByRole('button', { name: /^Publish again/ })).toHaveLength(0)
+  })
+
+  it('shows a public-remote refusal, offers the confirmation, and publishes once confirmed', async () => {
+    let confirmed = false
+    const { calls, sent } = await listPending({
+      handoff_confirm_public_remote: () => {
+        confirmed = true
+        return { schema: 'omnifrons.handoff-confirm-public-remote/1', handoffId: HID }
+      },
+      handoff_publish: () =>
+        confirmed ? PUBLISHED : Promise.reject({ code: 'public-remote-unconfirmed', message: 'SHELL TEXT' }),
+    })
+
+    fireEvent.click(button(`Publish again ${HID}`))
+    expect(await alertText()).toBe('public-remote-unconfirmed: Confirm publishing this handoff to a possibly public remote first.')
+    expect(items('Sent handoff list', sent)[0]).toContain('publication-pending')
+
+    fireEvent.click(button(`Confirm publishing ${HID} to a possibly public remote`))
+    await waitFor(() => expect(argsOf(calls, 'handoff_confirm_public_remote')).toEqual([{ handoffId: HID }]))
+    await waitFor(() => expect(within(sent).queryByRole('button', { name: `Confirm publishing ${HID} to a possibly public remote` })).toBeNull())
+    fireEvent.click(button(`Publish again ${HID}`))
+
+    await waitFor(() => expect(items('Sent handoff list', sent)[0]).toContain('published-unverified'))
+    expect(argsOf(calls, 'handoff_publish')).toEqual([{ handoffId: HID }, { handoffId: HID }])
+  })
+
+  it('opens the consent a refused resume carries and keeps the row pending', async () => {
+    const { sent } = await listPending({
+      handoff_publish: () => Promise.reject({ code: 'consent-needed', message: 'consent', detail: { consent: CONSENT } }),
+    })
+
+    fireEvent.click(button(`Publish again ${HID}`))
+
+    expect(await alertText()).toBe(
+      'consent-needed: Git needs your consent before it reaches this remote. Review it below. (remote: origin)',
+    )
+    expect(screen.getByRole('region', { name: 'Remote consent' })).toBeTruthy()
+    expect(items('Sent handoff list', sent)[0]).toContain('publication-pending')
+  })
+
+  it('is held while a run is active', async () => {
+    mount(answers({ handoff_list_sent: PENDING_LIST }), { runActive: true })
+    fireEvent.click(button('Show sent handoffs'))
+    await screen.findByRole('region', { name: 'Sent handoffs' })
+    expect(button(`Publish again ${HID}`).disabled).toBe(true)
   })
 })
 
