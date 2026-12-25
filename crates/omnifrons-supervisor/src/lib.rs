@@ -2177,6 +2177,24 @@ static GATED_STOPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 #[cfg(all(test, unix))]
 static HELD_STOPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
+/// Pids whose next `SIGKILL` a unit test replaces by a failed `killpg`
+/// (`EPERM`), sending nothing: the signal is then not known delivered.
+#[cfg(all(test, unix))]
+static FAILING_KILLS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Whether the next `SIGKILL` to `id` is made to fail; consumes the entry.
+#[cfg(all(test, unix))]
+fn take_failing_kill(id: ProcessId) -> bool {
+    let mut failing = FAILING_KILLS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    failing
+        .iter()
+        .position(|armed| *armed == id.0)
+        .map(|at| failing.remove(at))
+        .is_some()
+}
+
 /// Pids whose next `stop` a unit test pauses right after it sent `SIGKILL`
 /// (#347), before it polls for the reap; only the first thread to reach it
 /// is paused. The window in which another reaper can win.
@@ -2529,7 +2547,11 @@ struct Recorded {
     /// bare signal exit. Held by the child's entry like the census, so it
     /// ends with the run and a pid recycled for a later child starts with a
     /// fresh, unset flag.
-    kill_sent: std::sync::atomic::AtomicBool,
+    ///
+    /// A count of the stops that marked it and not (yet) took the mark
+    /// back, so a stop whose own signal failed can only withdraw its own
+    /// mark, never one another stop's delivered kill left.
+    kill_marks: std::sync::atomic::AtomicUsize,
     census: Mutex<Option<Census>>,
     /// How many refreshes of this child are in flight ([`Refreshing`]).
     refreshing: Mutex<usize>,
@@ -2548,20 +2570,21 @@ impl Recorded {
     /// takes it back when the signal was not delivered.
     #[cfg_attr(not(unix), allow(dead_code, reason = "only `unix::stop` escalates"))]
     fn set_kill_sent(&self) {
-        self.kill_sent
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.kill_marks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Take [`Self::set_kill_sent`] back: the signal is not known delivered.
+    /// Take back this stop's own [`Self::set_kill_sent`]: its signal is not
+    /// known delivered. Another stop's mark stays.
     #[cfg_attr(not(unix), allow(dead_code, reason = "only `unix::stop` escalates"))]
     fn clear_kill_sent(&self) {
-        self.kill_sent
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.kill_marks
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether a stop sent `SIGKILL` to this child after its deadline.
     fn kill_sent(&self) -> bool {
-        self.kill_sent.load(std::sync::atomic::Ordering::SeqCst)
+        self.kill_marks.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
 
     /// Mark a refresh as in flight, before its task is queued.
@@ -2725,9 +2748,26 @@ fn reaped_or_killed(
     kill_sent: bool,
 ) -> ProcessTerminalState {
     match reaped_state(id, status, contained) {
-        ProcessTerminalState::Exited { .. } if kill_sent => ProcessTerminalState::Killed,
+        ProcessTerminalState::Exited { .. } if kill_sent && ended_by_sigkill(status) => {
+            ProcessTerminalState::Killed
+        }
         state => state,
     }
+}
+
+/// Whether `status` is a death by `SIGKILL`: only that can have been a
+/// stop's kill. A numeric exit code, or another signal, proves it was not
+/// (the child ended by itself around the deadline), so the reap keeps it.
+#[cfg(unix)]
+fn ended_by_sigkill(status: std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal() == Some(nix::sys::signal::Signal::SIGKILL as i32)
+}
+
+/// No stop escalates off unix, so nothing is ever a stop's kill.
+#[cfg(not(unix))]
+fn ended_by_sigkill(_status: std::process::ExitStatus) -> bool {
+    false
 }
 
 /// A PTY child's pseudo-terminal pair, kept allocated until the child is
@@ -4113,7 +4153,7 @@ mod unix {
     /// The outcome of a `killpg` call, classified for what the caller can
     /// safely conclude from it.
     #[derive(Debug, PartialEq, Eq)]
-    enum SignalOutcome {
+    pub(crate) enum SignalOutcome {
         /// The signal was delivered, or the group was already gone
         /// (`ESRCH`) -- not itself a failure, since the child may have
         /// exited in a race with this call; the reap poll confirms the
@@ -4301,11 +4341,23 @@ mod unix {
     /// otherwise see (#347). Taken back when the signal is not known
     /// delivered. The flag lives in the child's entry, so it ends with the
     /// run.
-    fn send_sigkill(kept: Option<&crate::Recorded>, pgid: Pid, id: ProcessId) -> SignalOutcome {
+    pub(crate) fn send_sigkill(
+        kept: Option<&crate::Recorded>,
+        pgid: Pid,
+        id: ProcessId,
+    ) -> SignalOutcome {
         if let Some(kept) = kept {
             kept.set_kill_sent();
         }
-        let outcome = classify_killpg_result(killpg(pgid, Signal::SIGKILL));
+        #[cfg(test)]
+        let result = if crate::take_failing_kill(id) {
+            Err(Errno::EPERM)
+        } else {
+            killpg(pgid, Signal::SIGKILL)
+        };
+        #[cfg(not(test))]
+        let result = killpg(pgid, Signal::SIGKILL);
+        let outcome = classify_killpg_result(result);
         #[cfg(test)]
         crate::gate_stop_after_sigkill(id);
         #[cfg(not(test))]
@@ -4778,7 +4830,9 @@ mod unix {
                     // the signal (#347): this poll may be a concurrent
                     // stop's graceful one, and still reaps a killed child.
                     let state = match on_reap {
-                        ProcessTerminalState::Exited { .. } if kept.kill_sent() => {
+                        ProcessTerminalState::Exited { .. }
+                            if kept.kill_sent() && crate::ended_by_sigkill(status) =>
+                        {
                             ProcessTerminalState::Killed
                         }
                         ProcessTerminalState::Exited { .. } => ProcessTerminalState::Exited {
@@ -9358,23 +9412,116 @@ mod stop_killed_tests {
         );
     }
 
-    /// The reaper's own reap of a child a stop killed is `Killed` too.
+    /// `reaped_or_killed` (the reap-state rule the self-exit reaper and
+    /// `observe` share): the override applies to a death by `SIGKILL` only.
     #[test]
-    fn the_reaper_records_killed_for_a_child_a_stop_killed() {
-        let status = std::process::Command::new("/bin/sh")
-            .args(["-c", "kill -9 $$"])
-            .status()
-            .expect("running sh");
-        assert_eq!(status.code(), None, "a signal exit has no code");
+    fn reaped_or_killed_overrides_only_a_sigkill_death() {
+        let run = |script: &str| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .status()
+                .expect("running sh")
+        };
         let id = ProcessId(1);
+        let sigkill = run("kill -9 $$");
+        assert_eq!(sigkill.code(), None, "a signal exit has no code");
         assert_eq!(
-            super::reaped_or_killed(id, status, &(), true),
+            super::reaped_or_killed(id, sigkill, &(), true),
             ProcessTerminalState::Killed
         );
         assert_eq!(
-            super::reaped_or_killed(id, status, &(), false),
+            super::reaped_or_killed(id, sigkill, &(), false),
             ProcessTerminalState::Exited { code: None },
             "without a kill, the bare signal exit stands"
+        );
+        assert_eq!(
+            super::reaped_or_killed(id, run("exit 5"), &(), true),
+            ProcessTerminalState::Exited { code: Some(5) },
+            "a numeric code proves SIGKILL did not end it"
+        );
+        assert_eq!(
+            super::reaped_or_killed(id, run("kill -15 $$"), &(), true),
+            ProcessTerminalState::Exited { code: None },
+            "another signal is not the kill either"
+        );
+    }
+
+    fn recorded_of(
+        supervisor: &TokioProcessSupervisor,
+        id: ProcessId,
+    ) -> std::sync::Arc<super::Recorded> {
+        match supervisor
+            .inner
+            .children
+            .lock()
+            .expect("children poisoned")
+            .get(&id)
+        {
+            Some(super::Tracked::Running(_, _, kept, ..)) => std::sync::Arc::clone(kept),
+            _ => panic!("the child must be running"),
+        }
+    }
+
+    /// A child that exits by itself with a real code while the stop's mark
+    /// is set (it was a zombie when the stop marked) keeps that code when an
+    /// `observe` reaps it.
+    #[test]
+    fn a_child_that_exited_with_a_code_under_a_kill_mark_keeps_its_code() {
+        let mut supervisor = TokioProcessSupervisor::build_with(None, STALLED);
+        let script = "exec 1>&- 2>&-; sleep 0.3; exit 5";
+        let (id, frames, _group) = spawn_sh(&mut supervisor, script);
+        recorded_of(&supervisor, id).set_kill_sent();
+
+        assert_eq!(
+            observe_until_terminal(&supervisor, id),
+            ProcessTerminalState::Exited { code: Some(5) }
+        );
+        assert_eq!(
+            drain_states(&frames),
+            vec![ProcessTerminalState::Exited { code: Some(5) }]
+        );
+    }
+
+    /// A stop whose own `SIGKILL` fails withdraws only its own mark: another
+    /// stop's delivered kill stays marked, so a reap after it is `Killed`.
+    #[test]
+    fn a_stop_whose_sigkill_failed_does_not_erase_another_stops_kill() {
+        let mut supervisor = TokioProcessSupervisor::build_with(None, STALLED);
+        let (id, frames, _group) = spawn_sh(&mut supervisor, IGNORES_SIGTERM);
+        wait_for_ready(&frames);
+        let gate = GatedKill::new(id.0);
+
+        let mut killer = supervisor.clone();
+        let first = std::thread::spawn(move || killer.stop(id, Duration::from_millis(200)));
+        gate.wait_until_reached();
+
+        // The first stop delivered `SIGKILL`. A second stop's `SIGKILL`
+        // fails (`EPERM`, nothing sent) and it gives up its own mark.
+        let _failing = super::register_hook(&super::FAILING_KILLS, id.0);
+        let kept = recorded_of(&supervisor, id);
+        let pgid = nix::unistd::Pid::from_raw(i32::try_from(id.0).expect("pid fits in i32"));
+        assert!(matches!(
+            super::unix::send_sigkill(Some(&kept), pgid, id),
+            super::unix::SignalOutcome::Uncertain(_)
+        ));
+
+        assert_eq!(
+            observe_until_terminal(&supervisor, id),
+            ProcessTerminalState::Killed,
+            "the reap after the first stop's kill"
+        );
+        gate.open();
+        assert_eq!(
+            first
+                .join()
+                .expect("the stop must not panic")
+                .expect("stop must return a result"),
+            ProcessTerminalState::Killed
+        );
+        assert_eq!(
+            drain_states(&frames),
+            vec![ProcessTerminalState::Killed],
+            "exactly one State frame"
         );
     }
 
