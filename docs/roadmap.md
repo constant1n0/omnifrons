@@ -66,7 +66,7 @@ Can a logical agent resume useful work across two different harnesses and two ma
 - Startup diagnostics block if any Markdown file is cloud-only or unreadable; Orb hydration changes a heavy asset to local only after its download is verified.
 - Interruptions at prepare, publish, claim, import, switch, and cleanup yield recoverable or explicitly uncertain states, never false completion.
 - Dirty submodules, nested repositories, unsupported LFS/binary cases, unresolved secrets, and divergent Git state block automatic handoff.
-- ADR-0002 records an accept, remediate, or supersede outcome from reproducible Windows, macOS, and Linux evidence.
+- ADR-0002 records an accept, remediate, or supersede outcome from reproducible Linux evidence. Windows and macOS evidence is an Alpha exit criterion.
 
 ### Workspace handoff slice coverage
 
@@ -112,6 +112,7 @@ Can the proven contract be installed and exercised reproducibly on the supported
 - Runtime Engram configuration is checked against the selected authority before handoff.
 - Unsupported harness versions, changed executable identities, insecure secret custody, and conflict states produce actionable blocks.
 - Persisted portable formats are versioned and migration fixtures cover the declared upgrade graph.
+- ADR-0002's Windows and macOS baselines pass VP-001, including the Windows containment scenario (VP-S5) and the macOS containment scenario (VP-S7), or record approved, bounded exceptions; a failure re-opens the ADR-0002 decision.
 
 ### Explicit non-goals
 

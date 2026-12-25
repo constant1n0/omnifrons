@@ -13,7 +13,7 @@
 
 ## Document authority
 
-This document drafts the planned desktop stack verification plan (VP-001): the per-baseline fields recorded at first execution, the scenario catalog of executable evidence run against a packaged release build on each pinned Windows/macOS/Linux baseline, the evidence record schema and its storage, signing, and retention rules, the bounded exception path, the cadence and ownership that trigger a rerun, and the acceptance evidence that discharges [ADR-0002](adr/0002-desktop-technology-stack.md)'s acceptance gate: "Reproducible verification plan on pinned Windows/macOS/Linux baselines, security review, and confirmed Rust ownership" (ADR-0002, "Acceptance gate").
+This document drafts the planned desktop stack verification plan (VP-001): the per-baseline fields recorded at first execution, the scenario catalog of executable evidence run against a packaged release build on each pinned baseline (Linux for the pre-alpha, Windows and macOS for the alpha), the evidence record schema and its storage, signing, and retention rules, the bounded exception path, the cadence and ownership that trigger a rerun, and the acceptance evidence that discharges [ADR-0002](adr/0002-desktop-technology-stack.md)'s acceptance gate, which is staged: the pre-alpha outcome rests on pinned Linux baseline(s), and the alpha adds pinned Windows and macOS baselines (ADR-0002, "Acceptance gate" and [Acceptance evidence](adr/0002-desktop-technology-stack.md#acceptance-evidence)).
 
 This draft does not redefine work already owned elsewhere:
 
@@ -83,7 +83,7 @@ Terms already defined by another artifact are used here with that artifact's mea
 | Cross-baseline transfer | Applying one baseline's passing result to a different OS or architecture row; prohibited under VP-001-R15. |
 | Evidence matrix | The complete set of evidence-record rows produced by one VP-001 run; the deliverable [Planned verification artifact](adr/0002-desktop-technology-stack.md#planned-verification-artifact) names alongside the accept/remediate/supersede recommendation. |
 | Operator role | The role recorded as having executed a given scenario row; distinct from the role that later signs the resulting `Accepted` transition ([Approval record and repository integrity](governance.md#approval-record-and-repository-integrity) ("repository's `main` branch is protected")). |
-| Full rerun | Executing all 29 scenarios against every pinned baseline; required before each promotion gate (open decision D7). |
+| Full rerun | Executing all 29 scenarios against every pinned baseline of the stage in scope (Linux for the pre-alpha, Windows and macOS for the alpha); required before each promotion gate (open decision D7). |
 | Delta rerun | Executing only the scenarios that discharge requirements tied to a changed field; the default between promotion gates (open decision D7). |
 
 ## Pinned baselines
@@ -94,7 +94,7 @@ Already pinned by other contracts, and not restated here as VP-001's own decisio
 - Per-OS containment mechanism family: Windows Job Object policy and breakaway behavior; Linux cgroup/process-group/watchdog with a documented fallback; macOS process-group/watchdog behavior and explicit daemonization limits ([Process supervision](adr/0002-desktop-technology-stack.md#process-supervision)).
 - Per-OS platform-signing mechanism family: macOS notarization plus a Developer ID signature; Windows Authenticode; Linux a signed package or a detached AppImage signature, per UTA-001 D10 packaging targets ([Platform signing and notarization](update-trust-architecture.md#platform-signing-and-notarization) ("Notarization plus a Developer ID")).
 - Linux heavy-blob backend: the official Proton Drive CLI ([Local Markdown and tiered heavy assets](target-architecture.md#local-markdown-and-tiered-heavy-assets) ("Git is the supported transport")).
-- Scope is OS families only — "pinned Windows/macOS/Linux baselines" (ADR-0002, "Acceptance gate"); "reproducible Windows, macOS, and Linux evidence" ([Pre-alpha → Exit criteria](roadmap.md#exit-criteria)).
+- Scope is OS families only. The gate is staged (ADR-0002, "Acceptance gate"): the pre-alpha runs on the pinned Linux baseline(s) ("reproducible Linux evidence", [Pre-alpha → Exit criteria](roadmap.md#exit-criteria)); the Windows and macOS baselines are run for the alpha ([Alpha → Exit criteria](roadmap.md#exit-criteria-1)). The stage split is a scope rule, not an exception: it does not relax VP-001-R5, VP-001-R15, or the exception rule.
 - System WebView engine family per OS, named here as stack context rather than a pinned version: WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux — the concrete engine Tauri 2 binds on each platform. The exact WebView/runtime version is a field recorded at first execution, below.
 
 Recorded at first execution, once per baseline, before any scenario result against it is admitted (adr/0002-desktop-technology-stack.md § Planned verification artifact; VP-001-R1):
@@ -115,7 +115,7 @@ A baseline is one OS/architecture/WebView/runtime combination, not an OS family:
 
 ## Scenario catalog
 
-Every scenario below runs once per pinned baseline — never once for the OS family — against a packaged release build, never a development-mode build (adr/0002-desktop-technology-stack.md § Planned verification artifact; VP-001-R2). Each admits exactly three outcomes: `pass`, `fail`, or `uncertain` as a distinct third result, never folded into either extreme (adr/0002-desktop-technology-stack.md § Planned verification artifact; VP-001-R3). "OS" names the baseline(s) a scenario applies to; "W/M/L" means it runs identically on Windows, macOS, and Linux, each producing its own independently recorded row. Three scenarios (VP-S5, VP-S6, VP-S7) are single-OS by nature — a Job Object policy has no Linux or macOS analogue, and the reverse holds for cgroups — so each still discharges the shared containment requirement (VP-001-R5) through a platform-specific procedure rather than a shared one.
+Every scenario below runs once per pinned baseline — never once for the OS family — against a packaged release build, never a development-mode build (adr/0002-desktop-technology-stack.md § Planned verification artifact; VP-001-R2). Each admits exactly three outcomes: `pass`, `fail`, or `uncertain` as a distinct third result, never folded into either extreme (adr/0002-desktop-technology-stack.md § Planned verification artifact; VP-001-R3). "OS" names the baseline(s) a scenario applies to; "W/M/L" means it runs identically on Windows, macOS, and Linux, each producing its own independently recorded row. VP-S5 (Windows) and VP-S7 (macOS) belong to the alpha stage; every other scenario runs on the Linux baseline(s) in the pre-alpha stage and on Windows and macOS in the alpha stage, where its "OS" column includes them. Three scenarios (VP-S5, VP-S6, VP-S7) are single-OS by nature — a Job Object policy has no Linux or macOS analogue, and the reverse holds for cgroups — so each still discharges the shared containment requirement (VP-001-R5) through a platform-specific procedure rather than a shared one.
 
 | ID | Claim | OS | Procedure | Pass criterion | Evidence | Discharges |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -219,7 +219,7 @@ No exception relabels `uncertain` or `unsupported` behavior as guaranteed (GOV-0
 
 ## Cadence and ownership
 
-Cadence triggers align to the roadmap's own maturity stages — Pre-alpha, Alpha, Beta, and 1.0 (roadmap.md § Maturity, channel, and SemVer mapping) — plus any stack or OS-baseline change that falls between them. A "delta" rerun covers only the scenarios discharging requirements tied to the changed field; a "full" rerun executes all 29 scenarios against every pinned baseline.
+Cadence triggers align to the roadmap's own maturity stages — Pre-alpha, Alpha, Beta, and 1.0 (roadmap.md § Maturity, channel, and SemVer mapping) — plus any stack or OS-baseline change that falls between them. A "delta" rerun covers only the scenarios discharging requirements tied to the changed field; a "full" rerun executes all 29 scenarios against every pinned baseline of the stage in scope.
 
 | Trigger | Scope of rerun | Owner |
 | --- | --- | --- |
@@ -227,7 +227,7 @@ Cadence triggers align to the roadmap's own maturity stages — Pre-alpha, Alpha
 | OS baseline change (a new pinned OS version or build) | Delta at a minor release; full rerun at a promotion gate | Project Maintainer |
 | Every minor release | Delta scoped to changed fields, aligned with GOV-001-R18's `detected`-review cadence ([Support-matrix authority](governance.md#support-matrix-authority) ("Compatibility Owner reviews every `detected`")) | Compatibility Owner classifies ([Support-matrix authority](governance.md#support-matrix-authority) ("Compatibility Owner classifies a tested")) |
 | Approved exception nearing its expiry (GOV-001 D3) | Delta: rerun only the scoped scenario/baseline pair before the exception lapses | Project Maintainer |
-| Before Pre-alpha → Alpha | Full rerun; evidence named "desktop spike result" ([Promotion and approval gates](roadmap.md#promotion-and-approval-gates); [Promotion gates: authority and evidence](governance.md#promotion-gates-authority-and-evidence) ("Portable-work proof, protocol drafts, desktop")) | Project Maintainer prepares; Project Owner approves |
+| Before Pre-alpha → Alpha | Full rerun on the pinned Linux baseline(s) (Windows and macOS follow in the alpha); evidence named "desktop spike result" ([Promotion and approval gates](roadmap.md#promotion-and-approval-gates); [Promotion gates: authority and evidence](governance.md#promotion-gates-authority-and-evidence) ("Portable-work proof, protocol drafts, desktop")) | Project Maintainer prepares; Project Owner approves |
 | Before Alpha → Beta | Full rerun; TM-001-R14 re-evaluation; cross-checked against RCS-001 and UTA-001 evidence | Security Reviewer advises ([Promotion and approval gates](roadmap.md#promotion-and-approval-gates)); Project Owner approves |
 | At the 1.0 promotion gate | Full rerun; upgrade and rollback drills pass "on each supported OS family" ([Version 1.0 → Exit criteria](roadmap.md#exit-criteria-3); [Rollback and recovery qualification](versioning-and-compatibility.md#rollback-and-recovery-qualification)) | Release Approver verifies release evidence ([Role catalog](governance.md#role-catalog) ("Verifies release evidence and signed")); Project Owner approves |
 
@@ -288,7 +288,7 @@ These are the questions this draft proposes a default for without yet closing; t
 | --- | --- | --- | --- |
 | D1 | Where are pinned baseline values recorded? | Inside VP-001; support matrix only; both, with VP-001 canonical for spike baselines | In VP-001, separate from minimum supported versions ([Acceptance evidence](adr/0002-desktop-technology-stack.md#acceptance-evidence)) |
 | D2 | CI runners or manual runs? | CI only; manual only; CI for repeatable scenarios plus manual for assistive technology, signing, and notarization | Hybrid; not pinned in sources |
-| D3 | Non-primary CPU architectures required? | One per OS; two; matrix-driven by UTA-001's "per supported OS/architecture pair" | One per OS at Pre-alpha → Alpha, expanded before Beta |
+| D3 | Non-primary CPU architectures required? | One per OS; two; matrix-driven by UTA-001's "per supported OS/architecture pair" | One per OS at Pre-alpha → Alpha (Linux only until the alpha adds Windows and macOS), expanded before Beta |
 | D4 | Evidence store location | Public `docs/evidence/<artifact-id>/` only; private only; split by provenance | Split by provenance (GOV-001 D2) |
 | D5 | Screenshot evidence required? | All UI scenarios; only where RCS-001 requires; never | Where RCS-001's checklist names a screenshot ([Acceptance evidence and follow-up](renderer-content-security.md#acceptance-evidence-and-follow-up) ("pane frame renders with visible")), provenance-clean |
 | D6 | Who executes and who signs? | Maintainer executes and signs; Maintainer executes, Owner signs; Independent Reviewer executes | Maintainer executes, Project Owner signs with the self-approval flag recorded (GOV-001-R3) |
@@ -312,7 +312,7 @@ It does not define the CI-runner or manual-execution infrastructure that will ac
 
 - [ADR-0002: Desktop technology stack](adr/0002-desktop-technology-stack.md) — the acceptance gate this plan discharges, the pinned stack ([Proposed decision](adr/0002-desktop-technology-stack.md#proposed-decision)), and the per-OS containment claims ([Process supervision](adr/0002-desktop-technology-stack.md#process-supervision)) delegated here.
 - [Target architecture](target-architecture.md) — the VP-001 row in planned assurance artifacts (target architecture, VP-001 row), invariants 2, 4, 5, 6, and 8, and the required failure states this plan's outcomes must respect.
-- [Product roadmap](roadmap.md) — the "desktop spike result" evidence item at the Pre-alpha → Alpha gate ([Promotion and approval gates](roadmap.md#promotion-and-approval-gates)) and the Windows/macOS/Linux evidence exit criterion ([Pre-alpha → Exit criteria](roadmap.md#exit-criteria)).
+- [Product roadmap](roadmap.md) — the "desktop spike result" evidence item at the Pre-alpha → Alpha gate ([Promotion and approval gates](roadmap.md#promotion-and-approval-gates)) and the Linux evidence exit criterion ([Pre-alpha → Exit criteria](roadmap.md#exit-criteria)) and the Windows and macOS evidence criterion ([Alpha → Exit criteria](roadmap.md#exit-criteria-1)).
 - [Versioning and compatibility](versioning-and-compatibility.md) — the support-matrix classifications ([Support matrix](versioning-and-compatibility.md#support-matrix) (all rows)) this plan's evidence feeds, and the "'Latest' is not reproducible evidence" rule ([Support matrix](versioning-and-compatibility.md#support-matrix) ("records exact build numbers, architectures")).
 - [Governance](governance.md) (GOV-001) — the exception-registry mechanics, evidence-retention rule, and approval-record schema this plan borrows rather than redefines; drafted, acceptance pending.
 - [Threat model](threat-model.md) (TM-001) — PRC-1 through PRC-5, TM-001-R9, and the containment threat catalog this plan supplies the executable proof for; drafted, acceptance pending.

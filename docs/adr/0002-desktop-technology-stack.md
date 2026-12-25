@@ -9,7 +9,7 @@
 **Proposed on:** 2026-09-01  
 **Accepted on:** None  
 **Last status change:** 2026-09-01 — created as Proposed  
-**Acceptance gate:** Reproducible verification plan on pinned Windows/macOS/Linux baselines, security review, and confirmed Rust ownership  
+**Acceptance gate:** Reproducible verification plan, staged: pinned Linux baseline(s) for the pre-alpha outcome and pinned Windows/macOS baselines for the alpha; plus security review and confirmed Rust ownership  
 **Supersedes:** None  
 **Name status:** Selected public name; preliminary screening complete, formal trademark clearance pending
 
@@ -52,7 +52,7 @@ Harness scope is labelled `sandbox-enforced`, `harness-enforced`, or `advisory`.
 
 The supervisor owns process start, stdout/stderr draining, framing, bounded queues, cancellation, graceful stop, deadlines, and observed terminal state.
 
-Containment is platform-specific and must be proven in the planned desktop verification plan:
+Containment is platform-specific and must be proven in the planned desktop verification plan. Linux is proven in Stage 1 (pre-alpha); Windows and macOS are proven in Stage 2 (alpha), as the [acceptance evidence](#acceptance-evidence) stages:
 
 - Windows: Job Object policy and breakaway behavior. The supervisor now runs each child in its own Job Object (`KILL_ON_JOB_CLOSE`, no breakaway; see `docs/spike-log.md` § Windows Job Objects); the proof on a Windows host is still this plan's.
 - Linux: supported cgroup/process-group/watchdog mechanism and documented fallback.
@@ -151,11 +151,15 @@ The ADR gate requires that plan to:
 - define measurable pass/fail and `uncertain` outcomes;
 - produce an evidence matrix and accept/remediate/supersede recommendation.
 
+The plan runs in two stages, set out under [Acceptance evidence](#acceptance-evidence): Linux baseline(s) for the pre-alpha, and Windows and macOS baselines for the alpha. The Project Owner requested this staged scope on 2026-12-25. The ADR stays Proposed.
+
 Update signing tests do not approve automatic updates until the separate update-trust architecture is accepted.
 
 ## Acceptance evidence
 
-1. VP-001 passes on every pinned baseline or records an approved, bounded exception.
+1. VP-001 passes on every pinned baseline or records an approved, bounded exception, in two stages:
+   - **Stage 1 (pre-alpha):** VP-001 on the pinned Linux baseline(s) gives the recorded accept, remediate, or supersede outcome.
+   - **Stage 2 (alpha):** VP-001 on the pinned Windows and macOS baselines, including the Windows Job Object proof (VP-S5) and the macOS containment scenario (VP-S7), passes or records approved, bounded exceptions. A Stage 2 failure re-opens the decision through remediation or the Electron supersede path described in [Electron fallback candidate](#electron-fallback-candidate).
 2. The threat model and renderer-content review approve the actual IPC, path, Git, process, content, and secret boundaries.
 3. The team names maintainers capable of owning and reviewing Rust.
 4. The compatibility matrix records minimum supported versions separately from the spike baselines.
