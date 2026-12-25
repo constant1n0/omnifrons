@@ -345,9 +345,70 @@ export function parseProcStatPpid(statContents) {
   return Number.isInteger(parsed) && fields[1] !== undefined ? parsed : null;
 }
 
-/** How many of the given descriptor-link targets are the pseudo-terminal multiplexer, `/dev/ptmx`. */
+/**
+ * The pseudo-terminal multiplexer's descriptor-link targets: a master opened
+ * through `/dev/ptmx` reads back as `/dev/ptmx`, and on a devpts mount the
+ * same open can resolve to `/dev/pts/ptmx`.
+ */
+export const PTMX_TARGETS = ['/dev/ptmx', '/dev/pts/ptmx'];
+
+/** The given descriptor-link targets that are a multiplexer, in order (so a transcript can name them). */
+export function ptmxTargets(linkTargets) {
+  return linkTargets.filter((target) => PTMX_TARGETS.includes(target));
+}
+
+/** How many of the given descriptor-link targets are the pseudo-terminal multiplexer. */
 export function countPtmx(linkTargets) {
-  return linkTargets.filter((target) => target === '/dev/ptmx').length;
+  return ptmxTargets(linkTargets).length;
+}
+
+/**
+ * Judge the three descriptor counts (`null` = unread). The run's master is
+ * the increase over the baseline taken before Start (`observable`, the
+ * positive control); `lingering` is a count after the state frame still above
+ * that baseline. Without a baseline nothing can be compared, so a missing
+ * baseline reads as neither observable nor read.
+ */
+export function evaluatePtmx({ baseline, during, after }) {
+  const haveBaseline = baseline !== null && baseline !== undefined;
+  const observable = haveBaseline && during !== null && during !== undefined && during > baseline;
+  const afterRead = haveBaseline && after !== null && after !== undefined;
+  return { observable, afterRead, lingering: afterRead && after > baseline };
+}
+
+/** The process-state letter (`proc(5)` field 3: R, S, D, Z, ...) of a `/proc/<pid>/stat` line, or `null`. */
+export function parseStatState(statContents) {
+  const closeParen = statContents.lastIndexOf(')');
+  if (closeParen === -1) return null;
+  const letter = statContents.slice(closeParen + 1).trim().split(/\s+/)[0];
+  return /^[A-Za-z]$/.test(letter) ? letter : null;
+}
+
+const BOUND = 200;
+const bounded = (text) => (text.length > BOUND ? `${text.slice(0, BOUND)}...` : text);
+
+/**
+ * The lines that print the `harness_stop` invoke record the scenario wraps
+ * around `__TAURI_INTERNALS__.invoke` (`{ installed, calls: [{ cmd, args,
+ * settled, value?, error?, elapsedMs }] }`): how each call settled, so a
+ * stalled stop shows where it stalled. Facts only.
+ */
+export function formatInvokeRecord(record) {
+  if (record === null || record === undefined || record.installed !== true) return ['invoke_record unavailable'];
+  const lines = [`invoke_record calls=${record.calls.length}`];
+  for (const call of record.calls) {
+    let line = `invoke_call cmd=${call.cmd} args=${bounded(String(call.args))} settled=${call.settled} elapsed_ms=${call.elapsedMs}`;
+    if (call.value !== undefined) line += ` value=${JSON.stringify(bounded(String(call.value)))}`;
+    if (call.error !== undefined) line += ` error=${JSON.stringify(bounded(String(call.error)))}`;
+    lines.push(line);
+  }
+  return lines;
+}
+
+/** One per-second sample line of the stop's confirm window. */
+export function formatSample({ badge, banner, stopDisabled, childState }) {
+  const bannerText = banner === null || banner === undefined ? 'none' : JSON.stringify(bounded(banner));
+  return `stop_sample badge=${badge ?? 'unreadable'} banner=${bannerText} stop_disabled=${stopDisabled} child_state=${childState ?? 'gone'}`;
 }
 
 /** The pid out of the fixture's pid file (`vp-s16-agent.pid`), or `null`. */

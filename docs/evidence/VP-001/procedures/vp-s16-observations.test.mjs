@@ -12,6 +12,11 @@ import {
   countPtmx,
   emptyDrops,
   evaluateDescriptor,
+  evaluatePtmx,
+  formatInvokeRecord,
+  formatSample,
+  parseStatState,
+  ptmxTargets,
   findLeaks,
   isControlLeaked,
   isDescriptorRead,
@@ -196,8 +201,10 @@ test('parseProcStatPpid skips a comm with spaces and parens', () => {
   assert.equal(parseProcStatPpid('1 (x)'), null);
 });
 
-test('countPtmx counts only /dev/ptmx descriptors', () => {
+test('countPtmx counts both /dev/ptmx and the devpts /dev/pts/ptmx, and ptmxTargets names what matched', () => {
   assert.equal(countPtmx(['/dev/ptmx', '/dev/pts/3', 'socket:[1]', '/dev/ptmx']), 2);
+  assert.equal(countPtmx(['/dev/pts/ptmx', '/dev/pts/3']), 1);
+  assert.deepEqual(ptmxTargets(['/dev/pts/ptmx', '/dev/pts/3', '/dev/ptmx']), ['/dev/pts/ptmx', '/dev/ptmx']);
   assert.equal(countPtmx([]), 0);
 });
 
@@ -335,4 +342,52 @@ test('descriptor reads: a reworded label is a rendered descriptor without the ad
   assert.equal(isDescriptorRead({ ...reworded, disclosure: null }), false);
   assert.equal(isDescriptorRead({ ...reworded, label: null }), false);
   assert.equal(evaluateDescriptor({ ...reworded, label: null }).descriptorRendered, false);
+});
+
+test('evaluatePtmx: the run master is the increase over the baseline, lingering is still above it', () => {
+  assert.deepEqual(evaluatePtmx({ baseline: 1, during: 2, after: 1 }), { observable: true, afterRead: true, lingering: false });
+  assert.deepEqual(evaluatePtmx({ baseline: 0, during: 1, after: 1 }), { observable: true, afterRead: true, lingering: true });
+  // The 2 descriptors seen during the run may be someone else's: no increase, no positive control.
+  assert.equal(evaluatePtmx({ baseline: 2, during: 2, after: 2 }).observable, false);
+  assert.equal(evaluatePtmx({ baseline: 0, during: 2, after: 0 }).lingering, false);
+});
+
+test('evaluatePtmx: an unread count is never a clean one', () => {
+  assert.deepEqual(evaluatePtmx({ baseline: null, during: 2, after: 0 }), { observable: false, afterRead: false, lingering: false });
+  assert.deepEqual(evaluatePtmx({ baseline: 0, during: null, after: 0 }), { observable: false, afterRead: true, lingering: false });
+  assert.deepEqual(evaluatePtmx({ baseline: 0, during: 1, after: null }), { observable: true, afterRead: false, lingering: false });
+});
+
+test('parseStatState reads the state letter after the last paren', () => {
+  assert.equal(parseStatState('77 (cmd) with ) parens) Z 1 77'), 'Z');
+  assert.equal(parseStatState('5 (x) S 1'), 'S');
+  assert.equal(parseStatState('nope'), null);
+  assert.equal(parseStatState('5 (x)'), null);
+});
+
+test('formatInvokeRecord prints how each call settled, and says when nothing was recorded', () => {
+  assert.deepEqual(formatInvokeRecord(null), ['invoke_record unavailable']);
+  assert.deepEqual(formatInvokeRecord({ installed: true, calls: [] }), ['invoke_record calls=0']);
+  const lines = formatInvokeRecord({
+    installed: true,
+    calls: [
+      { cmd: 'harness_stop', args: '{"id":5,"deadlineMs":2000}', settled: 'pending', elapsedMs: 15100 },
+      { cmd: 'harness_stop', args: '{"id":5}', settled: 'rejected', error: 'timeout', elapsedMs: 40 },
+      { cmd: 'harness_stop', args: '{}', settled: 'resolved', value: '"killed"', elapsedMs: 2001 },
+    ],
+  });
+  assert.equal(lines[0], 'invoke_record calls=3');
+  assert.match(lines[1], /^invoke_call cmd=harness_stop args=\{"id":5,"deadlineMs":2000\} settled=pending elapsed_ms=15100$/);
+  assert.match(lines[2], /settled=rejected .*error="timeout"/);
+  assert.match(lines[3], /settled=resolved .*value="\\"killed\\""/);
+});
+
+test('formatSample prints one badge/banner/stop/child line with the banner bounded', () => {
+  assert.equal(
+    formatSample({ badge: 'running', banner: null, stopDisabled: false, childState: 'S' }),
+    'stop_sample badge=running banner=none stop_disabled=false child_state=S',
+  );
+  const long = formatSample({ badge: 'running', banner: 'x'.repeat(500), stopDisabled: true, childState: null });
+  assert.match(long, /child_state=gone$/);
+  assert.ok(long.length < 400);
 });

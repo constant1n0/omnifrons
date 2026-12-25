@@ -134,7 +134,18 @@ from the label, notes and disclosure and fails only if `sandbox`,
 `sandboxed`, `containment` or `contained` remains, so unusual benign phrasing
 can still read as a claim and the printed texts are the evidence to review.
 The after-Stop descriptor count must have been read (`ptmx_after_read`) for a
-`pass`. A `pass` is the
+`pass`, and so must the transcript's attribute scan
+(`transcript_attributes_read`). Descriptors are counted as `/dev/ptmx` and the
+devpts `/dev/pts/ptmx` spelling, against a baseline taken in the shell before
+Start: the run's master is the increase over that baseline, a lingering one is
+a count still above it after the `state` frame, and the matched link targets
+are printed. When Stop does not settle, the transcript shows where it stalls:
+a per-second `stop_sample` line (badge, error banner, Stop's disabled flag,
+the child's `/proc` state letter or `gone`) and an `invoke_record` of the
+`harness_stop` call (arguments, resolved/rejected/pending, value or error,
+elapsed). The shell's tracing does not go to stderr (it writes a device log
+file at the level `OMNIFRONS_LOG` names, `warn` by default), so the workflow
+step does not set `RUST_LOG`. A `pass` is the
 Linux packaged-build half of VP-S16 only: Windows (`pty-unsupported`) and
 macOS are separate evidence.
 

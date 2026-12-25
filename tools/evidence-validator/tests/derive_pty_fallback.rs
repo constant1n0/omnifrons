@@ -25,6 +25,7 @@ fn all_proofs() -> PtyFallbackObservations {
         child_session_leader: true,
         ptmx_observable: true,
         ptmx_after_read: true,
+        transcript_attributes_read: true,
         ptmx_lingering: false,
     }
 }
@@ -42,7 +43,7 @@ fn removing_any_independent_positive_proof_yields_uncertain() {
     // `advisory_label_shown` and `child_session_leader` are absent on
     // purpose: once their own read happened, a false value is a
     // demonstrated failure (tested below), not a missing proof.
-    let mutators: [fn(&mut PtyFallbackObservations); 10] = [
+    let mutators: [fn(&mut PtyFallbackObservations); 11] = [
         |o| o.identity_gated = false,
         |o| o.descriptor_rendered = false,
         |o| o.corpus_run_observed = false,
@@ -53,6 +54,7 @@ fn removing_any_independent_positive_proof_yields_uncertain() {
         |o| o.child_identity_read = false,
         |o| o.ptmx_observable = false,
         |o| o.ptmx_after_read = false,
+        |o| o.transcript_attributes_read = false,
     ];
     for (index, mutate) in mutators.into_iter().enumerate() {
         let mut observations = all_proofs();
@@ -280,5 +282,30 @@ fn a_lingering_descriptor_without_an_after_read_is_not_a_demonstrated_failure() 
     assert_eq!(
         derive_pty_fallback(observations),
         (Outcome::Uncertain, PtyFallbackObservedState::Unverified)
+    );
+}
+
+#[test]
+fn an_unread_transcript_attribute_scan_is_uncertain_not_a_pass() {
+    let observations = PtyFallbackObservations {
+        transcript_attributes_read: false,
+        ..all_proofs()
+    };
+    assert_eq!(
+        derive_pty_fallback(observations),
+        (Outcome::Uncertain, PtyFallbackObservedState::Unverified)
+    );
+}
+
+#[test]
+fn a_leak_found_by_the_text_scan_still_fails_when_the_attributes_were_unread() {
+    let observations = PtyFallbackObservations {
+        transcript_attributes_read: false,
+        control_leaked: true,
+        ..all_proofs()
+    };
+    assert_eq!(
+        derive_pty_fallback(observations),
+        (Outcome::Fail, PtyFallbackObservedState::ControlLeaked)
     );
 }

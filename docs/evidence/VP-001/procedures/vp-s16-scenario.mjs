@@ -57,8 +57,12 @@ import { driveChooserWithPath, WORKSPACE_CHOOSER_STRATEGIES } from './vp-s6-xdot
 import {
   classifyEntries,
   compareToExpected,
-  countPtmx,
   evaluateDescriptor,
+  evaluatePtmx,
+  formatInvokeRecord,
+  formatSample,
+  parseStatState,
+  ptmxTargets,
   findLeaks,
   isControlLeaked,
   isDescriptorRead,
@@ -179,6 +183,43 @@ const TRANSCRIPT_DOM_SCRIPT = `
   return { linkElements, attributeValues };
 `;
 
+// Wraps `invoke` so a `harness_stop` call leaves a record of how it settled.
+// Observation only: the call's own result and rejection pass through
+// unchanged. Returns whether the wrapper is in place.
+const INSTALL_INVOKE_RECORD_SCRIPT = `
+  const internals = window.__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') { return false; }
+  if (window.__vpS16Record) { return true; }
+  const record = { installed: true, calls: [] };
+  const original = internals.invoke;
+  internals.invoke = function (command, args, options) {
+    const result = original.apply(this, arguments);
+    if (command !== 'harness_stop') { return result; }
+    const startedAt = Date.now();
+    const call = { cmd: command, args: JSON.stringify(args), settled: 'pending', elapsedMs: 0 };
+    record.calls.push(call);
+    result.then(
+      (value) => { call.settled = 'resolved'; call.value = JSON.stringify(value); call.elapsedMs = Date.now() - startedAt; },
+      (error) => { call.settled = 'rejected'; call.error = (error && (error.code || error.message)) || String(error); call.elapsedMs = Date.now() - startedAt; },
+    );
+    return result;
+  };
+  window.__vpS16Record = record;
+  return true;
+`;
+
+const READ_INVOKE_RECORD_SCRIPT = `
+  const record = window.__vpS16Record;
+  if (!record) { return null; }
+  return { installed: true, calls: record.calls.map((call) => ({ ...call })) };
+`;
+
+const STOP_SAMPLE_SCRIPT = `
+  const banner = document.querySelector('[data-testid="agent-error-banner"]');
+  const stop = Array.from(document.querySelectorAll('section[aria-label="Agent"] button')).find((node) => node.textContent.trim() === 'Stop');
+  return { banner: banner ? banner.textContent : null, stopDisabled: stop ? stop.disabled : null };
+`;
+
 const PAGE_TEXT_SCRIPT = 'return document.body.textContent;';
 
 async function readBadge(baseUrl, sessionId) {
@@ -278,23 +319,56 @@ function readPsRowOrNull(pid) {
   }
 }
 
-/** `/dev/ptmx` descriptors open in `pid`, or `null` when its fd table cannot be read. */
-function ptmxCountOrNull(pid) {
+/**
+ * The multiplexer descriptors open in `pid` (`{ count, targets }`), or `null`
+ * when its fd table cannot be read. Both `/dev/ptmx` and the devpts
+ * `/dev/pts/ptmx` spelling count (`ptmxTargets`).
+ */
+function ptmxReadOrNull(pid) {
   let names;
   try {
     names = readdirSync(`/proc/${pid}/fd`);
   } catch {
     return null;
   }
-  const targets = [];
+  const links = [];
   for (const name of names) {
     try {
-      targets.push(readlinkSync(`/proc/${pid}/fd/${name}`));
+      links.push(readlinkSync(`/proc/${pid}/fd/${name}`));
     } catch {
       // The descriptor closed between the listing and this read.
     }
   }
-  return countPtmx(targets);
+  const targets = ptmxTargets(links);
+  return { count: targets.length, targets };
+}
+
+/**
+ * The shell's pid before any run exists: the one process whose `comm` is the
+ * shell binary's name (`omnifrons-shell`, 15 characters, the `comm` limit).
+ * `null` unless exactly one matches, so a baseline is never taken from a
+ * guess. Read from `/proc` directly; no pattern is matched against a command
+ * line.
+ */
+function findShellPidOrNull() {
+  const matches = [];
+  for (const name of readdirSync('/proc')) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      if (readFileSync(`/proc/${name}/comm`, 'utf8').trim() === 'omnifrons-shell') matches.push(Number(name));
+    } catch {
+      // The process exited while the directory was listed.
+    }
+  }
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function childStateOrNull(pid) {
+  try {
+    return parseStatState(readFileSync(`/proc/${pid}/stat`, 'utf8'));
+  } catch {
+    return null;
+  }
 }
 
 function pidExists(pid) {
@@ -339,6 +413,7 @@ async function main() {
     child_identity_read: false,
     child_session_leader: false,
     ptmx_observable: false,
+    transcript_attributes_read: false,
     ptmx_after_read: false,
     ptmx_lingering: false,
   };
@@ -418,6 +493,14 @@ async function main() {
         emit('observation', `transport_disclosure value=${JSON.stringify(descriptor.disclosure)}`);
         emit('observation', `agent_section_sandbox_or_containment_mentions value=${descriptor.sectionMentions}`);
 
+        // The shell's multiplexer descriptors BEFORE the run: the run's master
+        // is the increase over this, never an absolute count.
+        const shellPidBefore = findShellPidOrNull();
+        const ptmxBaselineRead = shellPidBefore === null ? null : ptmxReadOrNull(shellPidBefore);
+        const ptmxBaseline = ptmxBaselineRead?.count ?? null;
+        emit('observation', `shell_pid_before_start value=${shellPidBefore}`);
+        emit('observation', `ptmx_baseline value=${ptmxBaseline} targets=${JSON.stringify(ptmxBaselineRead?.targets ?? [])}`);
+
         const startButton = await waitForElement(
           baseUrl,
           sessionId,
@@ -461,9 +544,15 @@ async function main() {
         }
         const shellPid = readPpidOrNull(childPid);
         emit('observation', `shell_pid value=${shellPid}`);
-        const ptmxDuringRun = shellPid === null ? null : ptmxCountOrNull(shellPid);
-        facts.ptmx_observable = ptmxDuringRun !== null && ptmxDuringRun >= 1;
-        emit('observation', `ptmx_during_run value=${ptmxDuringRun}`);
+        // A baseline taken from another process than the child's parent is no
+        // baseline at all.
+        const baselineApplies = shellPid !== null && shellPid === shellPidBefore;
+        emit('observation', `shell_pid_matches_child_ppid value=${baselineApplies}`);
+        const duringRead = shellPid === null ? null : ptmxReadOrNull(shellPid);
+        const ptmxDuringRun = duringRead?.count ?? null;
+        const baselineForRun = baselineApplies ? ptmxBaseline : null;
+        facts.ptmx_observable = evaluatePtmx({ baseline: baselineForRun, during: ptmxDuringRun, after: null }).observable;
+        emit('observation', `ptmx_during_run value=${ptmxDuringRun} targets=${JSON.stringify(duringRead?.targets ?? [])}`);
 
         // -- The corpus as the renderer drew it. --
         const readTranscript = async () => {
@@ -511,6 +600,7 @@ async function main() {
         const domLeaks = domRead === null ? null : scanTranscriptDom(domRead, expected.forbidden);
         // An unreadable transcript DOM is not a clean one: the fact stays as
         // the page-text scan left it, and the count line says it was unread.
+        facts.transcript_attributes_read = domLeaks !== null;
         facts.control_leaked = isControlLeaked(leaks, domLeaks ?? { linkAttributeElements: 0, forbiddenInAttributes: 0 });
         emit('observation', `forbidden_strings_in_page value=${leaks.forbiddenFound}`);
         emit('observation', `escape_byte_in_page value=${leaks.escapeByteFound}`);
@@ -529,13 +619,49 @@ async function main() {
           blocker = 'stop-button-not-found';
           return;
         }
+        const recordInstalled = await call(
+          'install-invoke-record',
+          executeScript(baseUrl, sessionId, INSTALL_INVOKE_RECORD_SCRIPT, []),
+        ).catch(() => false);
+        emit('observation', `invoke_record_installed value=${recordInstalled}`);
         const stopStartedAt = Date.now();
         await clickElement(baseUrl, sessionId, stopButton);
-        const terminalBadge = await pollUntil(async () => {
-          const badge = await readBadge(baseUrl, sessionId);
-          return badge !== 'running' && badge !== 'idle' ? badge : null;
-        }, STOP_CONFIRM_TIMEOUT_MS);
+        // Poll for a terminal badge, and once a second print what the page
+        // and the child look like: badge, error banner, Stop's disabled flag,
+        // and the child's process state (Z = zombie, gone = no /proc entry).
+        let terminalBadge = null;
+        let lastSampleAt = 0;
+        while (Date.now() - stopStartedAt < STOP_CONFIRM_TIMEOUT_MS) {
+          let badge = null;
+          try {
+            badge = await readBadge(baseUrl, sessionId);
+          } catch {
+            badge = null;
+          }
+          if (badge !== null && badge !== 'running' && badge !== 'idle') {
+            terminalBadge = badge;
+            break;
+          }
+          if (Date.now() - lastSampleAt >= 1000) {
+            lastSampleAt = Date.now();
+            let page = { banner: null, stopDisabled: null };
+            try {
+              page = await call('stop-sample', executeScript(baseUrl, sessionId, STOP_SAMPLE_SCRIPT, []));
+            } catch {
+              // An unreadable sample is printed as such below.
+            }
+            emit(
+              'observation',
+              `${formatSample({ badge, banner: page.banner, stopDisabled: page.stopDisabled, childState: childStateOrNull(childPid) })} t_ms=${Date.now() - stopStartedAt}`,
+            );
+          }
+          await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+        }
         const stopElapsedMs = Date.now() - stopStartedAt;
+        const invokeRecord = await call('read-invoke-record', executeScript(baseUrl, sessionId, READ_INVOKE_RECORD_SCRIPT, [])).catch(
+          () => null,
+        );
+        for (const line of formatInvokeRecord(invokeRecord)) emit('observation', line);
         facts.stop_killed_in_deadline =
           terminalBadge !== null && stopKilledInDeadline(terminalBadge, stopElapsedMs, STOP_DEADLINE_MS, STOP_ALLOWANCE_MS);
         emit('gate', `stop-badge value=${terminalBadge ?? 'unconfirmed'}`);
@@ -545,14 +671,19 @@ async function main() {
         // -- After the terminal state: the child is gone and the master closed. --
         emit('observation', `child_after_stop value=${pidExists(childPid) ? 'present' : 'gone'}`);
         if (shellPid !== null && terminalBadge !== null) {
-          const ptmxAfter = await pollUntil(async () => {
-            const count = ptmxCountOrNull(shellPid);
-            return count === 0 ? { count } : null;
+          const settled = await pollUntil(async () => {
+            const read = ptmxReadOrNull(shellPid);
+            return read !== null && (baselineForRun === null || read.count <= baselineForRun) ? read : null;
           }, PTMX_CLOSE_TIMEOUT_MS);
-          const finalCount = ptmxAfter === null ? ptmxCountOrNull(shellPid) : 0;
-          facts.ptmx_after_read = finalCount !== null;
-          facts.ptmx_lingering = finalCount !== null && finalCount > 0;
-          emit('observation', `ptmx_after_state value=${finalCount}`);
+          const finalRead = settled ?? ptmxReadOrNull(shellPid);
+          const judged = evaluatePtmx({
+            baseline: baselineForRun,
+            during: ptmxDuringRun,
+            after: finalRead?.count ?? null,
+          });
+          facts.ptmx_after_read = judged.afterRead;
+          facts.ptmx_lingering = judged.lingering;
+          emit('observation', `ptmx_after_state value=${finalRead?.count ?? null} targets=${JSON.stringify(finalRead?.targets ?? [])}`);
         }
       } catch (error) {
         blocker = `unexpected-error: ${error instanceof Error ? error.message : String(error)}`;

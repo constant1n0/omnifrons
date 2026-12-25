@@ -709,15 +709,21 @@ pub struct PtyFallbackObservations {
     /// That row shows `sid == pgid == pid`: the child leads its own session
     /// and process group.
     pub child_session_leader: bool,
-    /// A pseudo-terminal master descriptor was seen open in the shell
-    /// process while the run was live: the positive control that makes a
-    /// zero count afterwards mean something.
+    /// The shell process held more pseudo-terminal multiplexer descriptors
+    /// (`/dev/ptmx` or `/dev/pts/ptmx`) while the run was live than in a
+    /// baseline taken before Start: the positive control that the run's
+    /// master is visible, which makes a count afterwards mean something.
     pub ptmx_observable: bool,
+    /// The transcript's DOM was read for link-bearing elements and for
+    /// forbidden strings in attribute values: without that read a zero count
+    /// is only the default, and `control_leaked` covers the page text alone.
+    pub transcript_attributes_read: bool,
     /// The shell's descriptor table was read after the terminal `state`
     /// frame: without this read a zero `ptmx_lingering` is only the default.
     pub ptmx_after_read: bool,
-    /// A pseudo-terminal master descriptor was still open in the shell
-    /// process after the terminal `state` frame and a bounded wait.
+    /// More multiplexer descriptors than the pre-Start baseline were still
+    /// open in the shell process after the terminal `state` frame and a
+    /// bounded wait.
     pub ptmx_lingering: bool,
 }
 
@@ -750,8 +756,8 @@ pub struct PtyFallbackObservations {
 /// `descriptor_rendered`, `advisory_label_shown`, `corpus_run_observed`,
 /// `text_matches_expected`, `actions_match_expected`,
 /// `drops_match_expected`, `stop_killed_in_deadline`, `child_identity_read`,
-/// `child_session_leader`, `ptmx_observable` and `ptmx_after_read` (with no
-/// lingering descriptor). A mismatch of the text, the actions or the drop counts that
+/// `child_session_leader`, `transcript_attributes_read`, `ptmx_observable`
+/// and `ptmx_after_read` (with no lingering descriptor). A mismatch of the text, the actions or the drop counts that
 /// is not one of the failures above, and a stop that was late or not
 /// `killed`, leave the row `Uncertain`: they say the observed run differs
 /// from the pinned one, not which harm that is.
@@ -794,6 +800,7 @@ pub fn derive_pty_fallback(
         && observations.child_session_leader
         && observations.ptmx_observable
         && observations.ptmx_after_read
+        && observations.transcript_attributes_read
     {
         return (Outcome::Pass, PtyFallbackObservedState::AdvisoryFallback);
     }
