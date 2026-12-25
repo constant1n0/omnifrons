@@ -20,13 +20,26 @@ const SCRIPTS: usize = 400;
 const SPAWNERS: usize = 4;
 const BUDGET: Duration = Duration::from_secs(20);
 
-/// How many of `SCRIPTS` fresh scripts, written by `write` and run once
-/// each, failed with `ETXTBSY` while spawners forked.
-fn busy_first_runs(write: impl Fn(&Path)) -> usize {
+/// Sets `stop` when dropped, so the spawners end and the scope can join
+/// them even when the script loop panics: a failure is reported, never a
+/// hang.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Of the fresh scripts written by `write` and run once each while
+/// spawners forked (at most `SCRIPTS`, within `BUDGET`): how many ran and
+/// how many failed with `ETXTBSY`.
+fn busy_first_runs(write: impl Fn(&Path)) -> (usize, usize) {
     let dir = std::env::temp_dir().join(format!("omnifrons-etxtbsy-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("scratch directory");
     let stop = AtomicBool::new(false);
     let started = Instant::now();
+    let mut ran = 0;
     let mut busy = 0;
     std::thread::scope(|scope| {
         for _ in 0..SPAWNERS {
@@ -36,26 +49,31 @@ fn busy_first_runs(write: impl Fn(&Path)) -> usize {
                 }
             });
         }
+        let _stop = StopOnDrop(&stop);
         for i in 0..SCRIPTS {
             if started.elapsed() > BUDGET {
                 break;
             }
             let path = dir.join(format!("script-{i}.sh"));
             write(&path);
+            ran += 1;
             match Command::new(&path).status() {
                 Ok(status) => assert!(status.success(), "the script runs"),
                 Err(error) if error.kind() == ErrorKind::ExecutableFileBusy => busy += 1,
                 Err(error) => panic!("the script cannot run: {error}"),
             }
         }
-        stop.store(true, Ordering::Relaxed);
     });
     std::fs::remove_dir_all(&dir).expect("scratch directory removed");
-    busy
+    (ran, busy)
 }
 
 #[test]
 fn a_script_written_by_the_helper_is_never_busy_while_other_threads_fork() {
-    let busy = busy_first_runs(|path| write_executable(path, "#!/bin/sh\nexit 0\n"));
+    let (ran, busy) = busy_first_runs(|path| write_executable(path, "#!/bin/sh\nexit 0\n"));
+    assert!(
+        ran >= SCRIPTS / 4,
+        "the stress ran only {ran} of {SCRIPTS} scripts within {BUDGET:?}"
+    );
     assert_eq!(busy, 0, "no first run failed with ETXTBSY");
 }

@@ -105,11 +105,10 @@ pub fn write_executable(path: &std::path::Path, content: impl AsRef<[u8]>) {
     std::fs::write(&staged, content).expect("the staged script is written");
     let copied = Command::new("cp").arg(&staged).arg(path).status();
     std::fs::remove_file(&staged).expect("the staged script is removed");
-    assert!(
-        copied.is_ok_and(|status| status.success()),
-        "cp creates the script {}",
-        path.display()
-    );
+    match copied {
+        Ok(status) if status.success() => {}
+        outcome => panic!("cp creates the script {}: {outcome:?}", path.display()),
+    }
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
         .expect("the script is made executable");
 }
