@@ -120,7 +120,6 @@ struct Fx {
 /// The fake SSH transport: `fail-push` makes receive-pack fail before it
 /// runs; `hang-after-push` lets it finish, then hangs (the answer is lost).
 fn fixture(sandbox: &Sandbox) -> Fx {
-    use std::os::unix::fs::PermissionsExt as _;
     let root = sandbox.path("");
     let marks = sandbox.path("marks");
     std::fs::create_dir_all(&marks).expect("marks");
@@ -132,8 +131,7 @@ fn fixture(sandbox: &Sandbox) -> Fx {
          exec sh -c \"git ${{1#git-}}\"\n",
         m = marks.display()
     );
-    std::fs::write(&ssh, script).expect("ssh");
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    omnifrons_test_fakes::write_executable(&ssh, script);
     let files: [(&str, &[u8]); 3] = [
         ("a.txt", b"a\n"),
         ("old.txt", b"old\n"),
@@ -152,15 +150,13 @@ fn fixture(sandbox: &Sandbox) -> Fx {
         ],
     );
     let hook = bare.join("hooks/pre-receive");
-    std::fs::write(
+    omnifrons_test_fakes::write_executable(
         &hook,
         format!(
             "#!/bin/sh\n[ -e {m}/deny-deletes ] || exit 0\nwhile read old new ref; do\n  case $new in 0000000000000000000000000000000000000000) echo 'deletion denied by policy' >&2; exit 1;; esac\ndone\nexit 0\n",
             m = marks.display()
         ),
-    )
-    .expect("hook");
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
     let ssh_url = format!("ssh://example.invalid{}", bare.display());
     sandbox.git(&sender, &["remote", "add", "origin", &ssh_url]);
     sandbox.git(
@@ -427,20 +423,17 @@ fn probe_cancel_with_a_non_lease_refusal_stays_retryable() {
 /// commit, since the first URL no longer has it (finding I).
 #[test]
 fn probe_publish_and_cancel_wait_for_every_push_url() {
-    use std::os::unix::fs::PermissionsExt as _;
     let sandbox = Sandbox::new("vp-push-urls");
     let fx = fixture(&sandbox);
     let second = sandbox.init_bare("second.git");
     let hook = second.join("hooks").join("pre-receive");
-    std::fs::write(
+    omnifrons_test_fakes::write_executable(
         &hook,
         format!(
             "#!/bin/sh\ncat >/dev/null\n[ -e {m}/deny-second ] || exit 0\necho 'second remote refuses' >&2\nexit 1\n",
             m = fx.marks.display()
         ),
-    )
-    .expect("hook");
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
     let second_url = format!("ssh://example.invalid{}", second.display());
     for url in [&fx.ssh_url, &second_url] {
         sandbox.git(
@@ -1032,17 +1025,14 @@ fn probe_receiver_validation() {
 /// No hook, fsmonitor or filter command runs on either side.
 #[test]
 fn probe_no_hook_or_filter_runs() {
-    use std::os::unix::fs::PermissionsExt as _;
     let sandbox = Sandbox::new("vp-hooks");
     let fx = fixture(&sandbox);
     let script = |name: &str| {
         let path = sandbox.path(&format!("bin-{name}.sh"));
-        std::fs::write(
+        omnifrons_test_fakes::write_executable(
             &path,
             format!("#!/bin/sh\ntouch {}/{name}\ncat\n", fx.marks.display()),
-        )
-        .expect("script");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
         path
     };
     for repo in [&fx.sender, &fx.receiver] {
@@ -1057,12 +1047,10 @@ fn probe_no_hook_or_filter_runs() {
             "pre-auto-gc",
         ] {
             let path = hooks.join(hook);
-            std::fs::write(
+            omnifrons_test_fakes::write_executable(
                 &path,
                 format!("#!/bin/sh\ntouch {}/hook-{hook}\n", fx.marks.display()),
-            )
-            .expect("hook");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            );
         }
     }
     let smudge = script("smudge");

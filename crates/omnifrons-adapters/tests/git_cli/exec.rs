@@ -94,7 +94,6 @@ fn a_remote_listing_over_its_output_limit_is_refused() {
 
 #[cfg(unix)]
 pub mod unix {
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -104,8 +103,7 @@ pub mod unix {
 
     /// An executable shell script at `path`.
     pub fn script(path: &Path, body: &str) {
-        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("script");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        omnifrons_test_fakes::write_executable(path, format!("#!/bin/sh\n{body}\n"));
     }
 
     /// Whether `pid` is a live process: not reaped and, where `/proc`

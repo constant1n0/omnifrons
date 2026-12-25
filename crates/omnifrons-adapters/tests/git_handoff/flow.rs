@@ -181,12 +181,13 @@ fn a_crlf_file_travels_as_line_feeds_and_the_receiver_validates_it() {
 }
 
 fn fixture(sandbox: &Sandbox) -> Fixture {
-    use std::os::unix::fs::PermissionsExt as _;
     let root = sandbox.path("");
     // The simple SSH variant runs `<command> <host> "git-upload-pack '<path>'"`.
     let ssh = sandbox.path("fake-ssh.sh");
-    std::fs::write(&ssh, "#!/bin/sh\nshift\nexec sh -c \"git ${1#git-}\"\n").expect("ssh");
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    omnifrons_test_fakes::write_executable(
+        &ssh,
+        "#!/bin/sh\nshift\nexec sh -c \"git ${1#git-}\"\n",
+    );
     let files: [(&str, &[u8]); 3] = [
         ("a.txt", b"a\n"),
         ("old.txt", b"old\n"),

@@ -876,14 +876,11 @@ fn store_over_a_copy(
 /// leaves `marker` behind when it runs.
 #[cfg(target_os = "linux")]
 fn swap_in_a_marker_script(path: &Path, marker: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     let staged = path.with_extension("swap");
-    std::fs::write(
+    omnifrons_test_fakes::write_executable(
         &staged,
         format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
-    )
-    .expect("script");
-    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    );
     std::fs::rename(&staged, path).expect("swap");
 }
 

@@ -70,3 +70,46 @@ fn build_once(cell: &'static OnceLock<PathBuf>, name: &'static str) -> PathBuf {
     })
     .clone()
 }
+
+/// Writes an executable script at `path` that no thread of this process
+/// holds a writable descriptor to, so running it at once cannot fail with
+/// `ETXTBSY` ("Text file busy").
+///
+/// `std::fs::write` keeps the new file open for writing for a moment. A
+/// test thread that forks in that moment hands the descriptor to a child,
+/// which keeps it until its own `exec`, and `execve` of the script fails
+/// while any process holds it. Here the content goes to a non-executable
+/// sibling first, a child process (`cp`) creates `path` from it and is
+/// waited for, and only then is the mode set (a `chmod` needs no
+/// descriptor). The first run of the script, by a test or by Git or
+/// product code, is therefore never racing a writer.
+///
+/// # Panics
+///
+/// Panics when the sibling cannot be written, `cp` cannot create `path`, or
+/// the mode cannot be set: a test that needs the script cannot go on
+/// without it.
+#[cfg(unix)]
+pub fn write_executable(path: &std::path::Path, content: impl AsRef<[u8]>) {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let mut name = path.file_name().expect("a file name").to_os_string();
+    name.push(format!(
+        ".staged-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let staged = path.with_file_name(name);
+    std::fs::write(&staged, content).expect("the staged script is written");
+    let copied = Command::new("cp").arg(&staged).arg(path).status();
+    std::fs::remove_file(&staged).expect("the staged script is removed");
+    assert!(
+        copied.is_ok_and(|status| status.success()),
+        "cp creates the script {}",
+        path.display()
+    );
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("the script is made executable");
+}
