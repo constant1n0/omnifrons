@@ -678,7 +678,12 @@ async function waitForPreview(ui, label) {
   const deadline = Date.now() + STEP_TIMEOUT_MS;
   for (let sample = 0; Date.now() < deadline; sample += 1) {
     const snap = await ui.snapshot().catch(() => null);
-    if (snap !== null && (snap.received || snap.alert)) return snap.received ? { ok: true } : { alert: snap.alert };
+    if (snap !== null && snap.alert) return { alert: snap.alert };
+    // The Received section can be on screen while the preview is still
+    // running (run 51948528422: `received: true` with `busy: previewing`, and
+    // Claim stayed disabled), so the preview counts as done only once the
+    // panel is no longer busy.
+    if (snap !== null && snap.received && !snap.busy) return { ok: true };
     if (sample % 20 === 0) await describePanel(ui, `${label}_preview_wait_${sample / 20}`);
     await sleep(POLL_INTERVAL_MS);
   }
