@@ -222,18 +222,41 @@ export function classifyImport({ landed, afterRelaunch, retry, afterRetry }) {
   };
 }
 
+/** The pending checkpoints of the product's own `switch_list_pending` answer (`{ switches: [{ checkpointId, ... }] }`). */
+export function pendingSwitches(read) {
+  if (read?.settled !== 'resolved' || !Array.isArray(read.value?.switches)) return { read: false, ids: [] };
+  return { read: true, ids: read.value.switches.map((row) => row.checkpointId).filter((id) => typeof id === 'string') };
+}
+
+/**
+ * A row of the panel's Pending switches list: `Taken <time>: <from> to <to>,
+ * <state>[ (<reasons>)].[ An earlier restart was interrupted: ...] ResumeCancel`.
+ * The checkpoint id is in the buttons' labels, not the text. `null` for anything else.
+ */
+export function parsePendingSwitchRow(row) {
+  if (typeof row?.text !== 'string' || !row.text.startsWith('Taken ')) return null;
+  const state = /, ([a-z-]+)(?: \([^)]*\))?\./u.exec(row.text)?.[1] ?? null;
+  const labelled = (row.buttons ?? []).map((name) => /^(?:Resume|Cancel pending) switch (\S+)$/u.exec(name)?.[1]).find(Boolean) ?? null;
+  return { checkpointId: labelled, state, started: row.text.includes('An earlier restart was interrupted') };
+}
+
 /**
  * One interrupted switch, killed with a checkpoint prepared and no outcome.
  * `afterRelaunch` is `{ read, listed, state, started }` (the pending-list row),
+ * `resume` is `{ previewed, checkpointState }` (the panel's Resume preview),
  * `cancel` is `{ attempted, outcomeText }` and `afterCancel` is `{ read, listed }`.
+ * Recoverable: listed after the relaunch, resumed to a preview whose every
+ * condition was proven, cancelled to a recorded outcome, and gone from the list.
  */
-export function classifySwitch({ landed, afterRelaunch, cancel, afterCancel }) {
+export function classifySwitch({ landed, afterRelaunch, resume, cancel, afterCancel }) {
   // A pending checkpoint that reads as started or claimed ran a restart nobody asked for.
   const contradicted =
     afterRelaunch?.read === true && (afterRelaunch.state === 'claimed' || /\bclaimed\b/u.test(cancel?.outcomeText ?? ''));
+  const proven = resume?.previewed === true && /every condition was proven/u.test(resume.checkpointState ?? '');
   const recoverable =
     afterRelaunch?.read === true &&
     afterRelaunch.listed === true &&
+    proven &&
     cancel?.attempted === true &&
     /cancel/iu.test(cancel.outcomeText ?? '') &&
     afterCancel?.read === true &&

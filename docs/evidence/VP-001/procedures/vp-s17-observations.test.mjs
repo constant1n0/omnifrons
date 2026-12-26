@@ -7,6 +7,8 @@ import {
   classifyClaim,
   classifyImport,
   classifySwitch,
+  parsePendingSwitchRow,
+  pendingSwitches,
   parseMemoryState,
   parsePendingImport,
   classifyPublish,
@@ -286,6 +288,7 @@ test('a prepared switch that is listed after the relaunch and cancels away is re
   const reading = classifySwitch({
     landed: true,
     afterRelaunch: { read: true, listed: true, state: 'ready', started: false },
+    resume: { previewed: true, checkpointState: 'Checkpoint: ready — every condition was proven.' },
     cancel: { attempted: true, outcomeText: 'Cancelled from the pending list: 20261225T000000Z-x' },
     afterCancel: { read: true, listed: false },
   });
@@ -299,4 +302,49 @@ test('a switch that vanished, or one reading as claimed without a restart, is no
   assert.equal(claimed.falseCompletion, true);
   const started = classifySwitch({ landed: true, afterRelaunch: { read: true, listed: true, state: 'ready', started: true }, cancel: { attempted: true, outcomeText: 'nothing' }, afterCancel: { read: true, listed: true } });
   assert.equal(started.explicitlyUncertain, true);
+});
+
+// The texts the packaged app produced in run 5 (Actions run 51866258508).
+const DIRECT_LIST = {
+  switches: [{ createdUnixSeconds: 1798243729, started: false, kind: 'readable', reasons: [], targetAdapter: 'claude-code', state: 'prepared', outgoingAdapter: 'pty-cli', checkpointId: 'checkpoint-1798243729-0' }],
+  schema: 'omnifrons.switch-pending/1',
+};
+const PENDING_TEXT = 'Taken 2026-12-26 00:08 UTC: pty-cli to claude-code, prepared. ResumeCancel';
+const PENDING_BUTTONS = ['Resume switch checkpoint-1798243729-0', 'Cancel pending switch checkpoint-1798243729-0'];
+const PROVEN = 'Checkpoint: prepared — every condition was proven.';
+const CANCELLED = 'Outcome: aborted — the switch was cancelled; nothing was started.';
+
+test('pendingSwitches reads the ids from the product\'s own list answer, and an empty list as none', () => {
+  assert.deepEqual(pendingSwitches({ settled: 'resolved', value: DIRECT_LIST }), { read: true, ids: ['checkpoint-1798243729-0'] });
+  assert.deepEqual(pendingSwitches({ settled: 'resolved', value: { switches: [], schema: 'omnifrons.switch-pending/1' } }), { read: true, ids: [] });
+  assert.deepEqual(pendingSwitches({ settled: 'rejected', error: 'x' }), { read: false, ids: [] });
+  assert.deepEqual(pendingSwitches(null), { read: false, ids: [] });
+});
+
+test('parsePendingSwitchRow reads the state, the interrupted-restart mark and the checkpoint id from the row', () => {
+  assert.deepEqual(parsePendingSwitchRow({ text: PENDING_TEXT, buttons: PENDING_BUTTONS }), {
+    checkpointId: 'checkpoint-1798243729-0',
+    state: 'prepared',
+    started: false,
+  });
+  const started = parsePendingSwitchRow({ text: `${PENDING_TEXT.replace('prepared.', 'prepared. An earlier restart was interrupted: its target may already have started')}`, buttons: PENDING_BUTTONS });
+  assert.equal(started.started, true);
+  assert.equal(parsePendingSwitchRow({ text: 'none', buttons: [] }), null);
+});
+
+test('run 5: a prepared checkpoint listed after the relaunch, resumed to a proven preview and cancelled to a recorded outcome is recoverable', () => {
+  const reading = classifySwitch({
+    landed: pendingSwitches({ settled: 'resolved', value: DIRECT_LIST }).ids.length > 0,
+    afterRelaunch: { read: true, listed: true, state: 'prepared', started: false },
+    resume: { previewed: true, checkpointState: PROVEN },
+    cancel: { attempted: true, outcomeText: CANCELLED },
+    afterCancel: { read: true, listed: false },
+  });
+  assert.deepEqual(reading, { observed: true, recoverable: true, explicitlyUncertain: false, falseCompletion: false });
+});
+
+test('a switch whose resume preview is not proven, or that never previewed, is not recoverable', () => {
+  const base = { landed: true, afterRelaunch: { read: true, listed: true, state: 'prepared', started: false }, cancel: { attempted: true, outcomeText: CANCELLED }, afterCancel: { read: true, listed: false } };
+  assert.equal(classifySwitch({ ...base, resume: { previewed: true, checkpointState: 'Checkpoint: uncertain — a condition was not proven.' } }).recoverable, false);
+  assert.equal(classifySwitch({ ...base, resume: { previewed: false, checkpointState: null } }).recoverable, false);
 });

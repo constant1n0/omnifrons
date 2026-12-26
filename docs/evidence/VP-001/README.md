@@ -261,6 +261,12 @@ alert in the page (`memory_before_chooser`, `memory_after_chooser`,
 whether `ENGRAM_DATA_DIR` reached it), the fake binary's mode and owner, and a
 direct `memory_status` answer.
 
+The switch reading takes the pending checkpoint ids from the product's own
+`switch_list_pending` (`{ switches: [{ checkpointId, ... }] }`), finds the panel row by the
+ids in its Resume/Cancel labels (the row text carries none), requires the Resume preview to
+read `every condition was proven`, and reads "gone" from the product's list after the
+cancel, because the panel draws no list at all once it is empty.
+
 A claim whose row in the Claimed list reads `uncertain (reason: ...). The claim
 did not finish and is not claimed` (the interrupted row the panel shows since
 #354) is never read as a claim: it sets `explicitly_uncertain`, leaves

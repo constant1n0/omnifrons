@@ -64,6 +64,8 @@ import {
   parseManagedRefIds,
   parseMemoryState,
   parsePendingImport,
+  parsePendingSwitchRow,
+  pendingSwitches,
   parseStandinLog,
   standinEventSeen,
   unobservedPhase,
@@ -894,7 +896,7 @@ async function setUpMemory(ui, baseUrl, sessionId, memory) {
   if ((await ui.click(`${MEMORY}//button[normalize-space(.)='Save memory settings']`)) === null) return 'memory-save-click-failed';
   const saved = await pollUntil(async () => {
     const snap = await ui.script('memory', MEMORY_SNAPSHOT_SCRIPT);
-    return snap?.details?.includes('Repository:') ? snap : snap?.alert ? { alert: snap.alert } : null;
+    return snap?.details?.includes('Repository:') ? { ok: true } : snap?.alert ? { alert: snap.alert } : null;
   }, STEP_TIMEOUT_MS);
   await memoryDump(ui, memory, 'memory_after_save');
   if (saved === null || saved.alert !== undefined) return `memory-save-failed alert=${json(saved?.alert ?? null)}`;
@@ -1026,11 +1028,6 @@ async function listPendingDirect(ui, label) {
   return read;
 }
 
-function pendingRows(read) {
-  const rows = read?.settled === 'resolved' ? (Array.isArray(read.value) ? read.value : (read.value?.rows ?? read.value?.pending ?? [])) : [];
-  return Array.isArray(rows) ? rows : [];
-}
-
 // A switch leaves a run, so the phase first starts one with a fixture that needs no credentials: the
 // VP-S16 fixture agent through `pty-cli` (approved like VP-S16 approves it), stopped before the switch,
 // which then leaves "the workspace's last finished run".
@@ -1107,30 +1104,28 @@ async function interruptSwitch(ui, baseUrl, sessionId, run) {
   }, STEP_TIMEOUT_MS);
   await switchSnapshot(ui, 'switch_after_prepare');
   if (prepared === null || prepared.alert !== undefined) return { blocker: `switch-prepare-failed alert=${json(prepared?.alert ?? null)}` };
-  const listed = pendingRows(await listPendingDirect(ui, 'switch_before_kill'));
-  const landed = listed.length > 0;
+  const listed = pendingSwitches(await listPendingDirect(ui, 'switch_before_kill'));
+  const landed = listed.read && listed.ids.length > 0;
   emit('observation', `switch_interruption_landed value=${landed}`);
   run.killed = true;
   await killApp('switch');
-  return { landed, checkpointIds: listed.map((row) => row.checkpointId).filter(Boolean) };
+  return { landed, checkpointIds: listed.ids };
 }
 
 async function observeSwitch(ui, rec) {
   const rowFor = (snap) => {
-    const pending = snap?.pending ?? [];
-    if (rec.checkpointIds.length === 0) return pending[0] ?? null;
-    const row = pending.find((candidate) => rec.checkpointIds.some((id) => candidate.text.includes(id) || candidate.buttons.some((b) => b.includes(id))));
-    return row ?? null;
+    const rows = (snap?.pending ?? []).map((row) => ({ row, parsed: parsePendingSwitchRow(row) })).filter((entry) => entry.parsed !== null);
+    return rows.find((entry) => rec.checkpointIds.includes(entry.parsed.checkpointId)) ?? (rec.checkpointIds.length === 0 ? (rows[0] ?? null) : null);
   };
   const describe = (snap) => {
-    const row = rowFor(snap);
-    const state = row === null ? null : (/, ([a-z-]+)(?: \(|\.)/u.exec(row.text)?.[1] ?? null);
-    return { read: snap !== null && snap.pending !== null, listed: row !== null, state, started: row !== null && row.text.includes('earlier restart was interrupted'), row };
+    const entry = rowFor(snap);
+    return { read: snap !== null && snap.pending !== null, listed: entry !== null, state: entry?.parsed.state ?? null, started: entry?.parsed.started ?? false, row: entry?.row ?? null };
   };
   await listPendingDirect(ui, 'switch_after_relaunch');
   const first = await switchSnapshot(ui, 'switch_after_relaunch');
   const afterRelaunch = describe(first);
   emit('observation', `switch_after_relaunch_row value=${json(afterRelaunch.row)}`);
+  let resume = { previewed: false, checkpointState: null };
   let cancel = { attempted: false, outcomeText: null };
   if (afterRelaunch.listed) {
     emit('observation', 'switch_retry_path value=panel-resume-then-cancel');
@@ -1138,10 +1133,9 @@ async function observeSwitch(ui, rec) {
     if (resumeLabel !== undefined && (await ui.click(`${SWITCH}//button[@aria-label='${resumeLabel}']`)) !== null) {
       await sleep(SETTLE_MS);
       const previewed = await switchSnapshot(ui, 'switch_after_resume');
-      emit('observation', `switch_resume_preview value=${json({ preview: previewed?.preview ?? null, checkpointState: previewed?.checkpointState ?? null, alert: previewed?.alert ?? null })}`);
-    } else {
-      emit('observation', 'switch_resume_preview value="resume-button-not-reachable"');
+      resume = { previewed: previewed?.preview === true, checkpointState: previewed?.checkpointState ?? null };
     }
+    emit('observation', `switch_resume_preview value=${json(resume)}`);
     const cancelLabel = afterRelaunch.row.buttons.find((name) => name.startsWith('Cancel pending switch '));
     const previewCancel = `${SWITCH}//button[normalize-space(.)='Cancel switch']`;
     const cancelXpath =
@@ -1162,10 +1156,11 @@ async function observeSwitch(ui, rec) {
     emit('observation', 'switch_retry_path value=none-the-pending-list-has-no-row');
   }
   emit('observation', `switch_cancel_answer value=${json(cancel)}`);
-  const afterCancelSnap = await switchSnapshot(ui, 'switch_after_cancel');
-  const afterCancel = describe(afterCancelSnap);
-  await listPendingDirect(ui, 'switch_after_cancel');
-  const reading = classifySwitch({ landed: rec.landed, afterRelaunch, cancel, afterCancel });
+  await switchSnapshot(ui, 'switch_after_cancel');
+  // The pending list is not drawn at all once it is empty, so "gone" is read from the product's own list.
+  const direct = pendingSwitches(await listPendingDirect(ui, 'switch_after_cancel'));
+  const afterCancel = { read: direct.read, listed: rec.checkpointIds.some((id) => direct.ids.includes(id)) };
+  const reading = classifySwitch({ landed: rec.landed, afterRelaunch, resume, cancel, afterCancel });
   emit('observation', `switch_reading value=${json(reading)}`);
   return reading;
 }
