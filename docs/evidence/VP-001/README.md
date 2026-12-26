@@ -360,6 +360,118 @@ write of a claim, not the earlier fetch, `ls-remote` or worktree creation; the
 sender's handoff is an uncommitted change to a tracked file, which is what
 prepare snapshots.
 
+## VP-S22 procedure (outbox publication end to end for a mediated run)
+
+`procedures/vp-s22-linux.sh <artifact-path> <build-channel-digest>
+<fixture-path>` runs on the pinned Linux baseline as the `VP-001 VP-S22
+scenario (evidence run)` step of `.github/workflows/tauri-build.yml`
+(`workflow_dispatch` with `vp001_scenario=true`), after the `Build VP-S22
+outbox agent` step and the VP-S17 steps. It reuses the AV1/AV2 gate,
+`with-openbox.sh`, `with-webdriver.sh`, the GTK chooser driving and the session
+lifecycle of the other procedures, and prints observations only: the transcript
+is retained as `vp-001-vp-s22-transcript.txt` in the `vp-001-transcripts`
+artifact. The catalog row it covers, quoted from
+`docs/desktop-stack-verification-plan.md` (its Procedure and Expected cells):
+
+> Procedure: Run a harness that writes a PDF into its declared run subdirectory
+> under the project's outbox and names it by digest in a publish proposal;
+> request publication; verify the record, its run provenance, the sanitized
+> display name, the portable reference, the rendering class, and entry cleanup
+>
+> Expected: Published copy verified by digest; record digest equals the handle's
+> digest; record registered with the run id, adapter id, and approval reference;
+> a display name carrying a traversal sequence, a reserved device name, a
+> bidirectional override, or excessive length is normalized or rejected; the
+> artifact renders through the attachment class with no elevated trust and no
+> restored approval; reference resolves through the Catalog; entry removed only
+> after both
+
+**The fixture** is `tools/vp-outbox-agent`, the shared native outbox agent the
+later publication scenarios (VP-S23 to VP-S28) add modes to. The
+`stream-json-cli` adapter's argv template is empty, so the fixture never
+receives arguments in a packaged run and its environment is the adapter's
+declared one plus `OMNIFRONS_OUTPUT_DIR`; its mode therefore comes from the
+file `vp-outbox-agent.mode` in its working directory (the picked workspace),
+which `vp-s22-linux.sh` writes (`s22-publish`, also the default; an unknown
+mode is an error, never a fallback). A run reads the prompt until stdin
+closes, writes the mode's files into the run subdirectory, prints one text
+message and one `artifact.publish` proposal naming every file by SHA-256, and
+exits. `s22-publish` writes `report.pdf` plus one PDF-shaped file per hostile
+display-name class: `..\..\escape.pdf` (a backslash traversal, a legal single
+file name on Linux), `CON.pdf` (a reserved device name), `invoice<U+202E>fdp.pdf`
+(a bidirectional override) and a 255-byte name (the longest a filesystem
+accepts). `vp-outbox-agent --manifest` prints each file's name, digest and size;
+the procedure compares against that, never against a copy. It is credential-free
+and never touches the network. The driver also writes
+`.omnifrons/asset-policy.json` (`{"schema":1,"outbox":".omnifrons/outbox",
+"assetRootId":"main"}`): without a declared asset root every approval is refused
+(HAP-001-R6). Publication goes through the local-directory provider (no provider
+is approved), so each publication stays `registered` with provider state
+`pending`; no provider sync is part of this row.
+
+**What one run shows**, as `observation=<key> value=<v>` lines (the boolean ones,
+one per field, carry exactly the field names of `tools/evidence-validator`'s
+`OutboxPublicationObservations`, and a node test pins that equality):
+
+- the run: Start with the `stream-json-cli` adapter and the approved fixture,
+  the run-end Candidates table (every row's cells are printed), and whether the
+  `report.pdf` row was found by its digest;
+- publication through the product's own gate for every file: Approve, the typed
+  short digest, Approve publication, Publish; the run id and the full digest come
+  from the approval block, the row's final state from the Candidates table;
+- the files the product wrote, read from the app data directory
+  (`$XDG_DATA_HOME` or `~/.local/share`, `dev.omnifrons.app`): the publication
+  journal, the project's `.omnifrons/catalog.jsonl`, and the published copy under
+  `asset-roots/main/<publication id>`; the copy's SHA-256 against the record's
+  digest and the handle's digest, the record's producer (`runId`, `adapterId`,
+  `executableApprovalId`, the last converted from the 16-hex wire form to the
+  decimal u64 the file carries) against the launch's, the journal's step order
+  (`published-local`, `registered`, then `cleanup`, in line order and in time), the
+  outbox entry's presence after approval and after publication, the copy's file
+  mode, the executable approvals list before the run and after publication, and
+  the link-bearing (`href`, `src`, `action`, `formaction`, `xlink:href`) and
+  embedded-media elements of the Candidates and Publications sections;
+- after a reload (the Publications table then comes from `publications_list`, the
+  Catalog), the `report.pdf` row's reference locator against the record's
+  `catalogId` (`<asset root>/<publication id>`) and against the list of every
+  locator the Catalog returned.
+
+`derive_outbox_publication` is the only place a result exists. `pass` needs every
+proof; `fail` needs a demonstrated contradiction, checked in this order: a digest
+that differs (copy or record against the handle), a record naming another run,
+adapter or approval, a hostile display name that survived, an elevated trust (an
+executable copy, or a link or embedded element for the artifact), a changed
+approvals list, a reference that does not resolve to the record, or an entry gone
+before the copy and the registration were both on record; everything else,
+including any unread fact, is `uncertain`.
+
+**Legs the product cannot show, reported and never faked** (the row stays
+`uncertain` until a surface exists):
+
+- The attachment class. RCS-001's attachment content class has no rendered
+  surface: a registered artifact is a plain-text row (`PublicationRow`,
+  `renderer/src/AgentPanel.tsx`) with no content-class label, so
+  `attachment_class_observed` stays false and `observation=unobservable_leg
+  value=attachment-class` says why. What is observed instead is the absence of
+  elevation: no link or embedded element, a non-executable copy, an unchanged
+  approvals list.
+- Excess length. A file name cannot exceed 255 bytes, which is the display cap
+  (`DisplayName::MAX_BYTES`), so the longest legal name written proves nothing
+  about a name beyond the cap: `classifyNameLeg` answers `unobservable` for it
+  and `length_name_handled` stays false.
+
+**What the UI cannot be trusted to show.** The renderer strips control and
+bidirectional characters from every name it draws (`PlainTextLine`), so a
+sanitized and an unsanitized name look alike in the tables. The display name is
+therefore judged from the Catalog record's `names` on disk, and the tables are
+used only to find the row (by the table's short digest, else by the stripped
+name). A name is `normalized` when it carries none of the hazards (a separator
+or `.`/`..` component, a control or bidirectional character, a reserved device
+stem, more than 255 bytes, a trailing dot or space), `rejected` when its row was
+listed but the product would not publish it, `unsafe` when a hazard survived (a
+`fail`), and `unread` when no row or no record was read. A Pass here is the Linux
+packaged-build half of VP-S22 over the local-directory provider only.
+
 ## `record_id` uniqueness
 
 Every record's `record_id` MUST be unique across both files. A reused id is
