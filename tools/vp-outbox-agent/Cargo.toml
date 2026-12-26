@@ -1,0 +1,21 @@
+[package]
+name = "vp-outbox-agent"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "vp-outbox-agent"
+path = "src/main.rs"
+
+[dependencies]
+# Digests only: the publish proposal names every file by its SHA-256, and
+# the product hashes with the same crate, so the fixture and the shell can
+# never disagree about the algorithm.
+sha2.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

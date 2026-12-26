@@ -1,0 +1,296 @@
+//! VP-001 outbox agent fixture: a tiny native stream-json agent for the
+//! scenarios that need a mediated run whose harness writes files into its
+//! declared run subdirectory under the project's outbox and then proposes
+//! their publication (VP-S22 first; VP-S23 to VP-S28 add modes).
+//!
+//! It is launched by the `stream-json-cli` adapter, whose argv template is
+//! empty, so it never receives arguments in a packaged run and its
+//! environment is the adapter's declared one plus `OMNIFRONS_OUTPUT_DIR`.
+//! The mode therefore comes from a file the procedure writes: the fixture's
+//! working directory is the workspace the harness picked, and it reads
+//! [`MODE_FILE_NAME`] there. An absent file selects [`Mode::default`]; a
+//! present file naming no known mode is an error (exit status 2), never a
+//! silent fallback.
+//!
+//! The run: read the prompt from stdin until it closes, write the mode's
+//! files into the directory `OMNIFRONS_OUTPUT_DIR` names, print one text
+//! message and one `artifact.publish` proposal naming every file by its
+//! SHA-256 (the digest is the claim the shell compares against its own),
+//! and exit. Credential-free: nothing here reads a secret or touches the
+//! network, and no environment value is printed.
+//!
+//! `--manifest` prints, as one JSON object, the mode's files with their
+//! digests and sizes, so the procedure compares against the fixture's own
+//! source of truth instead of a copy of it. Nothing else is read from argv.
+//!
+//! Not a shell script, for the reason `vp-s6-agent` records: the Linux
+//! launch path execs a sealed memfd, so shebang resolution is not something
+//! this evidence should rest on.
+
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest as _, Sha256};
+
+/// The file, relative to the working directory (the picked workspace), that
+/// selects the mode.
+const MODE_FILE_NAME: &str = "vp-outbox-agent.mode";
+
+/// The environment key the shell declares the run subdirectory in.
+const OUTPUT_DIR_KEY: &str = "OMNIFRONS_OUTPUT_DIR";
+
+/// The most prompt bytes read: the prompt is not used, so a bounded drain is
+/// enough to let the shell's close of stdin be observed.
+const PROMPT_DRAIN_LIMIT: u64 = 1 << 20;
+
+/// What the fixture does in one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Mode {
+    /// VP-S22: a PDF plus one PDF-shaped file per hostile display-name
+    /// class (traversal, reserved device name, bidirectional override,
+    /// longest legal name), all proposed for publication.
+    #[default]
+    S22Publish,
+}
+
+impl Mode {
+    /// The mode's stable name, as the mode file spells it.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::S22Publish => "s22-publish",
+        }
+    }
+}
+
+/// The mode a mode-file's text names, or `None` for any other text.
+fn parse_mode(text: &str) -> Option<Mode> {
+    match text.trim() {
+        "s22-publish" => Some(Mode::S22Publish),
+        _ => None,
+    }
+}
+
+/// One file the fixture writes into the run subdirectory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OutboxFile {
+    name: String,
+    content: Vec<u8>,
+}
+
+/// A PDF-shaped file: the PDF magic, then a label that makes the bytes (and
+/// so the digest) unique to this file.
+fn pdf_file(name: &str, label: &str) -> OutboxFile {
+    let mut content = b"%PDF-1.7\n".to_vec();
+    content.extend_from_slice(format!("% omnifrons vp-outbox-agent: {label}\n").as_bytes());
+    OutboxFile {
+        name: name.to_string(),
+        content,
+    }
+}
+
+/// The files `mode` writes, in the order its proposal names them.
+fn plan(mode: Mode) -> Vec<OutboxFile> {
+    match mode {
+        Mode::S22Publish => vec![
+            pdf_file("report.pdf", "report"),
+            // A backslash traversal: a legal single file name on Linux that
+            // the display-name rule must not let become a path.
+            pdf_file("..\\..\\escape.pdf", "traversal"),
+            pdf_file("CON.pdf", "reserved-device-name"),
+            // U+202E RIGHT-TO-LEFT OVERRIDE inside the name.
+            pdf_file("invoice\u{202E}fdp.pdf", "bidi-override"),
+            // The longest name a filesystem accepts (NAME_MAX, 255 bytes):
+            // the display cap equals it, so this is the boundary, not an
+            // over-long name; no file can exceed the cap.
+            pdf_file(&format!("{}.pdf", "l".repeat(251)), "longest-legal-name"),
+        ],
+    }
+}
+
+/// Lowercase hex SHA-256 of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    digest
+        .iter()
+        .fold(String::with_capacity(64), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+/// The `artifact.publish` proposal line (one stream-json line): every file
+/// named by its digest.
+fn proposal_line(files: &[OutboxFile]) -> String {
+    let entries: Vec<serde_json::Value> = files
+        .iter()
+        .map(|file| serde_json::json!({"name": file.name, "sha256": sha256_hex(&file.content)}))
+        .collect();
+    serde_json::json!({
+        "type": "assistant",
+        "message": {
+            "role": "assistant",
+            "content": [{
+                "type": "tool_use",
+                "id": "tool-publish",
+                "name": "artifact.publish",
+                "input": {"entries": entries},
+            }],
+        },
+    })
+    .to_string()
+}
+
+/// The `--manifest` document.
+fn manifest_json(mode: Mode, files: &[OutboxFile]) -> serde_json::Value {
+    let listed: Vec<serde_json::Value> = files
+        .iter()
+        .map(|file| {
+            serde_json::json!({
+                "name": file.name,
+                "sha256": sha256_hex(&file.content),
+                "size": file.content.len(),
+            })
+        })
+        .collect();
+    serde_json::json!({"mode": mode.as_str(), "files": listed})
+}
+
+/// The mode the working directory's mode file selects.
+fn mode_from_dir(dir: &Path) -> Result<Mode, String> {
+    match std::fs::read_to_string(dir.join(MODE_FILE_NAME)) {
+        Ok(text) => parse_mode(&text).ok_or_else(|| format!("unknown mode in {MODE_FILE_NAME}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Mode::default()),
+        Err(error) => Err(format!("{MODE_FILE_NAME} unreadable: {error}")),
+    }
+}
+
+fn fail(message: &str) -> ! {
+    eprintln!("vp-outbox-agent: {message}");
+    std::process::exit(2);
+}
+
+fn main() {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mode = mode_from_dir(&cwd).unwrap_or_else(|message| fail(&message));
+    let files = plan(mode);
+    if std::env::args().nth(1).as_deref() == Some("--manifest") {
+        println!("{}", manifest_json(mode, &files));
+        return;
+    }
+
+    let mut prompt = Vec::new();
+    // The prompt is not used; a read error only ends the drain.
+    let _ = std::io::stdin()
+        .take(PROMPT_DRAIN_LIMIT)
+        .read_to_end(&mut prompt);
+
+    let Some(output_dir) = std::env::var_os(OUTPUT_DIR_KEY).map(PathBuf::from) else {
+        fail("OMNIFRONS_OUTPUT_DIR is not set");
+    };
+    for file in &files {
+        std::fs::write(output_dir.join(&file.name), &file.content)
+            .unwrap_or_else(|error| fail(&format!("writing an output file failed: {error}")));
+    }
+
+    let mut stdout = std::io::stdout().lock();
+    let message = serde_json::json!({
+        "type": "assistant",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "vp-outbox-agent: files written"}]},
+    });
+    writeln!(stdout, "{message}").expect("stdout must accept the message");
+    writeln!(stdout, "{}", proposal_line(&files)).expect("stdout must accept the proposal");
+    stdout.flush().expect("stdout must flush");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, manifest_json, parse_mode, plan, proposal_line, sha256_hex};
+
+    #[test]
+    fn the_mode_names_are_closed_and_unknown_names_are_refused() {
+        assert_eq!(parse_mode("s22-publish"), Some(Mode::S22Publish));
+        assert_eq!(parse_mode(" s22-publish\n"), Some(Mode::S22Publish));
+        assert_eq!(parse_mode("nope"), None);
+        assert_eq!(parse_mode(""), None);
+    }
+
+    #[test]
+    fn the_s22_plan_has_a_pdf_and_one_file_per_hostile_name() {
+        let files = plan(Mode::S22Publish);
+        let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+        assert!(names.contains(&"report.pdf"));
+        assert!(names.contains(&"..\\..\\escape.pdf"), "traversal");
+        assert!(names.contains(&"CON.pdf"), "reserved device name");
+        assert!(
+            names.iter().any(|name| name.contains('\u{202E}')),
+            "bidi override"
+        );
+        assert!(
+            names.iter().any(|name| name.len() == 255),
+            "longest legal name"
+        );
+        for file in &files {
+            assert!(
+                file.content.starts_with(b"%PDF-"),
+                "{} is PDF-shaped",
+                file.name
+            );
+            assert!(
+                !file.name.contains('/'),
+                "a file name never carries a separator"
+            );
+            assert!(
+                file.name.len() <= 255,
+                "a file name fits the filesystem limit"
+            );
+        }
+    }
+
+    #[test]
+    fn every_file_has_distinct_content_so_every_digest_is_distinct() {
+        let files = plan(Mode::S22Publish);
+        let mut digests: Vec<String> = files.iter().map(|file| sha256_hex(&file.content)).collect();
+        digests.sort();
+        digests.dedup();
+        assert_eq!(digests.len(), files.len());
+    }
+
+    #[test]
+    fn sha256_matches_the_standard_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn the_proposal_is_one_artifact_publish_tool_use_naming_every_file_by_digest() {
+        let files = plan(Mode::S22Publish);
+        let line = proposal_line(&files);
+        assert!(!line.contains('\n'), "one stream-json line");
+        let value: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        assert_eq!(value["type"], "assistant");
+        let block = &value["message"]["content"][0];
+        assert_eq!(block["type"], "tool_use");
+        assert_eq!(block["name"], "artifact.publish");
+        let entries = block["input"]["entries"].as_array().expect("entries");
+        assert_eq!(entries.len(), files.len());
+        for (entry, file) in entries.iter().zip(&files) {
+            assert_eq!(entry["name"], file.name.as_str());
+            assert_eq!(entry["sha256"], sha256_hex(&file.content).as_str());
+        }
+    }
+
+    #[test]
+    fn the_manifest_lists_each_file_with_its_digest_and_size() {
+        let files = plan(Mode::S22Publish);
+        let manifest = manifest_json(Mode::S22Publish, &files);
+        assert_eq!(manifest["mode"], "s22-publish");
+        let listed = manifest["files"].as_array().expect("files");
+        assert_eq!(listed.len(), files.len());
+        assert_eq!(listed[0]["name"], files[0].name.as_str());
+        assert_eq!(listed[0]["sha256"], sha256_hex(&files[0].content).as_str());
+        assert_eq!(listed[0]["size"], files[0].content.len());
+    }
+}
