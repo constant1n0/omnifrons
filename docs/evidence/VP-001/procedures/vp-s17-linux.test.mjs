@@ -42,6 +42,8 @@ out('stub=receiver-upstream value=' + git(receiver, 'rev-parse', '--abbrev-ref',
 out('stub=ls-remote-via-standin value=' + (git(sender, 'ls-remote', 'origin').length > 0));
 out('stub=log-has-upload-pack value=' + readFileSync(join(marks, 'standin.log'), 'utf8').includes('service=upload-pack event=done rc=0'));
 out('stub=bare-is-bare value=' + git(bare, 'rev-parse', '--is-bare-repository'));
+out('stub=bulk-files value=' + git(sender, 'ls-files', 'bulk').split('\\n').length);
+out('stub=bulk-content value=' + readFileSync(join(sender, 'bulk', 'f007.txt'), 'utf8').trim());
 out('stub=sender-clean value=' + (git(sender, 'status', '--porcelain') === ''));
 out('stub=bookmarks-env value=' + (process.env.VP001_S17_BOOKMARKS_FILE === join(process.env.HOME, '.config', 'gtk-3.0', 'bookmarks')));
 out('stub=bookmark-seeded value=' + (readFileSync(process.env.VP001_S17_BOOKMARKS_FILE, 'utf8') === 'file://' + sender + '\\n'));
@@ -134,6 +136,8 @@ test('the scenario is handed two clones behind an ssh remote reached through the
   assert.match(result.stdout, /stub=ls-remote-via-standin value=true/);
   assert.match(result.stdout, /stub=log-has-upload-pack value=true/);
   assert.match(result.stdout, /stub=bare-is-bare value=true/);
+  assert.match(result.stdout, /stub=bulk-files value=600/);
+  assert.match(result.stdout, /stub=bulk-content value=bulk file 7/);
   assert.match(result.stdout, /stub=sender-clean value=true/);
   assert.match(result.stdout, /stub=bookmarks-env value=true/);
   assert.match(result.stdout, /stub=bookmark-seeded value=true/);

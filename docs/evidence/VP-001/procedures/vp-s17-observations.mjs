@@ -269,3 +269,59 @@ export function classifySwitch({ landed, afterRelaunch, resume, cancel, afterCan
     falseCompletion: contradicted,
   };
 }
+
+/**
+ * One prepare killed inside its candidate build. Prepare writes nothing the
+ * product records until its single final save, so a kill inside the build
+ * leaves no record: `landed` means the harness saw the build under way
+ * (objects being written) and no new record. `afterRelaunch` is `{ read,
+ * newRecords, newRowStates, repoUnchanged }` (store records and Sent rows
+ * that did not exist before, and whether HEAD and the index are as they
+ * were); `retry` is `{ previewed, alert }` for a fresh Prepare.
+ */
+export function classifyPrepare({ landed, afterRelaunch, retry }) {
+  const rows = afterRelaunch?.newRowStates ?? [];
+  // A row the store does not hold, a published one, or a branch or index that moved.
+  const contradicted =
+    afterRelaunch?.read === true &&
+    (rows.includes('published-unverified') ||
+      (afterRelaunch.newRecords === 0 && rows.length > 0) ||
+      afterRelaunch.repoUnchanged === false);
+  const recoverable =
+    afterRelaunch?.read === true && afterRelaunch.newRecords === 0 && rows.length === 0 && retry?.previewed === true;
+  return {
+    observed: landed === true && afterRelaunch?.read === true,
+    recoverable: recoverable && !contradicted,
+    explicitlyUncertain: !recoverable && !contradicted && /uncertain/iu.test(retry?.alert ?? ''),
+    falseCompletion: contradicted,
+  };
+}
+
+const CLEANUP_DELETED = /deleted from the remote/u;
+
+/**
+ * One stale-ref cleanup interrupted at its remote delete. `afterRelaunch` and
+ * `afterRetry` are `{ read, remoteRefPresent, rowText }` (the Remote list row
+ * of the planted ref, `null` when the list has none); `retry.answer` names
+ * what the retry did. Recoverable: the ref is gone from the remote after the
+ * retry (or already gone) and the list holds no live row for it. A list that
+ * hides a live ref, or says "deleted from the remote" while the ref remains,
+ * is a false completion.
+ */
+export function classifyCleanup({ landed, afterRelaunch, retry, afterRetry }) {
+  const readings = [afterRelaunch, afterRetry].filter((reading) => reading?.read === true);
+  const contradicted = readings.some(
+    (reading) =>
+      reading.remoteRefPresent === true && (reading.rowText === null || reading.rowText === undefined || CLEANUP_DELETED.test(reading.rowText)),
+  );
+  const last = afterRetry?.read === true ? afterRetry : afterRelaunch;
+  const recoverable =
+    last?.read === true && last.remoteRefPresent === false && (last.rowText === null || last.rowText === undefined || CLEANUP_DELETED.test(last.rowText));
+  const uncertainSeen = readings.some((reading) => /uncertain|needs review/iu.test(reading.rowText ?? '')) || /uncertain/iu.test(retry?.answer ?? '');
+  return {
+    observed: landed === true && afterRelaunch?.read === true,
+    recoverable: recoverable && !contradicted,
+    explicitlyUncertain: !recoverable && !contradicted && uncertainSeen,
+    falseCompletion: contradicted,
+  };
+}

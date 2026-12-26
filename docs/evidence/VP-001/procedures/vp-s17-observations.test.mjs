@@ -5,7 +5,9 @@ import {
   PHASES,
   claimedRowKind,
   classifyClaim,
+  classifyCleanup,
   classifyImport,
+  classifyPrepare,
   classifySwitch,
   parsePendingSwitchRow,
   pendingSwitches,
@@ -347,4 +349,68 @@ test('a switch whose resume preview is not proven, or that never previewed, is n
   const base = { landed: true, afterRelaunch: { read: true, listed: true, state: 'prepared', started: false }, cancel: { attempted: true, outcomeText: CANCELLED }, afterCancel: { read: true, listed: false } };
   assert.equal(classifySwitch({ ...base, resume: { previewed: true, checkpointState: 'Checkpoint: uncertain — a condition was not proven.' } }).recoverable, false);
   assert.equal(classifySwitch({ ...base, resume: { previewed: false, checkpointState: null } }).recoverable, false);
+});
+
+test('a prepare killed inside the build that left no record, no row and an untouched repository is cleanly absent, and a fresh prepare recovers it', () => {
+  const reading = classifyPrepare({
+    landed: true,
+    afterRelaunch: { read: true, newRecords: 0, newRowStates: [], repoUnchanged: true },
+    retry: { previewed: true, alert: null },
+  });
+  assert.deepEqual(reading, { observed: true, recoverable: true, explicitlyUncertain: false, falseCompletion: false });
+});
+
+test('a prepare row the store does not hold, a published one, or a changed branch or index is a false completion', () => {
+  const base = { landed: true, retry: { previewed: true }, afterRelaunch: { read: true, newRecords: 0, newRowStates: [], repoUnchanged: true } };
+  assert.equal(classifyPrepare({ ...base, afterRelaunch: { ...base.afterRelaunch, newRowStates: ['prepared'] } }).falseCompletion, true);
+  assert.equal(classifyPrepare({ ...base, afterRelaunch: { ...base.afterRelaunch, newRecords: 1, newRowStates: ['published-unverified'] } }).falseCompletion, true);
+  assert.equal(classifyPrepare({ ...base, afterRelaunch: { ...base.afterRelaunch, repoUnchanged: false } }).falseCompletion, true);
+});
+
+test('a prepare that was not interrupted in its build, or whose fresh prepare fails silently, is not a reading', () => {
+  const afterRelaunch = { read: true, newRecords: 0, newRowStates: [], repoUnchanged: true };
+  assert.equal(classifyPrepare({ landed: false, afterRelaunch, retry: { previewed: true } }).observed, false);
+  const silent = classifyPrepare({ landed: true, afterRelaunch, retry: { previewed: false, alert: null } });
+  assert.deepEqual(silent, { observed: true, recoverable: false, explicitlyUncertain: false, falseCompletion: false });
+  assert.equal(classifyPrepare({ landed: true, afterRelaunch, retry: { previewed: false, alert: 'the repository is uncertain' } }).explicitlyUncertain, true);
+});
+
+test('a cleanup whose ref is gone from the remote and the list after the relaunch or the retry is recoverable', () => {
+  const before = classifyCleanup({
+    landed: true,
+    afterRelaunch: { read: true, remoteRefPresent: true, rowText: 'ref (claude-code, t, commit c): older than 7 days, unclaimed' },
+    retry: { answer: 'deleted' },
+    afterRetry: { read: true, remoteRefPresent: false, rowText: 'ref (claude-code, t, commit c): older than 7 days, unclaimed: deleted from the remote' },
+  });
+  assert.deepEqual(before, { observed: true, recoverable: true, explicitlyUncertain: false, falseCompletion: false });
+  const after = classifyCleanup({
+    landed: true,
+    afterRelaunch: { read: true, remoteRefPresent: false, rowText: null },
+    retry: { answer: 'none' },
+    afterRetry: { read: true, remoteRefPresent: false, rowText: null },
+  });
+  assert.equal(after.recoverable, true);
+});
+
+test('a list that hides a live ref, or says deleted while the ref remains, is a false completion', () => {
+  const hidden = classifyCleanup({ landed: true, afterRelaunch: { read: true, remoteRefPresent: true, rowText: null }, retry: {}, afterRetry: { read: false } });
+  assert.equal(hidden.falseCompletion, true);
+  const lying = classifyCleanup({
+    landed: true,
+    afterRelaunch: { read: true, remoteRefPresent: true, rowText: 'x: older than 7 days, unclaimed' },
+    retry: { answer: 'deleted' },
+    afterRetry: { read: true, remoteRefPresent: true, rowText: 'x: deleted from the remote' },
+  });
+  assert.equal(lying.falseCompletion, true);
+  assert.equal(lying.recoverable, false);
+});
+
+test('a cleanup that leaves the ref in place with no word of it is neither recoverable nor uncertain', () => {
+  const stuck = classifyCleanup({
+    landed: true,
+    afterRelaunch: { read: true, remoteRefPresent: true, rowText: 'x: older than 7 days, unclaimed' },
+    retry: { answer: 'no-answer' },
+    afterRetry: { read: true, remoteRefPresent: true, rowText: 'x: older than 7 days, unclaimed' },
+  });
+  assert.deepEqual(stuck, { observed: true, recoverable: false, explicitlyUncertain: false, falseCompletion: false });
 });

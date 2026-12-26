@@ -36,6 +36,7 @@
 // right clone; unset when the driver skipped seeding).
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
@@ -53,8 +54,10 @@ import {
 import { driveChooserWithPath, WORKSPACE_CHOOSER_STRATEGIES } from './vp-s6-xdotool.mjs';
 import {
   claimedRowKind,
+  classifyCleanup,
   classifyClaim,
   classifyImport,
+  classifyPrepare,
   classifyPublish,
   classifySwitch,
   combineVariants,
@@ -1178,6 +1181,251 @@ async function switchStage(run, readings) {
   });
 }
 
+// -- Prepare phase: the app killed inside the candidate build. --
+//
+// Prepare's only product write is its final record save (`sender::prepare`:
+// build the candidate, then one atomic replace into `sent/<id>.record`); the
+// build itself reads the repository and writes loose objects. So the window
+// is the build, and the harness widens it with 600 tracked files rewritten to
+// 24 KB each (`bulk/`, committed by vp-s17-linux.sh), then kills the app as
+// soon as the repository's loose objects start growing and no record exists.
+// Up to three tries inside one session; if none lands, the phase is left
+// unobserved with the reason printed.
+
+const BULK_FILES = 600;
+const PREPARE_TRIES = 3;
+const PREPARE_WATCH_MS = 20_000;
+
+const bulkName = (index) => join(fixture.sender, 'bulk', `f${String(index).padStart(3, '0')}.txt`);
+
+function writeBulk(label) {
+  const filler = 'x'.repeat(24_000);
+  for (let index = 0; index < BULK_FILES; index += 1) writeFileSync(bulkName(index), `${label} ${index}\n${filler}\n`);
+}
+
+/** Back to the committed content (`vp-s17-linux.sh` writes `bulk file <n>`), without touching git. */
+function restoreBulk() {
+  for (let index = 0; index < BULK_FILES; index += 1) writeFileSync(bulkName(index), `bulk file ${index}\n`);
+}
+
+function findSentDir() {
+  const walk = (dir, depth) => {
+    if (depth > 4) return null;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const path = join(dir, entry.name);
+      if (entry.name === 'handoffs' && existsSync(join(path, 'sent'))) return join(path, 'sent');
+      const found = walk(path, depth + 1);
+      if (found !== null) return found;
+    }
+    return null;
+  };
+  return walk(join(process.env.HOME ?? '', '.local', 'share'), 0);
+}
+
+const sentRecords = (sentDir) => readdirSync(sentDir).filter((name) => name.endsWith('.record'));
+
+function countLooseObjects(repo) {
+  let total = 0;
+  for (const name of readdirSync(join(repo, '.git', 'objects'))) {
+    if (/^[0-9a-f]{2}$/u.test(name)) total += readdirSync(join(repo, '.git', 'objects', name)).length;
+  }
+  return total;
+}
+
+/** HEAD and the index's content (not its stat data, which a status may refresh). */
+function repoFacts(repo) {
+  return {
+    head: git(repo, ['rev-parse', 'HEAD']).trim(),
+    index: createHash('sha256').update(git(repo, ['ls-files', '-s'])).digest('hex'),
+  };
+}
+
+async function interruptPrepare(ui, run) {
+  const sentDir = findSentDir();
+  if (sentDir === null) return { unobserved: 'handoff-store-directory-not-found' };
+  const recordsBefore = new Set(sentRecords(sentDir));
+  const factsBefore = repoFacts(fixture.sender);
+  for (let attempt = 1; attempt <= PREPARE_TRIES; attempt += 1) {
+    writeBulk(`prepare-${attempt}`);
+    const baseline = countLooseObjects(fixture.sender);
+    const countBefore = sentRecords(sentDir).length;
+    if ((await ui.click(button('Prepare handoff'))) === null) return { unobserved: 'prepare-click-failed' };
+    const started = Date.now();
+    let trigger = null;
+    while (Date.now() - started < PREPARE_WATCH_MS) {
+      if (sentRecords(sentDir).length > countBefore) {
+        trigger = 'record-first';
+        break;
+      }
+      if (countLooseObjects(fixture.sender) > baseline + 5) {
+        trigger = 'objects-growing';
+        break;
+      }
+      await sleep(30);
+    }
+    emit('observation', `prepare_try_${attempt} value=${json({ trigger, msSinceClick: Date.now() - started, looseObjectsBaseline: baseline })}`);
+    if (trigger === 'objects-growing') {
+      run.killed = true;
+      await killApp('prepare');
+      const written = sentRecords(sentDir).length - countBefore;
+      const landed = written === 0;
+      emit('observation', `prepare_records_written_by_the_interrupted_prepare value=${written}`);
+      emit('observation', `prepare_interruption_landed value=${landed}`);
+      return { landed, sentDir, recordsBefore, factsBefore, attempt };
+    }
+    // Finished before it could be caught (or never started): wait for its preview, then try again.
+    await ui.until((snap) => (snap.preview ? true : snap.alert ? true : null), 120_000);
+    await sleep(300);
+  }
+  restoreBulk();
+  return { unobserved: `window-not-hit-in-${PREPARE_TRIES}-tries` };
+}
+
+async function observePrepare(ui, rec) {
+  const rows = (await readSentRows(ui)) ?? [];
+  const known = new Set([...rec.recordsBefore].map((name) => name.replace(/\.record$/u, '')));
+  const newRows = rows
+    .map((row) => /^(\d{8}T\d{6}Z-[0-9a-f]{16}) .*?\): ([a-z-]+) — /u.exec(row.text))
+    .filter((match) => match !== null && !known.has(match[1]))
+    .map((match) => ({ id: match[1], state: match[2] }));
+  const newRecords = sentRecords(rec.sentDir).filter((name) => !rec.recordsBefore.has(name)).length;
+  const factsAfter = repoFacts(fixture.sender);
+  const repoUnchanged = factsAfter.head === rec.factsBefore.head && factsAfter.index === rec.factsBefore.index;
+  const snap = await ui.snapshot();
+  emit('observation', `prepare_after_relaunch value=${json({ newRecords, newRows, repoUnchanged, previewOpen: snap?.preview ?? null })}`);
+  const afterRelaunch = { read: rows !== null && snap !== null, newRecords, newRowStates: newRows.map((row) => row.state), repoUnchanged };
+  emit('observation', 'prepare_retry_path value=panel-prepare-handoff');
+  let retry = { previewed: false, alert: null };
+  if ((await ui.click(button('Prepare handoff'))) !== null) {
+    const answer = await ui.until(
+      (s) => (s.preview && s.buttons.some((b) => b.text === 'Approve handoff' && !b.disabled) ? { ok: true } : s.alert ? { alert: s.alert } : null),
+      180_000,
+    );
+    retry = { previewed: answer?.ok === true, alert: answer?.alert ?? null };
+  }
+  emit('observation', `prepare_retry_answer value=${json(retry)}`);
+  restoreBulk();
+  const reading = classifyPrepare({ landed: rec.landed, afterRelaunch, retry });
+  emit('observation', `prepare_reading value=${json(reading)}`);
+  return reading;
+}
+
+async function prepareStage(run, readings) {
+  let interrupted = null;
+  await segment('prepare-kill', run, async (ui) => {
+    const result = await interruptPrepare(ui, run);
+    if (result.unobserved !== undefined) emit('observation', `prepare_phase_unobserved value=${json(result.unobserved)}`);
+    else if (!result.landed) emit('observation', 'prepare_phase_unobserved value="the record was written before the kill took effect"');
+    else interrupted = result;
+  });
+  restoreBulk();
+  if (run.blocker !== null || interrupted === null) return;
+  await segment('prepare-relaunch', run, async (ui) => {
+    readings.prepare = await observePrepare(ui, interrupted);
+  });
+}
+
+// -- Cleanup phase: a stale ref's remote delete interrupted. --
+//
+// `handoff_cleanup_stale` takes a managed ref and the commit it must still
+// hold, refuses unless the age in the REF NAME's handoff id exceeds seven
+// days, and deletes under a lease on that commit; it reads no envelope. The
+// remote list shows any ref under the namespace whose name parses. So the
+// fixture plants a name-only stale ref (an id dated 2026-01-01) on the bare
+// remote, pointing at its main commit. It is not a real handoff, and the
+// transcript says so: what is observed is the cleanup path, not a handoff's
+// content. The product's clock is not touched.
+
+const STALE_IDS = ['20260101T000000Z-0123456789abcdef', '20260101T000001Z-fedcba9876543210'];
+
+function plantStaleRef(id) {
+  const commit = git(fixture.bare, ['rev-parse', 'main']).trim();
+  const ref = `refs/omnifrons/handoffs/claude-code/${id}`;
+  git(fixture.bare, ['update-ref', ref, commit]);
+  emit('gate', `stale-ref-planted ref=${ref} commit=${commit} content=name-only`);
+  return { id, commit };
+}
+
+async function interruptCleanup(ui, variant, planted, run) {
+  const label = `cleanup_${variant}`;
+  const listed = await readRemoteRows(ui);
+  const row = (listed.rows ?? []).find((candidate) => candidate.text.startsWith(planted.id));
+  emit('observation', `${label}_listed_row value=${json(row ?? null)}`);
+  if (row === undefined || !row.buttons.includes(`Clean up ${planted.id}`)) return { blocker: `cleanup-row-not-offered alert=${json(listed.alert)}` };
+  const since = standinEvents().length;
+  arm(`hang-${variant}`, 'receive-pack');
+  if ((await ui.click(buttonLabelled(`Clean up ${planted.id}`))) === null) return { blocker: 'cleanup-click-failed' };
+  const landing = await landInterruption({ label, variant, id: planted.id, service: 'receive-pack', since, expectRemoteRefAfter: false });
+  run.killed = true;
+  await killApp(label);
+  reapStandins(label);
+  return { id: planted.id, variant, ...landing };
+}
+
+async function observeCleanup(ui, rec) {
+  const label = `cleanup_${rec.variant}`;
+  const readBack = async (stage) => {
+    const remote = await readRemoteRows(ui);
+    const row = (remote.rows ?? []).find((candidate) => candidate.text.startsWith(rec.id)) ?? null;
+    const remoteRefPresent = remoteRefIds().includes(rec.id);
+    emit('observation', `${label}_${stage}_remote_row value=${json(row)}`);
+    emit('observation', `${label}_${stage}_remote_ref_present value=${remoteRefPresent}`);
+    return { read: remote.rows !== null, remoteRefPresent, rowText: row?.text ?? null, buttons: row?.buttons ?? [] };
+  };
+  const afterRelaunch = await readBack('after_relaunch');
+  let retry = { answer: 'none' };
+  if (afterRelaunch.buttons.includes(`Clean up ${rec.id}`)) {
+    emit('observation', `${label}_retry_path value=panel-clean-up`);
+    if ((await ui.click(buttonLabelled(`Clean up ${rec.id}`))) !== null) {
+      const answered = await ui.until((s) => {
+        const text = (s.remote ?? []).find((r) => r.text.startsWith(rec.id))?.text ?? '';
+        return /deleted from the remote|not deleted/u.test(text) ? { text } : s.alert ? { text: s.alert } : null;
+      }, REMOTE_STEP_TIMEOUT_MS);
+      retry = { answer: answered?.text ?? 'no-answer' };
+    }
+  } else {
+    emit('observation', `${label}_retry_path value=none-no-clean-up-offered`);
+  }
+  emit('observation', `${label}_retry_answer value=${json(retry)}`);
+  const afterRetry = await readBack('after_retry');
+  const reading = classifyCleanup({ landed: rec.landed, afterRelaunch, retry, afterRetry });
+  emit('observation', `${label}_reading value=${json(reading)}`);
+  return reading;
+}
+
+async function cleanupStage(run, readings) {
+  const variants = [];
+  resetRemoteRefs();
+  let first = null;
+  await segment('cleanup-before-kill', run, async (ui) => {
+    const result = await interruptCleanup(ui, 'before', plantStaleRef(STALE_IDS[0]), run);
+    if (result.blocker !== undefined) run.blocker = result.blocker;
+    else first = result;
+  });
+  if (run.blocker !== null || first === null) return;
+  let second = null;
+  await segment('cleanup-before-relaunch', run, async (ui) => {
+    variants.push(await observeCleanup(ui, first));
+    resetRemoteRefs();
+    const result = await interruptCleanup(ui, 'after', plantStaleRef(STALE_IDS[1]), run);
+    if (result.blocker !== undefined) run.blocker = result.blocker;
+    else second = result;
+  });
+  if (run.blocker !== null || second === null) return;
+  await segment('cleanup-after-relaunch', run, async (ui) => {
+    variants.push(await observeCleanup(ui, second));
+  });
+  if (variants.length === 2) readings.cleanup = combineVariants(variants);
+  resetRemoteRefs();
+}
+
 // -- Sessions. A kill ends a session without a clean DELETE; the next segment
 // creates a NEW session, which is the relaunch under test. --
 
@@ -1330,6 +1578,12 @@ async function main() {
     await importStage(run, readings);
     clearBlocker('import');
     await switchStage(run, readings);
+    clearBlocker('switch');
+    run.workspace = sender;
+    await prepareStage(run, readings);
+    clearBlocker('prepare');
+    run.workspace = receiver;
+    await cleanupStage(run, readings);
   } finally {
     if (run.blocker !== null) emit('blocker', run.blocker);
     disarmAll();

@@ -131,6 +131,13 @@ setup_fixture() {
   printf 'a\n' > "${sender_dir}/a.txt"
   printf 'old\n' > "${sender_dir}/old.txt"
   printf '*.log\n' > "${sender_dir}/.gitignore"
+  # 600 small tracked files the prepare phase rewrites to widen the window of
+  # its candidate build (vp-s17-scenario.mjs writes them back to this content).
+  mkdir -p "${sender_dir}/bulk"
+  local n
+  for n in $(seq 0 599); do
+    printf 'bulk file %s\n' "${n}" > "${sender_dir}/bulk/$(printf 'f%03d' "${n}").txt"
+  done
   git -C "${sender_dir}" add -A
   fixture_git -C "${sender_dir}" commit -q -m "base"
   fixture_git clone -q --bare "${sender_dir}" "${bare_dir}"

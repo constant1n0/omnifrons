@@ -159,10 +159,9 @@ pinned Linux baseline as the `VP-001 VP-S17 scenario (evidence run)` step of
 other procedures, and prints observations only: the transcript is retained as
 `vp-001-vp-s17-transcript.txt` in the `vp-001-transcripts` artifact. The
 catalog row is "interrupt at prepare, publish, claim, import, switch and
-cleanup"; this step covers **publish, claim, import and switch**, and prints
-prepare and cleanup as unobserved (`handoff_phases_not_run`), so a run of this
-step alone derives `uncertain` by construction. Prepare and stale cleanup are
-a later step of the same harness.
+cleanup"; this step attempts all six. A phase whose interruption could not be
+made reliably prints why and stays unobserved (`handoff_phases_not_run`), which
+keeps the derived row `uncertain`.
 
 The fixture is built inside the job (`vp-s17-linux.sh`): a bare repository,
 a sender clone with an upstream branch and a receiver clone. The product
@@ -266,6 +265,36 @@ The switch reading takes the pending checkpoint ids from the product's own
 ids in its Resume/Cancel labels (the row text carries none), requires the Resume preview to
 read `every condition was proven`, and reads "gone" from the product's list after the
 cancel, because the panel draws no list at all once it is empty.
+
+**Prepare.** The code (`crates/omnifrons-app/src/handoff/sender.rs`, `prepare`)
+builds the candidate (status, a temporary index, blob objects, a read of each
+blob) and only then makes one atomic record save into the store's `sent/`
+directory; nothing else of the product's is written. So the interruption window
+is the build, and a kill inside it leaves no record at all. To make the window
+wide the fixture commits 600 small files under `bulk/` and the scenario rewrites
+them to 24 KB each; it clicks Prepare, polls the sender's loose objects and the
+store, and kills the app the moment the objects grow with no new record. Up to
+three tries in one session; if none lands, `prepare_phase_unobserved` says so.
+After the relaunch it prints the new store records, the new Sent rows, whether
+HEAD and the index content are unchanged, and whether a fresh Prepare reaches a
+preview. `recoverable` is: no record, no row, repository untouched, fresh
+Prepare works. A published row, a row with no record, or a changed branch or
+index is a `false_completion`. The "half-prepared" state cannot exist on disk
+by construction; the reading shows that, it does not assume it.
+
+**Cleanup.** `handoff_cleanup_stale` takes a managed ref and the commit it must
+still hold, refuses unless the age in the ref name's handoff id exceeds seven
+days, and deletes under a lease on that commit; it reads no envelope, and the
+Remote list shows any ref under the handoff namespace whose name parses. The
+fixture therefore plants, on the bare remote, a **name-only** stale ref (an id
+dated 2026-01-01 pointing at the remote's main commit; the transcript prints
+`content=name-only`). It is not a real handoff: what is observed is the cleanup
+path, not a handoff's content, and the product's clock is not touched. The
+scenario interrupts the delete with the stand-in (`hang-before` and
+`hang-after` on `receive-pack`), kills the app, relaunches, reads the Remote
+list and retries through the panel's Clean up button. `recoverable` is the ref
+gone from the remote with no live row for it; a list that hides a live ref, or
+says `deleted from the remote` while it remains, is a `false_completion`.
 
 A claim whose row in the Claimed list reads `uncertain (reason: ...). The claim
 did not finish and is not claimed` (the interrupted row the panel shows since
