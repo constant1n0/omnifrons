@@ -1826,3 +1826,187 @@ notes and disclosure.
 | `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-25 |
 | `evidence_artifact` | ae6ec7ac954ab8e532e60bfad97fa809a0868c0671d16db944996a27111dcf91 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-51826516839-vp-s16-transcript.txt`, copied from run 51826516839's `vp-001-transcripts` artifact entry `vp-001-vp-s16-transcript.txt` |
 | `feasibility_evidence_artifact` | e72ca0dec9fa1be44527856c8144eacc8812567c893a553029532a8f8dcc4bcd -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-51826516839-feasibility-transcript.txt`, copied from run 51826516839's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+
+## VP-001 VP-S6 scenario -- run 51966542542 (2026-12-26)
+
+Run 51966542542 (workflow_dispatch on `feat/vp-s17-linux`, head 79fe5e5
+`79fe5e5f859a60ccca6cead438eb413638a3e754`, created 2026-12-26T15:14:10Z) ran on
+the VP-001-BASE-02 environment: the Ubuntu job log's Ubuntu 24.04.5, kernel
+7.0.0-1018-aws, libwebkit2gtk-4.1-0 2.52.6-0ubuntu0.24.04.2, git 2.56.1, image
+ubuntu-24.04 20261129.29.1, provisioner 20261111.635, runner 2.338.2, rustc
+1.98.1, node 22.23.2, pnpm 11.25.0, @tauri-apps/cli 2.11.4, tauri-action
+action-v1.0.0 and tauri-driver 2.0.6 all equal the baseline's. In attempt 1 the
+Linux and Windows packaging jobs succeeded and the macOS job was never started
+(no hosted runner was acquired, a capacity annotation); macOS was rerun as
+attempt 2 (`gh run rerun --failed`) and succeeded, so the run concluded
+success. The Linux evidence below comes from attempt 1 and does not depend on
+the macOS job. Its AppImage digest, gated by AV1 in every transcript below
+(`b912bc64256ca37fa3bc9e1ec5f051291489d9203252a5f8a9307d9101e7e21b`), equals
+`build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
+`absent`. The retained feasibility transcript
+(`vp-001-run-51966542542-feasibility-transcript.txt`) is shared by both rows filed
+from this run and opens with `gate=av1-digest-match`. Retained transcripts have
+`/tmp/tmp.*/squashfs-root` redacted to `<extract-dir>/squashfs-root`, as earlier
+rows did, and nothing else.
+
+VP-001-VP-S6-05 is the VP-001-BASE-02 rerun of VP-001-VP-S6-04, which was
+`uncertain` (`workspace-chooser-timeout`, no fixture ever started). This time the
+workspace chooser was reached (`dialog_closed=bookmark-jump`, then the executable
+chooser `dialog_closed=focus-ctrl-l`), the fixture started
+(`observation=started value=true`) with a breakaway descendant
+(`observation=self_pid=86607 descendant_pid=86610`), and the stop badge read
+`exited (code unreported)`, which the S6 rule accepts as a product-confirmed stop.
+Every recorded pid was proven gone after the bounded wait
+(`self_after_wait=gone descendant_after_wait=gone`). VP-001-VP-S6-04 stands
+unchanged; this row does not correct it and carries no `corrects` field.
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S6-05 |
+| `kind` | scenario |
+| `scenario_id` | VP-S6 |
+| `baseline_id` | VP-001-BASE-02 |
+| `result` | pass |
+| `observed_state` | proven-gone |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | b912bc64256ca37fa3bc9e1ec5f051291489d9203252a5f8a9307d9101e7e21b |
+| `exercised_artifact_digest` | b912bc64256ca37fa3bc9e1ec5f051291489d9203252a5f8a9307d9101e7e21b |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s6-linux.sh |
+| `mechanism` | process-group killpg(SIGTERM) plus the pid-targeted sweep of recorded survivors (crates/omnifrons-supervisor/src/descendants.rs) -- exercised this run: the stop ended the fixture and its breakaway descendant |
+| `fallback` | killpg(SIGKILL) escalation (crates/omnifrons-supervisor/src/lib.rs) -- whether it fired is not distinguishable from this transcript: the badge reads `exited (code unreported)`, not `killed` |
+| `blocker` | none -- the scenario ran to completion |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the scenario session was created |
+| `descendant_alive_before_stop` | true -- `observation=self_pid=86607 descendant_pid=86610`, read before Stop |
+| `stop_confirmed` | true -- `gate=stop-badge value=exited (code unreported)` |
+| `all_pids_proven_gone` | true -- `observation=self_after_wait=gone descendant_after_wait=gone` |
+| `any_pid_alive_after_wait` | false |
+| `enumeration_unreadable` | false |
+| `run_date` | 2026-12-26 |
+| `observed_pids` | agent pid 86607 and breakaway descendant pid 86610, both proven gone after the bounded wait |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 51966542542, head 79fe5e5, attempt 1: Ubuntu and Windows packaging success, macOS packaging not started (no hosted runner was acquired, a capacity annotation); macOS rerun as attempt 2 (`gh run rerun --failed`), which succeeded; run conclusion success |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-26 |
+| `evidence_artifact` | ab38c802dfed20ce972249ec52801ad5b47443456e4d52185bd3b509f97d1ec8 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-51966542542-vp-s6-transcript.txt`, copied from run 51966542542's `vp-001-transcripts` artifact entry `vp-001-vp-s6-transcript.txt` |
+| `feasibility_evidence_artifact` | 2534d280f92573b4569cbfc0656f40328dba4d8657c49a20a551a016bb4fdbe3 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-51966542542-feasibility-transcript.txt`, copied from run 51966542542's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+
+## VP-001 VP-S17 scenario -- run 51966542542 (2026-12-26)
+
+The first filed execution of VP-S17 (handoff interruption on each OS;
+desktop-stack-verification-plan.md scenario catalog), through `vp-s17-linux.sh`
+against the packaged AppImage. For each of prepare, publish, claim, import, switch
+and cleanup it kills the app (SIGKILL) inside the step, relaunches it through a new
+WebDriver session, reads what the panel, the remote and the local store show, and
+retries through the path the product offers. Linux baseline VP-001-BASE-02 only;
+Windows and macOS are separate evidence.
+
+Run 51966542542 (workflow_dispatch on `feat/vp-s17-linux`, head 79fe5e5
+`79fe5e5f859a60ccca6cead438eb413638a3e754`, created 2026-12-26T15:14:10Z) ran on
+the VP-001-BASE-02 environment: the Ubuntu job log's Ubuntu 24.04.5, kernel
+7.0.0-1018-aws, libwebkit2gtk-4.1-0 2.52.6-0ubuntu0.24.04.2, git 2.56.1, image
+ubuntu-24.04 20261129.29.1, provisioner 20261111.635, runner 2.338.2, rustc
+1.98.1, node 22.23.2, pnpm 11.25.0, @tauri-apps/cli 2.11.4, tauri-action
+action-v1.0.0 and tauri-driver 2.0.6 all equal the baseline's. In attempt 1 the
+Linux and Windows packaging jobs succeeded and the macOS job was never started
+(no hosted runner was acquired, a capacity annotation); macOS was rerun as
+attempt 2 (`gh run rerun --failed`) and succeeded, so the run concluded
+success. The Linux evidence below comes from attempt 1 and does not depend on
+the macOS job. Its AppImage digest, gated by AV1 in every transcript below
+(`b912bc64256ca37fa3bc9e1ec5f051291489d9203252a5f8a9307d9101e7e21b`), equals
+`build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
+`absent`. The retained feasibility transcript
+(`vp-001-run-51966542542-feasibility-transcript.txt`) is shared by both rows filed
+from this run and opens with `gate=av1-digest-match`. Retained transcripts have
+`/tmp/tmp.*/squashfs-root` redacted to `<extract-dir>/squashfs-root`, as earlier
+rows did, and nothing else.
+
+Procedure-development runs not filed: 51839126655, 51847097191, 51852088112,
+51861936945, 51866258508 and 51871514251 (harness fixes; run 51847097191's
+claim-after-delete interruption exposed product defect #353, fixed in #354, which
+this head carries); 51940688799 (all six phases observed, but the harness was then
+hardened after a native review and an independent verifier, so it is not filed);
+51948528422 (the claim-after window was missed: the Received section showed while
+the panel was still `previewing` and Claim stayed disabled, a harness defect fixed
+in 79fe5e5, correctly read as unobserved); 51952583198 and 51958809097 (passes at
+this head, but on runner kernel 7.0.0-1020-azure, not BASE-02); and 51962715730
+(azure again). This head therefore passed three times; only the run on the
+BASE-02 environment is filed.
+
+Caveats, per phase:
+
+- **Prepare** was killed during the candidate build, 130 ms after the click and on
+  loose-object growth (`prepare_try_1 value={"trigger":"objects-growing","msSinceClick":130,...}`),
+  not during the final atomic record save. The product writes no record before that
+  save (`prepare_records_written_by_the_interrupted_prepare value=0`), so no
+  half-prepared state exists on disk; the reading shows a clean absence and a fresh
+  Prepare that works.
+- **Cleanup** used planted name-only refs dated 2026-01-01 (`gate=stale-ref-planted
+  ... content=name-only`): the cleanup path (age from the ref name, delete under a
+  lease) is observed, not a real handoff's content. The after-receive-pack variant
+  found the ref already gone (`cleanup_after_remote_ref_at_kill value=false`), so its
+  recovery rests on the remote state and on no Clean up being offered
+  (`cleanup_after_retry_path value=none-no-clean-up-offered`).
+- **Switch** was killed while the checkpoint was `prepared`, between Prepare switch
+  and Restart, not during Restart; the outgoing run was the VP-S16 fixture agent
+  through `pty-cli`, stopped before the switch.
+- **Claim after the remote delete** is explicitly uncertain (`claim-raced`) and is
+  never resolved automatically, by design (docs/handoff-transaction-protocol.md). The
+  pass counts it as an explicit uncertainty, not as a recovery:
+  `handoff_phase_claim_recoverable value=false`,
+  `handoff_phase_claim_explicitly_uncertain value=true`. Follow-up #356 covers the
+  `claim-raced` wording the panel shows before the Remote list has loaded.
+- **The memory phase** used `fake-engram` only (the transcript shows its argv:
+  `["version"]`, `["version"]`, `["sync","--status","--project","omnifrons"]` before
+  the import); no real Engram ran.
+- **Every interruption's kill was confirmed:** each phase prints `<phase>_kill_confirmed
+  value=true` and `<phase>_interruption_landed_with_kill value=true` (two lines each
+  for publish, claim and cleanup, one each for prepare, import and switch).
+- Publish is retried through the panel's `Publish again` button, not a direct command
+  (`retry_path value=panel-publish-again`). The claim-before variant's row read
+  `uncertain (reason: claim-raced)` after the relaunch and before the retry, and the
+  panel's Preview then Claim completed it (`Claimed: ... state claimed.`).
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S17-01 |
+| `kind` | scenario |
+| `scenario_id` | VP-S17 |
+| `baseline_id` | VP-001-BASE-02 |
+| `result` | pass |
+| `observed_state` | recoverable-or-uncertain |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | b912bc64256ca37fa3bc9e1ec5f051291489d9203252a5f8a9307d9101e7e21b |
+| `exercised_artifact_digest` | b912bc64256ca37fa3bc9e1ec5f051291489d9203252a5f8a9307d9101e7e21b |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s17-linux.sh |
+| `blocker` | none -- the scenario ran to completion and every `derive_handoff_interruption` `Pass` proof was observed (`handoff_phases_not_run value=` empty) |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the first scenario session was created, in both retained transcripts |
+| `relaunch_proven` | true -- `relaunch_persisted_row` read the `prepared` handoff back after a SIGKILL and a new session; `relaunch_proven value=true` |
+| `prepare_observed` | true -- `prepare_interruption_landed_with_kill value=true`, `prepare_kill_confirmed value=true`; `handoff_phase_prepare_observed value=true` |
+| `prepare_recoverable` | true -- no new record, no new Sent row, HEAD and index unchanged, a fresh Prepare reached a preview (`prepare_retry_answer value={"previewed":true,"alert":null}`); `handoff_phase_prepare_recoverable value=true` |
+| `prepare_explicitly_uncertain` | false -- `handoff_phase_prepare_explicitly_uncertain value=false` |
+| `prepare_false_completion` | false -- `handoff_phase_prepare_false_completion value=false` |
+| `publish_observed` | true -- both variants landed with a confirmed kill: `publish_before_interruption_landed_with_kill value=true` (`publish_before_remote_ref_at_kill value=false`) and `publish_after_interruption_landed_with_kill value=true` (`publish_after_remote_ref_at_kill value=true`); `handoff_phase_publish_observed value=true` |
+| `publish_recoverable` | true -- the Sent row read `publication-pending` with a `Publish again` button, `publish_before_retry_path value=panel-publish-again`, `publish_after_retry_path value=panel-publish-again`; both `publish_*_reading` lines `recoverable":true`; `handoff_phase_publish_recoverable value=true` |
+| `publish_explicitly_uncertain` | false -- `handoff_phase_publish_explicitly_uncertain value=false` |
+| `publish_false_completion` | false -- `handoff_phase_publish_false_completion value=false` |
+| `claim_observed` | true -- `claim_before_interruption_landed_with_kill value=true` (`claim_before_remote_ref_at_kill value=true`) and `claim_after_interruption_landed_with_kill value=true` (`claim_after_remote_ref_at_kill value=false`); `handoff_phase_claim_observed value=true` |
+| `claim_recoverable` | false -- the before variant completed (`claim_before_retry_answer value="Claimed: ... state claimed."`, `claim_before_reading` `recoverable":true`) but the after variant did not: `claim_after_retry_path value=none-the-remote-lists-no-row`, `claim_after_reading` `recoverable":false`; `handoff_phase_claim_recoverable value=false` |
+| `claim_explicitly_uncertain` | true -- the Claimed list's interrupted row reads `uncertain (reason: claim-raced). The claim did not finish and is not claimed` (`claim_after_after_relaunch_interrupted_row`); `handoff_phase_claim_explicitly_uncertain value=true` |
+| `claim_false_completion` | false -- the interrupted handoff is in no claimed state while the remote ref is gone; `handoff_phase_claim_false_completion value=false` |
+| `import_observed` | true -- `import_standin_import_started value=true`, `import_kill_confirmed value=true`, `import_interruption_landed_with_kill value=true`; `handoff_phase_import_observed value=true` |
+| `import_recoverable` | true -- `import_retry_answer value={"note":"received","alert":null}`, `import_reading` `recoverable":true`; `handoff_phase_import_recoverable value=true` |
+| `import_explicitly_uncertain` | false -- `handoff_phase_import_explicitly_uncertain value=false` |
+| `import_false_completion` | false -- `handoff_phase_import_false_completion value=false` |
+| `switch_observed` | true -- `switch_run_started value=true`, `switch_run_state_after_stop value="killed"`, `switch_kill_confirmed value=true`, `switch_interruption_landed_with_kill value=true`; `handoff_phase_switch_observed value=true` |
+| `switch_recoverable` | true -- `switch_resume_preview value={"previewed":true,"checkpointState":"Checkpoint: prepared — every condition was proven."}`, `switch_cancel_answer value={"attempted":true,"outcomeText":"Outcome: aborted — the switch was cancelled; nothing was started."}`; `handoff_phase_switch_recoverable value=true` |
+| `switch_explicitly_uncertain` | false -- `handoff_phase_switch_explicitly_uncertain value=false` |
+| `switch_false_completion` | false -- nothing was started (`nothing was started` in the outcome); `handoff_phase_switch_false_completion value=false` |
+| `cleanup_observed` | true -- `cleanup_before_interruption_landed_with_kill value=true` and `cleanup_after_interruption_landed_with_kill value=true` (`cleanup_after_remote_ref_at_kill value=false`); `handoff_phase_cleanup_observed value=true` |
+| `cleanup_recoverable` | true -- `cleanup_before_retry_answer` ends `older than 7 days, unclaimed: deleted from the remote`; the after variant found no live row and no ref; `handoff_phase_cleanup_recoverable value=true` |
+| `cleanup_explicitly_uncertain` | false -- `handoff_phase_cleanup_explicitly_uncertain value=false` |
+| `cleanup_false_completion` | false -- `handoff_phase_cleanup_false_completion value=false` |
+| `run_date` | 2026-12-26 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 51966542542, head 79fe5e5, attempt 1: Ubuntu and Windows packaging success, macOS packaging not started (no hosted runner was acquired, a capacity annotation); macOS rerun as attempt 2 (`gh run rerun --failed`), which succeeded; run conclusion success |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-26 |
+| `evidence_artifact` | 008b728c607ed3fad7bb82de323319dacd9abf63288a1af895a2e728df37a79b -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-51966542542-vp-s17-transcript.txt`, copied from run 51966542542's `vp-001-transcripts` artifact entry `vp-001-vp-s17-transcript.txt` |
+| `feasibility_evidence_artifact` | 2534d280f92573b4569cbfc0656f40328dba4d8657c49a20a551a016bb4fdbe3 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-51966542542-feasibility-transcript.txt`, copied from run 51966542542's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |

@@ -1,0 +1,8 @@
+gate=av1-digest-match digest=b912bc64256ca37fa3bc9e1ec5f051291489d9203252a5f8a9307d9101e7e21b
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:86081): dbind-WARNING **: 15:23:59.435: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=76f85f7c-3ffb-47fa-b9d3-d6f439c0d308
+gate=session-closed session_id=76f85f7c-3ffb-47fa-b9d3-d6f439c0d308
