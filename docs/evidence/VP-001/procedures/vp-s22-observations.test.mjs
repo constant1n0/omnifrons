@@ -86,12 +86,35 @@ test('an unlisted row, an unpublished approvable row and a missing display are u
   assert.equal(classifyNameLeg({ kind: 'reserved', raw: 'CON.pdf', row: undefined, publishedDisplay: 'x' }).outcome, 'unread');
 });
 
-test('a raw name without the leg hazard is unobservable, even when it was published unchanged', () => {
+const LENGTH_RAW = `CON.${'l'.repeat(247)}.pdf`;
+const LENGTH_NORMALIZED = `_CON.${'l'.repeat(247)}.pd`;
+
+test('the length leg is the reserved prefix pushing a cap-sized name past the cap', () => {
+  assert.equal(Buffer.byteLength(LENGTH_RAW), 255);
+  assert.equal(Buffer.byteLength(LENGTH_NORMALIZED), 255);
+  assert.equal(classifyNameLeg({ kind: 'length', raw: LENGTH_RAW, row: ROW, publishedDisplay: LENGTH_NORMALIZED }).outcome, 'normalized');
+  // The pre-fix product: prefix added after the cap, 256 bytes.
+  const overlong = `_CON.${'l'.repeat(247)}.pdf`;
+  assert.equal(Buffer.byteLength(overlong), 256);
+  const unsafe = classifyNameLeg({ kind: 'length', raw: LENGTH_RAW, row: ROW, publishedDisplay: overlong });
+  assert.equal(unsafe.outcome, 'unsafe');
+  assert.ok(unsafe.hazards.includes('too-long'));
+  // Under the cap but not prefixed: the reserved stem survived.
+  assert.equal(classifyNameLeg({ kind: 'length', raw: LENGTH_RAW, row: ROW, publishedDisplay: LENGTH_RAW }).outcome, 'unsafe');
+  // Multi-byte: bytes, not characters, are compared.
+  assert.equal(classifyNameLeg({ kind: 'length', raw: LENGTH_RAW, row: ROW, publishedDisplay: `_CON.${'\u00e9'.repeat(126)}` }).outcome, 'unsafe');
+  assert.equal(classifyNameLeg({ kind: 'length', raw: LENGTH_RAW, row: { state: 'outbox-escape', class: null }, publishedDisplay: null }).outcome, 'rejected');
+  assert.equal(classifyNameLeg({ kind: 'length', raw: LENGTH_RAW, row: null, publishedDisplay: null }).outcome, 'unread');
+  assert.equal(classifyNameLeg({ kind: 'length', raw: LENGTH_RAW, row: ROW, publishedDisplay: null }).outcome, 'unread');
+});
+
+test('a raw name that cannot overflow with the prefix is unobservable for the length leg', () => {
   const longest = `${'l'.repeat(251)}.pdf`;
   const result = classifyNameLeg({ kind: 'length', raw: longest, row: ROW, publishedDisplay: longest });
   assert.equal(result.outcome, 'unobservable');
-  assert.match(result.reason, /no-too-long-hazard/);
-  assert.equal(classifyNameLeg({ kind: 'length', raw: `${'l'.repeat(300)}.pdf`, row: ROW, publishedDisplay: `${'l'.repeat(255)}` }).outcome, 'normalized');
+  assert.match(result.reason, /no-reserved-prefix-overflow-hazard/);
+  const short = classifyNameLeg({ kind: 'length', raw: 'CON.pdf', row: ROW, publishedDisplay: '_CON.pdf' });
+  assert.equal(short.outcome, 'unobservable');
 });
 
 test('the copy matches only when its digest equals the record and the handle', () => {

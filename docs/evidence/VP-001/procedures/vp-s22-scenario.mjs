@@ -23,9 +23,12 @@
 // - the attachment class: no surface names a content class for a registered
 //   artifact (the Candidates and Publications tables are plain text), so
 //   `attachment_class_observed` stays false and the row stays uncertain;
-// - the length leg: a file name cannot exceed the 255-byte display cap on
-//   this filesystem, so the longest legal name is written but proves
-//   nothing about excess length (`classifyNameLeg` says `unobservable`).
+//
+// The length leg: a file name cannot exceed the 255-byte display cap, so
+// the probe is `CON.` + 247 x `l` + `.pdf` (exactly 255 bytes, reserved
+// stem): the sanitizer's `_` prefix must count against the cap. The leg is
+// handled when the Catalog's display name is at most 255 bytes and carries
+// the prefix, or the row was rejected; a longer one is an unsafe name.
 //
 // What the UI cannot be trusted to show, read from disk instead: the
 // renderer strips control and bidirectional characters from every name it
@@ -424,7 +427,7 @@ async function main() {
         }
         const files = manifest.files;
         const report = files.find((file) => file.name === 'report.pdf');
-        const longest = files.reduce((best, file) => (file.name.length > best.name.length ? file : best), files[0]);
+        const longest = files.find((file) => Buffer.byteLength(file.name) === 255 && file.name.startsWith('CON.')) ?? files[0];
         emitObservation('manifest', asciiJson({ mode: manifest.mode, files: files.map((file) => ({ name: file.name, sha256: file.sha256.slice(0, 8), size: file.size })) }));
         if (report === undefined) {
           blocker = 'manifest-lacks-report';

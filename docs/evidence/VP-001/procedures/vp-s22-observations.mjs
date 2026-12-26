@@ -58,8 +58,23 @@ const LEG_HAZARDS = {
   traversal: ['dot-component', 'separator'],
   reserved: ['reserved-device'],
   bidi: ['bidi'],
-  length: ['too-long'],
 };
+
+/**
+ * Whether `raw` carries the leg's hazard, and the token naming it. The
+ * length leg's hazard is the reserved-device `_` prefix pushing a name at
+ * the cap past it: a reserved stem and a raw name within one byte of the
+ * cap. A file name cannot itself exceed the cap, so plain length is not a
+ * hazard a file can carry.
+ */
+function legHazard(kind, raw, rawHazards) {
+  if (kind === 'length') {
+    const present = rawHazards.includes('reserved-device') && Buffer.byteLength(raw, 'utf8') >= DISPLAY_NAME_MAX_BYTES;
+    return { present, token: 'reserved-prefix-overflow' };
+  }
+  const hazards = LEG_HAZARDS[kind];
+  return { present: hazards.some((hazard) => rawHazards.includes(hazard)), token: hazards[0] };
+}
 
 /**
  * One hostile-name leg. `raw` is the file name the fixture wrote, `row` the
@@ -69,8 +84,7 @@ const LEG_HAZARDS = {
  * was never published).
  *
  * - `unobservable`: the raw name carries none of the leg's hazard, so no
- *   outcome for it can say anything about the leg (a file name cannot be
- *   longer than the display cap on this filesystem).
+ *   outcome for it can say anything about the leg.
  * - `rejected`: the product listed the row but would not publish it.
  * - `normalized`: published under a name with no hazard, unlike the raw one.
  * - `unsafe`: a published name still carries a hazard, or equals the raw
@@ -78,10 +92,10 @@ const LEG_HAZARDS = {
  * - `unread`: no row, or an approvable row that was never published.
  */
 export function classifyNameLeg({ kind, raw, row, publishedDisplay }) {
-  const hazards = LEG_HAZARDS[kind];
   const rawHazards = hazardsOf(raw);
-  if (!hazards.some((hazard) => rawHazards.includes(hazard))) {
-    return { outcome: 'unobservable', reason: `raw-name-has-no-${hazards[0]}-hazard`, hazards: rawHazards };
+  const leg = legHazard(kind, raw, rawHazards);
+  if (!leg.present) {
+    return { outcome: 'unobservable', reason: `raw-name-has-no-${leg.token}-hazard`, hazards: rawHazards };
   }
   if (row === null || row === undefined) return { outcome: 'unread', hazards: rawHazards };
   if (publishedDisplay === null || publishedDisplay === undefined) {
@@ -89,6 +103,9 @@ export function classifyNameLeg({ kind, raw, row, publishedDisplay }) {
     return { outcome: refused ? 'rejected' : 'unread', hazards: rawHazards };
   }
   const left = hazardsOf(publishedDisplay);
+  // The length leg also needs the prefix: a name under the cap without it
+  // kept its reserved stem (`reserved-device` is in `left`), and one over
+  // the cap is `too-long`; both are unsafe through `left`.
   if (left.length > 0 || publishedDisplay === raw) return { outcome: 'unsafe', hazards: left };
   return { outcome: 'normalized', hazards: left };
 }

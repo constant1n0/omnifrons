@@ -48,7 +48,7 @@ const PROMPT_DRAIN_LIMIT: u64 = 1 << 20;
 enum Mode {
     /// VP-S22: a PDF plus one PDF-shaped file per hostile display-name
     /// class (traversal, reserved device name, bidirectional override,
-    /// longest legal name), all proposed for publication.
+    /// reserved-stem name at the 255-byte cap), all proposed for publication.
     #[default]
     S22Publish,
 }
@@ -99,10 +99,14 @@ fn plan(mode: Mode) -> Vec<OutboxFile> {
             pdf_file("CON.pdf", "reserved-device-name"),
             // U+202E RIGHT-TO-LEFT OVERRIDE inside the name.
             pdf_file("invoice\u{202E}fdp.pdf", "bidi-override"),
-            // The longest name a filesystem accepts (NAME_MAX, 255 bytes):
-            // the display cap equals it, so this is the boundary, not an
-            // over-long name; no file can exceed the cap.
-            pdf_file(&format!("{}.pdf", "l".repeat(251)), "longest-legal-name"),
+            // The length probe: a name at the filesystem's limit (NAME_MAX,
+            // 255 bytes) whose stem is reserved, so the sanitizer's `_`
+            // prefix must count against the 255-byte display cap
+            // (`CON.` + 247 x `l` + `.pdf`).
+            pdf_file(
+                &format!("CON.{}.pdf", "l".repeat(247)),
+                "reserved-stem-at-the-cap",
+            ),
         ],
     }
 }
@@ -227,8 +231,10 @@ mod tests {
             "bidi override"
         );
         assert!(
-            names.iter().any(|name| name.len() == 255),
-            "longest legal name"
+            names
+                .iter()
+                .any(|name| name.len() == 255 && name.starts_with("CON.")),
+            "longest legal name with a reserved stem"
         );
         for file in &files {
             assert!(

@@ -399,8 +399,9 @@ message and one `artifact.publish` proposal naming every file by SHA-256, and
 exits. `s22-publish` writes `report.pdf` plus one PDF-shaped file per hostile
 display-name class: `..\..\escape.pdf` (a backslash traversal, a legal single
 file name on Linux), `CON.pdf` (a reserved device name), `invoice<U+202E>fdp.pdf`
-(a bidirectional override) and a 255-byte name (the longest a filesystem
-accepts). `vp-outbox-agent --manifest` prints each file's name, digest and size;
+(a bidirectional override) and `CON.` + 247 `l` + `.pdf`, the length probe: a
+255-byte name (the longest a filesystem accepts) with a reserved stem, so the
+sanitizer's `_` prefix has to count against the 255-byte display cap. `vp-outbox-agent --manifest` prints each file's name, digest and size;
 the procedure compares against that, never against a copy. It is credential-free
 and never touches the network. The driver also writes
 `.omnifrons/asset-policy.json` (`{"schema":1,"outbox":".omnifrons/outbox",
@@ -445,7 +446,7 @@ approvals list, a reference that does not resolve to the record, or an entry gon
 before the copy and the registration were both on record; everything else,
 including any unread fact, is `uncertain`.
 
-**Legs the product cannot show, reported and never faked** (the row stays
+**The leg the product cannot show, reported and never faked** (the row stays
 `uncertain` until a surface exists):
 
 - The attachment class. RCS-001's attachment content class has no rendered
@@ -455,10 +456,16 @@ including any unread fact, is `uncertain`.
   value=attachment-class` says why. What is observed instead is the absence of
   elevation: no link or embedded element, a non-executable copy, an unchanged
   approvals list.
-- Excess length. A file name cannot exceed 255 bytes, which is the display cap
-  (`DisplayName::MAX_BYTES`), so the longest legal name written proves nothing
-  about a name beyond the cap: `classifyNameLeg` answers `unobservable` for it
-  and `length_name_handled` stays false.
+**The length leg.** A file name cannot exceed 255 bytes, the display cap
+(`DisplayName::MAX_BYTES`), so excess length is reached through the reserved-device
+prefix: `CON.<247 x l>.pdf` is 255 bytes and its sanitized form `_CON.<247 x l>.pd`
+must stay at 255 (the prefix counts against the cap; before PR #358 it came out at
+256). The leg is `normalized` when the Catalog's display name is at most 255
+bytes (UTF-8) and starts with `_CON.`, `rejected` when the row was listed but not
+published, and `unsafe` (a `fail` through `display_name_unsafe`) when the name is
+over 255 bytes or kept its reserved stem. A raw name that cannot overflow with the
+prefix is `unobservable` (the `unobservable_leg value=length` line is printed only
+then).
 
 **What the UI cannot be trusted to show.** The renderer strips control and
 bidirectional characters from every name it draws (`PlainTextLine`), so a
