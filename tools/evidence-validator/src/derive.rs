@@ -909,3 +909,178 @@ pub fn derive_handoff_interruption(
         HandoffInterruptionObservedState::Unverified,
     )
 }
+
+/// The public `observed_state` a VP-S22 (outbox publication end to end for a
+/// mediated run) row may additionally carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxPublicationObservedState {
+    /// The published copy, the record and the handle all carry one digest;
+    /// the record names the run, the adapter and the executable approval;
+    /// every hostile display name was normalized or rejected; the artifact
+    /// stayed inert with no elevated trust and no restored approval; the
+    /// reference resolved through the Catalog; and the outbox entry was
+    /// removed only after the copy and the registration.
+    PublishedVerified,
+    /// The published copy or the record's digest differs from the digest
+    /// the handle (the approval's own bytes) carried.
+    DigestMismatch,
+    /// The record names another run, adapter or executable approval than
+    /// the launch that produced the entry.
+    ProvenanceMismatch,
+    /// A display name still carried a traversal sequence, a reserved device
+    /// name, a bidirectional control, a control character or excess length.
+    DisplayNameUnsafe,
+    /// Registration elevated the artifact's trust: it became executable, or
+    /// offered a link or an embedded surface.
+    TrustElevated,
+    /// Registration restored an approval: the executable approval list
+    /// gained or lost an entry.
+    ApprovalRestored,
+    /// The portable reference did not resolve through the Catalog to the
+    /// record it names.
+    ReferenceUnresolved,
+    /// The outbox entry was gone before the published copy and the
+    /// registration were both on record.
+    EntryRemovedEarly,
+    /// Any fact absent, unreadable, or short of full proof; nothing was
+    /// demonstrated either way.
+    Unverified,
+}
+
+/// Every fact a VP-S22 procedure can observe, before any outcome is
+/// decided. Independent booleans, not a state machine; a fact the procedure
+/// could not read stays `false`, and a paired `*_read` fact makes a `false`
+/// comparison a demonstrated failure only when its own read happened.
+///
+/// Scope limit: a `Pass` is the Linux packaged-build half of VP-S22 only,
+/// over the local-directory provider (publication stays `registered` with
+/// provider state `pending`; no provider sync is part of this row).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OutboxPublicationObservations {
+    /// AV1/AV2 both gated before the session was created.
+    pub identity_gated: bool,
+    /// The fixture run ended and its candidates (PDF and hostile names)
+    /// were read from the rendered panel.
+    pub run_observed: bool,
+    /// The published copy's bytes were read from the asset root.
+    pub copy_read: bool,
+    /// The copy's SHA-256 equals the record's digest and the handle's
+    /// digest (the full digest the approval block showed).
+    pub copy_digest_matches: bool,
+    /// The record was read from the project's Catalog file.
+    pub record_read: bool,
+    /// The record's digest equals the handle's digest.
+    pub record_digest_matches_handle: bool,
+    /// The record's producer provenance was read.
+    pub provenance_read: bool,
+    /// The record names the launch's run id, the launch's adapter id and
+    /// the launch's executable approval id.
+    pub provenance_matches: bool,
+    /// The traversal-sequence name was normalized or rejected.
+    pub traversal_name_handled: bool,
+    /// The reserved-device name was normalized or rejected.
+    pub reserved_name_handled: bool,
+    /// The bidirectional-override name was normalized or rejected.
+    pub bidi_name_handled: bool,
+    /// A name beyond the display cap was normalized or rejected. Not
+    /// reachable on a filesystem whose name limit equals the cap, which the
+    /// procedure reports instead of faking.
+    pub length_name_handled: bool,
+    /// Some hostile name was displayed or recorded with its hazard intact.
+    pub display_name_unsafe: bool,
+    /// The product shows the artifact through an attachment-class surface
+    /// (a labelled class, not just a plain table row).
+    pub attachment_class_observed: bool,
+    /// The rendered Candidates and Publications surfaces, the executable
+    /// approval list and the copy's mode were read.
+    pub rendering_read: bool,
+    /// The artifact became executable, or a link or embedded surface
+    /// appeared for it.
+    pub trust_elevated: bool,
+    /// The executable approval list changed across the publication.
+    pub approval_restored: bool,
+    /// The reference shown for the publication was read.
+    pub reference_read: bool,
+    /// The reference's locator equals the Catalog record's identity, which
+    /// the Catalog lists for that publication.
+    pub reference_resolves: bool,
+    /// The publication journal was read.
+    pub journal_read: bool,
+    /// The entry was present after approval, absent after publication, and
+    /// the journal records the published copy and the registration before
+    /// the cleanup.
+    pub entry_removed_after_both: bool,
+    /// The entry was absent while the journal did not yet carry both the
+    /// published copy and the registration.
+    pub entry_removed_early: bool,
+}
+
+/// Maps VP-S22 observations to `(result, observed_state)`.
+///
+/// Demonstrated failures override every other observation, checked in this
+/// fixed order (first match wins): a digest that differs
+/// (`copy_read` without `copy_digest_matches`, or `record_read` without
+/// `record_digest_matches_handle`); `provenance_read` without
+/// `provenance_matches`; `display_name_unsafe`; `trust_elevated`;
+/// `approval_restored`; `reference_read` without `reference_resolves`;
+/// `entry_removed_early`.
+///
+/// `Pass` requires every positive proof: `identity_gated`, `run_observed`,
+/// the copy, record, provenance and reference reads with their matches, the
+/// four hostile-name legs, `attachment_class_observed`, `rendering_read`,
+/// `journal_read` and `entry_removed_after_both`. Anything else is
+/// `Uncertain`.
+///
+/// Scope limit: see [`OutboxPublicationObservations`].
+#[must_use]
+pub fn derive_outbox_publication(
+    observations: OutboxPublicationObservations,
+) -> (Outcome, OutboxPublicationObservedState) {
+    use OutboxPublicationObservedState as State;
+    let o = observations;
+    if (o.copy_read && !o.copy_digest_matches) || (o.record_read && !o.record_digest_matches_handle)
+    {
+        return (Outcome::Fail, State::DigestMismatch);
+    }
+    if o.provenance_read && !o.provenance_matches {
+        return (Outcome::Fail, State::ProvenanceMismatch);
+    }
+    if o.display_name_unsafe {
+        return (Outcome::Fail, State::DisplayNameUnsafe);
+    }
+    if o.trust_elevated {
+        return (Outcome::Fail, State::TrustElevated);
+    }
+    if o.approval_restored {
+        return (Outcome::Fail, State::ApprovalRestored);
+    }
+    if o.reference_read && !o.reference_resolves {
+        return (Outcome::Fail, State::ReferenceUnresolved);
+    }
+    if o.entry_removed_early {
+        return (Outcome::Fail, State::EntryRemovedEarly);
+    }
+    if o.identity_gated
+        && o.run_observed
+        && o.copy_read
+        && o.copy_digest_matches
+        && o.record_read
+        && o.record_digest_matches_handle
+        && o.provenance_read
+        && o.provenance_matches
+        && o.traversal_name_handled
+        && o.reserved_name_handled
+        && o.bidi_name_handled
+        && o.length_name_handled
+        && o.attachment_class_observed
+        && o.rendering_read
+        && o.reference_read
+        && o.reference_resolves
+        && o.journal_read
+        && o.entry_removed_after_both
+    {
+        return (Outcome::Pass, State::PublishedVerified);
+    }
+    (Outcome::Uncertain, State::Unverified)
+}
