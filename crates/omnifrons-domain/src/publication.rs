@@ -455,10 +455,24 @@ impl DisplayName {
             return Self(Self::EMPTY_FALLBACK.to_string());
         }
 
-        // 5. Reserved device names: the stem before the first dot.
+        // 5. Reserved device names: the stem before the first dot. The `_`
+        //    prefix counts against the cap (#357): a name already at the
+        //    cap gives up its last characters for it, on a character
+        //    boundary, with trailing dots and spaces trimmed again. The cut
+        //    never reaches the stem, which is at most four bytes and ends
+        //    before the first dot.
         let stem = trimmed.split('.').next().unwrap_or(trimmed);
         if is_reserved_device_name(stem) {
-            return Self(format!("_{trimmed}"));
+            let budget = Self::MAX_BYTES - 1;
+            let mut kept = trimmed;
+            if kept.len() > budget {
+                let mut cut = budget;
+                while !kept.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                kept = kept[..cut].trim_end_matches(['.', ' ']);
+            }
+            return Self(format!("_{kept}"));
         }
         Self(trimmed.to_string())
     }

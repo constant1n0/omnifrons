@@ -229,6 +229,35 @@ fn display_name_length_boundary_is_exact_at_the_cap() {
     assert_eq!(DisplayName::MAX_BYTES, 255);
 }
 
+/// #357: the reserved-name prefix counts against the cap. A reserved name
+/// already at the cap gives up its last characters for the prefix -- on a
+/// character boundary, with trailing dots and spaces trimmed again -- so
+/// the result never exceeds the cap and keeps the prefixed stem.
+#[test]
+fn a_reserved_name_at_the_cap_stays_within_the_cap_after_its_prefix() {
+    let raw = format!("CON.{}.pdf", "l".repeat(247));
+    assert_eq!(raw.len(), DisplayName::MAX_BYTES);
+    let sanitized = DisplayName::sanitize(&raw);
+    assert_eq!(sanitized.as_str().len(), DisplayName::MAX_BYTES);
+    assert_eq!(sanitized.as_str(), format!("_CON.{}.pd", "l".repeat(247)));
+
+    // The cut lands inside a two-byte character: it steps back to the
+    // boundary rather than split the code point.
+    let wide = format!("nul.x{}", "é".repeat(125));
+    assert_eq!(wide.len(), DisplayName::MAX_BYTES);
+    let sanitized = DisplayName::sanitize(&wide);
+    assert_eq!(sanitized.as_str(), format!("_nul.x{}", "é".repeat(124)));
+    assert!(sanitized.as_str().len() <= DisplayName::MAX_BYTES);
+
+    // A cut that would leave a trailing dot or space trims it as well.
+    let dotted = format!("AUX.{}. x", "l".repeat(248));
+    assert_eq!(dotted.len(), DisplayName::MAX_BYTES);
+    assert_eq!(
+        DisplayName::sanitize(&dotted).as_str(),
+        format!("_AUX.{}", "l".repeat(248))
+    );
+}
+
 /// R3-008: leading whitespace is trimmed -- it would only hide where the
 /// name starts in a list -- while interior whitespace is kept.
 #[test]
