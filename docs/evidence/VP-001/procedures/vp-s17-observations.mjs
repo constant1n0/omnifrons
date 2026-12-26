@@ -240,11 +240,10 @@ export function parsePendingImport(text) {
  */
 export function classifyImport({ landed, afterRelaunch, retry, afterRetry }) {
   const readings = [afterRelaunch, afterRetry].filter((reading) => reading?.read === true);
-  // `current` while the import never ran, or the receive reported done with chunks still pending.
+  // `current` in any readable reading while the import never ran, or the receive reported done without an import.
   const contradicted =
-    afterRelaunch?.read === true && afterRelaunch.state === 'current' && afterRelaunch.importedMarker !== true
-      ? true
-      : retry?.note === 'received' && afterRetry?.read === true && afterRetry.importedMarker !== true;
+    readings.some((reading) => reading.state === 'current' && reading.importedMarker !== true) ||
+    (retry?.note === 'received' && afterRetry?.read === true && afterRetry.importedMarker !== true);
   const recoverable =
     afterRetry?.read === true &&
     retry?.note === 'received' &&

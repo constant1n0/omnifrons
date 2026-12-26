@@ -271,6 +271,16 @@ test('a memory read as current while the import never ran, or a received note wi
   assert.equal(noted.recoverable, false);
 });
 
+test('a retry that leaves the memory current without an import is a false completion even without the received note', () => {
+  const reading = classifyImport({
+    landed: true,
+    afterRelaunch: { read: true, state: 'uncertain', pendingImport: 1, importedMarker: false },
+    retry: { alert: null },
+    afterRetry: { read: true, state: 'current', pendingImport: 0, importedMarker: false },
+  });
+  assert.deepEqual(reading, { observed: true, recoverable: false, explicitlyUncertain: false, falseCompletion: true });
+});
+
 test('an import left stale or uncertain with a refusal that names it is explicitly uncertain; silence is neither', () => {
   const named = classifyImport({
     landed: true,

@@ -1964,6 +1964,14 @@ Caveats, per phase:
   (`retry_path value=panel-publish-again`). The claim-before variant's row read
   `uncertain (reason: claim-raced)` after the relaunch and before the retry, and the
   panel's Preview then Claim completed it (`Claimed: ... state claimed.`).
+- **The import classifier was tightened after this run.** A Memory panel left
+  `current` without the fixture's import marker now counts as a false completion in
+  the after-retry reading too, not only after the relaunch. Applying the tightened
+  rule to this transcript's raw import readings gives the same reading as filed:
+  after the relaunch the panel read `State: stale.` with `Pending import: 1` and no
+  marker; after the retry it read `State: uncertain.` with `Pending import: 0`, the
+  marker set and `Memory received.`, so the phase is recoverable with no false
+  completion.
 
 | field | value |
 | --- | --- |
