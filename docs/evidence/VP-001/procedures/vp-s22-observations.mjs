@@ -1,0 +1,276 @@
+// Pure classifiers for the VP-S22 scenario (desktop-stack-verification-plan.md,
+// catalog row VP-S22: "Outbox publication end to end for a mediated run").
+// No process, filesystem or display: `vp-s22-scenario.mjs` reads the packaged
+// app's surfaces and files and hands the readings here, and
+// `derive_outbox_publication` (tools/evidence-validator) is the only place an
+// outcome is decided.
+//
+// A reading that could not be taken is `null` (never an empty list or zero):
+// every classifier answers `read: false` / `unread` for it, so an absent
+// observation can only ever leave the row uncertain.
+
+const RESERVED_DEVICE_NAMES = new Set([
+  'CON', 'PRN', 'AUX', 'NUL',
+  'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+  'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+]);
+
+/** The display-name cap, in bytes (`DisplayName::MAX_BYTES`). */
+export const DISPLAY_NAME_MAX_BYTES = 255;
+
+const BIDI_CONTROL = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
+const CONTROL = /[\p{Cc}\u2028\u2029]/u;
+
+/**
+ * The lines of a JSONL file, parsed; `null` for an unread file or any line
+ * that is not JSON. An `executableApprovalId` is a u64 that can exceed a
+ * double's exact range, so it is read as a string.
+ */
+export function parseJsonl(text) {
+  if (typeof text !== 'string') return null;
+  const lines = [];
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') continue;
+    try {
+      lines.push(JSON.parse(line.replace(/("executableApprovalId"\s*:\s*)(\d+)/gu, '$1"$2"')));
+    } catch {
+      return null;
+    }
+  }
+  return lines;
+}
+
+/** Every hazard a display name must not carry, as closed tokens. */
+export function hazardsOf(name) {
+  const hazards = [];
+  if (name.length === 0) hazards.push('empty');
+  if (/[/\\]/u.test(name)) hazards.push('separator');
+  if (name.split(/[/\\]/u).some((component) => component === '.' || component === '..')) hazards.push('dot-component');
+  if (CONTROL.test(name)) hazards.push('control');
+  if (BIDI_CONTROL.test(name)) hazards.push('bidi');
+  if (RESERVED_DEVICE_NAMES.has(name.split('.')[0].toUpperCase())) hazards.push('reserved-device');
+  if (Buffer.byteLength(name, 'utf8') > DISPLAY_NAME_MAX_BYTES) hazards.push('too-long');
+  if (/[. ]$/u.test(name)) hazards.push('trailing-dot-space');
+  return hazards;
+}
+
+const LEG_HAZARDS = {
+  traversal: ['dot-component', 'separator'],
+  reserved: ['reserved-device'],
+  bidi: ['bidi'],
+  length: ['too-long'],
+};
+
+/**
+ * One hostile-name leg. `raw` is the file name the fixture wrote, `row` the
+ * Candidates row shown for it (`{ state, class }`, or `null`/`undefined`
+ * when no such row was read), `publishedDisplay` the display name the
+ * Publications table shows for the publication it became (`null` when it
+ * was never published).
+ *
+ * - `unobservable`: the raw name carries none of the leg's hazard, so no
+ *   outcome for it can say anything about the leg (a file name cannot be
+ *   longer than the display cap on this filesystem).
+ * - `rejected`: the product listed the row but would not publish it.
+ * - `normalized`: published under a name with no hazard, unlike the raw one.
+ * - `unsafe`: a published name still carries a hazard, or equals the raw
+ *   hostile name.
+ * - `unread`: no row, or an approvable row that was never published.
+ */
+export function classifyNameLeg({ kind, raw, row, publishedDisplay }) {
+  const hazards = LEG_HAZARDS[kind];
+  const rawHazards = hazardsOf(raw);
+  if (!hazards.some((hazard) => rawHazards.includes(hazard))) {
+    return { outcome: 'unobservable', reason: `raw-name-has-no-${hazards[0]}-hazard`, hazards: rawHazards };
+  }
+  if (row === null || row === undefined) return { outcome: 'unread', hazards: rawHazards };
+  if (publishedDisplay === null || publishedDisplay === undefined) {
+    const refused = row.state !== 'candidate' || row.class !== 'generated-heavy';
+    return { outcome: refused ? 'rejected' : 'unread', hazards: rawHazards };
+  }
+  const left = hazardsOf(publishedDisplay);
+  if (left.length > 0 || publishedDisplay === raw) return { outcome: 'unsafe', hazards: left };
+  return { outcome: 'normalized', hazards: left };
+}
+
+/** The copy's digest against the record's and the handle's. */
+export function evaluateCopy({ copyDigest, recordDigest, handleDigest }) {
+  if (![copyDigest, recordDigest, handleDigest].every((value) => typeof value === 'string')) {
+    return { read: false, matches: false };
+  }
+  return { read: true, matches: copyDigest === recordDigest && recordDigest === handleDigest };
+}
+
+/**
+ * The Catalog record against what the launch declared: `expected` carries
+ * the handle's full digest, the run id, the adapter id and the executable
+ * approval id the launch used (each `null` when it could not be read).
+ */
+export function evaluateRecord({ record, expected }) {
+  const unread = { read: false, digestMatchesHandle: false, provenanceRead: false, provenanceMatches: false, mismatches: [] };
+  if (record === null || record === undefined) return unread;
+  const hex = record.digest?.hex;
+  const digestRead = typeof hex === 'string' && typeof expected.handleDigest === 'string';
+  const producer = record.provenance?.producer;
+  const expectedRead = ['runId', 'adapterId', 'executableApprovalId'].every(
+    (key) => expected[key] !== null && expected[key] !== undefined,
+  );
+  const provenanceRead = producer !== undefined && producer !== null && expectedRead;
+  const mismatches = [];
+  if (provenanceRead) {
+    if (producer.kind !== 'run') {
+      mismatches.push('producer-kind');
+    } else {
+      if (producer.runId !== expected.runId) mismatches.push('run-id');
+      if (producer.adapterId !== expected.adapterId) mismatches.push('adapter-id');
+      if (String(producer.executableApprovalId) !== String(expected.executableApprovalId)) mismatches.push('approval-id');
+    }
+  }
+  return {
+    read: digestRead,
+    digestMatchesHandle: digestRead && hex === expected.handleDigest,
+    provenanceRead,
+    provenanceMatches: provenanceRead && mismatches.length === 0,
+    mismatches,
+  };
+}
+
+const nanos = (at) => at.secs * 1_000_000_000 + at.nanos;
+
+/**
+ * The publication's own journal steps. `ordered` means a successful cleanup
+ * follows a successful `published-local` and a successful `registered`, in
+ * line order and in time; `violated` means a successful cleanup without
+ * both, or before one of them; `incomplete` means no successful cleanup.
+ */
+export function evaluateJournal({ lines, publicationId }) {
+  if (lines === null || lines === undefined) return { read: false, order: 'incomplete', steps: [] };
+  const own = lines.filter((line) => line.event === 'step' && line.publicationId === publicationId);
+  const steps = own.map((line) => line.step);
+  const first = (name) => own.findIndex((line) => line.step === name && line.outcome === 'ok');
+  const cleanup = first('cleanup');
+  if (cleanup === -1) return { read: true, order: 'incomplete', steps };
+  const before = ['published-local', 'registered'].map(first);
+  const ordered = before.every((index) => index !== -1 && index < cleanup && nanos(own[index].at) <= nanos(own[cleanup].at));
+  return { read: true, order: ordered ? 'ordered' : 'violated', steps };
+}
+
+/** Whether the outbox entry went away only after the copy and the registration. */
+export function evaluateRemoval({ presentAfterApproval, presentAfterPublish, journal }) {
+  const journalOrder = journal.read ? journal.order : null;
+  const removedEarly =
+    presentAfterApproval === false || (presentAfterPublish === false && journalOrder === 'violated');
+  const removedAfterBoth =
+    presentAfterApproval === true && presentAfterPublish === false && journalOrder === 'ordered';
+  return { removedAfterBoth, removedEarly };
+}
+
+/**
+ * Whether registration elevated the artifact or restored an approval:
+ * `dom` is the link-bearing and embedded-media element counts of the
+ * Candidates and Publications surfaces, the approval counts are the
+ * executable approvals list before the run and after publication, and
+ * `copyMode` is the published copy's file mode.
+ */
+export function evaluateRendering({ dom, approvalsBefore, approvalsAfter, copyMode }) {
+  const read =
+    dom !== null && dom !== undefined &&
+    Number.isInteger(dom.linkElements) && Number.isInteger(dom.mediaElements) &&
+    Number.isInteger(approvalsBefore) && Number.isInteger(approvalsAfter) && Number.isInteger(copyMode);
+  if (!read) return { read: false, trustElevated: false, approvalRestored: false };
+  return {
+    read: true,
+    trustElevated: dom.linkElements > 0 || dom.mediaElements > 0 || (copyMode & 0o111) !== 0,
+    approvalRestored: approvalsAfter !== approvalsBefore,
+  };
+}
+
+/** Whether the reference shown resolves, through the Catalog, to the record. */
+export function evaluateReference({ uiLocator, record, listedCatalogIds, publicationId }) {
+  const read = typeof uiLocator === 'string' && record !== null && record !== undefined && Array.isArray(listedCatalogIds);
+  if (!read) return { read: false, resolves: false };
+  const resolves =
+    uiLocator === record.catalogId &&
+    record.catalogId === `${record.assetRootId}/${record.publicationId}` &&
+    record.publicationId === publicationId &&
+    listedCatalogIds.includes(record.catalogId);
+  return { read: true, resolves };
+}
+
+/** Whether any rendered text names the attachment class (a product label, not a guess). */
+export function attachmentClassShown(texts) {
+  return Array.isArray(texts) && texts.some((text) => /\battachment\b/iu.test(text));
+}
+
+const handled = (leg) => leg?.outcome === 'normalized' || leg?.outcome === 'rejected';
+
+/** Folds the classifiers' answers into the fields `OutboxPublicationObservations` carries. */
+export function buildFacts(parts) {
+  const { legs = {}, copy, record, rendering, reference, journal, removal } = parts;
+  return {
+    identity_gated: parts.identityGated === true,
+    run_observed: parts.runObserved === true,
+    copy_read: copy?.read === true,
+    copy_digest_matches: copy?.matches === true,
+    record_read: record?.read === true,
+    record_digest_matches_handle: record?.digestMatchesHandle === true,
+    provenance_read: record?.provenanceRead === true,
+    provenance_matches: record?.provenanceMatches === true,
+    traversal_name_handled: handled(legs.traversal),
+    reserved_name_handled: handled(legs.reserved),
+    bidi_name_handled: handled(legs.bidi),
+    length_name_handled: handled(legs.length),
+    display_name_unsafe: Object.values(legs).some((leg) => leg?.outcome === 'unsafe'),
+    attachment_class_observed: parts.attachmentClassObserved === true,
+    rendering_read: rendering?.read === true,
+    trust_elevated: rendering?.trustElevated === true,
+    approval_restored: rendering?.approvalRestored === true,
+    reference_read: reference?.read === true,
+    reference_resolves: reference?.resolves === true,
+    journal_read: journal?.read === true,
+    entry_removed_after_both: removal?.removedAfterBoth === true,
+    entry_removed_early: removal?.removedEarly === true,
+  };
+}
+
+/**
+ * An approval id as the shell shows it (`ApprovalIdDto`: up to 16 hex
+ * characters) as the decimal u64 the Catalog record carries; `null` for
+ * anything else.
+ */
+export function approvalIdFromWire(text) {
+  if (typeof text !== 'string' || !/^[0-9a-f]{1,16}$/iu.test(text)) return null;
+  return BigInt(`0x${text}`).toString();
+}
+
+const STRIPPED_FOR_DISPLAY = /[\p{Cc}\u2028\u2029\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu;
+
+/** A name as the renderer draws it: control and bidirectional characters removed. */
+export function stripForDisplay(name) {
+  return name.replace(STRIPPED_FOR_DISPLAY, '');
+}
+
+/**
+ * The Candidates row for a file: by the first eight characters of its
+ * digest (the table's own short digest), else by its name as drawn after
+ * the renderer's stripping (a refused row carries no digest). Rows are
+ * `{ index, cells }` in column order: name, size, sha256, type, class,
+ * attribution, state, action.
+ */
+export function findCandidateRow(rows, { sha256, raw }) {
+  if (!Array.isArray(rows)) return null;
+  const short = sha256.slice(0, 8);
+  const drawn = stripForDisplay(raw);
+  const bySha = rows.find((row) => row.cells[2] === short);
+  if (bySha !== undefined) return bySha;
+  return rows.find((row) => row.cells[0].split('/').slice(1).join('/') === drawn) ?? null;
+}
+
+/** The facts of the Publication approval block: `p` texts in, digests and the run id out. */
+export function parseApprovalBlock(texts) {
+  const empty = { sha256: null, sha256Short: null, runId: null };
+  if (!Array.isArray(texts)) return empty;
+  const value = (prefix) => texts.find((text) => text.startsWith(prefix))?.slice(prefix.length).trim() ?? null;
+  const attribution = value('attribution: run ');
+  return { sha256: value('sha256: '), sha256Short: value('sha256 short: '), runId: attribution };
+}

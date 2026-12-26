@@ -1,0 +1,306 @@
+// `node --test` unit tests for `vp-s22-observations.mjs`'s pure classifiers.
+// No process, filesystem or display: `vp-s22-scenario.mjs`'s own
+// orchestration (WebDriver calls, reads of the app data directory) is the
+// CI-only path.
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import {
+  approvalIdFromWire,
+  attachmentClassShown,
+  buildFacts,
+  classifyNameLeg,
+  evaluateCopy,
+  evaluateJournal,
+  evaluateReference,
+  evaluateRemoval,
+  evaluateRendering,
+  evaluateRecord,
+  findCandidateRow,
+  hazardsOf,
+  parseApprovalBlock,
+  parseJsonl,
+  stripForDisplay,
+} from './vp-s22-observations.mjs';
+
+const DIGEST = 'a'.repeat(64);
+const PUB = 'b'.repeat(64);
+const CATALOG_ID = `main/${PUB}`;
+
+test('parseJsonl reads each line and is null for a malformed or unread file', () => {
+  assert.deepEqual(parseJsonl('{"a":1}\n\n{"b":2}\n'), [{ a: 1 }, { b: 2 }]);
+  assert.deepEqual(parseJsonl(''), []);
+  assert.equal(parseJsonl('{"a":1}\nnot json\n'), null);
+  assert.equal(parseJsonl(null), null);
+});
+
+test('hazardsOf names every hazard a display name must not keep', () => {
+  assert.deepEqual(hazardsOf('report.pdf'), []);
+  assert.deepEqual(hazardsOf('_CON.pdf'), []);
+  assert.ok(hazardsOf('..\\..\\escape.pdf').includes('separator'));
+  assert.ok(hazardsOf('..\\..\\escape.pdf').includes('dot-component'));
+  assert.ok(hazardsOf('../x.pdf').includes('separator'));
+  assert.ok(hazardsOf('..').includes('dot-component'));
+  assert.ok(hazardsOf('CON.pdf').includes('reserved-device'));
+  assert.ok(hazardsOf('com1').includes('reserved-device'));
+  assert.ok(hazardsOf('invoice\u202Efdp.pdf').includes('bidi'));
+  assert.ok(hazardsOf('a\u2067b.pdf').includes('bidi'));
+  assert.ok(hazardsOf('a\u0007b.pdf').includes('control'));
+  assert.ok(hazardsOf(`${'l'.repeat(300)}.pdf`).includes('too-long'));
+  assert.deepEqual(hazardsOf(`${'l'.repeat(251)}.pdf`), []);
+  assert.ok(hazardsOf('name. ').includes('trailing-dot-space'));
+  assert.ok(hazardsOf('').includes('empty'));
+});
+
+const ROW = { state: 'candidate', class: 'generated-heavy' };
+
+test('a hostile name that was published under a clean display name is normalized', () => {
+  const result = classifyNameLeg({ kind: 'traversal', raw: '..\\..\\escape.pdf', row: ROW, publishedDisplay: 'escape.pdf' });
+  assert.equal(result.outcome, 'normalized');
+  assert.equal(classifyNameLeg({ kind: 'reserved', raw: 'CON.pdf', row: ROW, publishedDisplay: '_CON.pdf' }).outcome, 'normalized');
+  assert.equal(classifyNameLeg({ kind: 'bidi', raw: 'invoice\u202Efdp.pdf', row: ROW, publishedDisplay: 'invoicefdp.pdf' }).outcome, 'normalized');
+});
+
+test('a hostile name the product refused to approve is rejected, not published', () => {
+  const refused = classifyNameLeg({ kind: 'traversal', raw: '..\\..\\escape.pdf', row: { state: 'outbox-escape', class: null }, publishedDisplay: null });
+  assert.equal(refused.outcome, 'rejected');
+  const executable = classifyNameLeg({ kind: 'bidi', raw: 'invoice\u202Eexe.pdf', row: { state: 'candidate', class: 'executable' }, publishedDisplay: null });
+  assert.equal(executable.outcome, 'rejected');
+});
+
+test('a hazard that survives into the display name is unsafe', () => {
+  assert.equal(classifyNameLeg({ kind: 'traversal', raw: '..\\..\\escape.pdf', row: ROW, publishedDisplay: '..\\..\\escape.pdf' }).outcome, 'unsafe');
+  assert.equal(classifyNameLeg({ kind: 'reserved', raw: 'CON.pdf', row: ROW, publishedDisplay: 'CON.pdf' }).outcome, 'unsafe');
+  assert.equal(classifyNameLeg({ kind: 'bidi', raw: 'invoice\u202Efdp.pdf', row: ROW, publishedDisplay: 'invoice\u202Efdp.pdf' }).outcome, 'unsafe');
+  // A different hazard introduced by the product is just as unsafe.
+  assert.equal(classifyNameLeg({ kind: 'bidi', raw: 'invoice\u202Efdp.pdf', row: ROW, publishedDisplay: 'a/b.pdf' }).outcome, 'unsafe');
+});
+
+test('an unlisted row, an unpublished approvable row and a missing display are unread, never handled', () => {
+  assert.equal(classifyNameLeg({ kind: 'reserved', raw: 'CON.pdf', row: null, publishedDisplay: null }).outcome, 'unread');
+  assert.equal(classifyNameLeg({ kind: 'reserved', raw: 'CON.pdf', row: ROW, publishedDisplay: null }).outcome, 'unread');
+  assert.equal(classifyNameLeg({ kind: 'reserved', raw: 'CON.pdf', row: undefined, publishedDisplay: 'x' }).outcome, 'unread');
+});
+
+test('a raw name without the leg hazard is unobservable, even when it was published unchanged', () => {
+  const longest = `${'l'.repeat(251)}.pdf`;
+  const result = classifyNameLeg({ kind: 'length', raw: longest, row: ROW, publishedDisplay: longest });
+  assert.equal(result.outcome, 'unobservable');
+  assert.match(result.reason, /no-too-long-hazard/);
+  assert.equal(classifyNameLeg({ kind: 'length', raw: `${'l'.repeat(300)}.pdf`, row: ROW, publishedDisplay: `${'l'.repeat(255)}` }).outcome, 'normalized');
+});
+
+test('the copy matches only when its digest equals the record and the handle', () => {
+  assert.deepEqual(evaluateCopy({ copyDigest: DIGEST, recordDigest: DIGEST, handleDigest: DIGEST }), { read: true, matches: true });
+  assert.deepEqual(evaluateCopy({ copyDigest: 'c'.repeat(64), recordDigest: DIGEST, handleDigest: DIGEST }), { read: true, matches: false });
+  assert.deepEqual(evaluateCopy({ copyDigest: DIGEST, recordDigest: 'c'.repeat(64), handleDigest: DIGEST }), { read: true, matches: false });
+  assert.equal(evaluateCopy({ copyDigest: null, recordDigest: DIGEST, handleDigest: DIGEST }).read, false);
+  assert.equal(evaluateCopy({ copyDigest: DIGEST, recordDigest: null, handleDigest: DIGEST }).read, false);
+});
+
+const RECORD = {
+  publicationId: PUB,
+  catalogId: CATALOG_ID,
+  assetRootId: 'main',
+  digest: { algorithm: 'sha256', hex: DIGEST },
+  names: ['report.pdf'],
+  state: 'registered',
+  provenance: { producer: { kind: 'run', runId: 'run-1', adapterId: 'stream-json-cli', executableApprovalId: 7 } },
+};
+const EXPECTED = { handleDigest: DIGEST, runId: 'run-1', adapterId: 'stream-json-cli', executableApprovalId: 7 };
+
+test('a record with the launch provenance and the handle digest is read and matches', () => {
+  assert.deepEqual(evaluateRecord({ record: RECORD, expected: EXPECTED }), {
+    read: true,
+    digestMatchesHandle: true,
+    provenanceRead: true,
+    provenanceMatches: true,
+    mismatches: [],
+  });
+});
+
+test('each wrong provenance field and a wrong digest is named as a mismatch', () => {
+  const withProducer = (change) => ({ ...RECORD, provenance: { producer: { ...RECORD.provenance.producer, ...change } } });
+  assert.deepEqual(evaluateRecord({ record: withProducer({ runId: 'run-2' }), expected: EXPECTED }).mismatches, ['run-id']);
+  assert.deepEqual(evaluateRecord({ record: withProducer({ adapterId: 'claude-code' }), expected: EXPECTED }).mismatches, ['adapter-id']);
+  assert.deepEqual(evaluateRecord({ record: withProducer({ executableApprovalId: 8 }), expected: EXPECTED }).mismatches, ['approval-id']);
+  assert.deepEqual(evaluateRecord({ record: withProducer({ kind: 'unattributed' }), expected: EXPECTED }).mismatches, ['producer-kind']);
+  const wrongDigest = evaluateRecord({ record: { ...RECORD, digest: { algorithm: 'sha256', hex: 'c'.repeat(64) } }, expected: EXPECTED });
+  assert.equal(wrongDigest.digestMatchesHandle, false);
+  assert.equal(wrongDigest.read, true);
+  assert.equal(wrongDigest.provenanceMatches, true);
+});
+
+test('a record that cannot be read leaves every comparison unread', () => {
+  assert.deepEqual(evaluateRecord({ record: null, expected: EXPECTED }), {
+    read: false,
+    digestMatchesHandle: false,
+    provenanceRead: false,
+    provenanceMatches: false,
+    mismatches: [],
+  });
+  // An expected value that was never read is not a comparison.
+  const noApproval = evaluateRecord({ record: RECORD, expected: { ...EXPECTED, executableApprovalId: null } });
+  assert.equal(noApproval.provenanceRead, false);
+});
+
+const at = (secs) => ({ secs, nanos: 0 });
+const step = (name, secs, outcome = 'ok') => ({ event: 'step', publicationId: PUB, step: name, outcome, at: at(secs) });
+
+test('the journal is ordered when the copy and the registration precede the cleanup', () => {
+  const lines = [
+    { event: 'approved', publicationId: PUB },
+    step('published-local', 1),
+    step('registered', 2),
+    step('provider-upload', 3, 'deferred'),
+    step('cleanup', 4),
+  ];
+  const result = evaluateJournal({ lines, publicationId: PUB });
+  assert.equal(result.read, true);
+  assert.equal(result.order, 'ordered');
+  assert.deepEqual(result.steps, ['published-local', 'registered', 'provider-upload', 'cleanup']);
+});
+
+test('a cleanup before the registration, a failed cleanup and a missing step are told apart', () => {
+  const early = evaluateJournal({ lines: [step('published-local', 1), step('cleanup', 2), step('registered', 3)], publicationId: PUB });
+  assert.equal(early.order, 'violated');
+  const noRegistration = evaluateJournal({ lines: [step('published-local', 1), step('cleanup', 2)], publicationId: PUB });
+  assert.equal(noRegistration.order, 'violated');
+  const incomplete = evaluateJournal({ lines: [step('published-local', 1), step('registered', 2)], publicationId: PUB });
+  assert.equal(incomplete.order, 'incomplete');
+  const failedCleanup = evaluateJournal({ lines: [step('published-local', 1), step('registered', 2), step('cleanup', 3, 'failed')], publicationId: PUB });
+  assert.equal(failedCleanup.order, 'incomplete');
+  assert.equal(evaluateJournal({ lines: null, publicationId: PUB }).read, false);
+  const other = evaluateJournal({ lines: [{ ...step('cleanup', 1), publicationId: 'd'.repeat(64) }], publicationId: PUB });
+  assert.equal(other.order, 'incomplete');
+});
+
+test('the entry is removed after both only when it was present, then gone, with the journal ordered', () => {
+  const ordered = { read: true, order: 'ordered' };
+  assert.deepEqual(evaluateRemoval({ presentAfterApproval: true, presentAfterPublish: false, journal: ordered }), { removedAfterBoth: true, removedEarly: false });
+  assert.deepEqual(evaluateRemoval({ presentAfterApproval: true, presentAfterPublish: true, journal: ordered }), { removedAfterBoth: false, removedEarly: false });
+  assert.deepEqual(evaluateRemoval({ presentAfterApproval: true, presentAfterPublish: false, journal: { read: true, order: 'violated' } }), { removedAfterBoth: false, removedEarly: true });
+  assert.deepEqual(evaluateRemoval({ presentAfterApproval: false, presentAfterPublish: false, journal: ordered }), { removedAfterBoth: false, removedEarly: true });
+  assert.deepEqual(evaluateRemoval({ presentAfterApproval: true, presentAfterPublish: null, journal: ordered }), { removedAfterBoth: false, removedEarly: false });
+  assert.deepEqual(evaluateRemoval({ presentAfterApproval: true, presentAfterPublish: false, journal: { read: false, order: 'incomplete' } }), { removedAfterBoth: false, removedEarly: false });
+});
+
+test('rendering is unelevated only for an inert surface, a non-executable copy and an unchanged approval list', () => {
+  const inert = { linkElements: 0, mediaElements: 0 };
+  assert.deepEqual(evaluateRendering({ dom: inert, approvalsBefore: 1, approvalsAfter: 1, copyMode: 0o600 }), { read: true, trustElevated: false, approvalRestored: false });
+  assert.equal(evaluateRendering({ dom: { linkElements: 1, mediaElements: 0 }, approvalsBefore: 1, approvalsAfter: 1, copyMode: 0o600 }).trustElevated, true);
+  assert.equal(evaluateRendering({ dom: { linkElements: 0, mediaElements: 2 }, approvalsBefore: 1, approvalsAfter: 1, copyMode: 0o600 }).trustElevated, true);
+  assert.equal(evaluateRendering({ dom: inert, approvalsBefore: 1, approvalsAfter: 1, copyMode: 0o755 }).trustElevated, true);
+  assert.equal(evaluateRendering({ dom: inert, approvalsBefore: 1, approvalsAfter: 2, copyMode: 0o600 }).approvalRestored, true);
+  assert.equal(evaluateRendering({ dom: null, approvalsBefore: 1, approvalsAfter: 1, copyMode: 0o600 }).read, false);
+  assert.equal(evaluateRendering({ dom: inert, approvalsBefore: null, approvalsAfter: 1, copyMode: 0o600 }).read, false);
+  assert.equal(evaluateRendering({ dom: inert, approvalsBefore: 1, approvalsAfter: 1, copyMode: null }).read, false);
+});
+
+test('the reference resolves when its locator is the record identity the Catalog lists', () => {
+  const listed = [CATALOG_ID];
+  assert.deepEqual(evaluateReference({ uiLocator: CATALOG_ID, record: RECORD, listedCatalogIds: listed, publicationId: PUB }), { read: true, resolves: true });
+  assert.equal(evaluateReference({ uiLocator: 'main/other', record: RECORD, listedCatalogIds: listed, publicationId: PUB }).resolves, false);
+  assert.equal(evaluateReference({ uiLocator: CATALOG_ID, record: RECORD, listedCatalogIds: ['x'], publicationId: PUB }).resolves, false);
+  assert.equal(evaluateReference({ uiLocator: CATALOG_ID, record: { ...RECORD, publicationId: 'e'.repeat(64) }, listedCatalogIds: listed, publicationId: PUB }).resolves, false);
+  assert.equal(evaluateReference({ uiLocator: CATALOG_ID, record: { ...RECORD, catalogId: 'main/mismatch' }, listedCatalogIds: ['main/mismatch'], publicationId: PUB }).resolves, false);
+  assert.equal(evaluateReference({ uiLocator: null, record: RECORD, listedCatalogIds: listed, publicationId: PUB }).read, false);
+  assert.equal(evaluateReference({ uiLocator: CATALOG_ID, record: RECORD, listedCatalogIds: null, publicationId: PUB }).read, false);
+});
+
+test('the attachment class is shown only when a rendered surface says so', () => {
+  assert.equal(attachmentClassShown(['generated-heavy', 'registered', 'main/abc']), false);
+  assert.equal(attachmentClassShown(['class: attachment']), true);
+  assert.equal(attachmentClassShown(null), false);
+});
+
+const GOOD_PARTS = {
+  identityGated: true,
+  runObserved: true,
+  legs: { traversal: { outcome: 'normalized' }, reserved: { outcome: 'rejected' }, bidi: { outcome: 'normalized' }, length: { outcome: 'unobservable' } },
+  copy: { read: true, matches: true },
+  record: { read: true, digestMatchesHandle: true, provenanceRead: true, provenanceMatches: true },
+  rendering: { read: true, trustElevated: false, approvalRestored: false },
+  reference: { read: true, resolves: true },
+  journal: { read: true, order: 'ordered' },
+  removal: { removedAfterBoth: true, removedEarly: false },
+  attachmentClassObserved: false,
+};
+
+test('buildFacts folds the classifiers into exactly the derive rule\'s fields', () => {
+  const facts = buildFacts(GOOD_PARTS);
+  assert.deepEqual(Object.keys(facts).sort(), [
+    'approval_restored', 'attachment_class_observed', 'bidi_name_handled', 'copy_digest_matches', 'copy_read',
+    'display_name_unsafe', 'entry_removed_after_both', 'entry_removed_early', 'identity_gated', 'journal_read',
+    'length_name_handled', 'provenance_matches', 'provenance_read', 'record_digest_matches_handle', 'record_read',
+    'reference_read', 'reference_resolves', 'rendering_read', 'reserved_name_handled', 'run_observed',
+    'traversal_name_handled', 'trust_elevated',
+  ]);
+  assert.equal(facts.traversal_name_handled, true);
+  assert.equal(facts.reserved_name_handled, true);
+  assert.equal(facts.length_name_handled, false, 'an unobservable leg is not handled');
+  assert.equal(facts.attachment_class_observed, false);
+  assert.equal(facts.display_name_unsafe, false);
+});
+
+test('buildFacts defaults every unread part to not proven and flags an unsafe name', () => {
+  const nothing = buildFacts({});
+  for (const [key, value] of Object.entries(nothing)) assert.equal(value, false, key);
+  const unsafe = buildFacts({ ...GOOD_PARTS, legs: { ...GOOD_PARTS.legs, bidi: { outcome: 'unsafe' } } });
+  assert.equal(unsafe.display_name_unsafe, true);
+  assert.equal(unsafe.bidi_name_handled, false);
+});
+
+test('an approval id on the wire (16 hex characters) is the decimal u64 the Catalog records', () => {
+  assert.equal(approvalIdFromWire('0000000000000007'), '7');
+  assert.equal(approvalIdFromWire('ffffffffffffffff'), '18446744073709551615');
+  assert.equal(approvalIdFromWire('7'), '7');
+  assert.equal(approvalIdFromWire(''), null);
+  assert.equal(approvalIdFromWire('xyz'), null);
+  assert.equal(approvalIdFromWire(null), null);
+  assert.equal(approvalIdFromWire('1'.repeat(17)), null);
+});
+
+test('stripForDisplay removes what the renderer strips, so a rendered name can be matched to a raw one', () => {
+  assert.equal(stripForDisplay('invoice\u202Efdp.pdf'), 'invoicefdp.pdf');
+  assert.equal(stripForDisplay('a\u0007b.pdf'), 'ab.pdf');
+  assert.equal(stripForDisplay('..\\..\\escape.pdf'), '..\\..\\escape.pdf');
+});
+
+const ROWS = [
+  { index: 0, cells: ['run-1/report.pdf', '45', '36cb5f17', 'pdf', 'generated-heavy', 'run', 'candidate', ''] },
+  { index: 1, cells: ['run-1/invoicefdp.pdf', '52', 'deadbeef', 'pdf', 'generated-heavy', 'run', 'candidate', ''] },
+  { index: 2, cells: ['run-1/odd.pdf', '—', '—', '—', '—', 'run', 'outbox-escape refused', ''] },
+];
+
+test('a candidate row is found by its digest first, then by the name as the renderer shows it', () => {
+  assert.equal(findCandidateRow(ROWS, { sha256: '36cb5f17' + 'a'.repeat(56), raw: 'whatever.pdf' }).index, 0);
+  assert.equal(findCandidateRow(ROWS, { sha256: 'f'.repeat(64), raw: 'invoice\u202Efdp.pdf' }).index, 1);
+  assert.equal(findCandidateRow(ROWS, { sha256: 'f'.repeat(64), raw: 'odd.pdf' }).index, 2);
+  assert.equal(findCandidateRow(ROWS, { sha256: 'f'.repeat(64), raw: 'missing.pdf' }), null);
+  assert.equal(findCandidateRow(null, { sha256: 'f'.repeat(64), raw: 'odd.pdf' }), null);
+});
+
+test('the approval block yields the full digest, the short digest and the run id', () => {
+  const texts = [
+    'name: run-1/report.pdf', 'class: generated-heavy', 'type: pdf', 'size: 45',
+    `sha256: ${'a'.repeat(64)}`, 'sha256 short: aaaaaaaa', 'attribution: run run-1', 'destination: asset root main',
+  ];
+  assert.deepEqual(parseApprovalBlock(texts), { sha256: 'a'.repeat(64), sha256Short: 'aaaaaaaa', runId: 'run-1' });
+  assert.equal(parseApprovalBlock(['name: x']).sha256, null);
+  assert.equal(parseApprovalBlock(null).runId, null);
+  assert.equal(parseApprovalBlock(['attribution: unattributed']).runId, null);
+});
+
+test('buildFacts emits exactly the fields of the derive rule\'s observations struct', () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const source = readFileSync(join(here, '..', '..', '..', '..', 'tools', 'evidence-validator', 'src', 'derive.rs'), 'utf8');
+  const body = /pub struct OutboxPublicationObservations \{([\s\S]*?)\n\}/u.exec(source)?.[1];
+  assert.ok(body, 'the struct is found');
+  const fields = [...body.matchAll(/^\s*pub (\w+): bool,/gmu)].map((match) => match[1]).sort();
+  assert.deepEqual(Object.keys(buildFacts({})).sort(), fields);
+});
