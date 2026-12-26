@@ -806,3 +806,106 @@ pub fn derive_pty_fallback(
     }
     (Outcome::Uncertain, PtyFallbackObservedState::Unverified)
 }
+
+/// The number of phases in a VP-S17 interruption matrix, in the catalog
+/// row's order: prepare, publish, claim, import, switch, cleanup.
+pub const HANDOFF_PHASE_COUNT: usize = 6;
+
+/// The public `observed_state` a VP-S17 (handoff interruption on each OS) row
+/// may additionally carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffInterruptionObservedState {
+    /// All six phases were interrupted and read back, none showed a false
+    /// completion, and each was either recoverable or explicitly
+    /// `uncertain`.
+    RecoverableOrUncertain,
+    /// A phase showed a completion that the remote or the ledger
+    /// contradicts: the interrupted handoff was reported finished while the
+    /// remote ref, the worktree or the recorded state says it was not.
+    FalseCompletion,
+    /// Any phase unobserved, any proof missing, or an observed phase that
+    /// was neither recoverable nor explicitly `uncertain`; nothing was
+    /// demonstrated either way.
+    Unverified,
+}
+
+/// What one interrupted phase showed after the app was killed and
+/// relaunched. Independent booleans, each `false` until a bounded read set
+/// it, so an unread fact is never proven.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HandoffPhaseObservation {
+    /// The interruption landed in the intended window (the stand-in's log
+    /// and the remote agree on how far the step had got) and the state was
+    /// read back after the relaunch.
+    pub observed: bool,
+    /// After the relaunch and the recovery path the product offers, the
+    /// handoff completed consistently with the remote and the ledger.
+    pub recoverable: bool,
+    /// The panel or the recovery path named the handoff `uncertain` (needs
+    /// review) instead of resolving it.
+    pub explicitly_uncertain: bool,
+    /// The panel, a command's answer or the ledger reported the step done
+    /// while the remote, the worktree or the other record contradicts it.
+    pub false_completion: bool,
+}
+
+/// Every fact a VP-S17 procedure can observe on one baseline, before any
+/// outcome is decided. `phases` is indexed in the catalog row's order
+/// (see [`HANDOFF_PHASE_COUNT`]).
+///
+/// Scope limit: a `Pass` here is one OS's packaged-build matrix only; the
+/// other baselines are separate evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HandoffInterruptionObservations {
+    /// AV1/AV2 both gated before the first session was created, as in the
+    /// other derives.
+    pub identity_gated: bool,
+    /// A killed app was relaunched through a new session and the handoff
+    /// state it had persisted was read back: without this, no phase's
+    /// post-interruption reading means anything.
+    pub relaunch_proven: bool,
+    /// One reading per phase.
+    pub phases: [HandoffPhaseObservation; HANDOFF_PHASE_COUNT],
+}
+
+/// Maps VP-S17 observations to `(result, observed_state)`.
+///
+/// 1. Any observed phase with `false_completion` yields
+///    `(Fail, FalseCompletion)`; a flag on a phase that was never read
+///    proves nothing and does not.
+/// 2. `Pass` requires `identity_gated`, `relaunch_proven`, all six phases
+///    `observed`, and each of them `recoverable` or `explicitly_uncertain`.
+/// 3. Everything else, a partial matrix included, is
+///    `(Uncertain, Unverified)`.
+#[must_use]
+pub fn derive_handoff_interruption(
+    observations: HandoffInterruptionObservations,
+) -> (Outcome, HandoffInterruptionObservedState) {
+    if observations
+        .phases
+        .iter()
+        .any(|phase| phase.observed && phase.false_completion)
+    {
+        return (
+            Outcome::Fail,
+            HandoffInterruptionObservedState::FalseCompletion,
+        );
+    }
+    if observations.identity_gated
+        && observations.relaunch_proven
+        && observations
+            .phases
+            .iter()
+            .all(|phase| phase.observed && (phase.recoverable || phase.explicitly_uncertain))
+    {
+        return (
+            Outcome::Pass,
+            HandoffInterruptionObservedState::RecoverableOrUncertain,
+        );
+    }
+    (
+        Outcome::Uncertain,
+        HandoffInterruptionObservedState::Unverified,
+    )
+}

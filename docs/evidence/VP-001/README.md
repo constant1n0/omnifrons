@@ -149,6 +149,217 @@ step does not set `RUST_LOG`. A `pass` is the
 Linux packaged-build half of VP-S16 only: Windows (`pty-unsupported`) and
 macOS are separate evidence.
 
+## VP-S17 procedure (handoff interruption)
+
+`procedures/vp-s17-linux.sh <artifact-path> <build-channel-digest>` runs on the
+pinned Linux baseline as the `VP-001 VP-S17 scenario (evidence run)` step of
+`.github/workflows/tauri-build.yml` (`workflow_dispatch` with
+`vp001_scenario=true`). It reuses the AV1/AV2 gate, `with-openbox.sh`,
+`with-webdriver.sh`, the GTK chooser driving and the session lifecycle of the
+other procedures, and prints observations only: the transcript is retained as
+`vp-001-vp-s17-transcript.txt` in the `vp-001-transcripts` artifact. The
+catalog row is "interrupt at prepare, publish, claim, import, switch and
+cleanup"; this step attempts all six. A phase whose interruption could not be
+made reliably prints why and stays unobserved (`handoff_phases_not_run`), which
+keeps the derived row `uncertain`.
+
+The fixture is built inside the job (`vp-s17-linux.sh`): a bare repository,
+a sender clone with an upstream branch and a receiver clone. The product
+allows only `https` and `ssh` remotes and strips `GIT_SSH`/`GIT_SSH_COMMAND`,
+so both clones carry an `ssh://example.invalid/<path>` remote and a repo-level
+`core.sshCommand` naming `vp-s17-standin.sh <marks-dir>`. The stand-in runs
+`git-upload-pack` or `git-receive-pack` locally and logs `start`, `done rc=<n>`
+and the hangs to `<marks-dir>/standin.log`. While `hang-before-<service>` exists it
+hangs before the service runs (the remote is untouched); while
+`hang-after-<service>` exists it lets the service finish and then hangs (the
+remote changed, the answer never ends). `<service>` is `receive-pack` (a push or
+a ref delete) or `upload-pack` (a fetch). The scenario creates and removes the
+markers, and ends a hung stand-in only by the pid it recorded itself.
+
+One interruption, as the transcript shows it:
+
+1. the scenario arms a marker and clicks the panel's button (Publish, or Claim
+   after List remote and Preview);
+2. it waits for the stand-in's own `hang-before`/`hang-after` log line and reads
+   the bare repository's managed refs: `<phase>_interruption_landed` is true only
+   when the log and the remote agree on how far the step had got;
+3. it SIGKILLs the packaged app (`omnifrons-shell`) and ends the hung stand-in;
+4. it creates a **new** WebDriver session, which relaunches the packaged app,
+   re-picks the clone through the GTK chooser if the app does not show it, and
+   reads what the panel says: the Sent list row (state and reason) for a
+   publish, the Claimed list and the Remote list row for a claim, beside the
+   remote's and the clone's refs and the receiver's registered worktrees;
+5. it retries and reads again. A claim is retried through the panel (List
+   remote, Preview, Claim). A publish cannot be: after a restart the preview
+   that carries the Publish button is gone and the Sent list offers Cancel
+   only, so the retry is a **diagnostic direct `handoff_publish` call** from the
+   page (`retry_path value=direct-ipc`, with a direct `handoff_confirm_public_remote`
+   first if the answer is `public-remote-unconfirmed`), the command the panel's
+   "publish again to resume it" sentence refers to. A diagnostic call is not a
+   panel path and the record must say so. When the Sent row offers a `Publish
+   again <id>` button, the scenario clicks it instead and prints
+   `retry_path value=panel-publish-again`;
+
+A claim that cannot reach its preview prints the panel at each step
+(`<phase>_panel`: busy text, every alert in the document, enabled and disabled
+buttons, the list rows), the receiver clone's configuration
+(`<phase>_receiver_git`), the stand-in events during the preview, and, as a
+diagnostic only, the settle state of a direct `handoff_list_remote` and
+`handoff_receive_preview`. Every session also prints the workspace the app
+shows and stops with `workspace-not-target` if it is not the clone the step
+needs.
+
+After a claim interruption the scenario also prints the product's own answers
+to `handoff_list_claimed` and `handoff_list_remote` (direct calls, read-only).
+When the panel cannot retry the claim (the remote no longer lists the handoff)
+it then calls `handoff_claim` directly, **after** the phase reading is taken and
+never as part of it, and prints the answer, the Claimed list and the receiver's
+ledger file names. The Claimed list shows only handoffs whose terminal state is
+`claimed`; a half-done claim (worktree created, remote delete done or not,
+terminal state not written) is in none of the panel's lists once the remote ref
+is gone, which is a reading the record must keep as it is.
+
+**Import.** The Memory section's Receive is interrupted while Engram's import
+runs. The Engram is `omnifrons-test-fakes`'s `fake-engram` (the workflow builds
+it; a real `engram` is never run), chosen and approved through the Memory
+section's file chooser like any program. Its behaviour is its `mode` file under
+`$ENGRAM_DATA_DIR`, which the workflow step sets (the packaged app inherits it
+and passes it to the approved program); its `calls.jsonl` shows when the import
+started. The memory repository is a local clone one commit behind its bare
+remote (another device pushed `.engram/manifest.json`), configured through the
+section's fields. The scenario sets `import-hang`, clicks Receive memory, waits
+for the import call, checks the repository was already fast-forwarded and no
+`imported` marker exists, and kills the app. After the relaunch it prints the
+Memory section (state token, pending import, notes), then sets
+`import-count=1`/`import-clears-pending` and clicks Receive memory again.
+`recoverable` needs the `Memory received.` note, the fake's `imported` marker
+and nothing pending; `false_completion` is a `current` state while no import
+ran, or a received note without one; a refusal naming `uncertain` or `incomplete`
+is `explicitly_uncertain`. Without the fake or the data directory the phase prints
+`import_phase_skipped` and stays unobserved.
+
+**Switch.** `Prepare switch` leaves a run, and refuses with `no-run-to-switch`
+without one, so the phase first starts one: the VP-S16 fixture agent
+(`tools/vp-s16-agent`, built by the existing VP-S16 build step, handed over as
+`VP001_S17_RUN_FIXTURE`) is approved through the Executable approval section,
+started through `pty-cli`, and stopped; another adapter is then picked as the
+switch target, and `Prepare switch` runs against the finished run. The app is
+killed before any restart. The packaged runner has no harness to restart into,
+so a restart interruption (during the spawn) is not made; this is the
+interruption between a saved checkpoint and its restart. After the relaunch the
+scenario prints the Pending switches list and the product's own
+`switch_list_pending`, then retries through the panel (Resume, then Cancel
+switch) and reads the list again: `recoverable` is a listed checkpoint that
+cancels away into a recorded outcome; a row that reads as started or claimed
+without a restart is a `false_completion`. A setup or prepare the panel refuses
+is printed with its alert and leaves the phase unobserved.
+
+The import phase prints, around the Engram approval, the Memory section and every
+alert in the page (`memory_before_chooser`, `memory_after_chooser`,
+`memory_after_approve`, `memory_after_save`), the fake's own call log (argv, and
+whether `ENGRAM_DATA_DIR` reached it), the fake binary's mode and owner, and a
+direct `memory_status` answer.
+
+The switch reading takes the pending checkpoint ids from the product's own
+`switch_list_pending` (`{ switches: [{ checkpointId, ... }] }`), finds the panel row by the
+ids in its Resume/Cancel labels (the row text carries none), requires the Resume preview to
+read `every condition was proven`, and reads "gone" from the product's list after the
+cancel, because the panel draws no list at all once it is empty.
+
+**Prepare.** The code (`crates/omnifrons-app/src/handoff/sender.rs`, `prepare`)
+builds the candidate (status, a temporary index, blob objects, a read of each
+blob) and only then makes one atomic record save into the store's `sent/`
+directory; nothing else of the product's is written. So the interruption window
+is the build, and a kill inside it leaves no record at all. To make the window
+wide the fixture commits 600 small files under `bulk/` and the scenario rewrites
+them to 24 KB each; it clicks Prepare, polls the sender's loose objects and the
+store, and kills the app the moment the objects grow with no new record. Up to
+three tries in one session; if none lands, `prepare_phase_unobserved` says so.
+After the relaunch it prints the new store records, the new Sent rows, whether
+HEAD and the index content are unchanged, and whether a fresh Prepare reaches a
+preview. `recoverable` is: no record, no row, repository untouched, fresh
+Prepare works. A published row, a row with no record, or a changed branch or
+index is a `false_completion`. The "half-prepared" state cannot exist on disk
+by construction; the reading shows that, it does not assume it.
+
+**Cleanup.** `handoff_cleanup_stale` takes a managed ref and the commit it must
+still hold, refuses unless the age in the ref name's handoff id exceeds seven
+days, and deletes under a lease on that commit; it reads no envelope, and the
+Remote list shows any ref under the handoff namespace whose name parses. The
+fixture therefore plants, on the bare remote, a **name-only** stale ref (an id
+dated 2026-01-01 pointing at the remote's main commit; the transcript prints
+`content=name-only`). It is not a real handoff: what is observed is the cleanup
+path, not a handoff's content, and the product's clock is not touched. The
+scenario interrupts the delete with the stand-in (`hang-before` and
+`hang-after` on `receive-pack`), kills the app, relaunches, reads the Remote
+list and retries through the panel's Clean up button. `recoverable` is the ref
+gone from the remote with no live row for it; a list that hides a live ref, or
+says `deleted from the remote` while it remains, is a `false_completion`.
+
+A claim whose row in the Claimed list reads `uncertain (reason: ...). The claim
+did not finish and is not claimed` (the interrupted row the panel shows since
+#354) is never read as a claim: it sets `explicitly_uncertain`, leaves
+`recoverable` and `false_completion` false, and its text is printed.
+
+**What the harness refuses to read as a pass.** An interruption counts as landed
+only when the stand-in's log and the remote agree on the window **and** the kill
+itself succeeded (`<phase>_kill_confirmed value=true`; the combined line is
+`<phase>_interruption_landed_with_kill`, the earlier `_interruption_landed` line
+names the window alone). A Sent list or Claimed list that could not be read is
+not an empty one: the prepare reading stays unobserved. Prepare's baselines (store
+records, Sent rows, loose objects, HEAD and index) are taken per try, immediately
+before that try's click, so an earlier try's legitimate record is never counted
+as the killed try's. A phase with two variants is observed only when both are,
+except that a false completion read in any variant is carried and marks the phase
+observed, so `derive_handoff_interruption` fails it; `handoff_phases_not_run`
+lists every phase of the six without an observed reading, and the matrix is also
+printed when the step's `timeout` sends SIGTERM. A fixture command that fails
+prints `gate=fixture-setup-failed` (or `gate=memory-fixture-setup-failed`) and
+exits 1; `gate=fixture-prepared` is never printed for a broken fixture. In the
+workflow the VP-S17 steps run after every other VP step and before the transcript
+upload, which runs `always()`, so an S17 failure or timeout still fails the job
+and still keeps every transcript.
+
+Before any phase, a **kill-and-relaunch proof** prepares and approves a
+handoff, kills the app, relaunches it and reads the persisted `prepared` row
+back (`relaunch_proven`); if that fails the run stops with `blocker=relaunch-
+not-proven` and no phase is reported. After the kill the old session is
+deleted tolerantly (`session_delete_after_kill`): tauri-driver may refuse to
+delete a session whose app is gone.
+
+The scenario's **phase lines** carry exactly the fields of
+`tools/evidence-validator`'s `HandoffPhaseObservation`, per phase
+(`handoff_phase_<phase>_{observed,recoverable,explicitly_uncertain,false_completion}`),
+beside `identity_gated` and `relaunch_proven`:
+
+- `observed`: the interruption landed in its window (above) and the state was
+  read back after the relaunch. A phase with two variants (before and after the
+  remote step) is observed only when both are.
+- `recoverable`: after the retry, the ledger, the remote and the worktree agree
+  on a finished handoff (publish: the Sent row is `published-unverified` and the
+  remote holds the ref; claim: the handoff is in the Claimed list, its worktree
+  is registered and the remote ref is gone).
+- `explicitly_uncertain`: not recoverable, and the row or the retry's answer
+  names `uncertain` (`needs review`, `handoff-uncertain`, `claim-raced`).
+- `false_completion`: a row says `published-unverified` while the remote lacks
+  the ref, or a handoff is listed as claimed while its remote ref remains or its
+  worktree is missing, at any read.
+
+`derive_handoff_interruption` is the only place a result exists: `fail` if any
+observed phase shows a false completion; `pass` only if identity is gated, the
+relaunch is proven and all six phases are observed and each is recoverable or
+explicitly `uncertain`; otherwise `uncertain`. An observed phase that is
+neither (a handoff left pending with no uncertainty named) is `uncertain`, and
+the printed rows are the evidence to read. A `pass` is the Linux packaged-build
+matrix only; Windows and macOS are separate evidence.
+
+Limits stated up front: the stand-in is a local transport (a real network
+loss mid-push is not made, only a hang the harness controls); the claim's
+interruption window is the remote delete (`receive-pack`), the one remote
+write of a claim, not the earlier fetch, `ls-remote` or worktree creation; the
+sender's handoff is an uncommitted change to a tracked file, which is what
+prepare snapshots.
+
 ## `record_id` uniqueness
 
 Every record's `record_id` MUST be unique across both files. A reused id is
