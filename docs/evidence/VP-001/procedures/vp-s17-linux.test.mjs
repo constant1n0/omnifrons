@@ -65,7 +65,7 @@ process.on('SIGTERM', () => {});
 setTimeout(() => {}, 30_000);
 `;
 
-function run({ args = null, avBody = AV_PASS, scenarioBody = REPORT_SCENARIO_BODY, scenarioTimeout = '60s', bookmarks = null, withFakeEngram = false }) {
+function run({ args = null, avBody = AV_PASS, scenarioBody = REPORT_SCENARIO_BODY, scenarioTimeout = '60s', bookmarks = null, withFakeEngram = false, failGit = null }) {
   const dir = mkdtempSync(join(tmpdir(), 'vp-s17-linux-'));
   try {
     for (const name of ['vp-s17-linux.sh', 'leg-status.sh', 'vp-s17-standin.sh']) copyFileSync(join(HERE, name), join(dir, name));
@@ -78,6 +78,15 @@ function run({ args = null, avBody = AV_PASS, scenarioBody = REPORT_SCENARIO_BOD
       mkdirSync(dirname(bookmarksPath), { recursive: true });
       writeFileSync(bookmarksPath, bookmarks);
     }
+    // A `git` in front of the real one that fails any call naming `failGit` (e.g. `commit`) and runs the rest.
+    const shimDir = join(dir, 'shim');
+    mkdirSync(shimDir);
+    const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+    writeFileSync(
+      join(shimDir, 'git'),
+      `#!/bin/sh\nfor arg in "$@"; do\n  if [ -n "$VP17_FAIL_GIT" ] && [ "$arg" = "$VP17_FAIL_GIT" ]; then echo "shim: git $arg failed" >&2; exit 1; fi\ndone\nexec ${realGit} "$@"\n`,
+      { mode: 0o755 },
+    );
     const dataDir = join(dir, 'engram-data');
     mkdirSync(join(dataDir, 'fake'), { recursive: true });
     writeFileSync(join(dataDir, 'fake', 'mode'), 'stale-from-an-earlier-run\n');
@@ -85,7 +94,7 @@ function run({ args = null, avBody = AV_PASS, scenarioBody = REPORT_SCENARIO_BOD
     const argv = args ?? [join(dir, 'artifact.AppImage'), DIGEST, ...(withFakeEngram ? [join(dir, 'fake-engram')] : [])];
     const result = spawnSync('bash', [join(dir, 'vp-s17-linux.sh'), ...argv], {
       encoding: 'utf8',
-      env: { ...process.env, HOME: dir, VP001_AV_TIMEOUT: '1s', VP001_SCENARIO_TIMEOUT: scenarioTimeout, ...(withFakeEngram ? { ENGRAM_DATA_DIR: dataDir } : {}) },
+      env: { ...process.env, ...(failGit === null ? {} : { PATH: `${shimDir}:${process.env.PATH}`, VP17_FAIL_GIT: failGit }), HOME: dir, VP001_AV_TIMEOUT: '1s', VP001_SCENARIO_TIMEOUT: scenarioTimeout, ...(withFakeEngram ? { ENGRAM_DATA_DIR: dataDir } : {}) },
       timeout: 120_000,
     });
     const sender = /stub=sender-path value=(.*)/.exec(result.stdout)?.[1] ?? null;
@@ -185,3 +194,16 @@ test('a fake engram that is not an executable file is a usage error', LINUX_ONLY
   assert.equal(result.status, 2);
   assert.match(result.stderr, /fake engram not found or not executable/);
 });
+
+// A failed fixture command must reach the failure gate: `setup_fixture` runs inside an `if`, where
+// `set -e` is suspended, so each command has to report its own failure.
+for (const command of ['init', 'commit', 'clone', 'config', 'fetch', 'push', 'branch']) {
+  test(`a failing git ${command} while the fixture is built prints the failure gate and never gate=fixture-prepared`, LINUX_ONLY, () => {
+    const result = run({ failGit: command, withFakeEngram: true });
+    assert.equal(result.status, 1, result.stderr + result.stdout);
+    // `push` is only run by the memory fixture, which comes after the handoff fixture was legitimately prepared.
+    const gate = command === 'push' ? /gate=memory-fixture-setup-failed/ : /gate=fixture-setup-failed/;
+    assert.match(result.stdout, gate);
+    assert.doesNotMatch(result.stdout, command === 'push' ? /gate=memory-fixture-prepared|stub=scenario-ran/ : /gate=fixture-prepared|gate=memory-fixture-prepared|stub=scenario-ran/);
+  });
+}

@@ -15,6 +15,9 @@ import {
   parsePendingImport,
   classifyPublish,
   combineVariants,
+  landedWithKill,
+  phasesNotRun,
+  prepareReadBack,
   findSentRow,
   hasClaimedRow,
   matrixLines,
@@ -413,4 +416,60 @@ test('a cleanup that leaves the ref in place with no word of it is neither recov
     afterRetry: { read: true, remoteRefPresent: true, rowText: 'x: older than 7 days, unclaimed' },
   });
   assert.deepEqual(stuck, { observed: true, recoverable: false, explicitlyUncertain: false, falseCompletion: false });
+});
+
+// -- Harness hardening (native review round 1, verifier advisory A) --
+
+test('an unread Sent list is never a clean absence: the prepare reading is unobserved and not recoverable', () => {
+  const unread = prepareReadBack({ rows: null, snapshotRead: true, recordsBefore: new Set(), recordsNow: [], repoUnchanged: true });
+  assert.equal(unread.read, false);
+  const reading = classifyPrepare({ landed: true, afterRelaunch: unread, retry: { previewed: true, alert: null } });
+  assert.deepEqual(reading, { observed: false, recoverable: false, explicitlyUncertain: false, falseCompletion: false });
+  const noSnapshot = prepareReadBack({ rows: [], snapshotRead: false, recordsBefore: new Set(), recordsNow: [], repoUnchanged: true });
+  assert.equal(noSnapshot.read, false);
+});
+
+test('prepareReadBack counts only records and rows that are new against the baseline taken for that try', () => {
+  const earlier = '20261226T100000Z-aaaaaaaaaaaaaaaa';
+  const mine = '20261226T100100Z-bbbbbbbbbbbbbbbb';
+  const rows = [
+    { text: `${earlier} (claude-code, 2026-12-26T10:00:00Z, commit 1a2b3c4): prepared — prepared; not published` },
+    { text: `${mine} (claude-code, 2026-12-26T10:01:00Z, commit 5d6e7f8): prepared — prepared; not published` },
+  ];
+  // The baseline of the try that was killed already holds the earlier try's legitimate record.
+  const withEarlier = prepareReadBack({ rows, snapshotRead: true, recordsBefore: new Set([`${earlier}.record`]), recordsNow: [`${earlier}.record`], repoUnchanged: true });
+  assert.deepEqual(withEarlier.newRowStates, ['prepared']);
+  assert.equal(withEarlier.newRecords, 0);
+  // Against a baseline taken before the earlier try, both would be new: the bug the per-try baseline avoids.
+  const stale = prepareReadBack({ rows, snapshotRead: true, recordsBefore: new Set(), recordsNow: [`${earlier}.record`], repoUnchanged: true });
+  assert.equal(stale.newRecords, 1);
+  assert.equal(stale.newRowStates.length, 2);
+  assert.equal(classifyPrepare({ landed: true, afterRelaunch: withEarlier, retry: { previewed: true } }).falseCompletion, true);
+});
+
+test('a landing counts only when the kill itself succeeded', () => {
+  assert.equal(landedWithKill(true, { killed: true }), true);
+  assert.equal(landedWithKill(true, { killed: false }), false);
+  assert.equal(landedWithKill(true, undefined), false);
+  assert.equal(landedWithKill(false, { killed: true }), false);
+});
+
+test('handoff_phases_not_run lists every one of the six phases that was not observed', () => {
+  const observed = { observed: true, recoverable: true, explicitlyUncertain: false, falseCompletion: false };
+  assert.deepEqual(phasesNotRun({}), PHASES);
+  assert.deepEqual(phasesNotRun({ publish: observed, claim: unobservedPhase() }), ['prepare', 'claim', 'import', 'switch', 'cleanup']);
+  assert.deepEqual(phasesNotRun(Object.fromEntries(PHASES.map((phase) => [phase, observed]))), []);
+});
+
+test('a false completion in one variant reaches the phase even when the other variant is missing or unobserved', () => {
+  const recoverable = { observed: true, recoverable: true, explicitlyUncertain: false, falseCompletion: false };
+  const lying = { observed: true, recoverable: false, explicitlyUncertain: false, falseCompletion: true };
+  // Only one reading exists (the run was blocked before the second): the phase carries the false completion, observed.
+  assert.deepEqual(combineVariants([lying], 2), { observed: true, recoverable: false, explicitlyUncertain: false, falseCompletion: true });
+  // A contradiction read from a variant whose interruption did not land still counts.
+  assert.equal(combineVariants([{ ...lying, observed: false }, recoverable], 2).falseCompletion, true);
+  assert.equal(combineVariants([{ ...lying, observed: false }, recoverable], 2).observed, true);
+  // Without a contradiction a missing variant keeps the phase unobserved.
+  assert.deepEqual(combineVariants([recoverable], 2), { observed: false, recoverable: false, explicitlyUncertain: false, falseCompletion: false });
+  assert.equal(combineVariants([recoverable, recoverable], 2).recoverable, true);
 });

@@ -149,16 +149,55 @@ export function classifyClaim({ landed, afterRelaunch, afterRetry }) {
   };
 }
 
-/** Folds the variants of one phase (publish: before and after the push) into the phase's reading. */
-export function combineVariants(variants) {
+/**
+ * Folds the variants of one phase (publish: before and after the push) into
+ * the phase's reading. `expected` is how many variants the phase has; fewer
+ * readings leave the phase unobserved. A false completion seen in ANY variant,
+ * even one whose interruption did not land or one of several that never ran,
+ * is carried and marks the phase observed, so the derive rule can fail it:
+ * unread facts are never proven, but a read contradiction is never dropped.
+ */
+export function combineVariants(variants, expected = variants.length) {
+  const falseCompletion = variants.some((variant) => variant.falseCompletion);
   if (variants.length === 0) return unobservedPhase();
-  const observed = variants.every((variant) => variant.observed);
+  const complete = variants.length >= expected && variants.every((variant) => variant.observed);
   const everyResolved = variants.every((variant) => variant.recoverable || variant.explicitlyUncertain);
   return {
-    observed,
-    recoverable: observed && variants.every((variant) => variant.recoverable),
-    explicitlyUncertain: observed && everyResolved && variants.some((variant) => variant.explicitlyUncertain),
-    falseCompletion: variants.some((variant) => variant.observed && variant.falseCompletion),
+    observed: complete || falseCompletion,
+    recoverable: complete && !falseCompletion && variants.every((variant) => variant.recoverable),
+    explicitlyUncertain: complete && !falseCompletion && everyResolved && variants.some((variant) => variant.explicitlyUncertain),
+    falseCompletion,
+  };
+}
+
+/** An interruption counts as landed only when the kill itself succeeded (the app process found and gone). */
+export function landedWithKill(landed, kill) {
+  return landed === true && kill?.killed === true;
+}
+
+/** Every phase of the six that has no observed reading, in the catalog's order. */
+export function phasesNotRun(readings) {
+  return PHASES.filter((phase) => readings[phase]?.observed !== true);
+}
+
+/**
+ * What the prepare phase read back after the relaunch, against the baseline of
+ * the try that was killed. `rows` is the Sent list as read (`null` when it
+ * could not be read, which is never an empty list); `recordsNow` the store's
+ * record file names; `recordsBefore` the set taken immediately before that try's click.
+ */
+export function prepareReadBack({ rows, snapshotRead, recordsBefore, recordsNow, repoUnchanged }) {
+  const known = new Set([...recordsBefore].map((name) => name.replace(/\.record$/u, '')));
+  const newRows = (rows ?? [])
+    .map((row) => /^(\d{8}T\d{6}Z-[0-9a-f]{16}) .*?\): ([a-z-]+) — /u.exec(row.text))
+    .filter((match) => match !== null && !known.has(match[1]))
+    .map((match) => ({ id: match[1], state: match[2] }));
+  return {
+    read: rows !== null && snapshotRead === true,
+    newRecords: recordsNow.filter((name) => !recordsBefore.has(name)).length,
+    newRows,
+    newRowStates: newRows.map((row) => row.state),
+    repoUnchanged,
   };
 }
 

@@ -301,6 +301,25 @@ did not finish and is not claimed` (the interrupted row the panel shows since
 #354) is never read as a claim: it sets `explicitly_uncertain`, leaves
 `recoverable` and `false_completion` false, and its text is printed.
 
+**What the harness refuses to read as a pass.** An interruption counts as landed
+only when the stand-in's log and the remote agree on the window **and** the kill
+itself succeeded (`<phase>_kill_confirmed value=true`; the combined line is
+`<phase>_interruption_landed_with_kill`, the earlier `_interruption_landed` line
+names the window alone). A Sent list or Claimed list that could not be read is
+not an empty one: the prepare reading stays unobserved. Prepare's baselines (store
+records, Sent rows, loose objects, HEAD and index) are taken per try, immediately
+before that try's click, so an earlier try's legitimate record is never counted
+as the killed try's. A phase with two variants is observed only when both are,
+except that a false completion read in any variant is carried and marks the phase
+observed, so `derive_handoff_interruption` fails it; `handoff_phases_not_run`
+lists every phase of the six without an observed reading, and the matrix is also
+printed when the step's `timeout` sends SIGTERM. A fixture command that fails
+prints `gate=fixture-setup-failed` (or `gate=memory-fixture-setup-failed`) and
+exits 1; `gate=fixture-prepared` is never printed for a broken fixture. In the
+workflow the VP-S17 steps run after every other VP step and before the transcript
+upload, which runs `always()`, so an S17 failure or timeout still fails the job
+and still keeps every transcript.
+
 Before any phase, a **kill-and-relaunch proof** prepares and approves a
 handoff, kills the app, relaunches it and reads the persisted `prepared` row
 back (`relaunch_proven`); if that fails the run stops with `blocker=relaunch-

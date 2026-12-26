@@ -62,6 +62,7 @@ import {
   classifySwitch,
   combineVariants,
   findSentRow,
+  landedWithKill,
     matrixLines,
   parseApprovedId,
   parseManagedRefIds,
@@ -69,9 +70,10 @@ import {
   parsePendingImport,
   parsePendingSwitchRow,
   pendingSwitches,
+  phasesNotRun,
+  prepareReadBack,
   parseStandinLog,
   standinEventSeen,
-  unobservedPhase,
   windowLanded,
 } from './vp-s17-observations.mjs';
 
@@ -311,6 +313,18 @@ async function killApp(label) {
   const gone = pids.length > 0 && (await pollUntil(() => (pids.every((pid) => !existsSync(`/proc/${pid}`)) ? true : null), KILL_GONE_TIMEOUT_MS)) === true;
   emit('observation', `${label}_app_killed pids=${json(pids)} signal=SIGKILL gone=${gone}`);
   return { killed: pids.length > 0 && gone };
+}
+
+/**
+ * Folds the kill's own result into an interruption: it counts as landed only
+ * when the app process was found and gone, whatever the stand-in's log said
+ * of the window. Printed beside the window line, which keeps its meaning.
+ */
+function withKillResult(label, landing, kill) {
+  const landed = landedWithKill(landing.landed, kill);
+  emit('observation', `${label}_kill_confirmed value=${kill?.killed === true}`);
+  emit('observation', `${label}_interruption_landed_with_kill value=${landed}`);
+  return { ...landing, landed, killed: kill?.killed === true };
 }
 
 /** Ends the stand-in processes left hanging by the kill: only pids the stand-in itself recorded, and only while still `sleep`. */
@@ -564,9 +578,9 @@ async function interruptPublish(ui, variant, run) {
   const panel = await ui.snapshot().catch(() => null);
   emit('observation', `${label}_panel_before_kill value=${json({ busy: panel?.busy ?? null, published: panel?.published ?? null })}`);
   run.killed = true;
-  await killApp(label);
+  const kill = await killApp(label);
   reapStandins(label);
-  return { id: ready.id, variant, ...landing };
+  return { id: ready.id, variant, ...withKillResult(label, landing, kill) };
 }
 
 /**
@@ -697,9 +711,9 @@ async function interruptClaim(ui, variant, handoff, run) {
   const landing = await landInterruption({ label, variant, id, service: 'receive-pack', since: claimSince, expectRemoteRefAfter: false });
   emit('observation', `${label}_worktree_present_at_kill value=${receiverWorktreePresent(id)}`);
   run.killed = true;
-  await killApp(label);
+  const kill = await killApp(label);
   reapStandins(label);
-  return { id, managedRef, variant, ...landing };
+  return { id, managedRef, variant, ...withKillResult(label, landing, kill) };
 }
 
 /** Read-only direct calls after a relaunch: what the product's own list commands answer, beside what the panel drew. */
@@ -928,8 +942,8 @@ async function interruptImport(ui, baseUrl, sessionId, memory, run) {
   emit('observation', `import_interruption_landed value=${landed}`);
   await memorySnapshot(ui, 'import_at_kill');
   run.killed = true;
-  await killApp('import');
-  return { landed };
+  const kill = await killApp('import');
+  return withKillResult('import', { landed }, kill);
 }
 
 async function observeImport(ui, memory, rec) {
@@ -1111,8 +1125,8 @@ async function interruptSwitch(ui, baseUrl, sessionId, run) {
   const landed = listed.read && listed.ids.length > 0;
   emit('observation', `switch_interruption_landed value=${landed}`);
   run.killed = true;
-  await killApp('switch');
-  return { landed, checkpointIds: listed.ids };
+  const kill = await killApp('switch');
+  return { ...withKillResult('switch', { landed }, kill), checkpointIds: listed.ids };
 }
 
 async function observeSwitch(ui, rec) {
@@ -1250,12 +1264,14 @@ function repoFacts(repo) {
 async function interruptPrepare(ui, run) {
   const sentDir = findSentDir();
   if (sentDir === null) return { unobserved: 'handoff-store-directory-not-found' };
-  const recordsBefore = new Set(sentRecords(sentDir));
-  const factsBefore = repoFacts(fixture.sender);
   for (let attempt = 1; attempt <= PREPARE_TRIES; attempt += 1) {
     writeBulk(`prepare-${attempt}`);
+    // Every baseline is taken here, per try, immediately before this try's click: an earlier try
+    // that finished and saved legitimately must not count as this try's record or row.
+    const recordsBefore = new Set(sentRecords(sentDir));
+    const factsBefore = repoFacts(fixture.sender);
     const baseline = countLooseObjects(fixture.sender);
-    const countBefore = sentRecords(sentDir).length;
+    const countBefore = recordsBefore.size;
     if ((await ui.click(button('Prepare handoff'))) === null) return { unobserved: 'prepare-click-failed' };
     const started = Date.now();
     let trigger = null;
@@ -1273,12 +1289,12 @@ async function interruptPrepare(ui, run) {
     emit('observation', `prepare_try_${attempt} value=${json({ trigger, msSinceClick: Date.now() - started, looseObjectsBaseline: baseline })}`);
     if (trigger === 'objects-growing') {
       run.killed = true;
-      await killApp('prepare');
+      const kill = await killApp('prepare');
       const written = sentRecords(sentDir).length - countBefore;
-      const landed = written === 0;
       emit('observation', `prepare_records_written_by_the_interrupted_prepare value=${written}`);
-      emit('observation', `prepare_interruption_landed value=${landed}`);
-      return { landed, sentDir, recordsBefore, factsBefore, attempt };
+      emit('observation', `prepare_interruption_landed value=${written === 0}`);
+      const landing = withKillResult('prepare', { landed: written === 0 }, kill);
+      return { ...landing, sentDir, recordsBefore, factsBefore, attempt };
     }
     // Finished before it could be caught (or never started): wait for its preview, then try again.
     await ui.until((snap) => (snap.preview ? true : snap.alert ? true : null), 120_000);
@@ -1289,18 +1305,22 @@ async function interruptPrepare(ui, run) {
 }
 
 async function observePrepare(ui, rec) {
-  const rows = (await readSentRows(ui)) ?? [];
-  const known = new Set([...rec.recordsBefore].map((name) => name.replace(/\.record$/u, '')));
-  const newRows = rows
-    .map((row) => /^(\d{8}T\d{6}Z-[0-9a-f]{16}) .*?\): ([a-z-]+) — /u.exec(row.text))
-    .filter((match) => match !== null && !known.has(match[1]))
-    .map((match) => ({ id: match[1], state: match[2] }));
-  const newRecords = sentRecords(rec.sentDir).filter((name) => !rec.recordsBefore.has(name)).length;
+  // `null` stays null: a Sent list that could not be read is not an empty one.
+  const rows = await readSentRows(ui);
   const factsAfter = repoFacts(fixture.sender);
   const repoUnchanged = factsAfter.head === rec.factsBefore.head && factsAfter.index === rec.factsBefore.index;
   const snap = await ui.snapshot();
-  emit('observation', `prepare_after_relaunch value=${json({ newRecords, newRows, repoUnchanged, previewOpen: snap?.preview ?? null })}`);
-  const afterRelaunch = { read: rows !== null && snap !== null, newRecords, newRowStates: newRows.map((row) => row.state), repoUnchanged };
+  const afterRelaunch = prepareReadBack({
+    rows,
+    snapshotRead: snap !== null,
+    recordsBefore: rec.recordsBefore,
+    recordsNow: sentRecords(rec.sentDir),
+    repoUnchanged,
+  });
+  emit(
+    'observation',
+    `prepare_after_relaunch value=${json({ read: afterRelaunch.read, newRecords: afterRelaunch.newRecords, newRows: afterRelaunch.newRows, repoUnchanged, previewOpen: snap?.preview ?? null })}`,
+  );
   emit('observation', 'prepare_retry_path value=panel-prepare-handoff');
   let retry = { previewed: false, alert: null };
   if ((await ui.click(button('Prepare handoff'))) !== null) {
@@ -1322,7 +1342,7 @@ async function prepareStage(run, readings) {
   await segment('prepare-kill', run, async (ui) => {
     const result = await interruptPrepare(ui, run);
     if (result.unobserved !== undefined) emit('observation', `prepare_phase_unobserved value=${json(result.unobserved)}`);
-    else if (!result.landed) emit('observation', 'prepare_phase_unobserved value="the record was written before the kill took effect"');
+    else if (!result.landed) emit('observation', 'prepare_phase_unobserved value="the interruption did not land: a record was written before the kill, or the kill was not confirmed"');
     else interrupted = result;
   });
   restoreBulk();
@@ -1364,9 +1384,9 @@ async function interruptCleanup(ui, variant, planted, run) {
   if ((await ui.click(buttonLabelled(`Clean up ${planted.id}`))) === null) return { blocker: 'cleanup-click-failed' };
   const landing = await landInterruption({ label, variant, id: planted.id, service: 'receive-pack', since, expectRemoteRefAfter: false });
   run.killed = true;
-  await killApp(label);
+  const kill = await killApp(label);
   reapStandins(label);
-  return { id: planted.id, variant, ...landing };
+  return { id: planted.id, variant, ...withKillResult(label, landing, kill) };
 }
 
 async function observeCleanup(ui, rec) {
@@ -1400,8 +1420,7 @@ async function observeCleanup(ui, rec) {
   return reading;
 }
 
-async function cleanupStage(run, readings) {
-  const variants = [];
+async function cleanupStage(run, variants) {
   resetRemoteRefs();
   let first = null;
   await segment('cleanup-before-kill', run, async (ui) => {
@@ -1422,16 +1441,18 @@ async function cleanupStage(run, readings) {
   await segment('cleanup-after-relaunch', run, async (ui) => {
     variants.push(await observeCleanup(ui, second));
   });
-  if (variants.length === 2) readings.cleanup = combineVariants(variants);
   resetRemoteRefs();
 }
 
 // -- Sessions. A kill ends a session without a clean DELETE; the next segment
 // creates a NEW session, which is the relaunch under test. --
 
+const sessionOpen = { value: false };
+
 async function segment(name, run, body) {
   emit('gate', `segment-start name=${name}`);
   run.killed = false;
+  sessionOpen.value = true;
   const webdriver = {
     createSession,
     deleteSession: async (baseUrl, sessionId) => {
@@ -1461,6 +1482,7 @@ async function segment(name, run, body) {
       await body(ui, fixture.baseUrl, sessionId);
     },
   });
+  sessionOpen.value = false;
   emit('gate', `segment-end name=${name} status=${status}`);
   if (status !== 0) {
     run.sessionFailed = true;
@@ -1482,9 +1504,33 @@ async function main() {
   const proof = { relaunchProven: false };
   const publish = [];
   const claim = [];
+  const cleanup = [];
   const handoffs = {};
 
   const readings = {};
+  // The matrix as it stands: a phase with fewer readings than variants stays unobserved unless one of
+  // them read a false completion, which is carried so the derive rule can fail it.
+  let summaryPrinted = false;
+  const printSummary = () => {
+    if (summaryPrinted) return;
+    summaryPrinted = true;
+    emit('observation', 'identity_gated value=true');
+    emit('observation', `relaunch_proven value=${proof.relaunchProven}`);
+    for (const [phase, variants] of [['publish', publish], ['claim', claim], ['cleanup', cleanup]]) {
+      if (variants.length > 0) readings[phase] = combineVariants(variants, 2);
+    }
+    for (const line of matrixLines(readings)) emit('observation', line);
+    emit('observation', `handoff_phases_not_run value=${phasesNotRun(readings).join(',')}`);
+  };
+  // Node's default SIGTERM action skips `finally`: the step's `timeout` would lose the matrix. While a
+  // session is open `runScenarioSession`'s own handler tears it down and exits; otherwise exit here.
+  process.on('SIGTERM', () => {
+    printSummary();
+    if (!sessionOpen.value) {
+      emit('blocker', 'terminated: SIGTERM');
+      process.exit(143);
+    }
+  });
   const clearBlocker = (stage) => {
     if (run.blocker !== null) emit('observation', `${stage}_stage_blocker value=${json(run.blocker)}`);
     run.blocker = null;
@@ -1583,17 +1629,11 @@ async function main() {
     await prepareStage(run, readings);
     clearBlocker('prepare');
     run.workspace = receiver;
-    await cleanupStage(run, readings);
+    await cleanupStage(run, cleanup);
   } finally {
     if (run.blocker !== null) emit('blocker', run.blocker);
     disarmAll();
-    emit('observation', 'identity_gated value=true');
-    emit('observation', `relaunch_proven value=${proof.relaunchProven}`);
-    readings.publish = publish.length === 2 ? combineVariants(publish) : unobservedPhase();
-    readings.claim = claim.length === 2 ? combineVariants(claim) : unobservedPhase();
-    for (const line of matrixLines(readings)) emit('observation', line);
-    const notRun = ['prepare', 'import', 'switch', 'cleanup'].filter((phase) => readings[phase]?.observed !== true);
-    emit('observation', `handoff_phases_not_run value=${notRun.join(',')}`);
+    printSummary();
     // A blocker is printed, never an exit code of its own (as VP-S16); only a failed session is one.
     process.exitCode = run.sessionFailed ? 1 : 0;
   }

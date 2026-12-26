@@ -124,41 +124,41 @@ fixture_git() {
   git -c core.hooksPath=/dev/null -c init.defaultBranch=main "$@"
 }
 setup_fixture() {
-  fixture_git init -q "${sender_dir}"
-  git -C "${sender_dir}" config user.name "vp-s17"
-  git -C "${sender_dir}" config user.email "vp-s17@example.invalid"
-  git -C "${sender_dir}" config commit.gpgsign false
-  printf 'a\n' > "${sender_dir}/a.txt"
-  printf 'old\n' > "${sender_dir}/old.txt"
-  printf '*.log\n' > "${sender_dir}/.gitignore"
+  fixture_git init -q "${sender_dir}" || return 1
+  git -C "${sender_dir}" config user.name "vp-s17" || return 1
+  git -C "${sender_dir}" config user.email "vp-s17@example.invalid" || return 1
+  git -C "${sender_dir}" config commit.gpgsign false || return 1
+  printf 'a\n' > "${sender_dir}/a.txt" || return 1
+  printf 'old\n' > "${sender_dir}/old.txt" || return 1
+  printf '*.log\n' > "${sender_dir}/.gitignore" || return 1
   # 600 small tracked files the prepare phase rewrites to widen the window of
   # its candidate build (vp-s17-scenario.mjs writes them back to this content).
-  mkdir -p "${sender_dir}/bulk"
+  mkdir -p "${sender_dir}/bulk" || return 1
   local n
   for n in $(seq 0 599); do
-    printf 'bulk file %s\n' "${n}" > "${sender_dir}/bulk/$(printf 'f%03d' "${n}").txt"
+    printf 'bulk file %s\n' "${n}" > "${sender_dir}/bulk/$(printf 'f%03d' "${n}").txt" || return 1
   done
-  git -C "${sender_dir}" add -A
-  fixture_git -C "${sender_dir}" commit -q -m "base"
-  fixture_git clone -q --bare "${sender_dir}" "${bare_dir}"
-  fixture_git clone -q "${bare_dir}" "${receiver_dir}"
+  git -C "${sender_dir}" add -A || return 1
+  fixture_git -C "${sender_dir}" commit -q -m "base" || return 1
+  fixture_git clone -q --bare "${sender_dir}" "${bare_dir}" || return 1
+  fixture_git clone -q "${bare_dir}" "${receiver_dir}" || return 1
   for clone in "${sender_dir}" "${receiver_dir}"; do
     if git -C "${clone}" remote | grep -qx origin; then
-      git -C "${clone}" remote set-url origin "${ssh_url}"
+      git -C "${clone}" remote set-url origin "${ssh_url}" || return 1
     else
-      git -C "${clone}" remote add origin "${ssh_url}"
+      git -C "${clone}" remote add origin "${ssh_url}" || return 1
     fi
-    git -C "${clone}" config core.sshCommand "${standin} ${marks_dir}"
-    git -C "${clone}" config ssh.variant simple
-    git -C "${clone}" config user.name "vp-s17"
-    git -C "${clone}" config user.email "vp-s17@example.invalid"
-    git -C "${clone}" config commit.gpgsign false
+    git -C "${clone}" config core.sshCommand "${standin} ${marks_dir}" || return 1
+    git -C "${clone}" config ssh.variant simple || return 1
+    git -C "${clone}" config user.name "vp-s17" || return 1
+    git -C "${clone}" config user.email "vp-s17@example.invalid" || return 1
+    git -C "${clone}" config commit.gpgsign false || return 1
   done
-  fixture_git -C "${sender_dir}" fetch -q origin
-  git -C "${sender_dir}" branch -q --set-upstream-to=origin/main main
+  fixture_git -C "${sender_dir}" fetch -q origin || return 1
+  git -C "${sender_dir}" branch -q --set-upstream-to=origin/main main || return 1
   # Start the scenario from an empty stand-in log: the setup fetch is not part of any phase.
-  : > "${marks_dir}/standin.log"
-  rm -f "${marks_dir}"/standin-*.pid
+  : > "${marks_dir}/standin.log" || return 1
+  rm -f "${marks_dir}"/standin-*.pid || return 1
 }
 if ! setup_fixture; then
   echo "gate=fixture-setup-failed"
@@ -174,29 +174,29 @@ setup_memory_fixture() {
   local remote="${scratch_root}/memory-remote.git"
   local repo="${scratch_root}/memory"
   local other="${scratch_root}/memory-other"
-  fixture_git init -q --bare -b main "${remote}"
-  fixture_git init -q -b main "${repo}"
+  fixture_git init -q --bare -b main "${remote}" || return 1
+  fixture_git init -q -b main "${repo}" || return 1
   for dir in "${repo}"; do
-    git -C "${dir}" config user.name "vp-s17"
-    git -C "${dir}" config user.email "vp-s17@example.invalid"
-    git -C "${dir}" config commit.gpgsign false
+    git -C "${dir}" config user.name "vp-s17" || return 1
+    git -C "${dir}" config user.email "vp-s17@example.invalid" || return 1
+    git -C "${dir}" config commit.gpgsign false || return 1
   done
-  printf 'memory\n' > "${repo}/README.md"
-  git -C "${repo}" add -A
-  fixture_git -C "${repo}" commit -q -m "initial"
-  git -C "${repo}" remote add origin "${remote}"
-  fixture_git -C "${repo}" push -q -u origin main
-  fixture_git clone -q "${remote}" "${other}"
-  git -C "${other}" config user.name "vp-s17-other"
-  git -C "${other}" config user.email "vp-s17-other@example.invalid"
-  git -C "${other}" config commit.gpgsign false
-  mkdir -p "${other}/.engram"
-  printf '{"version":1,"chunks":[{"id":"e5f6a7b8"}]}\n' > "${other}/.engram/manifest.json"
-  git -C "${other}" add -A
-  fixture_git -C "${other}" commit -q -m "another device"
-  fixture_git -C "${other}" push -q origin main
-  mkdir -p "${ENGRAM_DATA_DIR}/fake"
-  rm -f "${ENGRAM_DATA_DIR}/fake/mode" "${ENGRAM_DATA_DIR}/fake/calls.jsonl" "${ENGRAM_DATA_DIR}/fake/imported"
+  printf 'memory\n' > "${repo}/README.md" || return 1
+  git -C "${repo}" add -A || return 1
+  fixture_git -C "${repo}" commit -q -m "initial" || return 1
+  git -C "${repo}" remote add origin "${remote}" || return 1
+  fixture_git -C "${repo}" push -q -u origin main || return 1
+  fixture_git clone -q "${remote}" "${other}" || return 1
+  git -C "${other}" config user.name "vp-s17-other" || return 1
+  git -C "${other}" config user.email "vp-s17-other@example.invalid" || return 1
+  git -C "${other}" config commit.gpgsign false || return 1
+  mkdir -p "${other}/.engram" || return 1
+  printf '{"version":1,"chunks":[{"id":"e5f6a7b8"}]}\n' > "${other}/.engram/manifest.json" || return 1
+  git -C "${other}" add -A || return 1
+  fixture_git -C "${other}" commit -q -m "another device" || return 1
+  fixture_git -C "${other}" push -q origin main || return 1
+  mkdir -p "${ENGRAM_DATA_DIR}/fake" || return 1
+  rm -f "${ENGRAM_DATA_DIR}/fake/mode" "${ENGRAM_DATA_DIR}/fake/calls.jsonl" "${ENGRAM_DATA_DIR}/fake/imported" || return 1
   export VP001_S17_MEMORY_REPO="${repo}"
   export VP001_S17_MEMORY_REMOTE="${remote}"
   export VP001_S17_FAKE_ENGRAM="${fake_engram_path}"
