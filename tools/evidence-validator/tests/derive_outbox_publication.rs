@@ -259,8 +259,10 @@ fn failures_are_checked_in_the_documented_order() {
 
 #[test]
 fn a_demonstrated_failure_outranks_missing_proofs() {
-    let mut observations = OutboxPublicationObservations::default();
-    observations.trust_elevated = true;
+    let observations = OutboxPublicationObservations {
+        trust_elevated: true,
+        ..OutboxPublicationObservations::default()
+    };
     assert_eq!(
         derive_outbox_publication(observations),
         (Outcome::Fail, OutboxPublicationObservedState::TrustElevated)
