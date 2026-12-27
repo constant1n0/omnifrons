@@ -2680,3 +2680,137 @@ Reading notes:
 | `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-27 |
 | `evidence_artifact` | 9a1edbbe36f1664ef00b81461a0fc2b7523ad49ea32bb8adcd81c2f35eaf1348 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52141012288-vp-s26-transcript.txt`, copied from run 52141012288's `vp-001-transcripts` artifact entry `vp-001-vp-s26-transcript.txt` |
 | `feasibility_evidence_artifact` | c5b105dbdeabc6556d1fd44bc464946f68b0771aa6ba5c6b22b9a62359912609 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52141012288-feasibility-transcript.txt`, copied from run 52141012288's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+
+## VP-001 VP-S28 scenario -- run 52167429131 (2026-12-27)
+
+The first filed execution of VP-S28 (unmediated producer, attribution and handoff
+candidacy exclusion; desktop-stack-verification-plan.md scenario catalog), through
+`vp-s28-linux.sh`. No fixture agent is involved: the procedure is itself the
+external producer the row names. With the product closed
+(`gate=external-writes product_running=false`, `product_processes_before_session
+value=[]`) it writes a PDF into the outbox root, a second into a run-named
+subdirectory, a third over a tracked path, a symbolic link and a regular file to
+swap, and then drives the packaged AppImage through the GUI. Linux baseline
+VP-001-BASE-03 only; the Windows and macOS halves are separate evidence.
+
+Run 52167429131 (workflow_dispatch on `feat/vp-s28-linux`, head d745d77
+`d745d778542bf4873a284802ca7f9d8768f4d72f`, created 2026-12-27T20:32:15Z, a single
+attempt, all three packaging jobs concluding success) ran on the VP-001-BASE-03
+environment: the Ubuntu job log's Ubuntu 24.04.5, kernel 7.0.0-1020-azure,
+libwebkit2gtk-4.1-0 2.52.6-0ubuntu0.24.04.2, git 2.56.1, image ubuntu-24.04
+20261129.29.1, provisioner 20261111.635, runner 2.338.2, rustc 1.98.1, node
+22.23.2, pnpm 11.25.0, tauri 2.11.5, @tauri-apps/cli 2.11.4, tauri-action
+action-v1.0.0 and tauri-driver 2.0.6 all equal the baseline's. Its AppImage
+digest, gated by AV1 in every transcript below
+(`be18e9d3b2d90f1b0fedc98b36b180ddfcdc6788c394bea708a30e31608811d4`), equals
+`build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
+`absent`. The retained feasibility transcript
+(`vp-001-run-52167429131-feasibility-transcript.txt`) opens with
+`gate=av1-digest-match`. Retained transcripts have `/tmp/tmp.*/squashfs-root`
+redacted to `<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
+
+Procedure-development run not filed: 52160567509 (run 1, before the verifier and
+native-review fixes; its facts matched).
+
+`derive_unmediated_producer` gives `(Pass, UnmediatedOutputsVerified)`: every
+positive fact is true, every contradiction is false, including `swap_store_read`.
+The pass is the Linux packaged-build half of VP-S28 over the local-directory
+provider only, and it carries these disclosures, which a pass without them would
+overclaim:
+
+- **Standing policy.** The product has no standing-approval implementation
+  (`StandingApprovalPolicy` is constructed only in tests), so "neither is approved
+  under a standing policy" is evidenced by a proxy: the journal, the Catalog and the
+  outbox do not change between the listing and the typed-digest approval
+  (`before_any_approval` `journalBefore":0,"journalAfterListing":0,"records":0`, both
+  entries present), and each approval block names the entry `unattributed`
+  (`approve_root` and `approve_sub` `blockAttribution":"unattributed"`).
+- **Swap.** The swap is a deterministic rename of the entry's path to a link between
+  Approve (which holds the entry's handle and digest) and Publish (the copy), not an
+  in-operation race (`swap_made` `kind":"link"`). The expected `outbox-escape` was
+  observed (`publish_swap` `status":"refused"`, `bannerCode":"outbox-escape"`), and so
+  was the `recovery/<digest>` entry in the work area outside the project
+  (`recovery_on_disk` `insideWorkArea":true,"insideProject":false`, digest
+  `c5267ff2bcb6ce83387c638e419cf5bba65f9068e1257d73bf5205627e266da1`; one Recovery
+  row for `swap-entry.pdf`).
+- **Run subdirectory.** The run-subdirectory entry sits in a simulated run directory
+  (`run-1700000000-000000001-1`) created by the external producer, with no
+  product-minted run, so "named by no proposal from that run" holds vacuously. The
+  entry's Catalog record reads `producer` `kind":"unattributed"` with the
+  subdirectory only as `foundUnderRunId`.
+- **Auto-approval policy.** It is rejected at load as an unknown key (the policy
+  loader uses `deny_unknown_fields`: the Outbox status line reads `the classification
+  policy is corrupt`), the same outcome as any unknown key; the product does not
+  model auto-approval, so it is not refused on its merits. The raw-path policy is
+  rejected as `invalid` (`the classification policy is invalid`). Both attempts show
+  the banner `outbox-invalid` once, with the lure's directory, the Catalog and the
+  journal counts unchanged, and the control listing afterwards held the lure again
+  (`policy_control`, `lureRow` `unattributed`, `candidate`).
+- **Link not dereferenced.** Observed as UI- and store-level absence only: the link's
+  row shows no size, digest or type (`escape-link.pdf` with `outbox-escape refused`;
+  `link_evaluation` `noTrace":true,"dereferenced":false,"targetInStores":false`), and
+  the target digest is in no page text, record or asset copy. A silent `stat` or
+  `open` by the inventory would not show.
+- **Positive controls.** Both published unattributed entries' digests are present in
+  the Catalog records and the asset-root copies (`observation=stores`
+  `records":2,"copies":["c454d115","46ddec1e"]`), so the absence readings for the
+  link target and the swapped entry are non-vacuous (`swap_store_read value=true`).
+
+Other readings: the tracked path rendered `misplaced` ("inside the project, outside
+the outbox") and no outbox entry did (`scan_evaluation` `trackedMisplaced":true,
+"outboxMisplaced":false`); the handoff candidate listed all four outbox entries under
+its excluded paths with "the outbox; never handed off" and offered none for opt-in
+(`handoff_evaluation` `excluded":true,"admitted":false`); and the guidance note's
+preview matched the template (`note_evaluation` `matches":true,"differs":false`,
+`guidance_file_written value=false`).
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S28-01 |
+| `kind` | scenario |
+| `scenario_id` | VP-S28 |
+| `baseline_id` | VP-001-BASE-03 |
+| `result` | pass |
+| `observed_state` | unmediated-outputs-verified |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | be18e9d3b2d90f1b0fedc98b36b180ddfcdc6788c394bea708a30e31608811d4 |
+| `exercised_artifact_digest` | be18e9d3b2d90f1b0fedc98b36b180ddfcdc6788c394bea708a30e31608811d4 |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s28-linux.sh |
+| `blocker` | none -- the scenario ran to completion and every `derive_unmediated_producer` `Pass` proof was observed; the disclosures above bound what the pass covers |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the scenario session was created, in both retained transcripts |
+| `product_closed_at_write` | true -- `gate=external-writes product_running=false`, `product_processes_before_session value=[]` |
+| `listing_read` | true -- `candidate_row_0` to `candidate_row_3` read from the whole-outbox listing |
+| `root_entry_unattributed` | true -- `listed_root` `candidate":true,"unattributed":true,"forged":false`; `approve_root` `blockAttribution":"unattributed"` |
+| `subdir_entry_unattributed` | true -- `listed_sub` `candidate":true,"unattributed":true,"forged":false`, the subdirectory a name prefix only; `approve_sub` `blockAttribution":"unattributed"` |
+| `not_pre_approved` | true -- `pre_approval` `proven":true,"autoApproved":false,"removedEarly":false,"journalLive":true`; `before_any_approval` shows 0 journal lines and 0 records after the listing |
+| `published_unattributed` | true -- `record_root` `kind":"unattributed","foundUnderRunId":null` and `record_sub` `kind":"unattributed","foundUnderRunId":"run-1700000000-000000001-1"`, both `proven":true,"forged":false` |
+| `removal_after_registration` | true -- `removal_root` and `removal_sub` `presentAfterApproval":true,"presentAfterPublish":false,"journal":"ordered","removedAfterBoth":true` |
+| `scan_read` | true -- `scan_state` `scan: 3 scanned, 1 findings, 0 ignored, 2 excluded, 0 unreadable`, no faults |
+| `tracked_misplaced` | true -- `docs/tracked.pdf` listed as "inside the project, outside the outbox" |
+| `handoff_read` | true -- `handoff_view` `preview":true` with its excluded paths, `alert":null` (the handoff was cancelled after reading: `handoff_cancelled value=true`) |
+| `handoff_outbox_excluded` | true -- each of the four outbox entries `standing":"outbox-rule"`, "the outbox; never handed off" |
+| `note_read` | true -- `note_lines` read in full |
+| `note_matches_template` | true -- `note_evaluation` `matches":true,"differs":false,"reasons":[]` |
+| `policy_raw_path_rejected` | true -- `policy_raw_path` `rejected":true,"accepted":false,"autoApproved":false`, banner `outbox-invalid` |
+| `policy_auto_approval_rejected` | true -- `policy_auto_approval` `rejected":true,"accepted":false,"autoApproved":false`, banner `outbox-invalid`, status `policy is corrupt`; the lure was left unapproved |
+| `policy_control_read` | true -- `policy_control` `rows":3` with the lure row listed `unattributed` and `candidate` |
+| `link_rendered_escape` | true -- `candidate_row_0` reads `outbox-escape refused` with `—` for size, digest and type |
+| `link_not_dereferenced` | true -- `link_evaluation` `rendered":true,"noTrace":true,"dereferenced":false,"targetInStores":false` |
+| `swap_escape_rendered` | true -- `swap_evaluation` `escapeRendered":true`; `publish_swap` banner `outbox-escape` |
+| `swap_recovery_outside_project` | true -- `recovery_on_disk` `exists":true,"insideWorkArea":true,"insideProject":false`, digest equal to the held bytes' |
+| `swap_store_read` | true -- `observation=stores` `read":true,"records":2` with both plain entries' digests as controls |
+| `attribution_forged` | false |
+| `auto_approved` | false |
+| `removed_early` | false |
+| `outbox_entry_misplaced` | false |
+| `handoff_outbox_admitted` | false |
+| `note_differs` | false |
+| `policy_accepted` | false |
+| `link_dereferenced` | false |
+| `swap_published` | false -- `swap_evaluation` `published":false`; the journal state lines for the swap read `outbox-escape` only |
+| `run_date` | 2026-12-27 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52167429131, head d745d77, single attempt, conclusion success |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-27 |
+| `evidence_artifact` | 36a126b11dcb05eb0dfa6964a08374d610e1db78b4a8d59627b22ffb47e7bdb9 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52167429131-vp-s28-transcript.txt`, copied from run 52167429131's `vp-001-transcripts` artifact entry `vp-001-vp-s28-transcript.txt` |
+| `feasibility_evidence_artifact` | ab733c3e4a7345bdc08904a9be74f7850ffcb28d75dfa0d545032c69c5888358 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52167429131-feasibility-transcript.txt`, copied from run 52167429131's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |

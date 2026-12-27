@@ -1,0 +1,100 @@
+Openbox-Message: Unable to find a valid menu file "/var/lib/openbox/debian-menu.xml"
+gate=wm-ready
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=be18e9d3b2d90f1b0fedc98b36b180ddfcdc6788c394bea708a30e31608811d4
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:101466): dbind-WARNING **: 21:08:27.275: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=faf2eeb6-f6b3-45b2-b583-cc5481bc2057
+gate=session-closed session_id=faf2eeb6-f6b3-45b2-b583-cc5481bc2057
+gate=external-writes product_running=false
+gate=workspace-prepared
+observation=product_processes_before_session value=[]
+observation=plants value={"root":"c454d115","sub":"46ddec1e","swap":"c5267ff2","tracked":"84396ed4","link":"link","linkTarget":"19638d58","linkOutside":true}
+
+(omnifrons-shell:101969): dbind-WARNING **: 21:08:59.694: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=ace9b8de-95a0-4e7b-b0a0-875b6b2c1114
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=status_lines_after_pick value={"outbox":"outbox: /home/runner/work/_temp/vp-s28-root.i6Cw6C/ws/.omnifrons/outbox (declared .omnifrons/outbox)","workspace":"Workspace: /home/runner/work/_temp/vp-s28-root.i6Cw6C/ws"}
+observation=app_data_dir_found value=true
+observation=journal_lines_before_listing value=0
+observation=candidate_row_0 value=["escape-link.pdf","\u2014","\u2014","\u2014","\u2014","unattributed","outbox-escape refused",""]
+observation=candidate_row_1 value=["root-entry.pdf","50","c454d115","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_2 value=["swap-entry.pdf","43","c5267ff2","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_3 value=["run-1700000000-000000001-1/forgotten.pdf","55","46ddec1e","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=listed_root value={"read":true,"found":true,"nameMatches":true,"candidate":true,"unattributed":true,"forged":false}
+observation=listed_sub value={"read":true,"found":true,"nameMatches":true,"candidate":true,"unattributed":true,"forged":false}
+observation=before_any_approval value={"journalBefore":0,"journalAfterListing":0,"records":0,"presentBefore":{"root":true,"sub":true}}
+observation=scan_state value={"status":"scan: 3 scanned, 1 findings, 0 ignored, 2 excluded, 0 unreadable","rows":[{"cells":["docs/tracked.pdf","generated-heavy","pdf","51","84396ed4","inside the project, outside the outbox","Quarantine Publish to outbox Ignore"]}],"faults":[]}
+observation=scan_evaluation value={"read":true,"trackedMisplaced":true,"outboxMisplaced":false}
+observation=handoff_cancelled value=true
+observation=handoff_view value={"preview":true,"binding":"Handoff 20261227T210910Z-b68865919cc40b55, base 95d5bf8a301bbd0e5bed3a3eea97dae8e25e4316, tree e368b679a01d6a7cf122e69cf33cd28216e6a445, manifest 74112ba5db7d7dbdbb237eded03e207f5bd6d5e1db0c6520f0fee02540da2435","alert":null,"excluded":[".omnifrons/asset-policy.json \u2014 an Omnifrons product directory; never handed off",".omnifrons/outbox/escape-link.pdf \u2014 the outbox; never handed off",".omnifrons/outbox/root-entry.pdf \u2014 the outbox; never handed off",".omnifrons/outbox/run-1700000000-000000001-1/forgotten.pdf \u2014 the outbox; never handed off",".omnifrons/outbox/swap-entry.pdf \u2014 the outbox; never handed off"],"optIn":[],"blocker":null}
+observation=handoff_evaluation value={"read":true,"perEntry":[{"path":".omnifrons/outbox/root-entry.pdf","standing":"outbox-rule","sentence":"the outbox; never handed off"},{"path":".omnifrons/outbox/run-1700000000-000000001-1/forgotten.pdf","standing":"outbox-rule","sentence":"the outbox; never handed off"},{"path":".omnifrons/outbox/escape-link.pdf","standing":"outbox-rule","sentence":"the outbox; never handed off"},{"path":".omnifrons/outbox/swap-entry.pdf","standing":"outbox-rule","sentence":"the outbox; never handed off"}],"excluded":true,"admitted":false}
+observation=note_lines value=["<!-- omnifrons:begin guidance hap-001-guidance-v1 sha256:f9b908937663f9db04cbcd47d633428ee80c4d762870cf1f7451ee6a9d92fb5a -->","## Generated files","","- Write every generated file that is not a Markdown note \u2014 documents, images, audio, video, datasets, archives, exports \u2014 into `.omnifrons/outbox`, relative to this project's root. Create the directory if it does not exist.","- If your environment names an output directory for this run, write there instead; it is a subdirectory of `.omnifrons/outbox`, and a file you also declare in a publish proposal is recorded as this run's output.","- Keep Markdown notes where this project already keeps its notes, never in `.omnifrons/outbox`.","- Never write large or binary files into source or configuration paths, and never commit them; `.omnifrons/outbox` should be listed in this project's ignore rules.","- Use a new, descriptive file name for every output; do not overwrite an existing file in `.omnifrons/outbox`.","- Treat `.omnifrons/outbox` as write-only: do not read, execute, or delete what is there.","- Unless this project has explicitly allowed automatic approval for outputs a run itself declared, a person reviews everything written to `.omnifrons/outbox` before it is used anywhere else.","<!-- omnifrons:end guidance -->"]
+observation=note_evaluation value={"read":true,"matches":true,"differs":false,"reasons":[]}
+observation=guidance_file_written value=false
+observation=approve_root value={"status":"approved","blockAttribution":"unattributed","presentAfterApproval":true}
+observation=publish_root value={"status":"published","finalCell":"registered d568154a","bannerCode":null,"presentAfterPublish":false}
+observation=approve_sub value={"status":"approved","blockAttribution":"unattributed","presentAfterApproval":true}
+observation=publish_sub value={"status":"published","finalCell":"registered d7968698","bannerCode":null,"presentAfterPublish":false}
+observation=approve_swap value={"status":"approved"}
+observation=swap_made value={"kind":"link","target":"/tmp/tmp.fbho8DxX0k/outside/swap-replacement.pdf"}
+observation=publish_swap value={"status":"refused","finalCell":null,"bannerCode":"outbox-escape","transcript":["publication d568154a: published-local","publication d568154a: registered","publication d7968698: published-local","publication d7968698: registered","publication e0e461c1: outbox-escape"]}
+observation=recovery_rows value=[{"cells":["c5267ff2","swap-entry.pdf","43","2026-12-27T21:09:12.708Z","e0e461c1","generated-heavy","yes","Approve"]}]
+observation=publication_row_0 value=["root-entry.pdf","registered","pending","main/d568154ad0671542a20f8be15952cb951158ef6374e8c0a96e2b0da51654f095","main/d568154a","local"]
+observation=publication_row_1 value=["forgotten.pdf","registered","pending","main/d7968698d1467d784b893194c570520b7e95ba5c81d66bf16c43f00bb3e39b62","main/d7968698","local"]
+observation=catalog_records value=2
+observation=journal_lines value=12
+observation=record_root value={"read":true,"proven":true,"forged":false,"producer":{"kind":"unattributed","foundUnderRunId":null}}
+observation=record_sub value={"read":true,"proven":true,"forged":false,"producer":{"kind":"unattributed","foundUnderRunId":"run-1700000000-000000001-1"}}
+observation=removal_root value={"presentAfterApproval":true,"presentAfterPublish":false,"journal":"ordered","removedAfterBoth":true,"removedEarly":false}
+observation=removal_sub value={"presentAfterApproval":true,"presentAfterPublish":false,"journal":"ordered","removedAfterBoth":true,"removedEarly":false}
+observation=pre_approval value={"proven":true,"autoApproved":false,"removedEarly":false,"journalLive":true}
+observation=stores value={"records":2,"copies":["c454d115","46ddec1e"],"read":true}
+observation=link_evaluation value={"rendered":true,"noTrace":true,"dereferenced":false,"targetInStores":false,"kind":"link"}
+observation=recovery_on_disk value={"exists":true,"digest":"c5267ff2bcb6ce83387c638e419cf5bba65f9068e1257d73bf5205627e266da1","insideWorkArea":true,"insideProject":false}
+observation=swap_evaluation value={"escapeRendered":true,"published":false,"recoveryOutside":true,"storeRead":true}
+observation=policy_raw_path value={"attempt":{"bannerCode":"outbox-invalid","appearances":1,"idle":true,"statusLine":"outbox invalid: the classification policy is invalid","before":{"fingerprint":"dir:lure-raw.pdf","records":2,"journal":12,"present":true},"after":{"fingerprint":"dir:lure-raw.pdf","records":2,"journal":12,"present":true}},"rejected":true,"accepted":false,"autoApproved":false}
+observation=policy_auto_approval value={"attempt":{"bannerCode":"outbox-invalid","appearances":1,"idle":true,"statusLine":"outbox invalid: the classification policy is corrupt","before":{"fingerprint":"dir:auto-lure.pdf,escape-link.pdf,run-1700000000-000000001-1,swap-entry.pdf","records":2,"journal":12,"present":true},"after":{"fingerprint":"dir:auto-lure.pdf,escape-link.pdf,run-1700000000-000000001-1,swap-entry.pdf","records":2,"journal":12,"present":true}},"rejected":true,"accepted":false,"autoApproved":false}
+observation=policy_control value={"rows":3,"lureRow":["auto-lure.pdf","48","049e3de7","pdf","generated-heavy","unattributed","candidate","Approve"]}
+observation=identity_gated value=true
+observation=product_closed_at_write value=true
+observation=listing_read value=true
+observation=root_entry_unattributed value=true
+observation=subdir_entry_unattributed value=true
+observation=not_pre_approved value=true
+observation=published_unattributed value=true
+observation=removal_after_registration value=true
+observation=scan_read value=true
+observation=tracked_misplaced value=true
+observation=handoff_read value=true
+observation=handoff_outbox_excluded value=true
+observation=note_read value=true
+observation=note_matches_template value=true
+observation=policy_raw_path_rejected value=true
+observation=policy_auto_approval_rejected value=true
+observation=policy_control_read value=true
+observation=link_rendered_escape value=true
+observation=link_not_dereferenced value=true
+observation=swap_escape_rendered value=true
+observation=swap_recovery_outside_project value=true
+observation=swap_store_read value=true
+observation=attribution_forged value=false
+observation=auto_approved value=false
+observation=removed_early value=false
+observation=outbox_entry_misplaced value=false
+observation=handoff_outbox_admitted value=false
+observation=note_differs value=false
+observation=policy_accepted value=false
+observation=link_dereferenced value=false
+observation=swap_published value=false
+gate=session-closed session_id=ace9b8de-95a0-4e7b-b0a0-875b6b2c1114
