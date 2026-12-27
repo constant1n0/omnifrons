@@ -87,12 +87,18 @@ bookmarks_file="${HOME}/.config/gtk-3.0/bookmarks"
 bookmarks_backup=""
 bookmarks_seeded="0"
 cleanup() {
-  rm -rf "${scratch_root}"
+  # The caller's bookmarks first, and nothing here may abort the rest: a
+  # workspace that cannot be removed (a leftover process still writing in
+  # it) must never leave the seeded bookmark in the caller's file.
+  set +e
   if [[ -n "${bookmarks_backup}" ]]; then
     mv -f "${bookmarks_backup}" "${bookmarks_file}"
   elif [[ "${bookmarks_seeded}" == "1" ]]; then
     rm -f "${bookmarks_file}"
   fi
+  # `scratch_root` is the `mktemp -d` result above, never a caller value.
+  rm -rf "${scratch_root}"
+  return 0
 }
 trap cleanup EXIT
 

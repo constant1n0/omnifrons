@@ -140,3 +140,49 @@ test('a scenario that outlives its bound becomes gate=scenario-killed, never a s
   assert.equal(result.status, 1);
   assert.match(result.stdout, /gate=scenario-(timeout|killed)/);
 });
+
+// Leaves a read-only directory inside the workspace, so removing the
+// scratch workspace fails for a non-root caller.
+const UNREMOVABLE_SCENARIO_BODY = `
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const workspaceDir = process.argv[5];
+mkdirSync(join(workspaceDir, 'locked'));
+writeFileSync(join(workspaceDir, 'locked', 'file'), 'x');
+chmodSync(join(workspaceDir, 'locked'), 0o500);
+process.stdout.write('stub=workspace-path value=' + workspaceDir + '\\n');
+`;
+
+test('the bookmarks are restored even when the scratch workspace cannot be removed', LINUX_ONLY, () => {
+  const original = 'file:///home/someone/Documents Documents\n';
+  const dir = mkdtempSync(join(tmpdir(), 'vp-s22-trap-'));
+  let workspace = null;
+  try {
+    copyFileSync(join(HERE, 'vp-s22-linux.sh'), join(dir, 'vp-s22-linux.sh'));
+    copyFileSync(join(HERE, 'leg-status.sh'), join(dir, 'leg-status.sh'));
+    writeFileSync(join(dir, 'vp-s6-linux.sh'), `#!/usr/bin/env bash\n${AV_PASS}\n`, { mode: 0o755 });
+    writeFileSync(join(dir, 'vp-s22-scenario.mjs'), `${UNREMOVABLE_SCENARIO_BODY}\n`);
+    writeFileSync(join(dir, 'artifact.AppImage'), '');
+    writeFileSync(join(dir, 'fixture-agent'), '', { mode: 0o755 });
+    const bookmarksPath = join(dir, '.config', 'gtk-3.0', 'bookmarks');
+    mkdirSync(dirname(bookmarksPath), { recursive: true });
+    writeFileSync(bookmarksPath, original);
+    const result = spawnSync('bash', [join(dir, 'vp-s22-linux.sh'), join(dir, 'artifact.AppImage'), DIGEST, join(dir, 'fixture-agent')], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: dir, VP001_AV_TIMEOUT: '1s', VP001_SCENARIO_TIMEOUT: '30s' },
+      timeout: 30_000,
+    });
+    workspace = /stub=workspace-path value=(.*)/.exec(result.stdout)?.[1] ?? null;
+    assert.equal(readFileSync(bookmarksPath, 'utf8'), original, 'the caller\'s bookmarks are restored first');
+  } finally {
+    if (workspace !== null) {
+      try {
+        chmodSync(join(workspace, 'locked'), 0o700);
+      } catch {
+        // Already removed (a root caller can remove it).
+      }
+      rmSync(dirname(workspace), { recursive: true, force: true });
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

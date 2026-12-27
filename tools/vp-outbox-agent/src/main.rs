@@ -209,7 +209,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, manifest_json, parse_mode, plan, proposal_line, sha256_hex};
+    use super::{
+        MODE_FILE_NAME, Mode, manifest_json, mode_from_dir, parse_mode, plan, proposal_line,
+        sha256_hex,
+    };
 
     #[test]
     fn the_mode_names_are_closed_and_unknown_names_are_refused() {
@@ -298,5 +301,58 @@ mod tests {
         assert_eq!(listed[0]["name"], files[0].name.as_str());
         assert_eq!(listed[0]["sha256"], sha256_hex(&files[0].content).as_str());
         assert_eq!(listed[0]["size"], files[0].content.len());
+    }
+
+    /// A scratch directory under the system temp dir, unique to this test,
+    /// removed when dropped.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("vp-outbox-agent-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("scratch directory");
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn an_absent_mode_file_selects_the_default_mode() {
+        let scratch = Scratch::new("absent");
+        assert_eq!(mode_from_dir(&scratch.0), Ok(Mode::default()));
+    }
+
+    #[test]
+    fn a_mode_file_names_the_mode_even_with_surrounding_whitespace() {
+        let scratch = Scratch::new("valid");
+        std::fs::write(scratch.0.join(MODE_FILE_NAME), "s22-publish\n").expect("write");
+        assert_eq!(mode_from_dir(&scratch.0), Ok(Mode::S22Publish));
+    }
+
+    #[test]
+    fn an_unknown_mode_is_an_error_never_the_default() {
+        let scratch = Scratch::new("unknown");
+        std::fs::write(scratch.0.join(MODE_FILE_NAME), "no-such-mode\n").expect("write");
+        assert!(mode_from_dir(&scratch.0).is_err());
+        std::fs::write(scratch.0.join(MODE_FILE_NAME), "").expect("write");
+        assert!(
+            mode_from_dir(&scratch.0).is_err(),
+            "an empty file names no mode"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_mode_file_is_an_error_never_the_default() {
+        let scratch = Scratch::new("unreadable");
+        // A directory where the file should be: present but not readable as text.
+        std::fs::create_dir(scratch.0.join(MODE_FILE_NAME)).expect("mkdir");
+        assert!(mode_from_dir(&scratch.0).is_err());
     }
 }

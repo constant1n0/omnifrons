@@ -42,7 +42,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import { runScenarioSession, withDeadline } from './scenario-session.mjs';
 import {
@@ -84,6 +84,8 @@ const RUN_TIMEOUT_MS = 40_000;
 const STEP_TIMEOUT_MS = 20_000;
 const PUBLISH_TIMEOUT_MS = 30_000;
 const MANIFEST_TIMEOUT_MS = 5_000;
+/** How long the other Candidates rows get to appear once the report row is there. */
+const INVENTORY_SETTLE_MS = 3_000;
 
 const ADAPTER_ID = 'stream-json-cli';
 const AGENT_SECTION = "//section[@aria-label='Agent']";
@@ -122,8 +124,11 @@ const SELECT_CONTROLS_SCRIPT = `
   adapterSelect.value = arguments[0];
   adapterSelect.dispatchEvent(new Event('change', { bubbles: true }));
   const approvalSelect = document.querySelector('#agent-approval');
-  if (approvalSelect.options.length === 0) { return 'no-approval-option'; }
-  approvalSelect.selectedIndex = approvalSelect.options.length - 1;
+  // The fixture's own approval: the last option naming its file, never just
+  // the last option (approvals from an earlier scenario may be listed).
+  const own = Array.from(approvalSelect.options).filter((option) => option.value !== '' && option.text.includes(arguments[1]));
+  if (own.length === 0) { return 'no-approval-option'; }
+  approvalSelect.selectedIndex = own[own.length - 1].index;
   approvalSelect.dispatchEvent(new Event('change', { bubbles: true }));
   return approvalSelect.value;
 `;
@@ -150,6 +155,14 @@ const CLICK_ROW_BUTTON_SCRIPT = `
   button.scrollIntoView({ block: 'center' });
   button.click();
   return 'clicked';
+`;
+
+// Whether a Candidates row's named button is there and enabled, without clicking it.
+const PROBE_ROW_BUTTON_SCRIPT = `
+  const section = document.querySelector('section[aria-label="Candidates"]');
+  const row = section ? section.querySelectorAll('tbody tr')[arguments[0]] : null;
+  const button = row ? Array.from(row.querySelectorAll('button')).find((node) => node.textContent.trim() === arguments[1]) : null;
+  return button && !button.disabled ? 'ready' : 'absent';
 `;
 
 const APPROVAL_BLOCK_SCRIPT = `
@@ -236,6 +249,9 @@ async function pickWorkspace(baseUrl, sessionId, workspaceDir) {
 }
 
 async function approveFixture(baseUrl, sessionId, fixturePath) {
+  // The list may already hold approvals from an earlier scenario on this
+  // runner: the fixture's own approval is the one that makes it grow.
+  const countBefore = (await executeScript(baseUrl, sessionId, APPROVALS_COUNT_SCRIPT, [])) ?? 0;
   const pickButton = await waitForElement(
     baseUrl,
     sessionId,
@@ -273,13 +289,10 @@ async function approveFixture(baseUrl, sessionId, fixturePath) {
   );
   await clickElement(baseUrl, sessionId, approveButton);
 
-  const approved = await waitForElement(
-    baseUrl,
-    sessionId,
-    'xpath',
-    "//ul[@aria-label='Approvals list']/li",
-    CHOOSER_TIMEOUT_MS,
-  );
+  const approved = await pollUntil(async () => {
+    const count = await executeScript(baseUrl, sessionId, APPROVALS_COUNT_SCRIPT, []);
+    return Number.isInteger(count) && count > countBefore ? count : null;
+  }, CHOOSER_TIMEOUT_MS);
   return approved === null ? { ok: false, blocker: 'approval-confirmation-timeout' } : { ok: true };
 }
 
@@ -353,7 +366,7 @@ const PUBLISHED_CELL = /^(registered|published-local|registration-pending|provid
  * throws for a product refusal; the returned `status` says how far it got.
  * `afterApproval` runs after the approval and before Publish is clicked.
  */
-async function publishFile({ baseUrl, sessionId, entry, afterApproval }) {
+async function publishFile({ baseUrl, sessionId, entry, afterApproval, progress }) {
   const call = (label, promise) => withDeadline(promise, label);
   const readRows = () => call('read-rows', executeScript(baseUrl, sessionId, CANDIDATE_ROWS_SCRIPT, []));
   const rowOf = async () => findCandidateRow(await readRows(), { sha256: entry.sha256, raw: entry.name });
@@ -373,6 +386,7 @@ async function publishFile({ baseUrl, sessionId, entry, afterApproval }) {
     return parsed.sha256 === entry.sha256 && parsed.sha256Short !== null ? parsed : null;
   }, STEP_TIMEOUT_MS);
   if (block === null) return { status: 'approval-block-timeout', row, block: null, finalCell: null };
+  progress.block = block;
   const input = await findElement(baseUrl, sessionId, 'css selector', '#agent-approval-confirm-input');
   await sendKeysToElement(baseUrl, sessionId, input, block.sha256Short);
   const approved = await pollUntil(async () => {
@@ -380,8 +394,15 @@ async function publishFile({ baseUrl, sessionId, entry, afterApproval }) {
     return result === 'clicked' ? result : null;
   }, STEP_TIMEOUT_MS);
   if (approved === null) return { status: 'approve-publication-timeout', row, block, finalCell: null };
-  // Nothing publishes until Publish is clicked, so the entry is still where
-  // the run left it; this is the "present before" half of the removal check.
+  // The Publish button appears once the approval has completed. Only then is
+  // the entry sampled (the "present before" half of the removal check): a
+  // product that removed it while approving cannot pass, and nothing
+  // publishes until Publish is clicked.
+  const publishReady = await pollUntil(async () => {
+    const result = await call('probe-publish', executeScript(baseUrl, sessionId, PROBE_ROW_BUTTON_SCRIPT, [row.index, 'Publish']));
+    return result === 'ready' ? result : null;
+  }, STEP_TIMEOUT_MS);
+  if (publishReady === null) return { status: 'publish-button-timeout', row, block, finalCell: null };
   if (afterApproval) await afterApproval(block);
   const publishClick = await pollUntil(async () => {
     const result = await click(row.index, 'Publish');
@@ -393,6 +414,16 @@ async function publishFile({ baseUrl, sessionId, entry, afterApproval }) {
     return cell !== null && PUBLISHED_CELL.test(cell) ? cell : null;
   }, PUBLISH_TIMEOUT_MS);
   return { status: finalCell === null ? 'publish-timeout' : 'published', row, block, finalCell };
+}
+
+/** One bounded read whose failure is reported and read as "not read" (`null`), never thrown past the readings already taken. */
+async function attempt(label, read) {
+  try {
+    return await read();
+  } catch (error) {
+    emitObservation('read_failed', `${label} reason=${asciiJson(error instanceof Error ? error.message : String(error))}`);
+    return null;
+  }
 }
 
 /** The classification of one leg over every display name the Catalog recorded for it. */
@@ -411,9 +442,11 @@ async function main() {
     return;
   }
 
-  // `facts` keeps the "not proven" defaults until the reads below complete;
-  // whatever was read by the time a blocker stops the run is still emitted.
-  let facts = buildFacts({ identityGated: true }); // AV1/AV2 already ran in vp-s22-linux.sh.
+  // `parts` collects each reading as it completes, and the `finally` below
+  // folds whatever is in it on every exit path (a throw, a blocker, the
+  // normal end): an unread part stays "not proven", a part already read is
+  // never lost to a later failure.
+  const parts = { identityGated: true, legs: {} }; // AV1/AV2 already ran in vp-s22-linux.sh.
   let blocker = null;
 
   process.exitCode = await runScenarioSession({
@@ -456,7 +489,7 @@ async function main() {
           blocker = 'adapter-select-not-found-after-refresh';
           return;
         }
-        const selectedApproval = await script(SELECT_CONTROLS_SCRIPT, [ADAPTER_ID]);
+        const selectedApproval = await script(SELECT_CONTROLS_SCRIPT, [ADAPTER_ID, basename(fixturePath)]);
         if (selectedApproval === 'no-approval-option') {
           blocker = 'no-approval-option-after-refresh';
           return;
@@ -480,10 +513,20 @@ async function main() {
           return;
         }
         await clickElement(baseUrl, sessionId, startButton);
-        const inventory = await pollUntil(async () => {
+        // The run's own file is what the rest depends on: wait for its row,
+        // then give the other rows a bounded moment to settle. A hostile name
+        // the product omitted leaves that leg unread, not the run blocked.
+        const firstInventory = await pollUntil(async () => {
           const rows = await script(CANDIDATE_ROWS_SCRIPT);
-          return rows !== null && rows.length >= files.length ? rows : null;
+          return rows !== null && findCandidateRow(rows, { sha256: report.sha256, raw: report.name }) !== null ? rows : null;
         }, RUN_TIMEOUT_MS);
+        const inventory =
+          firstInventory === null
+            ? null
+            : ((await pollUntil(async () => {
+                const rows = await script(CANDIDATE_ROWS_SCRIPT);
+                return rows !== null && rows.length >= files.length ? rows : null;
+              }, INVENTORY_SETTLE_MS)) ?? (await script(CANDIDATE_ROWS_SCRIPT)) ?? firstInventory);
         if (inventory === null) {
           const badge = await readBadge(baseUrl, sessionId).catch(() => null);
           emitObservation('run_state_at_timeout', asciiJson(badge));
@@ -497,7 +540,7 @@ async function main() {
         }, STEP_TIMEOUT_MS);
         emitObservation('panel_idle_after_run', idle !== null);
         const reportRow = findCandidateRow(inventory, { sha256: report.sha256, raw: report.name });
-        const runObserved = reportRow !== null;
+        parts.runObserved = reportRow !== null;
         emitObservation('report_row_found_by_digest', reportRow !== null);
 
         // -- Approve and publish every file through the product's own gate. --
@@ -506,13 +549,21 @@ async function main() {
         let presentAfterApproval = null;
         const results = new Map();
         for (const entry of files) {
+          const progress = { block: null };
+          // One file's WebDriver failure ends that file, not the whole run.
           const result = await publishFile({
             baseUrl,
             sessionId,
             entry,
+            progress,
             afterApproval:
               entry === report ? (block) => void (presentAfterApproval = block.runId === null ? null : existsSync(entryPath(block.runId, entry.name))) : null,
-          });
+          }).catch((error) => ({
+            status: `error: ${error instanceof Error ? error.message : String(error)}`,
+            row: null,
+            block: progress.block,
+            finalCell: null,
+          }));
           results.set(entry.name, result);
           emitObservation(`publish_${files.indexOf(entry)}`, asciiJson({ status: result.status, finalCell: result.finalCell, runId: result.block?.runId ?? null }));
         }
@@ -524,9 +575,10 @@ async function main() {
         emitObservation('entry_present_after_publish', presentAfterPublish);
 
         // -- What the surfaces show once everything is published. --
-        const scan = await script(RENDER_SCAN_SCRIPT);
+        const scan = await attempt('render-scan', () => script(RENDER_SCAN_SCRIPT));
         emitObservation('render_scan', asciiJson(scan === null ? null : { linkElements: scan.linkElements, mediaElements: scan.mediaElements }));
         const attachmentShown = scan === null ? false : attachmentClassShown(scan.classLabels);
+        parts.attachmentClassObserved = attachmentShown;
         emitObservation('attachment_class_surface', attachmentShown ? 'present' : 'absent');
         if (!attachmentShown) {
           emitObservation('unobservable_leg', 'attachment-class reason=no-rendered-surface-names-a-content-class-for-a-registered-artifact');
@@ -534,21 +586,25 @@ async function main() {
 
         // A reload takes the Publications table from `publications_list` (the
         // Catalog), not from the publish responses merged in above.
-        await refreshPage(baseUrl, sessionId);
-        const publicationRows = await pollUntil(async () => {
-          const rows = await script(PUBLICATION_ROWS_SCRIPT);
-          return rows !== null && rows.length >= 1 ? rows : null;
-        }, STEP_TIMEOUT_MS);
+        const publicationRows = await attempt('reload-publications', async () => {
+          await refreshPage(baseUrl, sessionId);
+          return pollUntil(async () => {
+            const rows = await script(PUBLICATION_ROWS_SCRIPT);
+            return rows !== null && rows.length >= 1 ? rows : null;
+          }, STEP_TIMEOUT_MS);
+        });
         // The approvals list fetches only on mount and after its own approve
         // actions, so a count taken before this reload would be the same
         // fetch as the one before the run. Read it after the reload, once
         // the list holds the fixture's approval (an empty list is unloaded).
-        const approvalsAfter = await pollUntil(async () => {
-          const count = loadedApprovalCount(await script(APPROVALS_COUNT_SCRIPT));
-          if (count === null) return null;
-          await new Promise((resolve) => setTimeout(resolve, 500));
-          return loadedApprovalCount(await script(APPROVALS_COUNT_SCRIPT));
-        }, STEP_TIMEOUT_MS);
+        const approvalsAfter = await attempt('approvals-after', () =>
+          pollUntil(async () => {
+            const count = loadedApprovalCount(await script(APPROVALS_COUNT_SCRIPT));
+            if (count === null) return null;
+            await new Promise((resolve) => setTimeout(resolve, 500));
+            return loadedApprovalCount(await script(APPROVALS_COUNT_SCRIPT));
+          }, STEP_TIMEOUT_MS),
+        );
         emitObservation('approvals_after', approvalsAfter);
         for (const [index, cells] of (publicationRows ?? []).entries()) emitObservation(`publication_row_${index}`, asciiJson(cells));
 
@@ -568,6 +624,7 @@ async function main() {
           record,
           expected: { handleDigest, runId, adapterId: ADAPTER_ID, executableApprovalId },
         });
+        parts.record = recordEvaluation;
         emitObservation('record_mismatches', asciiJson(recordEvaluation.mismatches));
         const copyPath = record === null || appData === null ? null : join(appData, 'asset-roots', record.assetRootId, record.publicationId);
         const copyDigest = copyPath === null ? null : sha256OfFileOrNull(copyPath);
@@ -575,22 +632,24 @@ async function main() {
         emitObservation('copy_digest_prefix', copyDigest === null ? null : copyDigest.slice(0, 8));
         emitObservation('copy_mode_octal', copyMode === null ? null : copyMode.toString(8));
         const copy = evaluateCopy({ copyDigest, recordDigest: record?.digest?.hex ?? null, handleDigest });
+        parts.copy = copy;
         emitObservation('handle_digest_is_the_fixture_digest', handleDigest === report.sha256);
 
         const journal = evaluateJournal({ lines: journalLines, publicationId: record?.publicationId ?? null });
         emitObservation('journal_steps', asciiJson(journal.steps));
         emitObservation('journal_order', journal.order);
-        const removal = evaluateRemoval({ presentAfterApproval, presentAfterPublish, journal });
-        const rendering = evaluateRendering({ dom: scan, approvalsBefore, approvalsAfter, copyMode });
+        parts.journal = journal;
+        parts.removal = evaluateRemoval({ presentAfterApproval, presentAfterPublish, journal });
+        parts.rendering = evaluateRendering({ dom: scan, approvalsBefore, approvalsAfter, copyMode });
         const reportCells = (publicationRows ?? []).find((cells) => cells[0] === report.name) ?? null;
-        const reference = evaluateReference({
+        parts.reference = evaluateReference({
           uiLocator: reportCells === null ? null : reportCells[3],
           record,
           listedCatalogIds: publicationRows === null ? null : publicationRows.map((cells) => cells[3]),
           publicationId: record?.publicationId ?? null,
         });
 
-        const legs = {};
+        const legs = parts.legs;
         for (const [kind, raw] of Object.entries({ ...LEG_FILES, length: longest.name })) {
           const entry = files.find((file) => file.name === raw);
           const row = entry === undefined ? null : findCandidateRow(inventory, { sha256: entry.sha256, raw });
@@ -600,23 +659,11 @@ async function main() {
           if (legs[kind].outcome === 'unobservable') emitObservation('unobservable_leg', `${kind} reason=${legs[kind].reason}`);
         }
 
-        facts = buildFacts({
-          identityGated: true,
-          runObserved,
-          legs,
-          copy,
-          record: recordEvaluation,
-          rendering,
-          reference,
-          journal,
-          removal,
-          attachmentClassObserved: attachmentShown,
-        });
       } catch (error) {
         blocker = `unexpected-error: ${error instanceof Error ? error.message : String(error)}`;
         if (process.env.VP001_DEBUG) console.error(error);
       } finally {
-        for (const [key, value] of Object.entries(facts)) emitObservation(key, value);
+        for (const [key, value] of Object.entries(buildFacts(parts))) emitObservation(key, value);
         if (blocker !== null) emit('blocker', blocker);
       }
     },

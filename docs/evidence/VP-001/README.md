@@ -459,6 +459,19 @@ including any unread fact, is `uncertain`.
   value=attachment-class` says why. What is observed instead is the absence of
   elevation: no link or embedded element, a non-executable copy, an unchanged
   approvals list.
+**What a partial run keeps.** Each reading is folded into the facts as it
+completes and every exit path (a thrown WebDriver call, a blocker, the normal
+end) emits what was read: an unread part stays "not proven", a part already read
+is never lost to a later failure. One file's UI failure ends that file only
+(`publish_<n>` carries the status), and a failed reload or scan is printed as
+`read_failed` and read as unread. The fixture's own approval is the one that
+makes the Approvals list grow (stale approvals from an earlier scenario on the
+runner do not count) and the one whose option names the fixture's file; the run
+waits for the `report.pdf` row, then gives the other rows 3 s to settle, so a
+hostile name the product omitted leaves only its own leg unread. The outbox
+entry's "present before publish" reading is taken once the Publish button
+shows, i.e. after the approval completed.
+
 **The length leg.** A file name cannot exceed 255 bytes, the display cap
 (`DisplayName::MAX_BYTES`), so excess length is reached through the reserved-device
 prefix: `CON.<247 x l>.pdf` is 255 bytes and its sanitized form `_CON.<247 x l>.pd`
