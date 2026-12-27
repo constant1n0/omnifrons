@@ -2755,6 +2755,13 @@ overclaim:
   the Catalog records and the asset-root copies (`observation=stores`
   `records":2,"copies":["c454d115","46ddec1e"]`), so the absence readings for the
   link target and the swapped entry are non-vacuous (`swap_store_read value=true`).
+- **Reading tightened after this run** (Codex review on PR #361): a hit of the link
+  target in any readable store now counts as a demonstrated dereference even when the
+  other store is unread or lacks its controls; absence still needs both stores with
+  their positive controls. This run executed before the change; re-applied to its raw
+  readings the fact is the same: both stores were read with their controls and
+  neither holds the target (`link_evaluation` `"targetInStores":false`), so
+  `link_not_dereferenced` stays true.
 
 Other readings: the tracked path rendered `misplaced` ("inside the project, outside
 the outbox") and no outbox entry did (`scan_evaluation` `trackedMisplaced":true,

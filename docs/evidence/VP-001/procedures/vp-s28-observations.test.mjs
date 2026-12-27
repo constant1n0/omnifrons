@@ -31,6 +31,7 @@ import {
   evaluateScan,
   evaluateStores,
   evaluateSwap,
+  targetInStores,
   parsePreviewLine,
   rowByDigest,
   rowByName,
@@ -258,7 +259,8 @@ test('the note equals the template with only the path substituted, its sentinel 
 });
 
 test('the template is the document\'s fenced block, line for line', () => {
-  const doc = readFileSync(join(HERE, '..', '..', '..', 'heavy-asset-publication.md'), 'utf8');
+  // A Windows checkout may carry CRLF line ends; the template is compared line for line.
+  const doc = readFileSync(join(HERE, '..', '..', '..', 'heavy-asset-publication.md'), 'utf8').replace(/\r\n/gu, '\n');
   const after = doc.slice(doc.indexOf('### Agent guidance note'));
   const fenced = /```markdown\n([\s\S]*?)\n```/u.exec(after)?.[1];
   assert.ok(fenced, 'the fenced template is found');
@@ -447,7 +449,7 @@ test('the recovery entry needs the held bytes, the work area, a location outside
 // -- Folding into the derive rule's fields. --
 
 test('buildFacts emits exactly the fields of the derive rule\'s observations struct', () => {
-  const source = readFileSync(join(HERE, '..', '..', '..', '..', 'tools', 'evidence-validator', 'src', 'derive.rs'), 'utf8');
+  const source = readFileSync(join(HERE, '..', '..', '..', '..', 'tools', 'evidence-validator', 'src', 'derive.rs'), 'utf8').replace(/\r\n/gu, '\n');
   const body = /pub struct UnmediatedProducerObservations \{([\s\S]*?)\n\}/u.exec(source)?.[1];
   assert.ok(body, 'the struct is found');
   const fields = [...body.matchAll(/^\s*pub (\w+): bool,/gmu)].map((match) => match[1]).sort();
@@ -479,4 +481,15 @@ test('published unattributed and removal after registration need both entries', 
   const one = buildFacts({ records: { root: { proven: true } }, removal: { sub: { removedAfterBoth: true } } });
   assert.equal(one.published_unattributed, false);
   assert.equal(one.removal_after_registration, false);
+});
+
+test('a link-target hit in any readable store is a demonstrated publication; absence needs both stores and their controls', () => {
+  const target = 'f'.repeat(64);
+  const hit = { digest: { hex: target } };
+  assert.equal(targetInStores({ records: [hit], copies: null, target, storesRead: false }), true);
+  assert.equal(targetInStores({ records: null, copies: [target], target, storesRead: false }), true);
+  assert.equal(targetInStores({ records: [], copies: [], target, storesRead: true }), false);
+  assert.equal(targetInStores({ records: [], copies: null, target, storesRead: false }), null);
+  assert.equal(targetInStores({ records: [], copies: [], target, storesRead: false }), null);
+  assert.equal(targetInStores({ records: [hit], copies: [target], target: null, storesRead: true }), null);
 });

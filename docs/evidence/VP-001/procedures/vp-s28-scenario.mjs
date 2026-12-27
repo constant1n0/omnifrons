@@ -81,6 +81,7 @@ import {
   evaluateScan,
   evaluateStores,
   evaluateSwap,
+  targetInStores,
   rowByDigest,
   sha256Hex,
 } from './vp-s28-observations.mjs';
@@ -864,9 +865,11 @@ async function main() {
         // Absence is read only from stores that held both published entries.
         const stores = evaluateStores({ records, copies, controls: [rootSha, subSha] });
         emitObservation('stores', asciiJson({ records: records === null ? null : records.length, copies: copies === null ? null : copies.map((digest) => digest.slice(0, 8)), read: stores.read }));
-        const targetInStores = !stores.read ? null : records.some((record) => record?.digest?.hex === linkTargetSha) || copies.includes(linkTargetSha);
-        parts.link = evaluateLink({ rows, targetSha256: linkTargetSha, pageTexts, targetInStores });
-        emitObservation('link_evaluation', asciiJson({ ...parts.link, targetInStores, kind: entryKind(entryPath(LINK_ENTRY)).kind }));
+        // A hit in any readable store is a demonstrated publication; absence
+        // needs both stores with their positive controls.
+        const linkTargetInStores = targetInStores({ records, copies, target: linkTargetSha, storesRead: stores.read });
+        parts.link = evaluateLink({ rows, targetSha256: linkTargetSha, pageTexts, targetInStores: linkTargetInStores });
+        emitObservation('link_evaluation', asciiJson({ ...parts.link, targetInStores: linkTargetInStores, kind: entryKind(entryPath(LINK_ENTRY)).kind }));
 
         const recovery = recoveryFacts(appDataDir(), workspaceDir, heldSha);
         emitObservation('recovery_on_disk', asciiJson(recovery));

@@ -425,6 +425,20 @@ export function evaluateStores({ records, copies, controls }) {
   return { read: inRecords && inCopies };
 }
 
+/**
+ * Whether `target` reached the stores: `true` on a hit in any readable store
+ * (a demonstrated publication needs no control), `false` only when both
+ * stores were read with their positive controls (`storesRead`) and neither
+ * holds it, `null` otherwise.
+ */
+export function targetInStores({ records, copies, target, storesRead }) {
+  if (!isString(target)) return null;
+  const inRecords = Array.isArray(records) && records.some((record) => record?.digest?.hex === target);
+  const inCopies = Array.isArray(copies) && copies.includes(target);
+  if (inRecords || inCopies) return true;
+  return storesRead === true ? false : null;
+}
+
 /** Folds the classifiers' answers into the fields `UnmediatedProducerObservations` carries. */
 export function buildFacts(parts) {
   const { listing = {}, root = {}, sub = {}, pre = {}, records = {}, removal = {}, scan = {}, handoff = {}, note = {}, policies = {}, link = {}, swap = {} } = parts;
