@@ -24,6 +24,7 @@ import {
   hazardsOf,
   loadedApprovalCount,
   parseApprovalBlock,
+  pollKeepingLast,
   selectRecord,
   parseJsonl,
   stripForDisplay,
@@ -401,4 +402,75 @@ test('a changed approvals list is a restored approval even when the DOM scan or 
   assert.equal(result.trustElevated, false);
   assert.equal(result.read, false);
   assert.equal(evaluateRendering({ dom: null, approvalsBefore: null, approvalsAfter: 2, copyMode: 0o600 }).approvalRestored, false);
+});
+
+// -- A contradiction is computed from its own inputs (issue #362). --
+
+test('a published display name that is unsafe is a demonstrated failure whether or not the Candidates row was read', () => {
+  const unsafe = classifyNameLeg({ kind: 'reserved', raw: 'CON.pdf', row: null, publishedDisplay: 'CON.pdf' });
+  assert.equal(unsafe.outcome, 'unsafe');
+  assert.equal(classifyNameLeg({ kind: 'traversal', raw: '..\\..\\escape.pdf', row: undefined, publishedDisplay: 'a/b.pdf' }).outcome, 'unsafe');
+  // A name that looks safe is still not "normalized" without the row it was shown on.
+  assert.equal(classifyNameLeg({ kind: 'reserved', raw: 'CON.pdf', row: null, publishedDisplay: '_CON.pdf' }).outcome, 'unread');
+});
+
+test('a copy that differs from any digest it was read against is a mismatch even when a sibling digest was not read', () => {
+  const other = 'c'.repeat(64);
+  assert.deepEqual(evaluateCopy({ copyDigest: other, recordDigest: DIGEST, handleDigest: null }), { read: true, matches: false });
+  assert.deepEqual(evaluateCopy({ copyDigest: other, recordDigest: null, handleDigest: DIGEST }), { read: true, matches: false });
+  // Equal to what was read is not a match without the third reading.
+  assert.deepEqual(evaluateCopy({ copyDigest: DIGEST, recordDigest: DIGEST, handleDigest: null }), { read: false, matches: false });
+  assert.deepEqual(evaluateCopy({ copyDigest: null, recordDigest: other, handleDigest: DIGEST }), { read: false, matches: false });
+});
+
+test('a record whose producer is not the launch is a demonstrated mismatch from the fields that were read', () => {
+  const producerOf = (producer) => ({ ...RECORD, provenance: { producer } });
+  const unattributed = evaluateRecord({ record: producerOf({ kind: 'unattributed' }), expected: { ...EXPECTED, runId: null, adapterId: null, executableApprovalId: null } });
+  assert.deepEqual([unattributed.provenanceRead, unattributed.provenanceMatches, unattributed.mismatches], [true, false, ['producer-kind']]);
+  const wrongRun = evaluateRecord({ record: producerOf({ ...RECORD.provenance.producer, runId: 'run-2' }), expected: { ...EXPECTED, adapterId: null, executableApprovalId: null } });
+  assert.deepEqual([wrongRun.provenanceRead, wrongRun.provenanceMatches, wrongRun.mismatches], [true, false, ['run-id']]);
+  // Matching on the fields read is still not a match without the rest.
+  const partial = evaluateRecord({ record: RECORD, expected: { ...EXPECTED, adapterId: null } });
+  assert.deepEqual([partial.provenanceRead, partial.provenanceMatches, partial.mismatches], [false, false, []]);
+});
+
+test('a link or media element is trust elevated whether or not the sibling count was read', () => {
+  assert.equal(evaluateRendering({ dom: { linkElements: 2, mediaElements: null }, approvalsBefore: null, approvalsAfter: null, copyMode: null }).trustElevated, true);
+  assert.equal(evaluateRendering({ dom: { linkElements: null, mediaElements: 1 }, approvalsBefore: null, approvalsAfter: null, copyMode: null }).trustElevated, true);
+  const half = evaluateRendering({ dom: { linkElements: 0, mediaElements: null }, approvalsBefore: 1, approvalsAfter: 1, copyMode: 0o600 });
+  assert.deepEqual([half.read, half.trustElevated], [false, false]);
+});
+
+test('a reference that contradicts its record is unresolved without the listing or the publication identity', () => {
+  assert.deepEqual(evaluateReference({ uiLocator: 'main/other', record: RECORD, listedCatalogIds: null, publicationId: PUB }), { read: true, resolves: false });
+  assert.deepEqual(evaluateReference({ uiLocator: CATALOG_ID, record: { ...RECORD, catalogId: 'main/x' }, listedCatalogIds: null, publicationId: null }), { read: true, resolves: false });
+  assert.deepEqual(evaluateReference({ uiLocator: CATALOG_ID, record: { ...RECORD, publicationId: 'e'.repeat(64) }, listedCatalogIds: null, publicationId: PUB }), { read: true, resolves: false });
+  assert.deepEqual(evaluateReference({ uiLocator: CATALOG_ID, record: null, listedCatalogIds: null, publicationId: null, catalogRead: true }), { read: true, resolves: false });
+  // Resolving needs every reading.
+  assert.deepEqual(evaluateReference({ uiLocator: CATALOG_ID, record: RECORD, listedCatalogIds: null, publicationId: PUB }), { read: false, resolves: false });
+  assert.deepEqual(evaluateReference({ uiLocator: CATALOG_ID, record: RECORD, listedCatalogIds: [CATALOG_ID], publicationId: null }), { read: false, resolves: false });
+  assert.deepEqual(evaluateReference({ uiLocator: CATALOG_ID, record: RECORD, listedCatalogIds: ['x'], publicationId: null }), { read: true, resolves: false });
+});
+
+// -- A wait that timed out keeps what it read. --
+
+const fakeClock = () => {
+  let t = 0;
+  return { now: () => t, sleep: async (ms) => void (t += ms) };
+};
+
+test('pollKeepingLast returns the accepted reading and the last one read', async () => {
+  const clock = fakeClock();
+  const readings = [null, ['a'], ['a', 'b']];
+  const result = await pollKeepingLast({ read: async () => readings.shift(), accept: (rows) => rows.length === 2, timeoutMs: 5000, ...clock });
+  assert.deepEqual(result, { accepted: ['a', 'b'], last: ['a', 'b'] });
+});
+
+test('pollKeepingLast keeps the last reading when the condition never held, and nothing when nothing was read', async () => {
+  const clock = fakeClock();
+  const rows = [{ cells: ['root'] }];
+  const timedOut = await pollKeepingLast({ read: async () => rows, accept: () => false, timeoutMs: 1000, intervalMs: 250, ...clock });
+  assert.deepEqual(timedOut, { accepted: null, last: rows });
+  const never = await pollKeepingLast({ read: async () => { throw new Error('no such element'); }, accept: () => true, timeoutMs: 1000, ...fakeClock() });
+  assert.deepEqual(never, { accepted: null, last: null });
 });

@@ -352,7 +352,7 @@ function readManifest(fixturePath, workspaceDir) {
 
 /** The Candidates row's facts `classifyNameLeg` needs: the state token and the class. */
 function rowFacts(row) {
-  return row === null ? null : { state: row.cells[6].split(' ')[0], class: row.cells[4] };
+  return row === null ? null : { state: (row.cells[6] ?? '').split(' ')[0], class: row.cells[4] };
 }
 
 const PUBLISHED_CELL = /^(registered|published-local|registration-pending|provider-synced|integrity-mismatch|duplicate-publication|outbox-escape|outbox-linked|refused) [0-9a-f]{8}$/u;
@@ -399,8 +399,11 @@ async function publishFile({ baseUrl, sessionId, entry, afterApproval, progress 
     const result = await call('probe-publish', executeScript(baseUrl, sessionId, PROBE_ROW_BUTTON_SCRIPT, [row.index, 'Publish']));
     return result === 'ready' ? result : null;
   }, STEP_TIMEOUT_MS);
-  if (publishReady === null) return { status: 'publish-button-timeout', row, block, finalCell: null };
+  // The entry is sampled on both paths: Publish was never clicked either way,
+  // so an entry already gone is a removal before publication, whether or not
+  // the Publish button ever appeared.
   if (afterApproval) await afterApproval(block);
+  if (publishReady === null) return { status: 'publish-button-timeout', row, block, finalCell: null };
   const publishClick = await pollUntil(async () => {
     const result = await click(row.index, 'Publish');
     return result === 'clicked' ? result : null;

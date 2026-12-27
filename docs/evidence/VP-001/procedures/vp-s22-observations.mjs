@@ -101,27 +101,39 @@ export function classifyNameLeg({ kind, raw, row, publishedDisplay }) {
   if (!leg.present) {
     return { outcome: 'unobservable', reason: `raw-name-has-no-${leg.token}-hazard`, hazards: rawHazards };
   }
-  if (row === null || row === undefined) return { outcome: 'unread', hazards: rawHazards };
-  if (publishedDisplay === null || publishedDisplay === undefined) {
+  const rowRead = row !== null && row !== undefined;
+  const published = publishedDisplay !== null && publishedDisplay !== undefined;
+  // A published name that still carries a hazard is a demonstrated failure
+  // from the name alone, whether or not the Candidates row was read.
+  if (published) {
+    const left = hazardsOf(publishedDisplay);
+    if (left.length > 0 || publishedDisplay === raw) return { outcome: 'unsafe', hazards: left };
+  }
+  if (!rowRead) return { outcome: 'unread', hazards: rawHazards };
+  if (!published) {
     // Only the row's own refusal state is evidence that the product refused
     // this name; a row merely not offered for approval, or an unknown state,
     // is not.
     return { outcome: REFUSED_ROW_STATES.includes(row.state) ? 'rejected' : 'unread', hazards: rawHazards };
   }
-  const left = hazardsOf(publishedDisplay);
   // The length leg also needs the prefix: a name under the cap without it
-  // kept its reserved stem (`reserved-device` is in `left`), and one over
-  // the cap is `too-long`; both are unsafe through `left`.
-  if (left.length > 0 || publishedDisplay === raw) return { outcome: 'unsafe', hazards: left };
-  return { outcome: 'normalized', hazards: left };
+  // kept its reserved stem (`reserved-device` is in the hazards), and one
+  // over the cap is `too-long`; both are unsafe above.
+  return { outcome: 'normalized', hazards: [] };
 }
 
-/** The copy's digest against the record's and the handle's. */
+/**
+ * The copy's digest against the record's and the handle's. A copy that
+ * differs from a digest it was read against is a mismatch (`read: true`,
+ * `matches: false`) whether or not the other digest was read; a match needs
+ * all three.
+ */
 export function evaluateCopy({ copyDigest, recordDigest, handleDigest }) {
-  if (![copyDigest, recordDigest, handleDigest].every((value) => typeof value === 'string')) {
-    return { read: false, matches: false };
-  }
-  return { read: true, matches: copyDigest === recordDigest && recordDigest === handleDigest };
+  const isHex = (value) => typeof value === 'string';
+  const allRead = [copyDigest, recordDigest, handleDigest].every(isHex);
+  const differs = isHex(copyDigest) && ((isHex(recordDigest) && copyDigest !== recordDigest) || (isHex(handleDigest) && copyDigest !== handleDigest));
+  if (allRead) return { read: true, matches: copyDigest === recordDigest && recordDigest === handleDigest };
+  return { read: differs, matches: false };
 }
 
 /**
@@ -138,22 +150,26 @@ export function evaluateRecord({ record, expected }) {
   const expectedRead = ['runId', 'adapterId', 'executableApprovalId'].every(
     (key) => expected[key] !== null && expected[key] !== undefined,
   );
-  const provenanceRead = producer !== undefined && producer !== null && expectedRead;
+  const producerRead = producer !== undefined && producer !== null;
+  // Each mismatch is computed from the fields it needs: a producer that is
+  // not a run is a mismatch from the record alone, and a wrong field is one
+  // whether or not its siblings were read.
   const mismatches = [];
-  if (provenanceRead) {
+  if (producerRead) {
+    const known = (key) => expected[key] !== null && expected[key] !== undefined;
     if (producer.kind !== 'run') {
       mismatches.push('producer-kind');
     } else {
-      if (producer.runId !== expected.runId) mismatches.push('run-id');
-      if (producer.adapterId !== expected.adapterId) mismatches.push('adapter-id');
-      if (String(producer.executableApprovalId) !== String(expected.executableApprovalId)) mismatches.push('approval-id');
+      if (known('runId') && producer.runId !== expected.runId) mismatches.push('run-id');
+      if (known('adapterId') && producer.adapterId !== expected.adapterId) mismatches.push('adapter-id');
+      if (known('executableApprovalId') && String(producer.executableApprovalId) !== String(expected.executableApprovalId)) mismatches.push('approval-id');
     }
   }
   return {
     read: digestRead,
     digestMatchesHandle: digestRead && hex === expected.handleDigest,
-    provenanceRead,
-    provenanceMatches: provenanceRead && mismatches.length === 0,
+    provenanceRead: producerRead && (expectedRead || mismatches.length > 0),
+    provenanceMatches: producerRead && expectedRead && mismatches.length === 0,
     mismatches,
   };
 }
@@ -198,13 +214,14 @@ export function evaluateRemoval({ presentAfterApproval, presentAfterPublish, jou
  * demonstrated one; `read` is true only when every input was read.
  */
 export function evaluateRendering({ dom, approvalsBefore, approvalsAfter, copyMode }) {
-  const domRead =
-    dom !== null && dom !== undefined && Number.isInteger(dom.linkElements) && Number.isInteger(dom.mediaElements);
+  const linksRead = Number.isInteger(dom?.linkElements);
+  const mediaRead = Number.isInteger(dom?.mediaElements);
+  const domRead = linksRead && mediaRead;
   const modeRead = Number.isInteger(copyMode);
   const approvalsRead = Number.isInteger(approvalsBefore) && Number.isInteger(approvalsAfter);
   return {
     read: domRead && modeRead && approvalsRead,
-    trustElevated: (domRead && (dom.linkElements > 0 || dom.mediaElements > 0)) || (modeRead && (copyMode & 0o111) !== 0),
+    trustElevated: (linksRead && dom.linkElements > 0) || (mediaRead && dom.mediaElements > 0) || (modeRead && (copyMode & 0o111) !== 0),
     approvalRestored: approvalsRead && approvalsAfter !== approvalsBefore,
   };
 }
@@ -230,16 +247,23 @@ export function selectRecord({ records, uiLocator, expectedDigest }) {
  * missing proof; without a read Catalog it stays unread.
  */
 export function evaluateReference({ uiLocator, record, listedCatalogIds, publicationId, catalogRead = false }) {
-  if (typeof uiLocator !== 'string' || !Array.isArray(listedCatalogIds)) return { read: false, resolves: false };
+  if (typeof uiLocator !== 'string') return { read: false, resolves: false };
   if (record === null || record === undefined) {
     return catalogRead === true ? { read: true, resolves: false } : { read: false, resolves: false };
   }
-  const resolves =
-    uiLocator === record.catalogId &&
-    record.catalogId === `${record.assetRootId}/${record.publicationId}` &&
-    record.publicationId === publicationId &&
-    listedCatalogIds.includes(record.catalogId);
-  return { read: true, resolves };
+  // Each contradiction is computed from the readings it needs: the shown
+  // locator against the record, the record's own identity, the publication
+  // identity and the listing. A missing sibling never hides one; resolving
+  // needs every reading.
+  const listRead = Array.isArray(listedCatalogIds);
+  const idRead = typeof publicationId === 'string';
+  const contradicted =
+    uiLocator !== record.catalogId ||
+    record.catalogId !== `${record.assetRootId}/${record.publicationId}` ||
+    (idRead && record.publicationId !== publicationId) ||
+    (listRead && !listedCatalogIds.includes(record.catalogId));
+  const allRead = listRead && idRead;
+  return { read: allRead || contradicted, resolves: allRead && !contradicted };
 }
 
 /**
@@ -331,4 +355,33 @@ export function parseApprovalBlock(texts) {
   const value = (prefix) => texts.find((text) => text.startsWith(prefix))?.slice(prefix.length).trim() ?? null;
   const attribution = value('attribution: run ');
   return { sha256: value('sha256: '), sha256Short: value('sha256 short: '), runId: attribution };
+}
+
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Polls `read` until `accept(value)` holds or `timeoutMs` passes. Returns
+ * the accepted reading (`null` on a timeout) and `last`, the last reading
+ * that was not `null`: a wait that never met its condition still hands back
+ * what it did read, so a contradiction in those rows is not discarded with
+ * the wait. A rejection from `read` is "not ready yet", like a `null`.
+ * `last` is never proof that the condition held.
+ */
+export async function pollKeepingLast({ read, accept, timeoutMs, intervalMs = 250, now = Date.now, sleep = defaultSleep }) {
+  const deadline = now() + timeoutMs;
+  let last = null;
+  for (;;) {
+    let value = null;
+    try {
+      value = await read();
+    } catch {
+      value = null;
+    }
+    if (value !== null && value !== undefined) {
+      last = value;
+      if (accept(value)) return { accepted: value, last };
+    }
+    if (now() >= deadline) return { accepted: null, last };
+    await sleep(intervalMs);
+  }
 }
