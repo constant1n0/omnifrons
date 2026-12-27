@@ -666,6 +666,130 @@ read. A Pass here is the Linux packaged-build half of VP-S26 only (unix `0700`
 and `openat`/`mkdirat` semantics; the Windows ACL and junction halves are alpha
 criteria).
 
+## VP-S28 procedure (unmediated producer, attribution, and handoff candidacy exclusion)
+
+`procedures/vp-s28-linux.sh <artifact-path> <build-channel-digest> <root-dir>` runs on
+the pinned Linux baseline as the `VP-001 VP-S28 scenario (evidence run)` step of
+`.github/workflows/tauri-build.yml` (`workflow_dispatch` with `vp001_scenario=true`),
+after the VP-S26 step. It reuses the AV1/AV2 gate, `with-openbox.sh`,
+`with-webdriver.sh`, the GTK chooser driving and the session lifecycle of the other
+procedures, and prints observations only: the transcript is retained as
+`vp-001-vp-s28-transcript.txt` in the `vp-001-transcripts` artifact. No fixture agent
+is involved: the procedure is itself the external producer the row names. The catalog
+row it covers, quoted from `docs/desktop-stack-verification-plan.md`:
+
+> With the product closed, an external process writes a PDF into the outbox root, a
+> second into an existing run subdirectory, and a third into a tracked path; build a
+> handoff candidate; start a session for the project; approve the proposed ingestions;
+> plant a symbolic link in the outbox before inventory; swap a further outbox entry's
+> path between digest and copy; synchronize a policy that names a raw path and one that
+> declares an auto-approval
+>
+> The outbox-root entry is registered as unattributed with `producer: unattributed` and
+> no run id, adapter id, or approval reference; the run-subdirectory entry, named by no
+> proposal from that run, is also unattributed, its run subdirectory recorded and shown
+> as a location fact only; neither is approved under a standing policy; both are removed
+> only after publication and registration are verified; the tracked-path file renders
+> `misplaced` and no outbox entry does; the handoff candidate excludes every outbox entry
+> by the product's rule, or preflight discloses which existing rule excluded each and
+> previews any that would enter; the offered note equals the template with only the path
+> substituted; both synchronized policies are rejected at load; the planted link is never
+> dereferenced by the inventory; the swapped entry renders `outbox-escape` with its
+> recovery entry in the product work area, outside the project
+
+**What the caller sets up before tauri-driver starts** (the workflow step does it, and
+`vp-s28-linux.sh` refuses, exit 2, when it finds otherwise): `XDG_DATA_HOME=<root>/data`,
+so the product data directory (journal, asset roots, recovery entries) lies under the
+root, beside the workspace `<root>/ws` and outside it; a root that does not already hold
+`ws` (the EXIT trap removes `ws` and its own scratch only); and no `omnifrons-shell`
+process (read from `/proc` by exact process name, before and after the writes).
+
+**What the procedure writes while the product is closed.** `<root>/ws` is a Git
+repository with one commit and no remote (a tracked `docs/tracked.pdf`, a README) and a
+schema-1 policy declaring the default outbox and the asset root `main`. The external
+writes: `root-entry.pdf` at the outbox root; `run-1700000000-000000001-1/forgotten.pdf`
+in a run subdirectory no run of the session minted; `docs/tracked.pdf` overwritten with a
+PDF (the tracked path); `escape-link.pdf`, a symbolic link to `outside-target.pdf` in a
+scratch directory outside the project; and `swap-entry.pdf`, a regular file. The scenario
+reads their digests from disk before the session exists.
+
+**What one run shows**, as `observation=<key> value=<v>` lines (the boolean ones, one per
+field, carry exactly the field names of `tools/evidence-validator`'s
+`UnmediatedProducerObservations`, and a node test pins that equality):
+
+1. Pick the workspace (the "session for the project"), then **List outbox**: the
+   whole-outbox listing. Both plain entries must be `candidate` and `unattributed`; the
+   run-subdirectory entry's name is `<run id>/<file>` (a location fact in the name only),
+   and each approval block's `attribution:` line must say `unattributed`. The journal's
+   line count, the Catalog and both files' presence are read before and after the
+   listing: nothing may have been approved, registered or removed before the user's typed
+   digest (the "not under a standing policy" half the product can show; see below).
+2. With every entry still in the outbox: **Scan** the wrong roots (the tracked path must
+   be a row of the Misplaced table with its digest, and no outbox entry, by path or by
+   digest, may be one; the scan counts as read only with its status line and no
+   "unavailable"/"incomplete" notice); **Prepare handoff** (an adapter selected, then
+   Cancel after reading) and read the preview's `Excluded paths` and `Files to opt in`:
+   each outbox entry must be excluded with the product's own sentence "the outbox; never
+   handed off" (another existing rule's sentence is accepted as disclosed; an outbox
+   entry offered for opt-in is one that would enter, a demonstrated failure; an entry
+   in no list is unread); and the guidance note's **Preview** (nothing is written): the
+   proposed block's sentinels, its body line by line against the template of
+   `docs/heavy-asset-publication.md` (§ Agent guidance note, pinned by a node test) with
+   only `<outbox path>` replaced, and the begin sentinel's digest recomputed over the
+   body lines joined by `\n`.
+3. Approve and publish the two plain entries through the typed-digest gate. Each Catalog
+   record is found by the digest of the file the procedure wrote and must carry
+   `producer: {kind: unattributed, foundUnderRunId: null}` (the subdirectory's name for
+   the second entry) and no run id, adapter id (the provider's storage adapter id does
+   not count) or approval reference anywhere. Each entry must be present after its
+   approval and absent after its publication, with the journal's `published-local` and
+   `registered` steps before the `cleanup` (the S22 journal and removal rules).
+4. The swapped entry: approved (the approval holds the entry's handle), then, between
+   that and the Publish click, its path is replaced by a link (one rename over the
+   entry). The banner this click caused, or the publication's state line, must read
+   `outbox-escape`; no record or published copy may carry the held bytes or the bytes the
+   path now names; and after a reload the work area's `recovery/<digest>` must exist
+   with the held bytes, inside the work area and outside the project, and the Recovery
+   table must list its short digest. The link row of the listing must render
+   `outbox-escape` with `—` for size, digest and type; the target's digest must appear
+   in no text of the page and in no record or copy.
+5. Two policies are synchronized (the file is written into the project) one after the
+   other: one whose `outbox` is an absolute path (with a lure PDF in that directory) and
+   one declaring an `autoApproval` (with a lure PDF in the outbox). Each must make the
+   next List outbox answer with the banner `outbox-invalid` (a watch installed before the
+   click, so only this attempt's banner counts), the outbox status line after a reload
+   must read `outbox invalid:`, and nothing may change (the lure's directory, the Catalog
+   and journal counts, the lure's presence). The valid policy is restored after each
+   attempt, and a final List outbox must list the lure again, unattributed and
+   unapproved (the control that the rejection was the policy's and not a general
+   failure).
+
+`derive_unmediated_producer` is the only place a result exists. `pass` needs every
+positive proof. `fail` needs a demonstrated contradiction, checked in this order: an
+unmediated entry shown or registered as attributed to a run, adapter or approval; an
+approval nobody typed, or a policy that should be rejected accepted; an outbox entry
+removed before its publication and registration; an outbox entry rendered `misplaced`;
+a finished scan that does not show the tracked path `misplaced`; an outbox entry offered
+for the handoff candidate; a note that differs from the template; the link dereferenced
+or offered as a candidate; the swapped entry published or registered. Everything else,
+including any unread fact, is `uncertain`.
+
+**What the product does not have, and how the row reads it.** The row says "neither is
+approved under a standing policy" and "a policy that declares an auto-approval": the
+domain type `StandingApprovalPolicy` exists and nothing uses it, and the policy loader
+has no auto-approval field (`deny_unknown_fields`, `crates/omnifrons-adapters`'
+`JsonOutboxPolicyStore`). The procedure therefore reads the first as "nothing was
+approved, registered or removed between the listing and the user's typed digest" and
+shows the second as a synchronized policy the loader rejects. "Synchronize a policy"
+has no product path of its own: a synchronized file is a file that appears in the
+project, which is what the scenario writes. **The swap is not a race**: the product has
+no hook between the digest and the copy, so the procedure makes the swap
+deterministically between the approval and the Publish click, which exercises the
+product's path-identity check (`verify_path_identity`) and not a concurrent substitution
+window. Both are stated in the scenario's header and never described as more than that.
+A Pass here is the Linux packaged-build half of VP-S28 over the local-directory provider
+only.
+
 ## `record_id` uniqueness
 
 Every record's `record_id` MUST be unique across both files. A reused id is
