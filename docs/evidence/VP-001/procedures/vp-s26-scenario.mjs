@@ -260,6 +260,15 @@ const INSTALL_BANNER_WATCH_SCRIPT = `
   return true;
 `;
 
+// Drops the previous attempt's watch, so a banner read later can only come
+// from a watch this attempt installed (#362 verifier: a stale watch plus a
+// Start that threw before the reinstall read as a block).
+const CLEAR_BANNER_WATCH_SCRIPT = `
+  if (window.__vp26BannerObserver) { window.__vp26BannerObserver.disconnect(); window.__vp26BannerObserver = null; }
+  window.__vp26BannerWatch = null;
+  return true;
+`;
+
 const READ_BANNER_WATCH_SCRIPT = `
   const watch = window.__vp26BannerWatch;
   return watch ? { appearances: watch.appearances, last: watch.last } : null;
@@ -573,10 +582,18 @@ function appEnvironmentKeyNames() {
  * idle again, so a child that starts late still leaves its trace.
  */
 async function attemptBlockedLaunch(ctx, { dir, label, fingerprint }) {
+  // Without a cleared watch, a banner read below could be the previous
+  // attempt's: the leg is not attempted.
+  const reset = await ctx.script(CLEAR_BANNER_WATCH_SCRIPT).catch(() => null);
+  if (reset !== true) {
+    emitObservation(`launch_${label}`, asciiJson({ attempted: false, blocker: 'banner-watch-not-cleared' }));
+    return { blocked: false, started: false };
+  }
   const before = fingerprint();
   // A WebDriver failure around the Start click may still have started the
-  // child: keep observing (the banner is needed to call a launch blocked, so
-  // this can only add a start, never a block).
+  // child: keep observing. The watch was cleared above, so a banner can only
+  // come from a watch this attempt installed; this can add a start, never a
+  // block carried over from another attempt.
   const started = await startRun(ctx, { dir, mode: 's26-report', watchBanner: true }).catch((error) => {
     emitObservation('read_failed', `start-run-${label} reason=${asciiJson(error instanceof Error ? error.message : String(error))}`);
     return { ok: true, threw: true };
