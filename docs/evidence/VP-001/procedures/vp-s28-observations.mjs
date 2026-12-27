@@ -355,12 +355,14 @@ export function evaluatePolicyAttempt({ attempt }) {
  * carries it (`null` for unread).
  */
 export function evaluateLink({ rows, targetSha256, pageTexts, targetInStores }) {
-  if (!Array.isArray(rows)) return { rendered: false, noTrace: false, dereferenced: false };
-  const row = rowByName(rows, LINK_ENTRY);
-  if (row === null) return { rendered: false, noTrace: false, dereferenced: false };
+  const short = isString(targetSha256) ? targetSha256.slice(0, 8) : null;
+  // The target's digest in a store or a page is a demonstrated dereference
+  // whether or not the link's own row was read.
+  const tracedAnywhere = Array.isArray(pageTexts) && short !== null && pageTexts.some((text) => text.includes(short));
+  const row = Array.isArray(rows) ? rowByName(rows, LINK_ENTRY) : null;
+  if (row === null) return { rendered: false, noTrace: false, dereferenced: tracedAnywhere || targetInStores === true };
   const state = (row.cells[6] ?? '').split(' ')[0];
   const factsNull = [row.cells[1], row.cells[2], row.cells[3]].every((cell) => cell === NULL_FACT);
-  const short = isString(targetSha256) ? targetSha256.slice(0, 8) : null;
   // The pages count as read only when some snapshot actually showed a row of
   // the listing (the link's own row at least): an empty list is no reading.
   const pagesRead = Array.isArray(pageTexts) && pageTexts.some((text) => text.includes(LINK_ENTRY));

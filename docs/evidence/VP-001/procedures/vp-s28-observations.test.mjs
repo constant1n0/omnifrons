@@ -377,6 +377,14 @@ test('an unread listing, page or store leaves the link unproven, never dereferen
   }
 });
 
+test('the link target in a store or a page is a demonstrated dereference even when the link row was not read', () => {
+  for (const rows of [null, [], [rootRow()]]) {
+    assert.equal(evaluateLink({ rows, targetSha256: TARGET_SHA, pageTexts: [], targetInStores: true }).dereferenced, true, JSON.stringify(rows));
+    assert.equal(evaluateLink({ rows, targetSha256: TARGET_SHA, pageTexts: [`row ${TARGET_SHA.slice(0, 8)}`], targetInStores: null }).dereferenced, true, JSON.stringify(rows));
+    assert.equal(evaluateLink({ rows, targetSha256: TARGET_SHA, pageTexts: [], targetInStores: null }).dereferenced, false, JSON.stringify(rows));
+  }
+});
+
 const SWAP = {
   bannerCode: 'outbox-escape',
   transcript: [],

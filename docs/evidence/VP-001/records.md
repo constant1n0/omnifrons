@@ -2757,8 +2757,10 @@ overclaim:
   link target and the swapped entry are non-vacuous (`swap_store_read value=true`).
 - **Reading tightened after this run** (Codex review on PR #361): a hit of the link
   target in any readable store now counts as a demonstrated dereference even when the
-  other store is unread or lacks its controls; absence still needs both stores with
-  their positive controls. This run executed before the change; re-applied to its raw
+  other store is unread or lacks its controls, and the target's digest in a store or a
+  page counts as a dereference even when the link's own row was not read; absence
+  still needs both stores with their positive controls. This run executed before these
+  changes, and its link row was read; re-applied to its raw
   readings the fact is the same: both stores were read with their controls and
   neither holds the target (`link_evaluation` `"targetInStores":false`), so
   `link_not_dereferenced` stays true.
