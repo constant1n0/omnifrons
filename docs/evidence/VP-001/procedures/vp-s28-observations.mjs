@@ -333,7 +333,8 @@ export function evaluatePolicyAttempt({ attempt }) {
   // read as an integer never compares as a number. Only the "rejected,
   // unchanged" proof needs every reading.
   const grew = (key) => bothRead && Number.isInteger(before[key]) && Number.isInteger(after[key]) && after[key] > before[key];
-  const gone = isSnapshot(after) && after.present === false && !(isSnapshot(before) && before.present === false);
+  // Absence afterwards shows a removal only against a before snapshot that showed the lure present.
+  const gone = isSnapshot(before) && isSnapshot(after) && before.present === true && after.present === false;
   const differs = bothRead && isString(before.fingerprint) && isString(after.fingerprint) && before.fingerprint !== after.fingerprint;
   const changed = grew('records') || grew('journal') || gone || differs;
   return {

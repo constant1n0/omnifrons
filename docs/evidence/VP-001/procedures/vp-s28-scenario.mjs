@@ -465,7 +465,8 @@ async function listOutbox(ctx, ready) {
   if (landed.accepted === null) return { rows: landed.last, complete: false };
   if ((await waitListIdle(ctx)) === null) return { rows: landed.last, complete: false };
   await sleep(SETTLE_MS);
-  const final = await ctx.script(CANDIDATE_ROWS_SCRIPT);
+  // A rejection here is an unread final listing: the rows kept above survive it.
+  const final = await ctx.script(CANDIDATE_ROWS_SCRIPT).catch(() => null);
   return Array.isArray(final) ? { rows: final, complete: true } : { rows: landed.last, complete: false };
 }
 
@@ -649,11 +650,18 @@ async function attemptPolicy(ctx, { policyText, snapshot }) {
   } catch (error) {
     emitObservation('read_failed', `policy-attempt reason=${asciiJson(error instanceof Error ? error.message : String(error))}`);
   } finally {
-    result.after = snapshot();
+    // The valid policy is restored first and unconditionally; the after
+    // snapshot is guarded so it can never skip the restore, and a failed one
+    // leaves `after` unread while the partial result is kept.
     try {
       writeFileSync(policyPath, VALID_POLICY);
     } catch (error) {
       emitObservation('restore_failed', asciiJson(error instanceof Error ? error.message : String(error)));
+    }
+    try {
+      result.after = snapshot();
+    } catch (error) {
+      emitObservation('read_failed', `policy-snapshot-after reason=${asciiJson(error instanceof Error ? error.message : String(error))}`);
     }
   }
   return result;

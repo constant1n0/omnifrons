@@ -480,3 +480,17 @@ test('a published copy found among the readable asset-root copies is a publicati
   assert.deepEqual(escape({ assetRootsComplete: false }), { rendered: true, published: false, nothingPublished: false });
   assert.equal(escape({ assetRootsComplete: true }).nothingPublished, true);
 });
+
+test('an output directory fact that fails is read without a working directory; the report stays unread', () => {
+  const { cwd: _cwd, ...noCwd } = goodReport({ modeOctal: '755' });
+  const failing = evaluate(noCwd);
+  assert.deepEqual([failing.read, failing.cwdIsProject, failing.outputDirRead, failing.outputDirValid], [false, false, true, false]);
+  assert.ok(failing.reasons.includes('not-owner-only'));
+  // Shell side alone, and a credential key, are found as well.
+  const shell = evaluate({ outputDir: goodReport().outputDir }, { ...SHELL_SIDE, modeOctal: '755' });
+  assert.deepEqual([shell.read, shell.outputDirRead, shell.outputDirValid], [false, true, false]);
+  assert.equal(evaluate({ ...noCwd, envKeys: ['PATH', PLANTED[1]] }).credentialInChild, true);
+  // Never valid without the working directory having been read.
+  const cleanReport = evaluate((({ cwd: _ignored, ...rest }) => rest)(goodReport()));
+  assert.deepEqual([cleanReport.read, cleanReport.outputDirValid], [false, false]);
+});

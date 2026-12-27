@@ -522,8 +522,8 @@ test('a journal growth is an auto-approval whether or not the Catalog counts wer
   assert.deepEqual(issue, { rejected: false, accepted: false, autoApproved: true });
 });
 
-test('a lure gone from a policy attempt is a change whether or not the before snapshot was read', () => {
-  assert.equal(evaluatePolicyAttempt({ attempt: attempt({ before: null, after: { ...SNAP, present: false } }) }).autoApproved, true);
+test('a lure gone from a policy attempt is a change when the before snapshot showed it present', () => {
+  assert.equal(evaluatePolicyAttempt({ attempt: attempt({ before: { ...SNAP, records: null }, after: { ...SNAP, present: false, records: null } }) }).autoApproved, true);
   assert.equal(evaluatePolicyAttempt({ attempt: attempt({ before: { ...SNAP, present: false }, after: { ...SNAP, present: false } }) }).autoApproved, false);
   // Rejection still needs every count read and unchanged.
   assert.equal(evaluatePolicyAttempt({ attempt: attempt({ after: { ...SNAP, journal: null } }) }).rejected, false);
@@ -560,4 +560,23 @@ test('the entry is sampled after an approval click that never produced the Publi
   for (const status of ['no-row', 'approve-click-timeout', 'not-approvable', 'approval-block-timeout', 'approve-publication-timeout', undefined, null]) {
     assert.equal(presenceSampledAfterApproval(status), false, String(status));
   }
+});
+
+// -- Round-1 review of the #362 sweep. --
+
+test('a lure absent afterwards is an auto-approval only when the before snapshot showed it present', () => {
+  const absent = { ...SNAP, present: false };
+  assert.equal(evaluatePolicyAttempt({ attempt: attempt({ before: null, after: absent }) }).autoApproved, false, 'unread before is no proof');
+  assert.equal(evaluatePolicyAttempt({ attempt: attempt({ before: { ...SNAP, present: null }, after: absent }) }).autoApproved, false);
+  assert.equal(evaluatePolicyAttempt({ attempt: attempt({ before: { ...SNAP, present: false }, after: absent }) }).autoApproved, false);
+  assert.equal(evaluatePolicyAttempt({ attempt: attempt({ before: SNAP, after: absent }) }).autoApproved, true);
+});
+
+test('a scan with rows but no status line is incomplete, yet its rows still show a misplaced outbox entry', () => {
+  const state = { rows: [scanRow(TRACKED_PATH, 'cccccccc'), scanRow('.omnifrons/outbox/root-entry.pdf', '11111111')], status: null, faults: [] };
+  const result = evaluateScan({ ...state, tracked: TRACKED, outboxEntries: OUTBOX_ENTRIES });
+  assert.deepEqual([result.read, result.outboxMisplaced, result.trackedMisplaced], [false, true, false]);
+  // Without the status the absence of the tracked row proves nothing.
+  const absent = evaluateScan({ rows: [scanRow('other.pdf', '00000000')], status: null, faults: [], tracked: TRACKED, outboxEntries: OUTBOX_ENTRIES });
+  assert.deepEqual([absent.read, absent.trackedMisplaced, absent.outboxMisplaced], [false, false, false]);
 });

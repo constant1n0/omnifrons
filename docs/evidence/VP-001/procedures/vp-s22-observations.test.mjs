@@ -483,3 +483,9 @@ test('foldCopyReads keeps the digests that were read and says whether every copy
   assert.deepEqual(foldCopyReads(['a'.repeat(64), null, undefined]), { digests: ['a'.repeat(64)], complete: false });
   assert.deepEqual(foldCopyReads([null]), { digests: [], complete: false });
 });
+
+test('findCandidateRow of an unread listing is no row, never a throw', () => {
+  assert.equal(findCandidateRow(null, { sha256: DIGEST, raw: 'report.pdf' }), null);
+  assert.equal(findCandidateRow(undefined, { sha256: DIGEST, raw: 'report.pdf' }), null);
+  assert.equal(findCandidateRow([], { sha256: DIGEST, raw: 'report.pdf' }), null);
+});

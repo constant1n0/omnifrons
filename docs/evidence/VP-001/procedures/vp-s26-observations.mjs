@@ -101,8 +101,8 @@ export function evaluateChildReport({ report, workspacePath, plantedNames, shell
   const offending = keysRead ? report.envKeys.filter((key) => typeof key === 'string' && (planted.has(key.toUpperCase()) || isSecretShapedKey(key))) : [];
   const credentialInChild = offending.length > 0;
   const envRead = keysRead && report.envKeys.every((key) => typeof key === 'string') && report.envKeys.includes(OUTPUT_DIR_KEY);
-  if (typeof report.cwd !== 'string') return { ...unread, envRead, credentialInChild, offending };
-  const cwdIsProject = typeof workspacePath === 'string' && report.cwd === workspacePath;
+  const cwdRead = typeof report.cwd === 'string';
+  const cwdIsProject = cwdRead && typeof workspacePath === 'string' && report.cwd === workspacePath;
   const failed = [];
   const unreadFacts = [];
   // A fact counts against the directory only when it was read as the right
@@ -137,15 +137,19 @@ export function evaluateChildReport({ report, workspacePath, plantedNames, shell
     unreadFacts.push('shell-side-unread');
   }
   return {
-    read: true,
+    // The report's own cwd reading: the derive rule ties a working-directory
+    // mismatch to it, so a report without one stays unread while its
+    // output-directory and credential facts are still evaluated.
+    read: cwdRead,
     envRead,
-    // Read when every fact was read, or when a read fact already fails.
+    // Read when every fact was read, or when a read fact already fails; never
+    // valid without the working directory, which `read` stands for.
     outputDirRead: unreadFacts.length === 0 || failed.length > 0,
-    outputDirValid: unreadFacts.length === 0 && failed.length === 0,
+    outputDirValid: cwdRead && unreadFacts.length === 0 && failed.length === 0,
     cwdIsProject,
     credentialInChild,
     offending,
-    reasons: [...new Set([...unreadFacts, ...failed])],
+    reasons: [...new Set([...(cwdRead ? [] : ['cwd-unread']), ...unreadFacts, ...failed])],
   };
 }
 
