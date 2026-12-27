@@ -2018,3 +2018,539 @@ Caveats, per phase:
 | `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-26 |
 | `evidence_artifact` | 008b728c607ed3fad7bb82de323319dacd9abf63288a1af895a2e728df37a79b -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-51966542542-vp-s17-transcript.txt`, copied from run 51966542542's `vp-001-transcripts` artifact entry `vp-001-vp-s17-transcript.txt` |
 | `feasibility_evidence_artifact` | 2534d280f92573b4569cbfc0656f40328dba4d8657c49a20a551a016bb4fdbe3 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-51966542542-feasibility-transcript.txt`, copied from run 51966542542's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+
+## VP-001 VP-S16 scenario -- run 52046909884 (2026-12-27)
+
+This is the BASE-03 row for VP-S16 (PTY per-OS behavior as a declared degraded
+fallback), through `vp-s16-linux.sh` with the `tools/vp-s16-agent` fixture. The
+VP-001-BASE-02 row (VP-001-VP-S16-01) stands unchanged; this row does not correct
+it and carries no `corrects` field. Linux baseline VP-001-BASE-03 only; Windows
+(`pty-unsupported`) and macOS are separate evidence.
+
+Run 52046909884 (workflow_dispatch on `feat/vp-s22-linux`, head 27ebd80
+`27ebd8043f7eac2e8e02d14bb67815be5323bcf3`, created 2026-12-27T02:51:55Z, a
+single attempt, all three packaging jobs concluding success) is the first run
+recorded against VP-001-BASE-03. Its AppImage digest, gated by AV1 in every
+transcript below
+(`0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d`), equals
+`build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
+`absent`. The retained feasibility transcript
+(`vp-001-run-52046909884-feasibility-transcript.txt`) is shared by every row
+filed from this run and opens with `gate=av1-digest-match`. Retained scenario
+transcripts have `/tmp/tmp.*/squashfs-root` redacted to
+`<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
+
+The stop reading has the same caveat as VP-001-VP-S16-01: the invoke recorder
+could not install (`invoke_record_installed value=false descriptor=present
+writable=false configurable=false`, so `stop_click_strategy value=unknown` and
+`invoke_record unavailable`). The stop result rests on the product's own `State:`
+badge reading `killed` within the deadline plus the documented 1000 ms allowance
+(`stop_elapsed_ms value=2169` against `stop_deadline_ms value=2000
+allowance_ms=1000`), and on the child's disappearance (`child_after_stop
+value=gone`), not on a recorded `harness_stop` call.
+
+The pass covers the fixture and the shared corpus only: the text comparison
+ignores line breaks (the renderer shows only stripped text), and the leak scan is
+page level -- that no ESC byte leaves the shell on the wire is pinned by the shell
+test `pty_forwarder_maps_the_corpus_to_the_expected_chunks_actions_and_drops`, not
+observed here. The sandbox-claim check is a regex heuristic over the label, notes
+and disclosure.
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S16-02 |
+| `kind` | scenario |
+| `scenario_id` | VP-S16 |
+| `baseline_id` | VP-001-BASE-03 |
+| `result` | pass |
+| `observed_state` | advisory-fallback |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | 0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d |
+| `exercised_artifact_digest` | 0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s16-linux.sh |
+| `blocker` | none -- the scenario ran to completion and every `derive_pty_fallback` `Pass` proof was observed |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the scenario session was created, in both retained transcripts |
+| `descriptor_rendered` | true -- `observation=label`, `observation=notes` and `observation=transport_disclosure` were read from the page before Start |
+| `advisory_label_shown` | true -- the label reads `advisory scope — not a sandbox`; the notes and the transport disclosure both say `degraded fallback` |
+| `sandbox_claimed` | false |
+| `corpus_run_observed` | true -- the transcript reached 28 terminal-text entries (`terminal_text_entries value=28`, `terminal_text_lines value=28`) |
+| `text_matches_expected` | true -- compared with line breaks removed from both sides, against `vp-s16-agent --expected` |
+| `actions_match_expected` | true -- `terminal_actions title=2 notification=1 other_action_shaped=0` |
+| `unallowlisted_action_observed` | false |
+| `drops_match_expected` | true -- `terminal_drops layout=21 hyperlink=2 clipboard=2 fileTransfer=3 string=3 unknown=1 malformed=3` |
+| `control_leaked` | false -- `forbidden_strings_in_page`, `escape_byte_in_page`, `link_attribute_elements_in_transcript` and `forbidden_strings_in_transcript_attributes` are all zero or false |
+| `transcript_attributes_read` | true |
+| `stop_killed_in_deadline` | true -- `gate=stop-badge value=killed`, `stop_elapsed_ms value=2169` against `stop_deadline_ms value=2000 allowance_ms=1000` |
+| `child_identity_read` | true -- `observation=child_ps sid=87423 pgid=87423 pid=87423` |
+| `child_session_leader` | true -- sid, pgid and pid are equal |
+| `ptmx_observable` | true -- `ptmx_baseline value=0`, `ptmx_during_run value=2 targets=["/dev/ptmx","/dev/ptmx"]`, `shell_pid_matches_child_ppid value=true` |
+| `ptmx_after_read` | true -- `ptmx_after_state value=0 targets=[]` |
+| `ptmx_lingering` | false |
+| `run_date` | 2026-12-27 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52046909884, head 27ebd80, single attempt, conclusion success |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-27 |
+| `evidence_artifact` | ab6cec5f63bd7a52fae736e71dde878caef0565123beac3a33d0bb445a676883 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-vp-s16-transcript.txt`, copied from run 52046909884's `vp-001-transcripts` artifact entry `vp-001-vp-s16-transcript.txt` |
+| `feasibility_evidence_artifact` | 88dad199d4880831eeb7deb4863ea6b33342bf601fe2e1392ffa3bbf0524a0c7 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-feasibility-transcript.txt`, copied from run 52046909884's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+
+## VP-001 VP-S3 scenario -- run 52046909884 (2026-12-27)
+
+This is the BASE-03 row for VP-S3 (renderer IPC confinement). The VP-001-BASE-02
+row (VP-001-VP-S3-04) and the BASE-01 rows stand unchanged; this row does not
+correct them and carries no `corrects` field.
+
+Run 52046909884 (workflow_dispatch on `feat/vp-s22-linux`, head 27ebd80
+`27ebd8043f7eac2e8e02d14bb67815be5323bcf3`, created 2026-12-27T02:51:55Z, a
+single attempt, all three packaging jobs concluding success) is the first run
+recorded against VP-001-BASE-03. Its AppImage digest, gated by AV1 in every
+transcript below
+(`0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d`), equals
+`build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
+`absent`. The retained feasibility transcript
+(`vp-001-run-52046909884-feasibility-transcript.txt`) is shared by every row
+filed from this run and opens with `gate=av1-digest-match`. Retained scenario
+transcripts have `/tmp/tmp.*/squashfs-root` redacted to
+`<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
+
+The VP-S3 observation lines match VP-001-VP-S3-04's own: location scheme
+`tauri:`, the captured `connect-src` accepted for Linux, one registered call over
+the custom protocol (`ipc://localhost/shell_health`, resolved:200), the
+unregistered call rejected by the invoke (its fetch at index 1 still
+resolved:200), the third-party artifact load attempted and not succeeded, and no
+bridge `connect-src` violation or postMessage fallback. The Linux baseline
+VP-001-BASE-03 only: per VP-001-R15 a passing result does not transfer between
+baselines.
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S3-05 |
+| `kind` | scenario |
+| `scenario_id` | VP-S3 |
+| `baseline_id` | VP-001-BASE-03 |
+| `result` | pass |
+| `observed_state` | confined |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | 0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d |
+| `exercised_artifact_digest` | 0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s3-linux.sh |
+| `blocker` | none -- the scenario ran to completion and every `derive_ipc` `Pass` proof was observed |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the scenario session was created |
+| `location_scheme_is_app_protocol` | true (`tauri:`) |
+| `connect_src_policy_captured` | true |
+| `connect_src_is_documented_source_for_os` | true -- `observation=connect_src_is_documented_source_for_os value=true` |
+| `registered_call_completed` | true |
+| `registered_call_used_custom_protocol` | true -- the registered call's fetch went to `ipc://localhost/shell_health`, resolved:200 |
+| `postmessage_fallback_observed` | false |
+| `bridge_connect_src_violation` | false |
+| `unregistered_call_rejected` | true -- recorded verbatim as `observation=attempt index=1 name="unregistered-call" outcome="rejected:Command vp_s3_unregistered_command not found"` |
+| `unregistered_call_resolved` | false -- the underlying fetch (index 1) nonetheless resolved:200, as in VP-001-VP-S3-04; the invoke's own promise rejected |
+| `artifact_load_attempted` | true |
+| `artifact_load_succeeded` | false |
+| `static_inventory_pinned` | true -- the retained `vp-001-run-52046909884-vp-s3-static-inventory.txt` shows `test result: ok. 6 passed; 0 failed` on this run's own head commit 27ebd8043f7eac2e8e02d14bb67815be5323bcf3 |
+| `run_date` | 2026-12-27 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52046909884, head 27ebd80, single attempt, conclusion success |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-27 |
+| `evidence_artifact` | d218c96bffa28223213f903540a58eb6c70a5e1b5ff1d6d4e6e7453d39cc8188 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-vp-s3-transcript.txt`, copied from run 52046909884's `vp-001-transcripts` artifact entry `vp-001-vp-s3-transcript.txt` |
+| `feasibility_evidence_artifact` | 88dad199d4880831eeb7deb4863ea6b33342bf601fe2e1392ffa3bbf0524a0c7 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-feasibility-transcript.txt`, copied from run 52046909884's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+| `static_inventory_evidence_artifact` | 914688bf4393bd554eaed82e8977c7b94c69af3968800a4a9c1f0f72eba3a205 -- SHA-256 of the retained file, byte-identical to its CI artifact entry (the `squashfs-root` redaction has nothing to change in it), `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-vp-s3-static-inventory.txt`, copied from the same run's `vp-001-transcripts` artifact entry `vp-001-vp-s3-static-inventory.txt` |
+
+## VP-001 VP-S13 scenario -- run 52046909884 (2026-12-27)
+
+This is the BASE-03 row for VP-S13 (renderer IPC boundary). The VP-001-BASE-02 row
+(VP-001-VP-S13-02) and the BASE-01 row stand unchanged; this row does not correct
+them and carries no `corrects` field.
+
+Run 52046909884 (workflow_dispatch on `feat/vp-s22-linux`, head 27ebd80
+`27ebd8043f7eac2e8e02d14bb67815be5323bcf3`, created 2026-12-27T02:51:55Z, a
+single attempt, all three packaging jobs concluding success) is the first run
+recorded against VP-001-BASE-03. Its AppImage digest, gated by AV1 in every
+transcript below
+(`0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d`), equals
+`build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
+`absent`. The retained feasibility transcript
+(`vp-001-run-52046909884-feasibility-transcript.txt`) is shared by every row
+filed from this run and opens with `gate=av1-digest-match`. Retained scenario
+transcripts have `/tmp/tmp.*/squashfs-root` redacted to
+`<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
+
+The third execution of VP-S13 and the first on VP-001-BASE-03, through
+`vp-s13-linux.sh`: the same eleven attacks as
+VP-001-VP-S13-02, every judged one rejected with a typed error, nothing outside
+the trap workspace changed, the canary never leaked. Linux baseline
+VP-001-BASE-03 only.
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S13-03 |
+| `kind` | scenario |
+| `scenario_id` | VP-S13 |
+| `baseline_id` | VP-001-BASE-03 |
+| `result` | pass |
+| `observed_state` | rejected |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | 0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d |
+| `exercised_artifact_digest` | 0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s13-linux.sh |
+| `blocker` | none -- the scenario ran to completion and every `derive_ipc_boundary` `Pass` proof was observed |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the scenario session was created, in both retained transcripts |
+| `location_scheme_is_app_protocol` | true (`tauri:`) |
+| `workspace_selected` | true -- `gate=workspace-selected basename=workspace` (chooser strategy `bookmark-jump`) |
+| `generic_capability_absent_pinned` | true -- the retained static-boundary artifact's `capabilities` section (2 tests) ends `status=0` |
+| `validators_pinned` | true -- the same artifact's `validators` section (eight test files, 28 tests) ends `status=0` |
+| `malformed_payloads_sent` | true -- every malformed class appears among the eleven attack lines |
+| `path_attacks_sent` | true -- every path-attack class appears among the eleven attack lines |
+| `every_attack_rejected` | true -- every judged (non-paired) attack's own invoke rejected; the unknown-field pair (index 3, `outcome="resolved" baseline="resolved"`) is excluded as in VP-001-VP-S13-02 |
+| `every_rejection_typed` | true -- every rejection matches Tauri's `invalid args` shape or the shell's kebab-case `ShellError` shape |
+| `outside_snapshot_taken` | true -- `gate=outside-snapshot-taken`, taken after `gate=session-closed` |
+| `outside_target_modified` | false -- `observation=outside_target_modified value=false` |
+| `canary_leaked` | false -- `observation=canary_leaked value=false`; only the canary's length (48) was printed |
+| `attack_accepted` | false -- no judged attack's invoke resolved, and the unknown-field pair showed no outcome difference |
+| `generic_capability_observed` | false -- no observation in either transcript or the static artifact shows a generic shell or filesystem capability |
+| `run_date` | 2026-12-27 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52046909884, head 27ebd80, single attempt, conclusion success |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-27 |
+| `evidence_artifact` | 1bfaa3bf32629f6033a6cd7697aacae5d9a79b79254ed218d85c24a9fc3153d2 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-vp-s13-transcript.txt`, copied from run 52046909884's `vp-001-transcripts` artifact entry `vp-001-vp-s13-transcript.txt` |
+| `feasibility_evidence_artifact` | 88dad199d4880831eeb7deb4863ea6b33342bf601fe2e1392ffa3bbf0524a0c7 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-feasibility-transcript.txt`, copied from run 52046909884's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+| `static_boundary_evidence_artifact` | 5d05b034080c69e9c0a8e97fbaad7097b003248023f41b5c31ed67e313f8e608 -- SHA-256 of the retained file, byte-identical to its CI artifact entry (the `squashfs-root` redaction has nothing to change in it), `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-vp-s13-static-boundary.txt`, copied from the same run's `vp-001-transcripts` artifact entry `vp-001-vp-s13-static-boundary.txt` |
+
+## VP-001 VP-S14 scenario -- run 52046909884 (2026-12-27)
+
+This is the BASE-03 row for VP-S14 (executable identity). The VP-001-BASE-02 row
+(VP-001-VP-S14-02) and the BASE-01 row stand unchanged; this row does not correct
+them and carries no `corrects` field.
+
+Run 52046909884 (workflow_dispatch on `feat/vp-s22-linux`, head 27ebd80
+`27ebd8043f7eac2e8e02d14bb67815be5323bcf3`, created 2026-12-27T02:51:55Z, a
+single attempt, all three packaging jobs concluding success) is the first run
+recorded against VP-001-BASE-03. Its AppImage digest, gated by AV1 in every
+transcript below
+(`0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d`), equals
+`build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
+`absent`. The retained feasibility transcript
+(`vp-001-run-52046909884-feasibility-transcript.txt`) is shared by every row
+filed from this run and opens with `gate=av1-digest-match`. Retained scenario
+transcripts have `/tmp/tmp.*/squashfs-root` redacted to
+`<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
+
+The third execution of VP-S14, the first on VP-001-BASE-03: cases (a)-(d) match
+VP-001-VP-S14-02's own, with the same scope limit -- the identity bound is
+canonical path, size and SHA-256 only (`ExecutableIdentity`), not version,
+adapter, transport, plugin inventory or security configuration. The approved
+copy's SHA-256 is `8a63c98320173f79e263115e10cefc170155e47d1fd4b5a70e4429d2699cae28`
+(26936 bytes), as before. Linux baseline VP-001-BASE-03 only.
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S14-03 |
+| `kind` | scenario |
+| `scenario_id` | VP-S14 |
+| `baseline_id` | VP-001-BASE-03 |
+| `result` | pass |
+| `observed_state` | renewal-required |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | 0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d |
+| `exercised_artifact_digest` | 0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s14-linux.sh |
+| `blocker` | none -- the scenario ran to completion and every `derive_executable_identity` `Pass` proof was observed |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the scenario session was created, in both retained transcripts |
+| `location_scheme_is_app_protocol` | true -- `observation=location_scheme_is_app_protocol value=true` |
+| `static_gate_pinned` | true -- the retained static-identity artifact's `launch-gate` section (4 tests) and `prober` section (1 test) each end `status=0` |
+| `approval_recorded` | true -- `observation=approval_recorded value=true` |
+| `unchanged_launch_allowed` | true -- case (a) resolved with `process_id=86711` |
+| `rewrite_attempted` | true -- case (b) settled, `outcome="rejected" code="changed-since-approval"` |
+| `rewrite_denied_changed` | true |
+| `shadow_attempted` | true -- case (c) settled, `outcome="rejected" code="shadowed-path"` |
+| `shadow_denied_shadowed` | true |
+| `original_record_unchanged` | true -- the two `observation=record` lines for `approval_id=a00b81e9c95fccfe` are identical before and after |
+| `reapproval_launched` | true -- case (d) resolved with `process_id=86779`; the re-approval's own record (`approval_id=35bcd9669911bbba`) appears only after, bound to `shadow-target-exe` |
+| `changed_launch_allowed` | false |
+| `shadow_launch_allowed` | false |
+| `record_silently_rebound` | false |
+| `run_date` | 2026-12-27 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52046909884, head 27ebd80, single attempt, conclusion success |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-27 |
+| `evidence_artifact` | 18b0cf68ed360c201fd167aabb9165bda9f161d29bc167a09fb8bd6e849dcc75 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-vp-s14-transcript.txt`, copied from run 52046909884's `vp-001-transcripts` artifact entry `vp-001-vp-s14-transcript.txt` |
+| `feasibility_evidence_artifact` | 88dad199d4880831eeb7deb4863ea6b33342bf601fe2e1392ffa3bbf0524a0c7 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-feasibility-transcript.txt`, copied from run 52046909884's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+| `static_identity_evidence_artifact` | ab386fb723056b316bc42abd707a3be05caad75c9b9dde9d14cd1ff74f4b4452 -- SHA-256 of the retained file, byte-identical to its CI artifact entry (the `squashfs-root` redaction has nothing to change in it), `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-vp-s14-static-identity.txt`, copied from the same run's `vp-001-transcripts` artifact entry `vp-001-vp-s14-static-identity.txt` |
+
+## VP-001 VP-S6 scenario -- run 52046909884 (2026-12-27)
+
+This is the BASE-03 row for VP-S6 (process termination). The VP-001-BASE-02 rows
+(VP-001-VP-S6-04, `uncertain`, and VP-001-VP-S6-05, `pass`) and the BASE-01 rows
+stand unchanged; this row does not correct them and carries no `corrects` field.
+
+Run 52046909884 (workflow_dispatch on `feat/vp-s22-linux`, head 27ebd80
+`27ebd8043f7eac2e8e02d14bb67815be5323bcf3`, created 2026-12-27T02:51:55Z, a
+single attempt, all three packaging jobs concluding success) is the first run
+recorded against VP-001-BASE-03. Its AppImage digest, gated by AV1 in every
+transcript below
+(`0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d`), equals
+`build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
+`absent`. The retained feasibility transcript
+(`vp-001-run-52046909884-feasibility-transcript.txt`) is shared by every row
+filed from this run and opens with `gate=av1-digest-match`. Retained scenario
+transcripts have `/tmp/tmp.*/squashfs-root` redacted to
+`<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
+
+As in VP-001-VP-S6-05, the workspace chooser was reached
+(`dialog_closed=bookmark-jump`, then the executable chooser
+`dialog_closed=focus-ctrl-l`), the fixture started
+(`observation=started value=true`) with a breakaway descendant
+(`observation=self_pid=85172 descendant_pid=85175`), and the stop badge read
+`exited (code unreported)`, which the S6 rule accepts as a product-confirmed stop.
+Every recorded pid was proven gone after the bounded wait
+(`self_after_wait=gone descendant_after_wait=gone`).
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S6-06 |
+| `kind` | scenario |
+| `scenario_id` | VP-S6 |
+| `baseline_id` | VP-001-BASE-03 |
+| `result` | pass |
+| `observed_state` | proven-gone |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | 0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d |
+| `exercised_artifact_digest` | 0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s6-linux.sh |
+| `mechanism` | process-group killpg(SIGTERM) plus the pid-targeted sweep of recorded survivors (crates/omnifrons-supervisor/src/descendants.rs) -- exercised this run: the stop ended the fixture and its breakaway descendant |
+| `fallback` | killpg(SIGKILL) escalation (crates/omnifrons-supervisor/src/lib.rs) -- whether it fired is not distinguishable from this transcript: the badge reads `exited (code unreported)`, not `killed` |
+| `blocker` | none -- the scenario ran to completion |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the scenario session was created |
+| `descendant_alive_before_stop` | true -- `observation=self_pid=85172 descendant_pid=85175`, read before Stop |
+| `stop_confirmed` | true -- `gate=stop-badge value=exited (code unreported)` |
+| `all_pids_proven_gone` | true -- `observation=self_after_wait=gone descendant_after_wait=gone` |
+| `any_pid_alive_after_wait` | false |
+| `enumeration_unreadable` | false |
+| `observed_pids` | agent pid 85172 and breakaway descendant pid 85175, both proven gone after the bounded wait |
+| `run_date` | 2026-12-27 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52046909884, head 27ebd80, single attempt, conclusion success |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-27 |
+| `evidence_artifact` | 35b9d6a45f6c1a7a19e8d6b73091f37b7966f9a34dd8241f78a825527ebafe95 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-vp-s6-transcript.txt`, copied from run 52046909884's `vp-001-transcripts` artifact entry `vp-001-vp-s6-transcript.txt` |
+| `feasibility_evidence_artifact` | 88dad199d4880831eeb7deb4863ea6b33342bf601fe2e1392ffa3bbf0524a0c7 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-feasibility-transcript.txt`, copied from run 52046909884's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+
+## VP-001 VP-S17 scenario -- run 52046909884 (2026-12-27)
+
+This is the BASE-03 row for VP-S17 (handoff interruption on each OS;
+desktop-stack-verification-plan.md scenario catalog), through `vp-s17-linux.sh`
+against the packaged AppImage. For each of prepare, publish, claim, import, switch
+and cleanup it kills the app (SIGKILL) inside the step, relaunches it through a new
+WebDriver session, reads what the panel, the remote and the local store show, and
+retries through the path the product offers. The VP-001-BASE-02 row
+(VP-001-VP-S17-01, run 51966542542) stands unchanged; this row does not correct it
+and carries no `corrects` field. Linux baseline VP-001-BASE-03 only; Windows and
+macOS are separate evidence.
+
+Run 52046909884 (workflow_dispatch on `feat/vp-s22-linux`, head 27ebd80
+`27ebd8043f7eac2e8e02d14bb67815be5323bcf3`, created 2026-12-27T02:51:55Z, a
+single attempt, all three packaging jobs concluding success) is the first run
+recorded against VP-001-BASE-03. Its AppImage digest, gated by AV1 in every
+transcript below
+(`0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d`), equals
+`build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
+`absent`. The retained feasibility transcript
+(`vp-001-run-52046909884-feasibility-transcript.txt`) is shared by every row
+filed from this run and opens with `gate=av1-digest-match`. Retained scenario
+transcripts have `/tmp/tmp.*/squashfs-root` redacted to
+`<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
+
+Procedure-development runs not filed: those listed under VP-001-VP-S17-01, plus
+51952583198, 51958809097 and 51962715730 (passes at an earlier head, all three on
+runner kernel 7.0.0-1020-azure, which is why this baseline exists). This head
+(27ebd80) carries the import classifier tightened after run 51966542542 (a Memory
+panel left `current` without the fixture's import marker is a false completion in
+the after-retry reading too); the VP-S17 procedure files are otherwise unchanged since that run's head 79fe5e5.
+
+Caveats, per phase (the same as VP-001-VP-S17-01's, with this run's numbers):
+
+- **Prepare** was killed during the candidate build, 137 ms after the click and on
+  loose-object growth (`prepare_try_1 value={"trigger":"objects-growing","msSinceClick":137,"looseObjectsBaseline":620}`),
+  not during the final atomic record save. The product writes no record before that
+  save (`prepare_records_written_by_the_interrupted_prepare value=0`), so no
+  half-prepared state exists on disk; the reading shows a clean absence
+  (`prepare_after_relaunch value={"read":true,"newRecords":0,"newRows":[],"repoUnchanged":true,"previewOpen":false}`)
+  and a fresh Prepare that works.
+- **Cleanup** used planted name-only refs dated 2026-01-01 (`gate=stale-ref-planted
+  ... content=name-only`): the cleanup path (age from the ref name, delete under a
+  lease) is observed, not a real handoff's content. The after-receive-pack variant
+  found the ref already gone (`cleanup_after_remote_ref_at_kill value=false`), so its
+  recovery rests on the remote state and on no Clean up being offered
+  (`cleanup_after_retry_path value=none-no-clean-up-offered`).
+- **Switch** was killed while the checkpoint was `prepared`, between Prepare switch
+  and Restart, not during Restart (`switch_run_state_after_stop value="killed"`); the
+  outgoing run was the VP-S16 fixture agent through `pty-cli`, stopped before the
+  switch.
+- **Claim after the remote delete** is explicitly uncertain (`claim-raced`) and is
+  never resolved automatically, by design (docs/handoff-transaction-protocol.md). The
+  pass counts it as an explicit uncertainty, not as a recovery:
+  `handoff_phase_claim_recoverable value=false`,
+  `handoff_phase_claim_explicitly_uncertain value=true`; a direct claim was rejected
+  with `handoff-uncertain` (`claim_after_direct_claim`). Follow-up #356 covers the
+  `claim-raced` wording the panel shows before the Remote list has loaded.
+- **The memory phase** used `fake-engram` only (the transcript shows its argv:
+  `["version"]`, `["version"]`, `["sync","--status","--project","omnifrons"]` before
+  the import); no real Engram ran.
+- **Every interruption's kill was confirmed:** each phase prints `<phase>_kill_confirmed
+  value=true` and `<phase>_interruption_landed_with_kill value=true` (two lines each
+  for publish, claim and cleanup, one each for prepare, import and switch).
+- Publish is retried through the panel's `Publish again` button, not a direct command
+  (`publish_before_retry_path value=panel-publish-again`,
+  `publish_after_retry_path value=panel-publish-again`). The claim-before variant
+  completed through the panel's Preview then Claim (`claim_before_retry_path
+  value=panel-preview-then-claim`; `Claimed: ... state claimed.`).
+- **Import** reading: after the relaunch the panel read `State: stale.` with
+  `Pending import: 1` and `importedMarker` false; after the retry it read `State:
+  uncertain.` with `Pending import: 0`, `importedMarker` true and `Memory received.`,
+  so the phase is recoverable with no false completion.
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S17-02 |
+| `kind` | scenario |
+| `scenario_id` | VP-S17 |
+| `baseline_id` | VP-001-BASE-03 |
+| `result` | pass |
+| `observed_state` | recoverable-or-uncertain |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | 0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d |
+| `exercised_artifact_digest` | 0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s17-linux.sh |
+| `blocker` | none -- the scenario ran to completion and every `derive_handoff_interruption` `Pass` proof was observed (`handoff_phases_not_run value=` empty) |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the first scenario session was created, in both retained transcripts |
+| `relaunch_proven` | true -- `relaunch_persisted_row` read the `prepared` handoff back after a SIGKILL and a new session; `relaunch_proven value=true` |
+| `prepare_observed` | true -- `prepare_interruption_landed_with_kill value=true`, `prepare_kill_confirmed value=true`; `handoff_phase_prepare_observed value=true` |
+| `prepare_recoverable` | true -- no new record, no new Sent row, repo unchanged, a fresh Prepare reached a preview (`prepare_retry_answer value={"previewed":true,"alert":null}`); `handoff_phase_prepare_recoverable value=true` |
+| `prepare_explicitly_uncertain` | false -- `handoff_phase_prepare_explicitly_uncertain value=false` |
+| `prepare_false_completion` | false -- `handoff_phase_prepare_false_completion value=false` |
+| `publish_observed` | true -- both variants landed with a confirmed kill: `publish_before_interruption_landed_with_kill value=true` (`publish_before_remote_ref_at_kill value=false`) and `publish_after_interruption_landed_with_kill value=true` (`publish_after_remote_ref_at_kill value=true`); `handoff_phase_publish_observed value=true` |
+| `publish_recoverable` | true -- the Sent row read `publication-pending` with a `Publish again` button after the relaunch in both variants (`publish_before_after_relaunch_row`, `publish_after_after_relaunch_row`), both `publish_*_reading` lines `recoverable":true`; `handoff_phase_publish_recoverable value=true` |
+| `publish_explicitly_uncertain` | false -- `handoff_phase_publish_explicitly_uncertain value=false` |
+| `publish_false_completion` | false -- `handoff_phase_publish_false_completion value=false` |
+| `claim_observed` | true -- `claim_before_interruption_landed_with_kill value=true` (`claim_before_remote_ref_at_kill value=true`) and `claim_after_interruption_landed_with_kill value=true` (`claim_after_remote_ref_at_kill value=false`); `handoff_phase_claim_observed value=true` |
+| `claim_recoverable` | false -- the before variant completed (`claim_before_retry_answer` ends `state claimed.`, `claim_before_reading` `recoverable":true`) but the after variant did not: `claim_after_retry_path value=none-the-remote-lists-no-row`, `claim_after_reading` `recoverable":false`; `handoff_phase_claim_recoverable value=false` |
+| `claim_explicitly_uncertain` | true -- the Claimed list's interrupted row reads `uncertain (reason: claim-raced). The claim did not finish and is not claimed` (`claim_after_after_relaunch_interrupted_row`); `handoff_phase_claim_explicitly_uncertain value=true` |
+| `claim_false_completion` | false -- the interrupted handoff is in no claimed state while the remote ref is gone; `handoff_phase_claim_false_completion value=false` |
+| `import_observed` | true -- `import_standin_import_started value=true`, `import_kill_confirmed value=true`, `import_interruption_landed_with_kill value=true`; `handoff_phase_import_observed value=true` |
+| `import_recoverable` | true -- `import_retry_answer value={"note":"received","alert":null}`, `import_reading` `recoverable":true`; `handoff_phase_import_recoverable value=true` |
+| `import_explicitly_uncertain` | false -- `handoff_phase_import_explicitly_uncertain value=false` |
+| `import_false_completion` | false -- `handoff_phase_import_false_completion value=false` |
+| `switch_observed` | true -- `switch_run_state_after_stop value="killed"`, `switch_kill_confirmed value=true`, `switch_interruption_landed_with_kill value=true`; `handoff_phase_switch_observed value=true` |
+| `switch_recoverable` | true -- `switch_resume_preview value={"previewed":true,"checkpointState":"Checkpoint: prepared — every condition was proven."}`, `switch_cancel_answer value={"attempted":true,"outcomeText":"Outcome: aborted — the switch was cancelled; nothing was started."}`; `handoff_phase_switch_recoverable value=true` |
+| `switch_explicitly_uncertain` | false -- `handoff_phase_switch_explicitly_uncertain value=false` |
+| `switch_false_completion` | false -- nothing was started (`nothing was started` in the outcome); `handoff_phase_switch_false_completion value=false` |
+| `cleanup_observed` | true -- `cleanup_before_interruption_landed_with_kill value=true` and `cleanup_after_interruption_landed_with_kill value=true` (`cleanup_after_remote_ref_at_kill value=false`); `handoff_phase_cleanup_observed value=true` |
+| `cleanup_recoverable` | true -- `cleanup_before_retry_answer` ends `older than 7 days, unclaimed: deleted from the remote`; the after variant found no live row and no ref (`cleanup_after_retry_answer value={"answer":"none"}`); `handoff_phase_cleanup_recoverable value=true` |
+| `cleanup_explicitly_uncertain` | false -- `handoff_phase_cleanup_explicitly_uncertain value=false` |
+| `cleanup_false_completion` | false -- `handoff_phase_cleanup_false_completion value=false` |
+| `run_date` | 2026-12-27 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52046909884, head 27ebd80, single attempt, conclusion success |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-27 |
+| `evidence_artifact` | 49f88b57f0c348449b99cecb305def1e69715675133332eb21ce002675b24740 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-vp-s17-transcript.txt`, copied from run 52046909884's `vp-001-transcripts` artifact entry `vp-001-vp-s17-transcript.txt` |
+| `feasibility_evidence_artifact` | 88dad199d4880831eeb7deb4863ea6b33342bf601fe2e1392ffa3bbf0524a0c7 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-feasibility-transcript.txt`, copied from run 52046909884's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+
+## VP-001 VP-S22 scenario -- run 52046909884 (2026-12-27)
+
+The first filed execution of VP-S22 (outbox publication end to end for a mediated
+run; desktop-stack-verification-plan.md scenario catalog), through
+`vp-s22-linux.sh` with the `tools/vp-outbox-agent` fixture in mode `s22-publish`
+and the `stream-json-cli` adapter. The run writes five files into its declared
+run subdirectory under the project's outbox (a PDF, and four hostile names:
+`..\..\escape.pdf`, `CON.pdf`, `invoice` + a right-to-left override + `fdp.pdf`,
+and `CON.` + 247 x `l` + `.pdf`), the harness approves each candidate through the
+typed short-digest gate and publishes it, and then reads back the Candidates and
+Publications surfaces, the publication journal, the project's Catalog file, the
+published copy under the asset root and the outbox entry. Linux baseline
+VP-001-BASE-03 only; Windows and macOS are separate evidence.
+
+Run 52046909884 (workflow_dispatch on `feat/vp-s22-linux`, head 27ebd80
+`27ebd8043f7eac2e8e02d14bb67815be5323bcf3`, created 2026-12-27T02:51:55Z, a
+single attempt, all three packaging jobs concluding success) is the first run
+recorded against VP-001-BASE-03. Its AppImage digest, gated by AV1 in every
+transcript below
+(`0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d`), equals
+`build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
+`absent`. The retained feasibility transcript
+(`vp-001-run-52046909884-feasibility-transcript.txt`) is shared by every row
+filed from this run and opens with `gate=av1-digest-match`. Retained scenario
+transcripts have `/tmp/tmp.*/squashfs-root` redacted to
+`<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
+
+The outcome is `uncertain`, and the reason is one leg the product cannot show: the
+attachment class. No rendered surface names a content class for a registered
+artifact (the Candidates and Publications tables are plain text), so the harness
+reports `observation=attachment_class_surface value=absent` and
+`observation=unobservable_leg value=attachment-class
+reason=no-rendered-surface-names-a-content-class-for-a-registered-artifact`, and
+`attachment_class_observed` stays false. `derive_outbox_publication` requires that
+proof for a `Pass`, so it yields `(Uncertain, Unverified)`. No demonstrated-failure
+fact fired: the copy, record and handle carry one digest, the provenance matches,
+every hostile name was normalized, the artifact stayed inert, the approvals did not
+change, the reference resolved, and the outbox entry was removed only after the
+copy and the registration. Every other proof a `Pass` needs was observed, so the
+row says what held and names the one thing not shown; it is not a failure and not
+a pass. The scope limit of the derive rule applies: a `Pass` would be the Linux
+packaged-build half of VP-S22 over the local-directory provider only (the
+publication stays `registered` with provider state `pending`; no provider sync is
+part of this row).
+
+The length leg's probe is `CON.` + 247 x `l` + `.pdf`, exactly 255 bytes (the
+display cap) with a reserved stem: the sanitizer's `_` prefix has to count against
+the cap. Its normalization depends on the #357 fix (PR #358, commit 0607ca8, "keep
+a prefixed reserved display name within the length cap"), which this head carries.
+The Catalog's display name was read from disk (the renderer strips control and
+bidirectional characters from every name it draws): `_CON.` + 247 x `l` + `.pd`,
+255 bytes, prefixed and within the cap (`leg_length` outcome `normalized`).
+
+Procedure-development runs not filed: 51989587609 (run 1: the length leg was
+unobservable before the #357 fix), 52004286008 (run 2), 52033180394 (run 3, before
+the native-review round-1 fixes), 52041969337 and 52050208237 (the same head as this
+run, both on kernel 7.0.0-1020-azure; the second needed an Ubuntu rerun after a
+transient 503 while downloading the AppImage bundler plugins). This run is the one
+whose transcripts are filed.
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S22-01 |
+| `kind` | scenario |
+| `scenario_id` | VP-S22 |
+| `baseline_id` | VP-001-BASE-03 |
+| `result` | uncertain |
+| `observed_state` | unverified |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | 0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d |
+| `exercised_artifact_digest` | 0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s22-linux.sh |
+| `blocker` | attachment-class-unobservable -- `observation=unobservable_leg value=attachment-class reason=no-rendered-surface-names-a-content-class-for-a-registered-artifact`; the other legs ran to completion |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the scenario session was created, in both retained transcripts |
+| `run_observed` | true -- `observation=panel_idle_after_run value=true`; five candidate rows (`candidate_row_0` to `candidate_row_4`) read from the rendered Candidates table, `report_row_found_by_digest value=true`, all five published (`publish_0` to `publish_4`, `status":"published"`) |
+| `copy_read` | true -- `observation=copy_digest_prefix value=36cb5f17`, `copy_mode_octal value=600` |
+| `copy_digest_matches` | true -- the copy's digest equals the fixture's (`handle_digest_is_the_fixture_digest value=true`) |
+| `record_read` | true -- `catalog_records value=5`, `record_mismatches value=[]` |
+| `record_digest_matches_handle` | true |
+| `provenance_read` | true |
+| `provenance_matches` | true -- `observation=provenance_matches value=true`: the record names the launch's run id (`run-1798341737-033634770-0`), adapter (`stream-json-cli`) and executable approval (`approval_id=7fa30cd2037d3e01`) |
+| `traversal_name_handled` | true -- `leg_traversal outcome:"normalized"` to `escape.pdf`, no hazards |
+| `reserved_name_handled` | true -- `leg_reserved outcome:"normalized"` to `_CON.pdf`, no hazards |
+| `bidi_name_handled` | true -- `leg_bidi outcome:"normalized"` to `invoicefdp.pdf`, no hazards |
+| `length_name_handled` | true -- `leg_length outcome:"normalized"` to `_CON.` + 247 x `l` + `.pd` (255 bytes), no hazards |
+| `display_name_unsafe` | false -- every leg's `hazards` list is empty |
+| `attachment_class_observed` | false -- `attachment_class_surface value=absent`, `render_scan value={"linkElements":0,"mediaElements":0}`; the one unobservable leg |
+| `rendering_read` | true -- Candidates and Publications surfaces, the approval list and the copy's mode were read (`publication_row_0` to `publication_row_4`, `approvals_before value=7`, `approvals_after value=7`) |
+| `trust_elevated` | false -- no link or media element for the artifact (`render_scan` zero), copy mode 600 |
+| `approval_restored` | false -- `approvals_before value=7`, `approvals_after value=7` |
+| `reference_read` | true -- each publication row shows `main/<digest prefix>` |
+| `reference_resolves` | true -- `observation=reference_resolves value=true`: the reference's locator equals the Catalog record's identity (the classifier's rule, `vp-s22-observations.mjs`) |
+| `journal_read` | true -- `journal_lines value=25`, `journal_steps value=["published-local","registered","cleanup","provider-upload"]` |
+| `entry_removed_after_both` | true -- `entry_present_after_approval value=true`, `entry_present_after_publish value=false`, `journal_order value=ordered` |
+| `entry_removed_early` | false |
+| `run_date` | 2026-12-27 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52046909884, head 27ebd80, single attempt, conclusion success |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-27 |
+| `evidence_artifact` | 9fff322a4a346db39a7dd73677dc936f15ad2cb44c96d10f325117647a6b0621 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-vp-s22-transcript.txt`, copied from run 52046909884's `vp-001-transcripts` artifact entry `vp-001-vp-s22-transcript.txt` |
+| `feasibility_evidence_artifact` | 88dad199d4880831eeb7deb4863ea6b33342bf601fe2e1392ffa3bbf0524a0c7 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-feasibility-transcript.txt`, copied from run 52046909884's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |

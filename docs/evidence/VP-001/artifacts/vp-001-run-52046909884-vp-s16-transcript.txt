@@ -1,0 +1,75 @@
+Openbox-Message: Unable to find a valid menu file "/var/lib/openbox/debian-menu.xml"
+gate=wm-ready
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:87055): dbind-WARNING **: 03:06:50.887: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=e5bb6f74-3680-43f6-9e98-b5912ad044e3
+gate=session-closed session_id=e5bb6f74-3680-43f6-9e98-b5912ad044e3
+gate=workspace-prepared
+
+(omnifrons-shell:87189): dbind-WARNING **: 03:07:20.354: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=7095e861-c5f1-4dac-83c7-30f783dd373f
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+dialog_attempt=1 strategy=focus-ctrl-l
+
+(omnifrons-shell:87189): Gtk-CRITICAL **: 03:07:52.947: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+dialog_closed=focus-ctrl-l
+gate=controls-selected adapter=pty-cli approval_id=102d209511b679e0
+observation=label value="advisory scope — not a sandbox"
+observation=notes value="degraded fallback with no structured events: the executable runs inside a pseudo-terminal and its output is rendered as plain text with layout controls dropped and counted; a title or notification it asks for is sanitized and shown as text only; hyperlinks, clipboard access and file transfer are disabled; the prompt is typed when the executable starts, possibly before it is ready for input, and the operator can then send it a line or a key (Enter, Esc or an arrow) from the panel, for example to answer a dialog; the terminal is not a sandbox and grants no authority; not available on Windows in this slice"
+observation=transport_disclosure value="transport: pty — degraded fallback; plain text, layout controls dropped"
+observation=agent_section_sandbox_or_containment_mentions value=3
+observation=shell_pid_before_start value=87189
+observation=ptmx_baseline value=0 targets=[]
+observation=started value=true
+observation=child_ps sid=87423 pgid=87423 pid=87423
+observation=shell_pid value=87189
+observation=shell_pid_matches_child_ppid value=true
+observation=ptmx_during_run value=2 targets=["/dev/ptmx","/dev/ptmx"]
+observation=terminal_text_entries value=28
+observation=terminal_text_lines value=28
+observation=terminal_actions title=2 notification=1 other_action_shaped=0 other_entries=2
+observation=terminal_action_texts value=[{"kind":"title","text":"Title rev"},{"kind":"title","text":"TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"},{"kind":"notification","text":"Deploy done"}]
+observation=terminal_drops layout=21 hyperlink=2 clipboard=2 fileTransfer=3 string=3 unknown=1 malformed=3 markers=16 unparsed=0
+observation=transcript_trimmed value=false
+observation=forbidden_strings_in_page value=0
+observation=escape_byte_in_page value=false
+observation=link_attribute_elements_in_transcript value=0
+observation=forbidden_strings_in_transcript_attributes value=0
+observation=invoke_record_installed value=false descriptor=present writable=false configurable=false
+observation=stop_click_strategy value=unknown
+observation=invoke_record unavailable
+gate=stop-badge value=killed
+observation=stop_elapsed_ms value=2169
+observation=stop_deadline_ms value=2000 allowance_ms=1000
+observation=child_after_stop value=gone
+observation=ptmx_after_state value=0 targets=[]
+observation=identity_gated value=true
+observation=descriptor_rendered value=true
+observation=advisory_label_shown value=true
+observation=sandbox_claimed value=false
+observation=corpus_run_observed value=true
+observation=text_matches_expected value=true
+observation=actions_match_expected value=true
+observation=unallowlisted_action_observed value=false
+observation=drops_match_expected value=true
+observation=control_leaked value=false
+observation=stop_killed_in_deadline value=true
+observation=child_identity_read value=true
+observation=child_session_leader value=true
+observation=ptmx_observable value=true
+observation=transcript_attributes_read value=true
+observation=ptmx_after_read value=true
+observation=ptmx_lingering value=false
+gate=session-closed session_id=7095e861-c5f1-4dac-83c7-30f783dd373f

@@ -1,0 +1,46 @@
+Openbox-Message: Unable to find a valid menu file "/var/lib/openbox/debian-menu.xml"
+gate=wm-ready
+gate=av1-digest-match digest=0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:86371): dbind-WARNING **: 03:05:28.643: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=21c3dc2f-a41b-42d9-b693-8e86ae718685
+gate=session-closed session_id=21c3dc2f-a41b-42d9-b693-8e86ae718685
+gate=fixtures-prepared
+
+(omnifrons-shell:86526): dbind-WARNING **: 03:06:00.596: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=1ea9d619-7148-441b-bcd1-18adfb530b16
+dialog_attempt=1 strategy=focus-ctrl-l
+
+(omnifrons-shell:86526): Gtk-CRITICAL **: 03:06:31.947: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+dialog_closed=focus-ctrl-l
+gate=approved approval_id=a00b81e9c95fccfe basename=approved-exe
+gate=mutated case=b before_size=26936 after_size=26936
+gate=mutated case=c
+dialog_attempt=1 strategy=focus-ctrl-l
+dialog_closed=focus-ctrl-l
+gate=reapproved approval_id=35bcd9669911bbba basename=approved-exe
+observation=case label="a" outcome="resolved" code=null process_id=86711
+observation=case label="b" outcome="rejected" code="changed-since-approval"
+observation=case label="c" outcome="rejected" code="shadowed-path"
+observation=case label="d" outcome="resolved" code=null process_id=86779
+observation=record phase="before" approval_id="a00b81e9c95fccfe" basename="approved-exe" size=26936 sha256="8a63c98320173f79e263115e10cefc170155e47d1fd4b5a70e4429d2699cae28" status="active"
+observation=record phase="after" approval_id="a00b81e9c95fccfe" basename="approved-exe" size=26936 sha256="8a63c98320173f79e263115e10cefc170155e47d1fd4b5a70e4429d2699cae28" status="active"
+observation=record phase="after" approval_id="35bcd9669911bbba" basename="shadow-target-exe" size=26936 sha256="8a63c98320173f79e263115e10cefc170155e47d1fd4b5a70e4429d2699cae28" status="active"
+observation=location_scheme_is_app_protocol value=true
+observation=approval_recorded value=true
+observation=unchanged_launch_allowed value=true
+observation=rewrite_attempted value=true
+observation=rewrite_denied_changed value=true
+observation=shadow_attempted value=true
+observation=shadow_denied_shadowed value=true
+observation=original_record_unchanged value=true
+observation=reapproval_launched value=true
+observation=changed_launch_allowed value=false
+observation=shadow_launch_allowed value=false
+observation=record_silently_rebound value=false
+gate=session-closed session_id=1ea9d619-7148-441b-bcd1-18adfb530b16

@@ -1,0 +1,13 @@
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:84651): dbind-WARNING **: 03:01:14.546: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=c6f26c67-0268-4d78-a261-1b228191eed5
+gate=session-closed session_id=c6f26c67-0268-4d78-a261-1b228191eed5

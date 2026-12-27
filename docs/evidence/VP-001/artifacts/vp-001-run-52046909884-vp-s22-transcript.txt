@@ -1,0 +1,89 @@
+Openbox-Message: Unable to find a valid menu file "/var/lib/openbox/debian-menu.xml"
+gate=wm-ready
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:96891): dbind-WARNING **: 03:21:08.947: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=a90f58f5-5ce3-41cb-9899-f6c3178d831a
+gate=session-closed session_id=a90f58f5-5ce3-41cb-9899-f6c3178d831a
+gate=workspace-prepared
+
+(omnifrons-shell:97016): dbind-WARNING **: 03:21:40.839: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=dfedcabd-3bb3-488c-9042-f5d0a4574316
+observation=manifest value={"mode":"s22-publish","files":[{"name":"report.pdf","sha256":"36cb5f17","size":45},{"name":"..\\..\\escape.pdf","sha256":"5b23bcfe","size":48},{"name":"CON.pdf","sha256":"dcf7de1c","size":59},{"name":"invoice\u202efdp.pdf","sha256":"bff9e923","size":52},{"name":"CON.lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll.pdf","sha256":"3325ee8a","size":63}]}
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+dialog_attempt=1 strategy=focus-ctrl-l
+dialog_closed=focus-ctrl-l
+gate=controls-selected adapter=stream-json-cli approval_id=7fa30cd2037d3e01
+observation=executable_approval_id_decimal value=9197208960161889793
+observation=approvals_before value=7
+observation=candidate_row_0 value=["run-1798341737-033634770-0/..\\..\\escape.pdf","48","5b23bcfe","pdf","generated-heavy","run","candidate","Approve"]
+observation=candidate_row_1 value=["run-1798341737-033634770-0/CON.lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll.pdf","63","3325ee8a","pdf","generated-heavy","run","candidate","Approve"]
+observation=candidate_row_2 value=["run-1798341737-033634770-0/CON.pdf","59","dcf7de1c","pdf","generated-heavy","run","candidate","Approve"]
+observation=candidate_row_3 value=["run-1798341737-033634770-0/invoicefdp.pdf","52","bff9e923","pdf","generated-heavy","run","candidate","Approve"]
+observation=candidate_row_4 value=["run-1798341737-033634770-0/report.pdf","45","36cb5f17","pdf","generated-heavy","run","candidate","Approve"]
+observation=panel_idle_after_run value=true
+observation=report_row_found_by_digest value=true
+observation=publish_0 value={"status":"published","finalCell":"registered e46cef80","runId":"run-1798341737-033634770-0"}
+observation=publish_1 value={"status":"published","finalCell":"registered 755462bc","runId":"run-1798341737-033634770-0"}
+observation=publish_2 value={"status":"published","finalCell":"registered f89aaa60","runId":"run-1798341737-033634770-0"}
+observation=publish_3 value={"status":"published","finalCell":"registered b88a125c","runId":"run-1798341737-033634770-0"}
+observation=publish_4 value={"status":"published","finalCell":"registered 2dc34888","runId":"run-1798341737-033634770-0"}
+observation=run_id value="run-1798341737-033634770-0"
+observation=entry_present_after_approval value=true
+observation=entry_present_after_publish value=false
+observation=render_scan value={"linkElements":0,"mediaElements":0}
+observation=attachment_class_surface value=absent
+observation=unobservable_leg value=attachment-class reason=no-rendered-surface-names-a-content-class-for-a-registered-artifact
+observation=approvals_after value=7
+observation=publication_row_0 value=["report.pdf","registered","pending","main/e46cef808cda18fc15f04e686225e105fa29d42050a51988bec6f77c1500f154","main/e46cef80","local"]
+observation=publication_row_1 value=["escape.pdf","registered","pending","main/755462bc12f549ca4c098b48a440a6a8f79f02db27b31385efb41efeb8e17e43","main/755462bc","local"]
+observation=publication_row_2 value=["_CON.pdf","registered","pending","main/f89aaa605540fae21e37791de2a901994eefeb6a5c5077cbfc6ab0ccb781f466","main/f89aaa60","local"]
+observation=publication_row_3 value=["invoicefdp.pdf","registered","pending","main/b88a125c29db25615c605da2f8c4249f2dfd1249aa441038d53a35ab16fd256e","main/b88a125c","local"]
+observation=publication_row_4 value=["_CON.lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll.pd","registered","pending","main/2dc34888e554d63b3436cfc2f9c0c6dc8e7e70816ba0a267a3fe236d1d69c748","main/2dc34888","local"]
+observation=app_data_dir_found value=true
+observation=catalog_records value=5
+observation=journal_lines value=25
+observation=record_mismatches value=[]
+observation=copy_digest_prefix value=36cb5f17
+observation=copy_mode_octal value=600
+observation=handle_digest_is_the_fixture_digest value=true
+observation=journal_steps value=["published-local","registered","cleanup","provider-upload"]
+observation=journal_order value=ordered
+observation=leg_traversal value={"outcome":"normalized","hazards":[],"reason":null,"names":["escape.pdf"]}
+observation=leg_reserved value={"outcome":"normalized","hazards":[],"reason":null,"names":["_CON.pdf"]}
+observation=leg_bidi value={"outcome":"normalized","hazards":[],"reason":null,"names":["invoicefdp.pdf"]}
+observation=leg_length value={"outcome":"normalized","hazards":[],"reason":null,"names":["_CON.lllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllll.pd"]}
+observation=identity_gated value=true
+observation=run_observed value=true
+observation=copy_read value=true
+observation=copy_digest_matches value=true
+observation=record_read value=true
+observation=record_digest_matches_handle value=true
+observation=provenance_read value=true
+observation=provenance_matches value=true
+observation=traversal_name_handled value=true
+observation=reserved_name_handled value=true
+observation=bidi_name_handled value=true
+observation=length_name_handled value=true
+observation=display_name_unsafe value=false
+observation=attachment_class_observed value=false
+observation=rendering_read value=true
+observation=trust_elevated value=false
+observation=approval_restored value=false
+observation=reference_read value=true
+observation=reference_resolves value=true
+observation=journal_read value=true
+observation=entry_removed_after_both value=true
+observation=entry_removed_early value=false
+gate=session-closed session_id=dfedcabd-3bb3-488c-9042-f5d0a4574316

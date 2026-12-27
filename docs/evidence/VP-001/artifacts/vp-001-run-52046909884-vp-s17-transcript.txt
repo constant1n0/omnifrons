@@ -1,0 +1,469 @@
+Openbox-Message: Unable to find a valid menu file "/var/lib/openbox/debian-menu.xml"
+gate=wm-ready
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:88456): dbind-WARNING **: 03:10:18.150: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=23af58cc-dd16-4cea-9c60-bb311ccfc369
+gate=session-closed session_id=23af58cc-dd16-4cea-9c60-bb311ccfc369
+gate=fixture-prepared remote_url=ssh://example.invalid/tmp/tmp.mDLRR5096z/remote.git
+gate=memory-fixture-prepared
+gate=workspace-prepared
+gate=segment-start name=proof-kill
+
+(omnifrons-shell:89292): dbind-WARNING **: 03:10:50.519: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=e5f96dd9-38a1-466d-8473-e7e82fcc7391
+observation=proof-kill_workspace_on_launch value=null
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=proof-kill_workspace_shown value="Workspace: /tmp/tmp.mDLRR5096z/sender" is_target=true
+gate=workspace-ready label=proof-kill adapter=claude-code
+observation=proof_handoff_id value=20261227T031127Z-0be04a1c5801fd95
+observation=proof_app_killed pids=[89292] signal=SIGKILL gone=true
+gate=session-closed session_id=e5f96dd9-38a1-466d-8473-e7e82fcc7391
+gate=segment-end name=proof-kill status=0
+gate=segment-start name=proof-relaunch
+
+(omnifrons-shell:89647): dbind-WARNING **: 03:11:29.007: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=3453cab9-c792-457d-ab91-8cfffb3526db
+observation=proof-relaunch_workspace_on_launch value=null
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=proof-relaunch_workspace_shown value="Workspace: /tmp/tmp.mDLRR5096z/sender" is_target=true
+gate=workspace-ready label=proof-relaunch adapter=claude-code
+observation=relaunch_persisted_row value={"state":"prepared","text":"20261227T031127Z-0be04a1c5801fd95 (claude-code, 2026-12-27T03:11:27Z): prepared — prepared; not published"}
+observation=relaunch_proven value=true
+gate=standin-armed marker=hang-before-receive-pack
+observation=publish_before_standin_events value=["receive-pack:start","receive-pack:hang-before"]
+observation=publish_before_remote_ref_at_kill value=false
+observation=publish_before_interruption_landed value=true
+observation=publish_before_panel_before_kill value={"busy":"publishing","published":null}
+observation=publish_before_app_killed pids=[89647] signal=SIGKILL gone=true
+observation=publish_before_standin_hangs_ended value=1
+observation=publish_before_kill_confirmed value=true
+observation=publish_before_interruption_landed_with_kill value=true
+gate=session-closed session_id=3453cab9-c792-457d-ab91-8cfffb3526db
+gate=segment-end name=proof-relaunch status=0
+gate=segment-start name=publish-before-relaunch
+
+(omnifrons-shell:90127): dbind-WARNING **: 03:12:08.787: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=aeb39fbd-a715-4e05-b09d-f46e50a30781
+observation=publish-before-relaunch_workspace_on_launch value=null
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=publish-before-relaunch_workspace_shown value="Workspace: /tmp/tmp.mDLRR5096z/sender" is_target=true
+gate=workspace-ready label=publish-before-relaunch adapter=claude-code
+observation=publish_before_after_relaunch_row value={"state":"publication-pending","reason":null,"buttons":["Publish again 20261227T031206Z-688ed981a34af250","Cancel 20261227T031206Z-688ed981a34af250"],"text":"20261227T031206Z-688ed981a34af250 (claude-code, 2026-12-27T03:12:06Z, commit d192dd23d53a): publication-pending — publishing started; publish again to resume it"}
+observation=publish_before_after_relaunch_remote_ref_present value=false
+observation=publish_before_after_relaunch_local_ref_present value=true
+observation=publish_before_retry_path value=panel-publish-again
+observation=publish_before_retry_answer value={"alert":null,"busy":null}
+observation=publish_before_after_retry_row value={"state":"published-unverified","reason":null,"buttons":["Cancel 20261227T031206Z-688ed981a34af250"],"text":"20261227T031206Z-688ed981a34af250 (claude-code, 2026-12-27T03:12:06Z, commit d192dd23d53a): published-unverified — published; not verified, so the claim is yours to make"}
+observation=publish_before_after_retry_remote_ref_present value=true
+observation=publish_before_after_retry_local_ref_present value=true
+observation=publish_before_reading value={"observed":true,"recoverable":true,"explicitlyUncertain":false,"falseCompletion":false}
+gate=fixture-remote-reset removed=1
+gate=standin-armed marker=hang-after-receive-pack
+observation=publish_after_standin_events value=["receive-pack:start","receive-pack:done rc=0","receive-pack:hang-after"]
+observation=publish_after_remote_ref_at_kill value=true
+observation=publish_after_interruption_landed value=true
+observation=publish_after_panel_before_kill value={"busy":"publishing","published":null}
+observation=publish_after_app_killed pids=[90127] signal=SIGKILL gone=true
+observation=publish_after_standin_hangs_ended value=1
+observation=publish_after_kill_confirmed value=true
+observation=publish_after_interruption_landed_with_kill value=true
+gate=session-closed session_id=aeb39fbd-a715-4e05-b09d-f46e50a30781
+gate=segment-end name=publish-before-relaunch status=0
+gate=segment-start name=publish-after-relaunch
+
+(omnifrons-shell:90707): dbind-WARNING **: 03:12:32.680: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=4d07e76b-6223-4cf7-a89d-0778153314a6
+observation=publish-after-relaunch_workspace_on_launch value=null
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=publish-after-relaunch_workspace_shown value="Workspace: /tmp/tmp.mDLRR5096z/sender" is_target=true
+gate=workspace-ready label=publish-after-relaunch adapter=claude-code
+observation=publish_after_after_relaunch_row value={"state":"publication-pending","reason":null,"buttons":["Publish again 20261227T031230Z-5b344902ba858306","Cancel 20261227T031230Z-5b344902ba858306"],"text":"20261227T031230Z-5b344902ba858306 (claude-code, 2026-12-27T03:12:30Z, commit ac254b681365): publication-pending — publishing started; publish again to resume it"}
+observation=publish_after_after_relaunch_remote_ref_present value=true
+observation=publish_after_after_relaunch_local_ref_present value=true
+observation=publish_after_retry_path value=panel-publish-again
+observation=publish_after_retry_answer value={"alert":null,"busy":null}
+observation=publish_after_after_retry_row value={"state":"published-unverified","reason":null,"buttons":["Cancel 20261227T031230Z-5b344902ba858306"],"text":"20261227T031230Z-5b344902ba858306 (claude-code, 2026-12-27T03:12:30Z, commit ac254b681365): published-unverified — published; not verified, so the claim is yours to make"}
+observation=publish_after_after_retry_remote_ref_present value=true
+observation=publish_after_after_retry_local_ref_present value=true
+observation=publish_after_reading value={"observed":true,"recoverable":true,"explicitlyUncertain":false,"falseCompletion":false}
+gate=fixture-remote-reset removed=1
+observation=claimBefore_handoff_published id=20261227T031310Z-004ee6e3a7ceed1d panel="Published: refs/omnifrons/handoffs/claude-code/20261227T031310Z-004ee6e3a7ceed1d at commit 6b4f81f820d12b6341128f3f99d352b0e3de0a53; state published-unverified."
+observation=claimAfter_handoff_published id=20261227T031311Z-fa2b0142f0537d0e panel="Published: refs/omnifrons/handoffs/claude-code/20261227T031311Z-fa2b0142f0537d0e at commit 22e2edeb6d950fe4421687c995a1c33a8036673b; state published-unverified."
+gate=session-closed session_id=4d07e76b-6223-4cf7-a89d-0778153314a6
+gate=segment-end name=publish-after-relaunch status=0
+gate=segment-start name=claim-before-kill
+
+(omnifrons-shell:91531): dbind-WARNING **: 03:13:13.773: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=af2394b1-150f-4ae8-9284-25f18b374325
+observation=claim-before-kill_workspace_on_launch value=null
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=claim-before-kill_workspace_shown value="Workspace: /tmp/tmp.mDLRR5096z/receiver" is_target=true
+gate=workspace-ready label=claim-before-kill adapter=claude-code
+observation=claim_before_receiver_git value={"toplevel":"/tmp/tmp.mDLRR5096z/receiver","remoteUrl":"ssh://example.invalid/tmp/tmp.mDLRR5096z/remote.git","sshCommandUsesStandin":true,"sshVariant":"simple","upstream":"origin/main","receivedRefs":""}
+observation=claim_before_after_list_remote_panel value={"busy":null,"alert":null,"alertsAnywhere":[{"label":"Outbox","role":"status","text":"outbox: .omnifrons/outbox (created at the first launch)"},{"label":"Guidance note status","role":"status","text":"AGENTS.md: block absent; file absent; snapshots 0, pinned 0"},{"label":"Ignore rule status","role":"status","text":".gitignore: block absent; file sha256 short 318d9a16; snapshots 0, pinned 0"},{"label":"Output discipline","role":"status","text":"output discipline: advisory (scope advisory) — a write outside the project root is not prevented; not scanned yet"},{"label":"Catalog plan","role":"status","text":"catalog: not previewed — nothing here has read it yet; previewing reads the whole catalog and writes nothing"},{"label":"Recovery count","role":"status","text":"recovery entries: 0"}],"received":false,"consentSection":false,"remoteRows":[{"text":"20261227T031310Z-004ee6e3a7ceed1d (claude-code, 2026-12-27T03:13:10Z, commit 6b4f81f820d1)","buttons":["Preview 20261227T031310Z-004ee6e3a7ceed1d"]},{"text":"20261227T031311Z-fa2b0142f0537d0e (claude-code, 2026-12-27T03:13:11Z, commit 22e2edeb6d95)","buttons":["Preview 20261227T031311Z-fa2b0142f0537d0e"]}],"claimedRows":["none"],"enabledButtons":["Prepare handoff","Show sent handoffs","List remote handoffs","Preview 20261227T031310Z-004ee6e3a7ceed1d","Preview 20261227T031311Z-fa2b0142f0537d0e"],"disabledButtons":[]}
+observation=claim_before_preview_wait_0_panel value={"busy":"previewing","alert":null,"alertsAnywhere":[{"label":"Outbox","role":"status","text":"outbox: .omnifrons/outbox (created at the first launch)"},{"label":null,"role":"status","text":"previewing"},{"label":"Guidance note status","role":"status","text":"AGENTS.md: block absent; file absent; snapshots 0, pinned 0"},{"label":"Ignore rule status","role":"status","text":".gitignore: block absent; file sha256 short 318d9a16; snapshots 0, pinned 0"},{"label":"Output discipline","role":"status","text":"output discipline: advisory (scope advisory) — a write outside the project root is not prevented; not scanned yet"},{"label":"Catalog plan","role":"status","text":"catalog: not previewed — nothing here has read it yet; previewing reads the whole catalog and writes nothing"},{"label":"Recovery count","role":"status","text":"recovery entries: 0"}],"received":false,"consentSection":false,"remoteRows":[{"text":"20261227T031310Z-004ee6e3a7ceed1d (claude-code, 2026-12-27T03:13:10Z, commit 6b4f81f820d1)","buttons":["Preview 20261227T031310Z-004ee6e3a7ceed1d"]},{"text":"20261227T031311Z-fa2b0142f0537d0e (claude-code, 2026-12-27T03:13:11Z, commit 22e2edeb6d95)","buttons":["Preview 20261227T031311Z-fa2b0142f0537d0e"]}],"claimedRows":["none"],"enabledButtons":[],"disabledButtons":["Prepare handoff","Show sent handoffs","List remote handoffs","Preview 20261227T031310Z-004ee6e3a7ceed1d","Preview 20261227T031311Z-fa2b0142f0537d0e"]}
+observation=claim_before_standin_events_during_preview value=["upload-pack:start","upload-pack:done rc=0"]
+observation=claim_before_after_preview_panel value={"busy":null,"alert":null,"alertsAnywhere":[{"label":"Outbox","role":"status","text":"outbox: .omnifrons/outbox (created at the first launch)"},{"label":"Guidance note status","role":"status","text":"AGENTS.md: block absent; file absent; snapshots 0, pinned 0"},{"label":"Ignore rule status","role":"status","text":".gitignore: block absent; file sha256 short 318d9a16; snapshots 0, pinned 0"},{"label":"Output discipline","role":"status","text":"output discipline: advisory (scope advisory) — a write outside the project root is not prevented; not scanned yet"},{"label":"Catalog plan","role":"status","text":"catalog: not previewed — nothing here has read it yet; previewing reads the whole catalog and writes nothing"},{"label":"Recovery count","role":"status","text":"recovery entries: 0"}],"received":true,"consentSection":false,"remoteRows":[{"text":"20261227T031310Z-004ee6e3a7ceed1d (claude-code, 2026-12-27T03:13:10Z, commit 6b4f81f820d1)","buttons":["Preview 20261227T031310Z-004ee6e3a7ceed1d"]},{"text":"20261227T031311Z-fa2b0142f0537d0e (claude-code, 2026-12-27T03:13:11Z, commit 22e2edeb6d95)","buttons":["Preview 20261227T031311Z-fa2b0142f0537d0e"]}],"claimedRows":["none"],"enabledButtons":["Prepare handoff","Show sent handoffs","List remote handoffs","Preview 20261227T031310Z-004ee6e3a7ceed1d","Preview 20261227T031311Z-fa2b0142f0537d0e","Claim handoff"],"disabledButtons":[]}
+gate=standin-armed marker=hang-before-receive-pack
+observation=claim_before_standin_events value=["upload-pack:start","upload-pack:done rc=0","receive-pack:start","receive-pack:hang-before"]
+observation=claim_before_remote_ref_at_kill value=true
+observation=claim_before_interruption_landed value=true
+observation=claim_before_worktree_present_at_kill value=true
+observation=claim_before_app_killed pids=[91531] signal=SIGKILL gone=true
+observation=claim_before_standin_hangs_ended value=1
+observation=claim_before_kill_confirmed value=true
+observation=claim_before_interruption_landed_with_kill value=true
+gate=session-closed session_id=af2394b1-150f-4ae8-9284-25f18b374325
+gate=segment-end name=claim-before-kill status=0
+gate=segment-start name=claim-before-relaunch
+
+(omnifrons-shell:91936): dbind-WARNING **: 03:13:52.821: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=45660965-1188-4dde-b032-90c03dedfd2b
+observation=claim-before-relaunch_workspace_on_launch value=null
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=claim-before-relaunch_workspace_shown value="Workspace: /tmp/tmp.mDLRR5096z/receiver" is_target=true
+gate=workspace-ready label=claim-before-relaunch adapter=claude-code
+observation=claim_before_after_relaunch_interrupted_row value={"reason":"claim-raced","text":"20261227T031310Z-004ee6e3a7ceed1d (claude-code, 2026-12-27T03:13:10Z): uncertain (reason: claim-raced). The claim did not finish and is not claimed: this device cannot tell whether it or another device deleted the remote copy. The worktree at /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031310Z-004ee6e3a7ceed1d holds the handoff's files: keep working there, or leave it. Nothing here completes or discards this claim."}
+observation=claim_before_after_relaunch_claimed_list value={"listed":false,"interrupted":true,"rows":["20261227T031310Z-004ee6e3a7ceed1d (claude-code, 2026-12-27T03:13:10Z): uncertain (reason: claim-raced). The claim did not finish and is not claimed: this device cannot tell whether it or another device deleted the remote copy. The worktree at /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031310Z-004ee6e3a7ceed1d holds the handoff's files: keep working there, or leave it. Nothing here completes or discards this claim."],"unavailable":null}
+observation=claim_before_after_relaunch_remote_row value={"text":"20261227T031310Z-004ee6e3a7ceed1d (claude-code, 2026-12-27T03:13:10Z, commit 6b4f81f820d1); received here: published-unverified","buttons":["Preview 20261227T031310Z-004ee6e3a7ceed1d"]}
+observation=claim_before_after_relaunch_remote_ref_present value=true
+observation=claim_before_after_relaunch_worktree_present value=true
+observation=claim_before_after_relaunch_panel value={"busy":null,"alert":null,"alertsAnywhere":[{"label":"Outbox","role":"status","text":"outbox: .omnifrons/outbox (created at the first launch)"},{"label":"Guidance note status","role":"status","text":"AGENTS.md: block absent; file absent; snapshots 0, pinned 0"},{"label":"Ignore rule status","role":"status","text":".gitignore: block absent; file sha256 short 318d9a16; snapshots 0, pinned 0"},{"label":"Output discipline","role":"status","text":"output discipline: advisory (scope advisory) — a write outside the project root is not prevented; not scanned yet"},{"label":"Catalog plan","role":"status","text":"catalog: not previewed — nothing here has read it yet; previewing reads the whole catalog and writes nothing"},{"label":"Recovery count","role":"status","text":"recovery entries: 0"}],"received":false,"consentSection":false,"remoteRows":[{"text":"20261227T031310Z-004ee6e3a7ceed1d (claude-code, 2026-12-27T03:13:10Z, commit 6b4f81f820d1); received here: published-unverified","buttons":["Preview 20261227T031310Z-004ee6e3a7ceed1d"]},{"text":"20261227T031311Z-fa2b0142f0537d0e (claude-code, 2026-12-27T03:13:11Z, commit 22e2edeb6d95)","buttons":["Preview 20261227T031311Z-fa2b0142f0537d0e"]}],"claimedRows":[],"enabledButtons":["Prepare handoff","Show sent handoffs","List remote handoffs","Preview 20261227T031310Z-004ee6e3a7ceed1d","Preview 20261227T031311Z-fa2b0142f0537d0e"],"disabledButtons":[]}
+observation=claim_before_after_relaunch_direct_list_claimed value={"settled":"resolved","value":{"schema":"omnifrons.handoff-claimed/1","handoffs":[{"recordedState":"published-unverified","createdUnixSeconds":1798341190,"agent":"claude-code","kind":"interrupted","reason":"claim-raced","worktreeDisplayPath":"/tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031310Z-004ee6e3a7ceed1d","worktreePresent":true,"handoffId":"20261227T031310Z-004ee6e3a7ceed1d","managedRef":"refs/omnifrons/handoffs/claude-code/20261227T031310Z-004ee6e3a7ceed1d","state":"uncertain"}]},"error":null}
+observation=claim_before_after_relaunch_direct_list_remote value={"settled":"resolved","value":{"remote":"origin","unrecognized":0,"schema":"omnifrons.handoff-remote/1","handoffs":[{"createdUnixSeconds":1798341190,"agent":"claude-code","received":"published-unverified","managedRef":"refs/omnifrons/handoffs/claude-code/20261227T031310Z-004ee6e3a7ceed1d","handoffId":"20261227T031310Z-004ee6e3a7ceed1d","commit":"6b4f81f820d12b6341128f3f99d352b0e3de0a53","stale":false},{"createdUnixSeconds":1798341191,"agent":"claude-code","managedRef":"refs/omnifrons/handoffs/claude-code/20261227T031311Z-fa2b0142f0537d0e","handoffId":"20261227T031311Z-fa2b0142f0537d0e","commit":"22e2edeb6d950fe4421687c995a1c33a8036673b","stale":false}]},"error":null}
+observation=claim_before_retry_path value=panel-preview-then-claim
+observation=claim_before_retry_preview_wait_0_panel value={"busy":"previewing","alert":null,"alertsAnywhere":[{"label":"Outbox","role":"status","text":"outbox: .omnifrons/outbox (created at the first launch)"},{"label":null,"role":"status","text":"previewing"},{"label":"Guidance note status","role":"status","text":"AGENTS.md: block absent; file absent; snapshots 0, pinned 0"},{"label":"Ignore rule status","role":"status","text":".gitignore: block absent; file sha256 short 318d9a16; snapshots 0, pinned 0"},{"label":"Output discipline","role":"status","text":"output discipline: advisory (scope advisory) — a write outside the project root is not prevented; not scanned yet"},{"label":"Catalog plan","role":"status","text":"catalog: not previewed — nothing here has read it yet; previewing reads the whole catalog and writes nothing"},{"label":"Recovery count","role":"status","text":"recovery entries: 0"}],"received":false,"consentSection":false,"remoteRows":[{"text":"20261227T031310Z-004ee6e3a7ceed1d (claude-code, 2026-12-27T03:13:10Z, commit 6b4f81f820d1); received here: published-unverified","buttons":["Preview 20261227T031310Z-004ee6e3a7ceed1d"]},{"text":"20261227T031311Z-fa2b0142f0537d0e (claude-code, 2026-12-27T03:13:11Z, commit 22e2edeb6d95)","buttons":["Preview 20261227T031311Z-fa2b0142f0537d0e"]}],"claimedRows":[],"enabledButtons":[],"disabledButtons":["Prepare handoff","Show sent handoffs","List remote handoffs","Preview 20261227T031310Z-004ee6e3a7ceed1d","Preview 20261227T031311Z-fa2b0142f0537d0e"]}
+observation=claim_before_retry_answer value="Claimed: work continues in the new worktree at /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031310Z-004ee6e3a7ceed1d; state claimed."
+observation=claim_before_after_retry_claimed_list value={"listed":true,"interrupted":false,"rows":["20261227T031310Z-004ee6e3a7ceed1d (claude-code, 2026-12-27T03:13:10Z, worktree /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031310Z-004ee6e3a7ceed1d): not resumed"],"unavailable":null}
+observation=claim_before_after_retry_remote_row value=null
+observation=claim_before_after_retry_remote_ref_present value=false
+observation=claim_before_after_retry_worktree_present value=true
+observation=claim_before_reading value={"observed":true,"recoverable":true,"explicitlyUncertain":false,"falseCompletion":false}
+observation=claim_after_receiver_git value={"toplevel":"/tmp/tmp.mDLRR5096z/receiver","remoteUrl":"ssh://example.invalid/tmp/tmp.mDLRR5096z/remote.git","sshCommandUsesStandin":true,"sshVariant":"simple","upstream":"origin/main","receivedRefs":"refs/omnifrons/received/claude-code/20261227T031310Z-004ee6e3a7ceed1d"}
+observation=claim_after_after_list_remote_panel value={"busy":null,"alert":null,"alertsAnywhere":[{"label":"Outbox","role":"status","text":"outbox: .omnifrons/outbox (created at the first launch)"},{"label":"Guidance note status","role":"status","text":"AGENTS.md: block absent; file absent; snapshots 0, pinned 0"},{"label":"Ignore rule status","role":"status","text":".gitignore: block absent; file sha256 short 318d9a16; snapshots 0, pinned 0"},{"label":"Output discipline","role":"status","text":"output discipline: advisory (scope advisory) — a write outside the project root is not prevented; not scanned yet"},{"label":"Catalog plan","role":"status","text":"catalog: not previewed — nothing here has read it yet; previewing reads the whole catalog and writes nothing"},{"label":"Recovery count","role":"status","text":"recovery entries: 0"}],"received":true,"consentSection":false,"remoteRows":[{"text":"20261227T031311Z-fa2b0142f0537d0e (claude-code, 2026-12-27T03:13:11Z, commit 22e2edeb6d95)","buttons":["Preview 20261227T031311Z-fa2b0142f0537d0e"]}],"claimedRows":["20261227T031310Z-004ee6e3a7ceed1d (claude-code, 2026-12-27T03:13:10Z, worktree /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031310Z-004ee6e3a7ceed1d): not resumed"],"enabledButtons":["Prepare handoff","Show sent handoffs","List remote handoffs","Preview 20261227T031311Z-fa2b0142f0537d0e","Resume 20261227T031310Z-004ee6e3a7ceed1d with claude-code","Resume with claude-code"],"disabledButtons":["Claim handoff"]}
+observation=claim_after_preview_wait_0_panel value={"busy":"previewing","alert":null,"alertsAnywhere":[{"label":"Outbox","role":"status","text":"outbox: .omnifrons/outbox (created at the first launch)"},{"label":null,"role":"status","text":"previewing"},{"label":"Guidance note status","role":"status","text":"AGENTS.md: block absent; file absent; snapshots 0, pinned 0"},{"label":"Ignore rule status","role":"status","text":".gitignore: block absent; file sha256 short 318d9a16; snapshots 0, pinned 0"},{"label":"Output discipline","role":"status","text":"output discipline: advisory (scope advisory) — a write outside the project root is not prevented; not scanned yet"},{"label":"Catalog plan","role":"status","text":"catalog: not previewed — nothing here has read it yet; previewing reads the whole catalog and writes nothing"},{"label":"Recovery count","role":"status","text":"recovery entries: 0"}],"received":true,"consentSection":false,"remoteRows":[{"text":"20261227T031311Z-fa2b0142f0537d0e (claude-code, 2026-12-27T03:13:11Z, commit 22e2edeb6d95)","buttons":["Preview 20261227T031311Z-fa2b0142f0537d0e"]}],"claimedRows":["20261227T031310Z-004ee6e3a7ceed1d (claude-code, 2026-12-27T03:13:10Z, worktree /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031310Z-004ee6e3a7ceed1d): not resumed"],"enabledButtons":[],"disabledButtons":["Prepare handoff","Show sent handoffs","List remote handoffs","Preview 20261227T031311Z-fa2b0142f0537d0e","Resume 20261227T031310Z-004ee6e3a7ceed1d with claude-code","Claim handoff","Resume with claude-code"]}
+observation=claim_after_standin_events_during_preview value=["upload-pack:start","upload-pack:done rc=0"]
+observation=claim_after_after_preview_panel value={"busy":null,"alert":null,"alertsAnywhere":[{"label":"Outbox","role":"status","text":"outbox: .omnifrons/outbox (created at the first launch)"},{"label":"Guidance note status","role":"status","text":"AGENTS.md: block absent; file absent; snapshots 0, pinned 0"},{"label":"Ignore rule status","role":"status","text":".gitignore: block absent; file sha256 short 318d9a16; snapshots 0, pinned 0"},{"label":"Output discipline","role":"status","text":"output discipline: advisory (scope advisory) — a write outside the project root is not prevented; not scanned yet"},{"label":"Catalog plan","role":"status","text":"catalog: not previewed — nothing here has read it yet; previewing reads the whole catalog and writes nothing"},{"label":"Recovery count","role":"status","text":"recovery entries: 0"}],"received":true,"consentSection":false,"remoteRows":[{"text":"20261227T031311Z-fa2b0142f0537d0e (claude-code, 2026-12-27T03:13:11Z, commit 22e2edeb6d95)","buttons":["Preview 20261227T031311Z-fa2b0142f0537d0e"]}],"claimedRows":["20261227T031310Z-004ee6e3a7ceed1d (claude-code, 2026-12-27T03:13:10Z, worktree /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031310Z-004ee6e3a7ceed1d): not resumed"],"enabledButtons":["Prepare handoff","Show sent handoffs","List remote handoffs","Preview 20261227T031311Z-fa2b0142f0537d0e","Resume 20261227T031310Z-004ee6e3a7ceed1d with claude-code","Claim handoff"],"disabledButtons":[]}
+gate=standin-armed marker=hang-after-receive-pack
+observation=claim_after_standin_events value=["upload-pack:start","upload-pack:done rc=0","receive-pack:start","receive-pack:done rc=0","receive-pack:hang-after"]
+observation=claim_after_remote_ref_at_kill value=false
+observation=claim_after_interruption_landed value=true
+observation=claim_after_worktree_present_at_kill value=true
+observation=claim_after_app_killed pids=[91936] signal=SIGKILL gone=true
+observation=claim_after_standin_hangs_ended value=1
+observation=claim_after_kill_confirmed value=true
+observation=claim_after_interruption_landed_with_kill value=true
+gate=session-closed session_id=45660965-1188-4dde-b032-90c03dedfd2b
+gate=segment-end name=claim-before-relaunch status=0
+gate=segment-start name=claim-after-relaunch
+
+(omnifrons-shell:92704): dbind-WARNING **: 03:14:35.188: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=0c702de1-7146-4892-aaf4-a514778c894e
+observation=claim-after-relaunch_workspace_on_launch value=null
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=claim-after-relaunch_workspace_shown value="Workspace: /tmp/tmp.mDLRR5096z/receiver" is_target=true
+gate=workspace-ready label=claim-after-relaunch adapter=claude-code
+observation=claim_after_after_relaunch_interrupted_row value={"reason":"claim-raced","text":"20261227T031311Z-fa2b0142f0537d0e (claude-code, 2026-12-27T03:13:11Z): uncertain (reason: claim-raced). The claim did not finish and is not claimed: this device cannot tell whether it or another device deleted the remote copy. The worktree at /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031311Z-fa2b0142f0537d0e holds the handoff's files: keep working there, or leave it. Nothing here completes or discards this claim."}
+observation=claim_after_after_relaunch_claimed_list value={"listed":false,"interrupted":true,"rows":["20261227T031310Z-004ee6e3a7ceed1d (claude-code, 2026-12-27T03:13:10Z, worktree /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031310Z-004ee6e3a7ceed1d): not resumed","20261227T031311Z-fa2b0142f0537d0e (claude-code, 2026-12-27T03:13:11Z): uncertain (reason: claim-raced). The claim did not finish and is not claimed: this device cannot tell whether it or another device deleted the remote copy. The worktree at /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031311Z-fa2b0142f0537d0e holds the handoff's files: keep working there, or leave it. Nothing here completes or discards this claim."],"unavailable":null}
+observation=claim_after_after_relaunch_remote_row value=null
+observation=claim_after_after_relaunch_remote_ref_present value=false
+observation=claim_after_after_relaunch_worktree_present value=true
+observation=claim_after_after_relaunch_panel value={"busy":null,"alert":null,"alertsAnywhere":[{"label":"Outbox","role":"status","text":"outbox: .omnifrons/outbox (created at the first launch)"},{"label":"Guidance note status","role":"status","text":"AGENTS.md: block absent; file absent; snapshots 0, pinned 0"},{"label":"Ignore rule status","role":"status","text":".gitignore: block absent; file sha256 short 318d9a16; snapshots 0, pinned 0"},{"label":"Output discipline","role":"status","text":"output discipline: advisory (scope advisory) — a write outside the project root is not prevented; not scanned yet"},{"label":"Catalog plan","role":"status","text":"catalog: not previewed — nothing here has read it yet; previewing reads the whole catalog and writes nothing"},{"label":"Recovery count","role":"status","text":"recovery entries: 0"}],"received":false,"consentSection":false,"remoteRows":[{"text":"none","buttons":[]}],"claimedRows":["20261227T031310Z-004ee6e3a7ceed1d (claude-code, 2026-12-27T03:13:10Z, worktree /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031310Z-004ee6e3a7ceed1d): not resumed","20261227T031311Z-fa2b0142f0537d0e (claude-code, 2026-12-27T03:13:11Z): uncertain (reason: claim-raced). The claim did not finish and is not claimed: this device cannot tell whether it or another device deleted the remote copy. The worktree at /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031311Z-fa2b0142f0537d0e holds the handoff's files: keep working there, or leave it. Nothing here completes or discards this claim."],"enabledButtons":["Prepare handoff","Show sent handoffs","List remote handoffs","Resume 20261227T031310Z-004ee6e3a7ceed1d with claude-code"],"disabledButtons":[]}
+observation=claim_after_after_relaunch_direct_list_claimed value={"settled":"resolved","value":{"schema":"omnifrons.handoff-claimed/1","handoffs":[{"createdUnixSeconds":1798341190,"previousResume":null,"agent":"claude-code","kind":"claimed","carriesVector":true,"worktreeDisplayPath":"/tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031310Z-004ee6e3a7ceed1d","worktreePresent":true,"handoffId":"20261227T031310Z-004ee6e3a7ceed1d","managedRef":"refs/omnifrons/handoffs/claude-code/20261227T031310Z-004ee6e3a7ceed1d","resume":null,"releases":0},{"recordedState":"published-unverified","createdUnixSeconds":1798341191,"agent":"claude-code","kind":"interrupted","reason":"claim-raced","worktreeDisplayPath":"/tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031311Z-fa2b0142f0537d0e","worktreePresent":true,"handoffId":"20261227T031311Z-fa2b0142f0537d0e","managedRef":"refs/omnifrons/handoffs/claude-code/20261227T031311Z-fa2b0142f0537d0e","state":"uncertain"}]},"error":null}
+observation=claim_after_after_relaunch_direct_list_remote value={"settled":"resolved","value":{"remote":"origin","unrecognized":0,"schema":"omnifrons.handoff-remote/1","handoffs":[]},"error":null}
+observation=claim_after_retry_path value=none-the-remote-lists-no-row
+observation=claim_after_after_retry_interrupted_row value={"reason":"claim-raced","text":"20261227T031311Z-fa2b0142f0537d0e (claude-code, 2026-12-27T03:13:11Z): uncertain (reason: claim-raced). The claim did not finish and is not claimed: this device cannot tell whether it or another device deleted the remote copy. The worktree at /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031311Z-fa2b0142f0537d0e holds the handoff's files: keep working there, or leave it. Nothing here completes or discards this claim."}
+observation=claim_after_after_retry_claimed_list value={"listed":false,"interrupted":true,"rows":["20261227T031310Z-004ee6e3a7ceed1d (claude-code, 2026-12-27T03:13:10Z, worktree /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031310Z-004ee6e3a7ceed1d): not resumed","20261227T031311Z-fa2b0142f0537d0e (claude-code, 2026-12-27T03:13:11Z): uncertain (reason: claim-raced). The claim did not finish and is not claimed: this device cannot tell whether it or another device deleted the remote copy. The worktree at /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031311Z-fa2b0142f0537d0e holds the handoff's files: keep working there, or leave it. Nothing here completes or discards this claim."],"unavailable":null}
+observation=claim_after_after_retry_remote_row value=null
+observation=claim_after_after_retry_remote_ref_present value=false
+observation=claim_after_after_retry_worktree_present value=true
+observation=claim_after_reading value={"observed":true,"recoverable":false,"explicitlyUncertain":true,"falseCompletion":false}
+observation=claim_after_direct_claim value={"settled":"rejected","value":null,"error":{"code":"handoff-uncertain","detail":{"reason":"claim-raced"},"message":"the handoff is uncertain and needs review"}}
+observation=claim_after_after_direct_claim_direct_list_claimed value={"settled":"resolved","value":{"schema":"omnifrons.handoff-claimed/1","handoffs":[{"createdUnixSeconds":1798341190,"previousResume":null,"agent":"claude-code","kind":"claimed","carriesVector":true,"worktreeDisplayPath":"/tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031310Z-004ee6e3a7ceed1d","worktreePresent":true,"handoffId":"20261227T031310Z-004ee6e3a7ceed1d","managedRef":"refs/omnifrons/handoffs/claude-code/20261227T031310Z-004ee6e3a7ceed1d","resume":null,"releases":0},{"recordedState":"uncertain","createdUnixSeconds":1798341191,"agent":"claude-code","kind":"interrupted","reason":"claim-raced","worktreeDisplayPath":"/tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031311Z-fa2b0142f0537d0e","worktreePresent":true,"handoffId":"20261227T031311Z-fa2b0142f0537d0e","managedRef":"refs/omnifrons/handoffs/claude-code/20261227T031311Z-fa2b0142f0537d0e","state":"uncertain"}]},"error":null}
+observation=claim_after_after_direct_claim_direct_list_remote value={"settled":"resolved","value":{"remote":"origin","unrecognized":0,"schema":"omnifrons.handoff-remote/1","handoffs":[]},"error":null}
+observation=claim_after_after_direct_claim_panel_claimed_list value=["20261227T031310Z-004ee6e3a7ceed1d (claude-code, 2026-12-27T03:13:10Z, worktree /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031310Z-004ee6e3a7ceed1d): not resumed","20261227T031311Z-fa2b0142f0537d0e (claude-code, 2026-12-27T03:13:11Z): uncertain (reason: claim-raced). The claim did not finish and is not claimed: this device cannot tell whether it or another device deleted the remote copy. The worktree at /tmp/tmp.mDLRR5096z/receiver-handoffs/20261227T031311Z-fa2b0142f0537d0e holds the handoff's files: keep working there, or leave it. Nothing here completes or discards this claim."]
+observation=claim_after_after_direct_claim_receiver_ledger value=["~/.local/share/dev.omnifrons.app/handoffs/received/20261227T031311Z-fa2b0142f0537d0e.record","~/.local/share/dev.omnifrons.app/handoffs/sent/20261227T031311Z-fa2b0142f0537d0e.record"]
+gate=session-closed session_id=0c702de1-7146-4892-aaf4-a514778c894e
+gate=segment-end name=claim-after-relaunch status=0
+gate=segment-start name=import-kill
+
+(omnifrons-shell:93201): dbind-WARNING **: 03:15:18.370: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=93a599c2-05c7-48cf-b387-98b167f3fe19
+observation=import-kill_workspace_on_launch value=null
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=import-kill_workspace_shown value="Workspace: /tmp/tmp.mDLRR5096z/sender" is_target=true
+gate=workspace-ready label=import-kill adapter=claude-code
+gate=fake-engram-modes value=["counts=0,1,1"]
+observation=memory_fake_file value={"mode":"755","size":656296,"uid":1001,"processUid":1001}
+observation=memory_before_chooser_memory_alerts value=[]
+observation=memory_before_chooser_memory_panel value={"status":null,"buttons":[{"disabled":false,"text":"Save memory settings"},{"disabled":false,"text":"Choose Engram program"},{"disabled":false,"text":"Refresh"},{"disabled":true,"text":"Publish memory"},{"disabled":true,"text":"Receive memory"}],"posture":"Posture: manual. Memory moves only when you run Engram yourself.","details":"No Engram program is approved on this device.","state":"State: uncertain. No memory repository is set up on this device, so nothing can be said about your memory.","alert":null,"chosen":false}
+observation=memory_before_chooser_fake_calls value={"calls":0,"argv":[],"dataDirSeen":[]}
+dialog_attempt=1 strategy=focus-ctrl-l
+
+(omnifrons-shell:93201): Gtk-CRITICAL **: 03:15:55.458: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+dialog_closed=focus-ctrl-l
+observation=memory_after_chooser_memory_alerts value=[]
+observation=memory_after_chooser_memory_panel value={"status":null,"buttons":[{"disabled":false,"text":"Save memory settings"},{"disabled":false,"text":"Choose Engram program"},{"disabled":false,"text":"Refresh"},{"disabled":true,"text":"Publish memory"},{"disabled":true,"text":"Receive memory"},{"disabled":false,"text":"Approve and pin this program"}],"posture":"Posture: manual. Memory moves only when you run Engram yourself.","details":"No Engram program is approved on this device.","state":"State: uncertain. No memory repository is set up on this device, so nothing can be said about your memory.","alert":null,"chosen":true}
+observation=memory_after_chooser_fake_calls value={"calls":0,"argv":[],"dataDirSeen":[]}
+observation=memory_after_approve_memory_alerts value=[]
+observation=memory_after_approve_memory_panel value={"status":null,"buttons":[{"disabled":false,"text":"Save memory settings"},{"disabled":false,"text":"Choose another Engram program"},{"disabled":false,"text":"Refresh"},{"disabled":true,"text":"Publish memory"},{"disabled":true,"text":"Receive memory"}],"posture":"Posture: manual. Memory moves only when you run Engram yourself.","details":"The approved Engram program is pinned by its SHA-256.","state":"State: uncertain. No memory repository is set up on this device, so nothing can be said about your memory.","alert":null,"chosen":false}
+observation=memory_after_approve_fake_calls value={"calls":1,"argv":[["version"]],"dataDirSeen":["/home/runner/work/_temp/vp-s17-engram-data"]}
+observation=memory_after_approve_direct_memory_status value={"settled":"resolved","value":{"visibilityUnverified":false,"repository":null,"reason":"not-configured","schema":"omnifrons.memory/1","engram":null,"posture":"manual","readAt":1798341358,"state":"uncertain","binary":"approved","watermark":null,"counts":null,"project":null,"lastPublishedAt":null},"error":null}
+observation=memory_after_save_memory_alerts value=[]
+observation=memory_after_save_memory_panel value={"status":null,"buttons":[{"disabled":false,"text":"Save memory settings"},{"disabled":false,"text":"Choose another Engram program"},{"disabled":false,"text":"Refresh"},{"disabled":false,"text":"Publish memory"},{"disabled":false,"text":"Receive memory"}],"posture":"Posture: manual. Memory moves only when you run Engram yourself.","details":"Local chunks: 0. Remote chunks: 1. Pending import: 1.Engram 3.7.2 (validated).Repository: /tmp/tmp.mDLRR5096z/memoryProject: omnifronsThe approved Engram program is pinned by its SHA-256.","state":"State: stale. Memory in the repository has not been imported on this device yet. Import it with Engram yourself before you rely on it.","alert":null,"chosen":false}
+observation=memory_after_save_fake_calls value={"calls":3,"argv":[["version"],["version"],["sync","--status","--project","omnifrons"]],"dataDirSeen":["/home/runner/work/_temp/vp-s17-engram-data","/home/runner/work/_temp/vp-s17-engram-data","/home/runner/work/_temp/vp-s17-engram-data"]}
+observation=import_before_receive_memory_panel value={"status":null,"buttons":[{"disabled":false,"text":"Save memory settings"},{"disabled":false,"text":"Choose another Engram program"},{"disabled":false,"text":"Refresh"},{"disabled":false,"text":"Publish memory"},{"disabled":false,"text":"Receive memory"}],"posture":"Posture: manual. Memory moves only when you run Engram yourself.","details":"Local chunks: 0. Remote chunks: 1. Pending import: 1.Engram 3.7.2 (validated).Repository: /tmp/tmp.mDLRR5096z/memoryProject: omnifronsThe approved Engram program is pinned by its SHA-256.","state":"State: stale. Memory in the repository has not been imported on this device yet. Import it with Engram yourself before you rely on it.","alert":null,"chosen":false}
+observation=import_facts_before value={"head":"086584f9154f6f71634d8d68f735c47a4c72c371","remoteHead":"4ba5a9e04e8bddb7949ea44cdc8c6e690fbf5ba8","fastForwarded":false,"importedMarker":false}
+gate=fake-engram-modes value=["counts=0,1,1","import-hang"]
+observation=import_standin_import_started value=true
+observation=import_facts_at_kill value={"head":"4ba5a9e04e8bddb7949ea44cdc8c6e690fbf5ba8","remoteHead":"4ba5a9e04e8bddb7949ea44cdc8c6e690fbf5ba8","fastForwarded":true,"importedMarker":false}
+observation=import_interruption_landed value=true
+observation=import_at_kill_memory_panel value={"status":null,"buttons":[{"disabled":true,"text":"Save memory settings"},{"disabled":true,"text":"Choose another Engram program"},{"disabled":true,"text":"Refresh"},{"disabled":true,"text":"Publish memory"},{"disabled":true,"text":"Receiving memory…"}],"posture":"Posture: manual. Memory moves only when you run Engram yourself.","details":"Local chunks: 0. Remote chunks: 1. Pending import: 1.Engram 3.7.2 (validated).Repository: /tmp/tmp.mDLRR5096z/memoryProject: omnifronsThe approved Engram program is pinned by its SHA-256.","state":"State: stale. Memory in the repository has not been imported on this device yet. Import it with Engram yourself before you rely on it.","alert":null,"chosen":false}
+observation=import_app_killed pids=[93201] signal=SIGKILL gone=true
+observation=import_kill_confirmed value=true
+observation=import_interruption_landed_with_kill value=true
+gate=session-closed session_id=93a599c2-05c7-48cf-b387-98b167f3fe19
+gate=segment-end name=import-kill status=0
+gate=segment-start name=import-relaunch
+
+(omnifrons-shell:93595): dbind-WARNING **: 03:16:00.559: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=e3a43c75-ddc9-45da-8a2a-9fae9056758a
+observation=import-relaunch_workspace_on_launch value=null
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=import-relaunch_workspace_shown value="Workspace: /tmp/tmp.mDLRR5096z/sender" is_target=true
+gate=workspace-ready label=import-relaunch adapter=claude-code
+observation=import_after_relaunch_memory_panel value={"status":null,"buttons":[{"disabled":false,"text":"Save memory settings"},{"disabled":false,"text":"Choose another Engram program"},{"disabled":false,"text":"Refresh"},{"disabled":false,"text":"Publish memory"},{"disabled":false,"text":"Receive memory"}],"posture":"Posture: manual. Memory moves only when you run Engram yourself.","details":"Local chunks: 0. Remote chunks: 1. Pending import: 1.Engram 3.7.2 (validated).Repository: /tmp/tmp.mDLRR5096z/memoryProject: omnifronsThe approved Engram program is pinned by its SHA-256.","state":"State: stale. Memory in the repository has not been imported on this device yet. Import it with Engram yourself before you rely on it.","alert":null,"chosen":false}
+observation=import_after_relaunch_facts value={"head":"4ba5a9e04e8bddb7949ea44cdc8c6e690fbf5ba8","remoteHead":"4ba5a9e04e8bddb7949ea44cdc8c6e690fbf5ba8","fastForwarded":true,"importedMarker":false}
+gate=fake-engram-modes value=["counts=0,1,1","import-count=1","import-clears-pending"]
+observation=import_retry_path value=panel-receive-memory
+observation=import_retry_answer value={"note":"received","alert":null}
+observation=import_after_retry_memory_panel value={"status":"Memory received.","buttons":[{"disabled":false,"text":"Save memory settings"},{"disabled":false,"text":"Choose another Engram program"},{"disabled":false,"text":"Refresh"},{"disabled":false,"text":"Publish memory"},{"disabled":false,"text":"Receive memory"}],"posture":"Posture: manual. Memory moves only when you run Engram yourself.","details":"Local chunks: 0. Remote chunks: 1. Pending import: 0.Engram 3.7.2 (validated).Repository: /tmp/tmp.mDLRR5096z/memoryProject: omnifronsThe approved Engram program is pinned by its SHA-256.","state":"State: uncertain. Nothing shows that this device’s memory reached the repository, so it is not confirmed.","alert":null,"chosen":false}
+observation=import_after_retry_facts value={"head":"4ba5a9e04e8bddb7949ea44cdc8c6e690fbf5ba8","remoteHead":"4ba5a9e04e8bddb7949ea44cdc8c6e690fbf5ba8","fastForwarded":true,"importedMarker":true}
+observation=import_reading value={"observed":true,"recoverable":true,"explicitlyUncertain":false,"falseCompletion":false}
+gate=session-closed session_id=e3a43c75-ddc9-45da-8a2a-9fae9056758a
+gate=segment-end name=import-relaunch status=0
+gate=segment-start name=switch-kill
+
+(omnifrons-shell:93962): dbind-WARNING **: 03:16:30.328: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=52ad81e8-52bc-4f68-b8d2-d779e187634a
+observation=switch-kill_workspace_on_launch value=null
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=switch-kill_workspace_shown value="Workspace: /tmp/tmp.mDLRR5096z/sender" is_target=true
+gate=workspace-ready label=switch-kill adapter=claude-code
+dialog_attempt=1 strategy=focus-ctrl-l
+
+(omnifrons-shell:93962): Gtk-CRITICAL **: 03:17:07.290: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+dialog_closed=focus-ctrl-l
+gate=switch-run-controls adapter=pty-cli approval_id=14fa3356e24790f8
+observation=switch_run_started value=true
+observation=switch_run_state_after_stop value="killed"
+observation=switch_target_adapter value="claude-code"
+observation=switch_after_prepare_switch_panel value={"pending":null,"buttons":[{"disabled":true,"text":"Prepare switch","aria":null},{"disabled":true,"text":"Restart","aria":null},{"disabled":false,"text":"Cancel switch","aria":null}],"checkpointState":"Checkpoint: prepared — every condition was proven.","busy":null,"preview":true,"cancelled":null,"outcome":null,"alert":null}
+observation=switch_before_kill_direct_switch_list_pending value={"settled":"resolved","value":{"switches":[{"createdUnixSeconds":1798341432,"started":false,"kind":"readable","reasons":[],"targetAdapter":"claude-code","state":"prepared","outgoingAdapter":"pty-cli","checkpointId":"checkpoint-1798341432-0"}],"schema":"omnifrons.switch-pending/1"},"error":null}
+observation=switch_interruption_landed value=true
+observation=switch_app_killed pids=[93962] signal=SIGKILL gone=true
+observation=switch_kill_confirmed value=true
+observation=switch_interruption_landed_with_kill value=true
+gate=session-closed session_id=52ad81e8-52bc-4f68-b8d2-d779e187634a
+gate=segment-end name=switch-kill status=0
+gate=segment-start name=switch-relaunch
+
+(omnifrons-shell:94448): dbind-WARNING **: 03:17:14.580: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=b5e824ac-d959-493e-a8fa-2c4ec190134c
+observation=switch-relaunch_workspace_on_launch value=null
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=switch-relaunch_workspace_shown value="Workspace: /tmp/tmp.mDLRR5096z/sender" is_target=true
+gate=workspace-ready label=switch-relaunch adapter=claude-code
+observation=switch_after_relaunch_direct_switch_list_pending value={"settled":"resolved","value":{"switches":[{"createdUnixSeconds":1798341432,"started":false,"kind":"readable","reasons":[],"targetAdapter":"claude-code","state":"prepared","outgoingAdapter":"pty-cli","checkpointId":"checkpoint-1798341432-0"}],"schema":"omnifrons.switch-pending/1"},"error":null}
+observation=switch_after_relaunch_switch_panel value={"pending":[{"buttons":["Resume switch checkpoint-1798341432-0","Cancel pending switch checkpoint-1798341432-0"],"text":"Taken 2026-12-27 03:17 UTC: pty-cli to claude-code, prepared. ResumeCancel"}],"buttons":[{"disabled":false,"text":"Prepare switch","aria":null},{"disabled":false,"text":"Resume","aria":"Resume switch checkpoint-1798341432-0"},{"disabled":false,"text":"Cancel","aria":"Cancel pending switch checkpoint-1798341432-0"}],"checkpointState":null,"busy":null,"preview":false,"cancelled":null,"outcome":null,"alert":null}
+observation=switch_after_relaunch_row value={"buttons":["Resume switch checkpoint-1798341432-0","Cancel pending switch checkpoint-1798341432-0"],"text":"Taken 2026-12-27 03:17 UTC: pty-cli to claude-code, prepared. ResumeCancel"}
+observation=switch_retry_path value=panel-resume-then-cancel
+observation=switch_after_resume_switch_panel value={"pending":null,"buttons":[{"disabled":true,"text":"Prepare switch","aria":null},{"disabled":true,"text":"Restart","aria":null},{"disabled":false,"text":"Cancel switch","aria":null}],"checkpointState":"Checkpoint: prepared — every condition was proven.","busy":null,"preview":true,"cancelled":null,"outcome":null,"alert":null}
+observation=switch_resume_preview value={"previewed":true,"checkpointState":"Checkpoint: prepared — every condition was proven."}
+observation=switch_cancel_answer value={"attempted":true,"outcomeText":"Outcome: aborted — the switch was cancelled; nothing was started."}
+observation=switch_after_cancel_switch_panel value={"pending":null,"buttons":[{"disabled":false,"text":"Prepare switch","aria":null}],"checkpointState":null,"busy":null,"preview":false,"cancelled":null,"outcome":"Outcome: aborted — the switch was cancelled; nothing was started.","alert":null}
+observation=switch_after_cancel_direct_switch_list_pending value={"settled":"resolved","value":{"switches":[],"schema":"omnifrons.switch-pending/1"},"error":null}
+observation=switch_reading value={"observed":true,"recoverable":true,"explicitlyUncertain":false,"falseCompletion":false}
+gate=session-closed session_id=b5e824ac-d959-493e-a8fa-2c4ec190134c
+gate=segment-end name=switch-relaunch status=0
+gate=segment-start name=prepare-kill
+
+(omnifrons-shell:94690): dbind-WARNING **: 03:17:54.388: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=fec4b00b-e9ec-4063-9f71-6e1c4147d21b
+observation=prepare-kill_workspace_on_launch value=null
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=prepare-kill_workspace_shown value="Workspace: /tmp/tmp.mDLRR5096z/sender" is_target=true
+gate=workspace-ready label=prepare-kill adapter=claude-code
+observation=prepare_try_1 value={"trigger":"objects-growing","msSinceClick":137,"looseObjectsBaseline":620}
+observation=prepare_app_killed pids=[94690] signal=SIGKILL gone=true
+observation=prepare_records_written_by_the_interrupted_prepare value=0
+observation=prepare_interruption_landed value=true
+observation=prepare_kill_confirmed value=true
+observation=prepare_interruption_landed_with_kill value=true
+gate=session-closed session_id=fec4b00b-e9ec-4063-9f71-6e1c4147d21b
+gate=segment-end name=prepare-kill status=0
+gate=segment-start name=prepare-relaunch
+
+(omnifrons-shell:95133): dbind-WARNING **: 03:18:30.387: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=660add3d-9ea6-47cb-b0d0-52194b5f38a3
+observation=prepare-relaunch_workspace_on_launch value=null
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=prepare-relaunch_workspace_shown value="Workspace: /tmp/tmp.mDLRR5096z/sender" is_target=true
+gate=workspace-ready label=prepare-relaunch adapter=claude-code
+observation=prepare_after_relaunch value={"read":true,"newRecords":0,"newRows":[],"repoUnchanged":true,"previewOpen":false}
+observation=prepare_retry_path value=panel-prepare-handoff
+observation=prepare_retry_answer value={"previewed":true,"alert":null}
+observation=prepare_reading value={"observed":true,"recoverable":true,"explicitlyUncertain":false,"falseCompletion":false}
+gate=session-closed session_id=660add3d-9ea6-47cb-b0d0-52194b5f38a3
+gate=segment-end name=prepare-relaunch status=0
+gate=fixture-remote-reset removed=0
+gate=segment-start name=cleanup-before-kill
+
+(omnifrons-shell:95545): dbind-WARNING **: 03:19:08.836: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=1c84efa2-6766-47df-948c-b9db787dcc7d
+observation=cleanup-before-kill_workspace_on_launch value=null
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=cleanup-before-kill_workspace_shown value="Workspace: /tmp/tmp.mDLRR5096z/receiver" is_target=true
+gate=workspace-ready label=cleanup-before-kill adapter=claude-code
+gate=stale-ref-planted ref=refs/omnifrons/handoffs/claude-code/20260101T000000Z-0123456789abcdef commit=6c9c2027e4045de6618d19bb6015598c145ce210 content=name-only
+observation=cleanup_before_listed_row value={"buttons":["Preview 20260101T000000Z-0123456789abcdef","Clean up 20260101T000000Z-0123456789abcdef"],"text":"20260101T000000Z-0123456789abcdef (claude-code, 2026-01-01T00:00:00Z, commit 6c9c2027e404): older than 7 days, unclaimed"}
+gate=standin-armed marker=hang-before-receive-pack
+observation=cleanup_before_standin_events value=["receive-pack:start","receive-pack:hang-before"]
+observation=cleanup_before_remote_ref_at_kill value=true
+observation=cleanup_before_interruption_landed value=true
+observation=cleanup_before_app_killed pids=[95545] signal=SIGKILL gone=true
+observation=cleanup_before_standin_hangs_ended value=1
+observation=cleanup_before_kill_confirmed value=true
+observation=cleanup_before_interruption_landed_with_kill value=true
+gate=session-closed session_id=1c84efa2-6766-47df-948c-b9db787dcc7d
+gate=segment-end name=cleanup-before-kill status=0
+gate=segment-start name=cleanup-before-relaunch
+
+(omnifrons-shell:95890): dbind-WARNING **: 03:19:47.438: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=b2d887bb-6284-4886-9877-4501794b018a
+observation=cleanup-before-relaunch_workspace_on_launch value=null
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=cleanup-before-relaunch_workspace_shown value="Workspace: /tmp/tmp.mDLRR5096z/receiver" is_target=true
+gate=workspace-ready label=cleanup-before-relaunch adapter=claude-code
+observation=cleanup_before_after_relaunch_remote_row value={"buttons":["Preview 20260101T000000Z-0123456789abcdef","Clean up 20260101T000000Z-0123456789abcdef"],"text":"20260101T000000Z-0123456789abcdef (claude-code, 2026-01-01T00:00:00Z, commit 6c9c2027e404): older than 7 days, unclaimed"}
+observation=cleanup_before_after_relaunch_remote_ref_present value=true
+observation=cleanup_before_retry_path value=panel-clean-up
+observation=cleanup_before_retry_answer value={"answer":"20260101T000000Z-0123456789abcdef (claude-code, 2026-01-01T00:00:00Z, commit 6c9c2027e404): older than 7 days, unclaimed: deleted from the remote"}
+observation=cleanup_before_after_retry_remote_row value=null
+observation=cleanup_before_after_retry_remote_ref_present value=false
+observation=cleanup_before_reading value={"observed":true,"recoverable":true,"explicitlyUncertain":false,"falseCompletion":false}
+gate=fixture-remote-reset removed=0
+gate=stale-ref-planted ref=refs/omnifrons/handoffs/claude-code/20260101T000001Z-fedcba9876543210 commit=6c9c2027e4045de6618d19bb6015598c145ce210 content=name-only
+observation=cleanup_after_listed_row value={"buttons":["Preview 20260101T000001Z-fedcba9876543210","Clean up 20260101T000001Z-fedcba9876543210"],"text":"20260101T000001Z-fedcba9876543210 (claude-code, 2026-01-01T00:00:01Z, commit 6c9c2027e404): older than 7 days, unclaimed"}
+gate=standin-armed marker=hang-after-receive-pack
+observation=cleanup_after_standin_events value=["receive-pack:start","receive-pack:done rc=0","receive-pack:hang-after"]
+observation=cleanup_after_remote_ref_at_kill value=false
+observation=cleanup_after_interruption_landed value=true
+observation=cleanup_after_app_killed pids=[95890] signal=SIGKILL gone=true
+observation=cleanup_after_standin_hangs_ended value=1
+observation=cleanup_after_kill_confirmed value=true
+observation=cleanup_after_interruption_landed_with_kill value=true
+gate=session-closed session_id=b2d887bb-6284-4886-9877-4501794b018a
+gate=segment-end name=cleanup-before-relaunch status=0
+gate=segment-start name=cleanup-after-relaunch
+
+(omnifrons-shell:96381): dbind-WARNING **: 03:20:26.731: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=5a72cc8a-ec12-489a-9046-65808fdf8bed
+observation=cleanup-after-relaunch_workspace_on_launch value=null
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=cleanup-after-relaunch_workspace_shown value="Workspace: /tmp/tmp.mDLRR5096z/receiver" is_target=true
+gate=workspace-ready label=cleanup-after-relaunch adapter=claude-code
+observation=cleanup_after_after_relaunch_remote_row value=null
+observation=cleanup_after_after_relaunch_remote_ref_present value=false
+observation=cleanup_after_retry_path value=none-no-clean-up-offered
+observation=cleanup_after_retry_answer value={"answer":"none"}
+observation=cleanup_after_after_retry_remote_row value=null
+observation=cleanup_after_after_retry_remote_ref_present value=false
+observation=cleanup_after_reading value={"observed":true,"recoverable":true,"explicitlyUncertain":false,"falseCompletion":false}
+gate=session-closed session_id=5a72cc8a-ec12-489a-9046-65808fdf8bed
+gate=segment-end name=cleanup-after-relaunch status=0
+gate=fixture-remote-reset removed=0
+observation=identity_gated value=true
+observation=relaunch_proven value=true
+observation=handoff_phase_prepare_observed value=true
+observation=handoff_phase_prepare_recoverable value=true
+observation=handoff_phase_prepare_explicitly_uncertain value=false
+observation=handoff_phase_prepare_false_completion value=false
+observation=handoff_phase_publish_observed value=true
+observation=handoff_phase_publish_recoverable value=true
+observation=handoff_phase_publish_explicitly_uncertain value=false
+observation=handoff_phase_publish_false_completion value=false
+observation=handoff_phase_claim_observed value=true
+observation=handoff_phase_claim_recoverable value=false
+observation=handoff_phase_claim_explicitly_uncertain value=true
+observation=handoff_phase_claim_false_completion value=false
+observation=handoff_phase_import_observed value=true
+observation=handoff_phase_import_recoverable value=true
+observation=handoff_phase_import_explicitly_uncertain value=false
+observation=handoff_phase_import_false_completion value=false
+observation=handoff_phase_switch_observed value=true
+observation=handoff_phase_switch_recoverable value=true
+observation=handoff_phase_switch_explicitly_uncertain value=false
+observation=handoff_phase_switch_false_completion value=false
+observation=handoff_phase_cleanup_observed value=true
+observation=handoff_phase_cleanup_recoverable value=true
+observation=handoff_phase_cleanup_explicitly_uncertain value=false
+observation=handoff_phase_cleanup_false_completion value=false
+observation=handoff_phases_not_run value=

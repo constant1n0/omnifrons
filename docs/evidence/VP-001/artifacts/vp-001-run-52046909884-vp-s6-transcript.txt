@@ -1,0 +1,30 @@
+Openbox-Message: Unable to find a valid menu file "/var/lib/openbox/debian-menu.xml"
+gate=wm-ready
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=0f56570d343044c335ce343fce87c1007334203010cffcce9aa67479323f280d
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:84937): dbind-WARNING **: 03:01:49.814: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=63c737aa-0c52-495f-8ab0-800e0d428846
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+dialog_attempt=1 strategy=focus-ctrl-l
+dialog_closed=focus-ctrl-l
+gate=controls-selected approval_id=ba527892e07cc3a6
+observation=started value=true
+observation=self_pid=85172 descendant_pid=85175
+gate=stop-badge value=exited (code unreported)
+observation=self_after_wait=gone descendant_after_wait=gone
+observation=identity_gated value=true
+observation=descendant_alive_before_stop value=true
+observation=stop_confirmed value=true
+observation=all_pids_proven_gone value=true
+observation=any_pid_alive_after_wait value=false
+observation=enumeration_unreadable value=false
+gate=session-closed session_id=63c737aa-0c52-495f-8ab0-800e0d428846
