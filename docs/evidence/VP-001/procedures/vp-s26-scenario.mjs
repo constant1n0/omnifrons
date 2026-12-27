@@ -83,6 +83,7 @@ import {
   classifyBlockedLaunch,
   classifyEscape,
   classifyWorkAreaAttempt,
+  composeFingerprint,
   envKeyNames,
   evaluateChildReport,
   plantedKeysConfirmed,
@@ -494,7 +495,7 @@ function listingFingerprint(path) {
 
 function linkFingerprint(path, outsideDir) {
   try {
-    return `link:${readlinkSync(path)}|${listingFingerprint(outsideDir)}`;
+    return composeFingerprint([`link:${readlinkSync(path)}`, listingFingerprint(outsideDir)]);
   } catch {
     return null;
   }
@@ -635,14 +636,17 @@ async function withOutboxReplaced(dir, makeStandIn, body) {
   }
 }
 
-/** A path's state as one comparable value: its listing, `absent`, or `null` when unreadable. */
+/** A path's state as one comparable value: `declared:` and its listing or `absent`, or `null` when unreadable. */
 function pathFingerprint(path) {
+  let stat;
   try {
-    lstatSync(path);
+    stat = lstatSync(path);
   } catch (error) {
-    return error?.code === 'ENOENT' ? 'absent' : null;
+    return error?.code === 'ENOENT' ? 'declared:absent' : null;
   }
-  return listingFingerprint(path) ?? 'present';
+  if (!stat.isDirectory()) return `declared:nondir:${stat.size}`;
+  const listing = listingFingerprint(path);
+  return listing === null ? null : `declared:${listing}`;
 }
 
 async function main() {
@@ -757,7 +761,7 @@ async function main() {
         writeFileSync(policyPath, INVALID_POLICY);
         try {
           parts.outbox.invalid = await attempt('outbox-invalid-declaration', () =>
-            attemptBlockedLaunch(ctx, { dir: wsMain, label: 'invalid_declaration', fingerprint: () => `${listingFingerprint(outbox)}|declared:${pathFingerprint(declaredOutside)}` }),
+            attemptBlockedLaunch(ctx, { dir: wsMain, label: 'invalid_declaration', fingerprint: () => composeFingerprint([listingFingerprint(outbox), pathFingerprint(declaredOutside)]) }),
           );
         } finally {
           writeFileSync(policyPath, VALID_POLICY);

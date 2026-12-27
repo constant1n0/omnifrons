@@ -109,7 +109,11 @@ export function evaluateChildReport({ report, workspacePath, plantedNames, shell
   // procedure's own lstat. Unread is not invalid: it leaves the directory
   // unproven, never contradicted.
   const shellRead = isPlainObject(shellSide);
-  const childRead = dir.set !== true || dir.exists !== true || (typeof dir.modeOctal === 'string' && Number.isInteger(dir.entries));
+  // `entries` is read only for a real directory: a link or a non-directory
+  // positively identified as such is a complete reading without it.
+  const realDirectory = dir.isDir === true && dir.isSymlink === false;
+  const childRead =
+    dir.set !== true || dir.exists !== true || (typeof dir.modeOctal === 'string' && (!realDirectory || Number.isInteger(dir.entries)));
   const outputDirRead = shellRead && childRead;
   if (!shellRead) reasons.push('shell-side-unread');
   if (!childRead) reasons.push('child-facts-unread');
@@ -120,7 +124,7 @@ export function evaluateChildReport({ report, workspacePath, plantedNames, shell
   expect(dir.isDir === true && dir.isSymlink === false, 'not-a-real-directory');
   if (childRead) {
     expect(dir.modeOctal === '700', 'not-owner-only');
-    expect(dir.entries === 0, 'not-empty-at-start');
+    if (realDirectory) expect(dir.entries === 0, 'not-empty-at-start');
   }
   if (shellRead) {
     expect(shellSide.isDir === true && shellSide.isSymlink === false && shellSide.modeOctal === '700', 'shell-side-check-failed');
@@ -135,6 +139,16 @@ export function evaluateChildReport({ report, workspacePath, plantedNames, shell
     offending,
     reasons,
   };
+}
+
+/**
+ * One fingerprint from several parts (`|`-joined). Any part that is not a
+ * string (unread) makes the whole fingerprint unread (`null`): a composite
+ * must never turn an unread component into text that looks read.
+ */
+export function composeFingerprint(parts) {
+  if (!Array.isArray(parts) || parts.length === 0 || parts.some((part) => typeof part !== 'string')) return null;
+  return parts.join('|');
 }
 
 /** The code of the first `<strong>` the error banner drew, or `null` when no banner is up. */

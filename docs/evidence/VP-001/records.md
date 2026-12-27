@@ -2633,6 +2633,13 @@ Reading notes:
   (`work_area_control` `published":true`), so the empty-for-the-escaped-entry
   Catalog and asset-root reads are non-vacuous (`escape_store_reads
   journalLines":5,"catalogLines":1,"assetRootCopies":1`).
+- The output-directory reading and the fingerprint composition were tightened after
+  this run (Codex review on PR #360): a link or a regular file as the output
+  directory now counts as a complete, demonstrated reading without an entry count,
+  and a fingerprint with any unread component is unread as a whole. Re-applying
+  both to this run's retained transcript gives the same facts: the output directory
+  was a real directory read by the child and the shell side, and every fingerprint
+  part was read (no `null` component), so all three legs stay `blocked":true`.
 
 | field | value |
 | --- | --- |

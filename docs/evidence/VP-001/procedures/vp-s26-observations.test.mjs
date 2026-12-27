@@ -16,6 +16,7 @@ import {
   classifyBlockedLaunch,
   classifyEscape,
   classifyWorkAreaAttempt,
+  composeFingerprint,
   envKeyNames,
   evaluateChildReport,
   isSecretShapedKey,
@@ -392,4 +393,40 @@ test('buildFacts emits exactly the fields of the derive rule\'s observations str
   const fields = [...body.matchAll(/^\s*pub (\w+): bool,/gmu)].map((match) => match[1]).sort();
   assert.equal(fields.length, 20);
   assert.deepEqual(Object.keys(buildFacts({})).sort(), fields);
+});
+
+test('a symlink or a regular file as the output directory is a demonstrated failure without an entry count', () => {
+  // The fixture reads `entries` only for directories, so it is absent here.
+  for (const [child, shell] of [
+    [{ isSymlink: true, isDir: false, entries: undefined }, { isDir: false, isSymlink: true, modeOctal: '777' }],
+    [{ isSymlink: false, isDir: false, modeOctal: '644', entries: undefined }, { isDir: false, isSymlink: false, modeOctal: '644' }],
+  ]) {
+    const result = evaluate(goodReport(child), shell);
+    assert.equal(result.outputDirRead, true, JSON.stringify(child));
+    assert.equal(result.outputDirValid, false);
+    assert.ok(result.reasons.includes('not-a-real-directory'));
+    assert.ok(!result.reasons.includes('child-facts-unread'));
+  }
+});
+
+test('an unread shell side still leaves a wrong-kind directory unread, and a real directory still needs its entry count', () => {
+  const wrongKind = evaluate(goodReport({ isSymlink: true, isDir: false, entries: undefined }), null);
+  assert.equal(wrongKind.outputDirRead, false);
+  assert.equal(evaluate(goodReport({ entries: undefined })).outputDirRead, false, 'a real directory without a count is unread');
+});
+
+test('a composite fingerprint with any unread part is unread, never a string that looks read', () => {
+  assert.equal(composeFingerprint(['dir:a', 'declared:absent']), 'dir:a|declared:absent');
+  assert.equal(composeFingerprint(['dir:a', null]), null);
+  assert.equal(composeFingerprint([null, null]), null);
+  assert.equal(composeFingerprint([undefined, 'x']), null);
+  assert.equal(composeFingerprint([]), null);
+  assert.equal(composeFingerprint(null), null);
+});
+
+test('two unread fingerprint components plus a refusal banner never prove a blocked launch', () => {
+  const unread = composeFingerprint([null, 'declared:absent']);
+  assert.equal(unread, null);
+  const result = classifyBlockedLaunch({ bannerCode: 'outbox-unavailable', childReportPresent: false, before: unread, after: unread });
+  assert.deepEqual(result, { blocked: false, started: false });
 });

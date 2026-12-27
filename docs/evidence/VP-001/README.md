@@ -640,6 +640,13 @@ candidate. Everything else, including any unread fact, is `uncertain`.
   (`src-tauri/src/ipc/commands.rs`), where the Outbox status line may read
   `outbox invalid`; the scenario prints the banner's code and that line.
 
+**A wrong kind needs no entry count.** The fixture reads `entries` only for a
+directory, so a link or a regular file as the output directory, identified as such
+by the child and the shell side, is a complete reading and a demonstrated failure.
+A fingerprint is one value only when every part was read (`composeFingerprint`): a
+part that could not be read makes the whole fingerprint unread, never a string that
+looks read.
+
 **Unread is not invalid.** The run-subdirectory proof needs the child's mode
 and entry count and the procedure's own `lstat` (`output_dir_read`); when either
 was not read the directory is unproven, never a failure.
