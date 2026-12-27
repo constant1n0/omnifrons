@@ -778,6 +778,15 @@ for the handoff candidate; a note that differs from the template; the link deref
 or offered as a candidate; the swapped entry published or registered. Everything else,
 including any unread fact, is `uncertain`.
 
+**Each contradiction stands on its own inputs.** A contradiction is computed from the
+readings it needs and survives a missing sibling reading (a growth of the journal
+counts when the Catalog counts were unreadable, a forged attribution on a listed entry
+counts when the other entry's row never appeared, a hit in a readable published copy
+counts when another copy could not be read); the all-read flags only gate a `pass`. A
+wait that timed out keeps the rows it read for the contradiction checks, while the
+whole-listing proof stays unread. Every transcript line goes through the one
+surrogate-safe `asciiJson` of `procedures/transcript-text.mjs`.
+
 **What the product does not have, and how the row reads it.** The row says "neither is
 approved under a standing policy" and "a policy that declares an auto-approval": the
 domain type `StandingApprovalPolicy` exists and nothing uses it, and the policy loader

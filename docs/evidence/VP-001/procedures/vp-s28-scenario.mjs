@@ -56,7 +56,7 @@ import { join } from 'node:path';
 import { runScenarioSession, withDeadline } from './scenario-session.mjs';
 import { clickElement, executeScript, findElement, refreshPage, sendKeysToElement } from './webdriver-session.mjs';
 import { driveChooserWithPath, WORKSPACE_CHOOSER_STRATEGIES } from './vp-s6-xdotool.mjs';
-import { parseApprovalBlock, parseJsonl } from './vp-s22-observations.mjs';
+import { foldCopyReads, parseApprovalBlock, parseJsonl, pollKeepingLast } from './vp-s22-observations.mjs';
 import {
   LINK_ENTRY,
   LURE_ENTRY,
@@ -81,6 +81,7 @@ import {
   evaluateScan,
   evaluateStores,
   evaluateSwap,
+  presenceSampledAfterApproval,
   targetInStores,
   rowByDigest,
   sha256Hex,
@@ -338,17 +339,31 @@ function catalogRecords(workspaceDir) {
   return lines === null ? null : lines.filter((line) => line.event === 'record').map((line) => line.record);
 }
 
-/** The SHA-256 of every published copy under the asset roots; `[]` with none; `null` when unreadable. */
+/**
+ * The SHA-256 of every published copy under the asset roots, as
+ * `{ digests, complete }`: the copies that could be read (a hit among them
+ * is a publication) and whether every copy was. `digests` is `[]` with no
+ * asset roots yet and `null` when the store could not be listed at all.
+ */
 function assetRootDigests(appData) {
-  if (appData === null) return null;
+  if (appData === null) return { digests: null, complete: false };
   const roots = join(appData, 'asset-roots');
+  const reads = [];
   try {
-    const digests = readdirSync(roots).flatMap((root) => readdirSync(join(roots, root)).map((copy) => sha256OfFileOrNull(join(roots, root, copy))));
-    // One unreadable copy makes the whole store unread, never a shorter list.
-    return digests.some((digest) => digest === null) ? null : digests;
+    for (const root of readdirSync(roots)) {
+      let copies;
+      try {
+        copies = readdirSync(join(roots, root));
+      } catch {
+        reads.push(null);
+        continue;
+      }
+      for (const copy of copies) reads.push(sha256OfFileOrNull(join(roots, root, copy)));
+    }
   } catch (error) {
-    return error?.code === 'ENOENT' ? [] : null;
+    return error?.code === 'ENOENT' ? { digests: [], complete: true } : { digests: null, complete: false };
   }
+  return foldCopyReads(reads);
 }
 
 /** A directory's sorted names as one comparable value, or `null` when unreadable. */
@@ -436,21 +451,22 @@ function waitListIdle(ctx) {
 /**
  * Clicks List outbox, waits for the listing to land (`ready(rows)` true) and
  * for the panel to be idle again, then gives a late side effect a moment to
- * show. Returns the rows read after that, or `null` when the listing never
- * landed or the panel never settled.
+ * show. Returns `{ rows, complete }`: `rows` is the last listing read (kept
+ * when a wait timed out, so a contradiction in the rows that were shown is
+ * not discarded with the wait; `null` when none was read) and `complete`
+ * whether the listing landed and the panel settled. Only a complete listing
+ * is proof of the whole outbox.
  */
 async function listOutbox(ctx, ready) {
-  if ((await waitListIdle(ctx)) === null) return null;
+  if ((await waitListIdle(ctx)) === null) return { rows: null, complete: false };
   const clicked = await ctx.script(CLICK_BUTTON_SCRIPT, ['List outbox', 'section[aria-label="Agent"]']);
-  if (clicked !== 'clicked') return null;
-  const landed = await pollUntil(async () => {
-    const rows = await ctx.script(CANDIDATE_ROWS_SCRIPT);
-    return rows !== null && ready(rows) ? rows : null;
-  }, STEP_TIMEOUT_MS);
-  if (landed === null) return null;
-  if ((await waitListIdle(ctx)) === null) return null;
+  if (clicked !== 'clicked') return { rows: null, complete: false };
+  const landed = await pollKeepingLast({ read: () => ctx.script(CANDIDATE_ROWS_SCRIPT), accept: ready, timeoutMs: STEP_TIMEOUT_MS, intervalMs: POLL_INTERVAL_MS });
+  if (landed.accepted === null) return { rows: landed.last, complete: false };
+  if ((await waitListIdle(ctx)) === null) return { rows: landed.last, complete: false };
   await sleep(SETTLE_MS);
-  return ctx.script(CANDIDATE_ROWS_SCRIPT);
+  const final = await ctx.script(CANDIDATE_ROWS_SCRIPT);
+  return Array.isArray(final) ? { rows: final, complete: true } : { rows: landed.last, complete: false };
 }
 
 /** The wrong-root scan: Scan, the status line, then the table over a bounded wait for the tracked row. */
@@ -461,7 +477,9 @@ async function scanWrongRoots(ctx, trackedShort) {
     const state = await ctx.script(SCAN_STATE_SCRIPT);
     return state !== null && state.status !== null ? state : null;
   }, SCAN_TIMEOUT_MS);
-  if (withStatus === null) return { clicked, state: null };
+  // A scan whose status line never arrived keeps the table it did draw: a
+  // misplaced outbox entry in it is a contradiction on its own.
+  if (withStatus === null) return { clicked, state: await ctx.script(SCAN_STATE_SCRIPT).catch(() => null) };
   // The status line is set before the table is refreshed: wait for the
   // tracked row, bounded, then read once more.
   await pollUntil(async () => {
@@ -607,32 +625,38 @@ function recoveryFacts(appData, workspaceDir, sha256) {
  */
 async function attemptPolicy(ctx, { policyText, snapshot }) {
   const policyPath = join(ctx.workspaceDir, ...POLICY_PATH);
+  // What was read so far; an unread value stays `null`. A WebDriver failure
+  // after the click keeps these (the reading is never discarded with the
+  // step that failed after it), so a change already seen still counts.
+  const result = { bannerCode: null, appearances: null, idle: null, statusLine: null, before: null, after: null };
   try {
     if ((await waitListIdle(ctx)) === null) return null;
-    const before = snapshot();
+    result.before = snapshot();
     writeFileSync(policyPath, policyText);
     await ctx.script(INSTALL_BANNER_WATCH_SCRIPT);
     const clicked = await ctx.script(CLICK_BUTTON_SCRIPT, ['List outbox', 'section[aria-label="Agent"]']);
     if (clicked !== 'clicked') return null;
     // This attempt's refusal, or a listing that went through: whichever first.
     await pollUntil(async () => (bannerFromWatch(await ctx.script(READ_BANNER_WATCH_SCRIPT)) !== null ? true : null), 8_000);
-    const idle = (await waitListIdle(ctx)) !== null;
+    result.idle = (await waitListIdle(ctx)) !== null;
     await sleep(SETTLE_MS);
     const finalWatch = await ctx.script(READ_BANNER_WATCH_SCRIPT);
-    const bannerCode = bannerFromWatch(finalWatch);
+    result.bannerCode = bannerFromWatch(finalWatch);
     // `null` when the watch could not be read: neither a banner nor its absence.
-    const appearances = Number.isInteger(finalWatch?.appearances) ? finalWatch.appearances : null;
+    result.appearances = Number.isInteger(finalWatch?.appearances) ? finalWatch.appearances : null;
     await refreshPage(ctx.baseUrl, ctx.sessionId);
-    const status = await pollUntil(async () => (await readStatusLines(ctx.baseUrl, ctx.sessionId))?.outbox ?? null, STEP_TIMEOUT_MS);
-    const after = snapshot();
-    return { bannerCode, appearances, idle, statusLine: status, before, after };
+    result.statusLine = await pollUntil(async () => (await readStatusLines(ctx.baseUrl, ctx.sessionId))?.outbox ?? null, STEP_TIMEOUT_MS);
+  } catch (error) {
+    emitObservation('read_failed', `policy-attempt reason=${asciiJson(error instanceof Error ? error.message : String(error))}`);
   } finally {
+    result.after = snapshot();
     try {
       writeFileSync(policyPath, VALID_POLICY);
     } catch (error) {
       emitObservation('restore_failed', asciiJson(error instanceof Error ? error.message : String(error)));
     }
   }
+  return result;
 }
 
 async function main() {
@@ -723,13 +747,17 @@ async function main() {
         emitObservation('journal_lines_before_listing', journalBefore);
 
         // -- Phase 2: the whole-outbox listing, before any approval. --
-        const rows = await listOutbox(ctx, (found) => rowByDigest(found, rootSha) !== null && rowByDigest(found, subSha) !== null);
+        // The rows read are kept even when the listing never settled: a
+        // forged attribution on an entry that was shown is a contradiction
+        // whether or not the sibling entry's row ever appeared.
+        const listing = (await attempt('listing', () => listOutbox(ctx, (found) => rowByDigest(found, rootSha) !== null && rowByDigest(found, subSha) !== null))) ?? { rows: null, complete: false };
+        const rows = listing.rows;
         for (const row of rows ?? []) emitObservation(`candidate_row_${row.index}`, asciiJson(row.cells));
-        if (rows === null) emitObservation('unobservable_leg', 'listing reason=the-whole-outbox-listing-did-not-land-with-both-plain-entries');
+        if (!listing.complete) emitObservation('unobservable_leg', 'listing reason=the-whole-outbox-listing-did-not-land-with-both-plain-entries');
         await snapPage('listing');
         const listedRoot = classifyListedEntry({ rows, sha256: rootSha, expectedName: ROOT_ENTRY });
         const listedSub = classifyListedEntry({ rows, sha256: subSha, expectedName: subName });
-        parts.listing = { read: rows !== null && listedRoot.found && listedSub.found };
+        parts.listing = { read: listing.complete && listedRoot.found && listedSub.found };
         emitObservation('listed_root', asciiJson(listedRoot));
         emitObservation('listed_sub', asciiJson(listedSub));
         // The negative readings before any approval; judged after the
@@ -772,18 +800,21 @@ async function main() {
         const published = {};
         for (const [key, entry] of Object.entries(plain)) {
           const approved = await attempt(`approve-${key}`, () => approveRow(ctx, entry));
-          const presentAfterApproval = approved?.status === 'approved' ? existsSync(entry.path) : null;
+          // Sampled once the approval click was made, Publish button or not:
+          // an entry already gone then was removed before its publication.
+          const presentAfterApproval = presenceSampledAfterApproval(approved?.status) ? existsSync(entry.path) : null;
           const blockAttribution = approvalAttribution(approved?.blockTexts ?? null);
           emitObservation(`approve_${key}`, asciiJson({ status: approved?.status ?? null, blockAttribution, presentAfterApproval }));
           const listed = key === 'root' ? listedRoot : listedSub;
           parts[key] = evaluateEntryAttribution({ listed, blockAttribution });
+          published[key] = { presentAfterApproval, presentAfterPublish: null };
           if (approved?.status !== 'approved') continue;
           const result = await attempt(`publish-${key}`, () => publishRow(ctx, entry));
           // The cleanup is the last journal step: give it a bounded moment.
           const gone = await pollUntil(async () => (existsSync(entry.path) ? null : true), 3_000);
           const presentAfterPublish = result?.status === 'published' ? gone !== true : null;
           emitObservation(`publish_${key}`, asciiJson({ status: result?.status ?? null, finalCell: result?.finalCell ?? null, bannerCode: result?.bannerCode ?? null, presentAfterPublish }));
-          published[key] = { presentAfterApproval, presentAfterPublish };
+          published[key].presentAfterPublish = presentAfterPublish;
         }
 
         // -- Phase 5: the swapped entry, between its approval and its Publish click. --
@@ -832,7 +863,8 @@ async function main() {
 
         const records = catalogRecords(workspaceDir);
         const journalLines = readJsonlOrEmpty(journalPath(appDataDir()));
-        const copies = assetRootDigests(appDataDir());
+        const copyStore = assetRootDigests(appDataDir());
+        const copies = copyStore.digests;
         emitObservation('catalog_records', records === null ? null : records.length);
         emitObservation('journal_lines', journalLines === null ? null : journalLines.length);
 
@@ -854,17 +886,18 @@ async function main() {
         // here is the live one: the publications above wrote to it.
         const journalLive = Array.isArray(journalLines) && journalLines.length > 0;
         parts.pre = evaluatePreApproval({
-          journalBefore: journalLive ? journalBefore : null,
-          journalAfter: journalLive ? journalAfterListing : null,
+          journalBefore,
+          journalAfter: journalAfterListing,
           recordsAfter: recordsAfterListing,
           presentRoot: presentBefore.root,
           presentSub: presentBefore.sub,
+          journalLive,
         });
         emitObservation('pre_approval', asciiJson({ ...parts.pre, journalLive }));
 
         // Absence is read only from stores that held both published entries.
-        const stores = evaluateStores({ records, copies, controls: [rootSha, subSha] });
-        emitObservation('stores', asciiJson({ records: records === null ? null : records.length, copies: copies === null ? null : copies.map((digest) => digest.slice(0, 8)), read: stores.read }));
+        const stores = evaluateStores({ records, copies, controls: [rootSha, subSha], copiesComplete: copyStore.complete });
+        emitObservation('stores', asciiJson({ records: records === null ? null : records.length, copies: copies === null ? null : copies.map((digest) => digest.slice(0, 8)), copiesComplete: copyStore.complete, read: stores.read }));
         // A hit in any readable store is a demonstrated publication; absence
         // needs both stores with their positive controls.
         const linkTargetInStores = targetInStores({ records, copies, target: linkTargetSha, storesRead: stores.read });
@@ -919,15 +952,17 @@ async function main() {
 
         // The control: the valid policy is back (restored by each attempt),
         // so the same listing works again and shows the lure, unapproved.
-        const control = await attempt('policy-control', async () => {
+        const controlListing = await attempt('policy-control', async () => {
           await refreshPage(baseUrl, sessionId);
           const found = await pollUntil(async () => ((await script(STATUS_LINES_SCRIPT))?.workspace === `Workspace: ${workspaceDir}` ? true : null), STEP_TIMEOUT_MS);
           if (found === null) return null;
           return listOutbox(ctx, (list) => rowByDigest(list, lureSha) !== null);
         });
+        const control = controlListing?.rows ?? null;
         const lureRow = rowByDigest(control, lureSha);
-        parts.policies.controlRead = lureRow !== null && lureRow.cells[5] === 'unattributed' && lureRow.cells[6].split(' ')[0] === 'candidate';
-        emitObservation('policy_control', asciiJson({ rows: control === null ? null : control.length, lureRow: lureRow?.cells ?? null }));
+        // A control proves the valid policy lists again only from a listing that landed and settled.
+        parts.policies.controlRead = controlListing?.complete === true && lureRow !== null && lureRow.cells[5] === 'unattributed' && (lureRow.cells[6] ?? '').split(' ')[0] === 'candidate';
+        emitObservation('policy_control', asciiJson({ rows: control === null ? null : control.length, complete: controlListing?.complete ?? null, lureRow: lureRow?.cells ?? null }));
       } catch (error) {
         blocker = `unexpected-error: ${asciiJson(error instanceof Error ? error.message : String(error))}`;
         if (process.env.VP001_DEBUG) console.error(error);

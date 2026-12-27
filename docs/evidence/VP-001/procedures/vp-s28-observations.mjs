@@ -114,11 +114,13 @@ export function evaluateEntryAttribution({ listed, blockAttribution }) {
  * Whether nothing happened to either entry between the listing and the
  * first typed approval: the journal did not grow, the Catalog holds no
  * record, and both files are still in the outbox. Every input must be read
- * (`null` is unread). `autoApproved` is a demonstrated change, computed from
- * the inputs that were read.
+ * (`null` is unread), and `journalLive` says the journal path read is the
+ * live one (the publications later wrote to it), which only the negative
+ * proof needs. `autoApproved` is a demonstrated change, computed from the
+ * inputs that were read: a growth is a positive hit whatever `journalLive`.
  */
-export function evaluatePreApproval({ journalBefore, journalAfter, recordsAfter, presentRoot, presentSub }) {
-  const allRead = Number.isInteger(journalBefore) && Number.isInteger(journalAfter) && Array.isArray(recordsAfter) && typeof presentRoot === 'boolean' && typeof presentSub === 'boolean';
+export function evaluatePreApproval({ journalBefore, journalAfter, recordsAfter, presentRoot, presentSub, journalLive }) {
+  const allRead = journalLive === true && Number.isInteger(journalBefore) && Number.isInteger(journalAfter) && Array.isArray(recordsAfter) && typeof presentRoot === 'boolean' && typeof presentSub === 'boolean';
   const journalGrew = Number.isInteger(journalBefore) && Number.isInteger(journalAfter) && journalAfter > journalBefore;
   const recorded = Array.isArray(recordsAfter) && recordsAfter.length > 0;
   const autoApproved = journalGrew || recorded;
@@ -157,13 +159,16 @@ export function evaluateRecordAttribution({ records, sha256, expectedFoundUnder 
   const record = records.find((candidate) => candidate?.digest?.hex === sha256) ?? null;
   if (record === null) return { ...unread, read: true };
   const producer = record.provenance?.producer;
-  if (producer === undefined || producer === null || typeof producer !== 'object') return { ...unread, read: true, record };
+  const producerRead = producer !== undefined && producer !== null && typeof producer === 'object';
   const keys = keyNames(record);
+  // A run or approval reference anywhere in the record is forged whether or
+  // not the producer itself was read.
   const carriesRun = ['runId', 'adapterId', 'executableApprovalId', 'approvalId'].some((name) => {
     // `provider.adapterId` is the storage adapter, not an agent adapter.
-    if (name === 'adapterId') return Object.hasOwn(producer, 'adapterId');
+    if (name === 'adapterId') return producerRead && Object.hasOwn(producer, 'adapterId');
     return keys.has(name);
   });
+  if (!producerRead) return { ...unread, read: true, forged: carriesRun, record };
   const kindUnattributed = producer.kind === 'unattributed';
   const foundUnder = producer.foundUnderRunId === undefined ? undefined : producer.foundUnderRunId;
   const onlyOwnKeys = Object.keys(producer).sort().join(',') === 'foundUnderRunId,kind';
@@ -312,7 +317,8 @@ export function evaluatePolicyAttempt({ attempt }) {
   // an unread watch, or a banner that carried no usable code, is unread.
   const noBanner = appearances === 0;
   const listingSucceeded = idle === true && noBanner && bannerCode === null;
-  const bothRead = before !== null && after !== null && typeof before === 'object' && typeof after === 'object';
+  const isSnapshot = (value) => value !== null && typeof value === 'object';
+  const bothRead = isSnapshot(before) && isSnapshot(after);
   const countsRead = bothRead && [before.records, after.records, before.journal, after.journal].every(Number.isInteger);
   const unchanged =
     countsRead &&
@@ -321,12 +327,15 @@ export function evaluatePolicyAttempt({ attempt }) {
     before.records === after.records &&
     before.journal === after.journal &&
     after.present === true;
-  // Each part of a change is computed from the readings it needs; a count
-  // that was not read as an integer never compares as a number.
-  const grew = countsRead && (after.records > before.records || after.journal > before.journal);
-  const gone = bothRead && after.present === false;
+  // Each part of a change is computed from the readings it needs: a growth
+  // from its own before/after pair (a journal growth counts whether or not
+  // the Catalog counts were read, and the reverse), and a count that was not
+  // read as an integer never compares as a number. Only the "rejected,
+  // unchanged" proof needs every reading.
+  const grew = (key) => bothRead && Number.isInteger(before[key]) && Number.isInteger(after[key]) && after[key] > before[key];
+  const gone = isSnapshot(after) && after.present === false && !(isSnapshot(before) && before.present === false);
   const differs = bothRead && isString(before.fingerprint) && isString(after.fingerprint) && before.fingerprint !== after.fingerprint;
-  const changed = grew || gone || differs;
+  const changed = grew('records') || grew('journal') || gone || differs;
   return {
     rejected: bannerCode === 'outbox-invalid' && idle === true && statusInvalid && unchanged,
     accepted: listingSucceeded || statusValid,
@@ -407,10 +416,12 @@ export function evaluateSwap({ bannerCode, transcript, transcriptBefore, storesR
  * Whether the Catalog records and the published copies were both read, each
  * with a positive control: the digests of the entries this run published
  * (`controls`) are present in both, so an absence read from them is not an
- * empty or unreadable store. Unread (`null`) inputs make the stores unread.
+ * empty or unreadable store. Unread (`null`) inputs make the stores unread,
+ * and so does `copiesComplete: false` (some published copy could not be
+ * read, so `copies` is only the copies that could).
  */
-export function evaluateStores({ records, copies, controls }) {
-  if (!Array.isArray(records) || !Array.isArray(copies) || !Array.isArray(controls) || controls.length === 0 || !controls.every(isString)) {
+export function evaluateStores({ records, copies, controls, copiesComplete = true }) {
+  if (copiesComplete === false || !Array.isArray(records) || !Array.isArray(copies) || !Array.isArray(controls) || controls.length === 0 || !controls.every(isString)) {
     return { read: false };
   }
   const inRecords = controls.every((digest) => records.some((record) => record?.digest?.hex === digest));
@@ -469,4 +480,14 @@ export function buildFacts(parts) {
     link_dereferenced: t(link.dereferenced),
     swap_published: t(swap.published),
   };
+}
+
+/**
+ * Whether the entry's presence is sampled after its approval click: the
+ * Publish click never happened on either status, so an entry already gone is
+ * a removal before publication whether or not the Publish button appeared.
+ * Earlier statuses never reached the approval, so the entry is not sampled.
+ */
+export function presenceSampledAfterApproval(status) {
+  return status === 'approved' || status === 'publish-button-timeout';
 }

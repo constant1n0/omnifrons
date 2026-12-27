@@ -31,6 +31,7 @@ import {
   evaluateScan,
   evaluateStores,
   evaluateSwap,
+  presenceSampledAfterApproval,
   targetInStores,
   parsePreviewLine,
   rowByDigest,
@@ -103,7 +104,7 @@ test('the approval block must say unattributed too; a block that names a run is 
 
 // -- Nothing approved before the typed digest. --
 
-const PRE = { journalBefore: 0, journalAfter: 0, recordsAfter: [], presentRoot: true, presentSub: true };
+const PRE = { journalBefore: 0, journalAfter: 0, recordsAfter: [], presentRoot: true, presentSub: true, journalLive: true };
 
 test('nothing approved before the typed digest needs every reading and an unchanged state', () => {
   assert.deepEqual(evaluatePreApproval(PRE), { proven: true, autoApproved: false, removedEarly: false });
@@ -500,4 +501,63 @@ test('a link-target hit in any readable store is a demonstrated publication; abs
   assert.equal(targetInStores({ records: [], copies: null, target, storesRead: false }), null);
   assert.equal(targetInStores({ records: [], copies: [], target, storesRead: false }), null);
   assert.equal(targetInStores({ records: [hit], copies: [target], target: null, storesRead: true }), null);
+});
+
+// -- A contradiction is computed from its own inputs (issue #362). --
+
+test('a journal growth is an auto-approval whether or not the Catalog counts were read, and the reverse', () => {
+  const grown = { ...SNAP, journal: 5 };
+  for (const [before, after] of [
+    [{ ...SNAP, records: null }, { ...grown, records: null }],
+    [{ ...SNAP, records: null }, { ...grown, records: 0 }],
+    [{ ...SNAP, journal: null }, { ...SNAP, journal: null, records: 1 }],
+    [{ ...SNAP, journal: 12 }, { ...SNAP, journal: 13, records: undefined }],
+  ]) {
+    const result = evaluatePolicyAttempt({ attempt: attempt({ before, after, statusLine: null }) });
+    assert.equal(result.autoApproved, true, JSON.stringify([before, after]));
+    assert.equal(result.rejected, false);
+  }
+  // The issue's reproduction: 12 to 13 journal lines, unreadable Catalog counts, the refusal and the invalid line.
+  const issue = evaluatePolicyAttempt({ attempt: attempt({ before: { ...SNAP, journal: 12, records: null }, after: { ...SNAP, journal: 13, records: null } }) });
+  assert.deepEqual(issue, { rejected: false, accepted: false, autoApproved: true });
+});
+
+test('a lure gone from a policy attempt is a change whether or not the before snapshot was read', () => {
+  assert.equal(evaluatePolicyAttempt({ attempt: attempt({ before: null, after: { ...SNAP, present: false } }) }).autoApproved, true);
+  assert.equal(evaluatePolicyAttempt({ attempt: attempt({ before: { ...SNAP, present: false }, after: { ...SNAP, present: false } }) }).autoApproved, false);
+  // Rejection still needs every count read and unchanged.
+  assert.equal(evaluatePolicyAttempt({ attempt: attempt({ after: { ...SNAP, journal: null } }) }).rejected, false);
+});
+
+test('a journal that grew before any approval is demonstrated even when it was not the live journal; only the proof needs the live one', () => {
+  const grown = evaluatePreApproval({ ...PRE, journalAfter: 1, journalLive: false });
+  assert.deepEqual([grown.autoApproved, grown.proven], [true, false]);
+  const quiet = evaluatePreApproval({ ...PRE, journalLive: false });
+  assert.deepEqual([quiet.autoApproved, quiet.proven], [false, false]);
+});
+
+test('a record that carries a run, an approval or a producer-less shape is forged whether or not the producer was read', () => {
+  const noProducer = evaluateRecordAttribution({ records: [{ digest: { hex: ROOT_SHA }, runId: 'run-1', provenance: {} }], sha256: ROOT_SHA, expectedFoundUnder: null });
+  assert.deepEqual([noProducer.read, noProducer.proven, noProducer.forged], [true, false, true]);
+  const approval = evaluateRecordAttribution({ records: [{ digest: { hex: ROOT_SHA }, provenance: { producer: 'x' }, approvalId: '7' }], sha256: ROOT_SHA, expectedFoundUnder: null });
+  assert.equal(approval.forged, true);
+  const clean = evaluateRecordAttribution({ records: [{ digest: { hex: ROOT_SHA }, provenance: {} }], sha256: ROOT_SHA, expectedFoundUnder: null });
+  assert.deepEqual([clean.read, clean.proven, clean.forged], [true, false, false]);
+});
+
+test('a published copy among the readable copies is a hit, but the stores are read only when every copy was', () => {
+  const records = [{ digest: { hex: ROOT_SHA } }, { digest: { hex: SUB_SHA } }];
+  const partial = { records, copies: [ROOT_SHA, SUB_SHA], controls: [ROOT_SHA, SUB_SHA], copiesComplete: false };
+  assert.equal(evaluateStores(partial).read, false);
+  assert.equal(evaluateStores({ ...partial, copiesComplete: true }).read, true);
+  assert.equal(targetInStores({ records, copies: [ROOT_SHA, HELD_SHA], target: HELD_SHA, storesRead: false }), true);
+  assert.equal(targetInStores({ records, copies: [ROOT_SHA], target: HELD_SHA, storesRead: false }), null);
+});
+
+test('the entry is sampled after an approval click that never produced the Publish button', () => {
+  assert.equal(presenceSampledAfterApproval('approved'), true);
+  assert.equal(presenceSampledAfterApproval('publish-button-timeout'), true);
+  for (const status of ['no-row', 'approve-click-timeout', 'not-approvable', 'approval-block-timeout', 'approve-publication-timeout', undefined, null]) {
+    assert.equal(presenceSampledAfterApproval(status), false, String(status));
+  }
 });
