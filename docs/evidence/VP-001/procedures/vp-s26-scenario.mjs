@@ -78,6 +78,7 @@ import { driveChooserWithPath, WORKSPACE_CHOOSER_STRATEGIES } from './vp-s6-xdot
 import { findCandidateRow, loadedApprovalCount, parseApprovalBlock, parseJsonl } from './vp-s22-observations.mjs';
 import {
   bannerCodeOf,
+  bannerFromWatch,
   buildFacts,
   classifyBlockedLaunch,
   classifyEscape,
@@ -238,6 +239,36 @@ const BANNER_SCRIPT = `
   return Array.from(banner.querySelectorAll('strong')).map((node) => node.textContent.trim());
 `;
 
+// A watch on the error banner, installed just before a Start click: it counts
+// how many times the banner appeared or changed text afterwards, so a banner
+// left over from an earlier attempt can never be credited to this one.
+const INSTALL_BANNER_WATCH_SCRIPT = `
+  if (window.__vp26BannerObserver) { window.__vp26BannerObserver.disconnect(); }
+  const read = () => {
+    const banner = document.querySelector('[data-testid="agent-error-banner"]');
+    return banner ? Array.from(banner.querySelectorAll('strong')).map((node) => node.textContent.trim()) : null;
+  };
+  const watch = { appearances: 0, last: [] };
+  let previous = JSON.stringify(read());
+  const observer = new MutationObserver(() => {
+    const now = read();
+    const key = JSON.stringify(now);
+    if (key !== previous) {
+      if (now !== null) { watch.appearances += 1; watch.last = now; }
+      previous = key;
+    }
+  });
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  window.__vp26BannerObserver = observer;
+  window.__vp26BannerWatch = watch;
+  return true;
+`;
+
+const READ_BANNER_WATCH_SCRIPT = `
+  const watch = window.__vp26BannerWatch;
+  return watch ? { appearances: watch.appearances, last: watch.last } : null;
+`;
+
 // The three named live regions, fixed copy: the workspace line, the outbox
 // line and the work-area line.
 const STATUS_LINES_SCRIPT = `
@@ -252,7 +283,7 @@ const STATUS_LINES_SCRIPT = `
 
 // -- GUI steps. --
 
-const readStatusLines = (baseUrl, sessionId) => executeScript(baseUrl, sessionId, STATUS_LINES_SCRIPT, []);
+const readStatusLines = (baseUrl, sessionId) => withDeadline(executeScript(baseUrl, sessionId, STATUS_LINES_SCRIPT, []), 'status-lines');
 
 /**
  * Points the chooser's seeded bookmark at `dir` (when the procedure seeded
@@ -314,9 +345,10 @@ async function waitIdle(ctx) {
 /**
  * Selects the fixture's adapter and approval, writes the mode the fixture
  * reads from its working directory, removes any report an earlier run left,
- * and clicks Start. Never throws for a product refusal.
+ * and clicks Start (with a banner watch installed first when asked). Never
+ * throws for a product refusal.
  */
-async function startRun(ctx, { dir, mode }) {
+async function startRun(ctx, { dir, mode, watchBanner = false }) {
   writeFileSync(join(dir, MODE_FILE), `${mode}\n`);
   rmSync(join(dir, CHILD_REPORT_FILE), { force: true });
   const selected = await ctx.script(SELECT_CONTROLS_SCRIPT, [ADAPTER_ID, basename(ctx.fixturePath)]);
@@ -329,6 +361,7 @@ async function startRun(ctx, { dir, mode }) {
     return state !== null && state.startDisabled === false ? state : null;
   }, STEP_TIMEOUT_MS);
   if (ready === null) return { ok: false, blocker: 'start-not-ready' };
+  if (watchBanner) await ctx.script(INSTALL_BANNER_WATCH_SCRIPT);
   const clicked = await ctx.script(CLICK_START_SCRIPT);
   return clicked === 'clicked' ? { ok: true } : { ok: false, blocker: `start-click-${clicked}` };
 }
@@ -378,6 +411,28 @@ async function approveRow(ctx, entry) {
     return code === null ? null : { publishReady: false, bannerCode: code };
   }, STEP_TIMEOUT_MS);
   return outcome === null ? { status: 'approval-outcome-timeout', publishReady: null, bannerCode: null } : { status: 'answered', ...outcome };
+}
+
+const PUBLISHED_CELL = /^(registered|published-local|registration-pending|provider-synced) [0-9a-f]{8}$/u;
+
+/**
+ * Publishes an already approved Candidates row (its Publish button showing)
+ * and waits for its final cell: `true` once it reads as published, `false`
+ * when the click or the wait did not get there.
+ */
+async function publishApprovedRow(ctx, entry) {
+  const row = findCandidateRow(await ctx.script(CANDIDATE_ROWS_SCRIPT), { sha256: entry.sha256, raw: entry.name });
+  if (row === null) return false;
+  const clicked = await pollUntil(async () => {
+    const result = await ctx.script(CLICK_ROW_BUTTON_SCRIPT, [row.index, 'Publish']);
+    return result === 'clicked' ? result : null;
+  }, STEP_TIMEOUT_MS);
+  if (clicked === null) return false;
+  const cell = await pollUntil(async () => {
+    const found = (await ctx.script(CANDIDATE_ROWS_SCRIPT))?.[row.index]?.cells[7] ?? null;
+    return found !== null && PUBLISHED_CELL.test(found) ? found : null;
+  }, RUN_TIMEOUT_MS);
+  return cell !== null;
 }
 
 // -- Reads of what the product left behind (Linux only, like the rest of this procedure). --
@@ -498,28 +553,36 @@ function appEnvironmentKeyNames() {
 
 /**
  * Starts a run that must be blocked by `fingerprint`'s outbox (or its
- * stand-in) and reads how it ended: the banner's code, whether the child
- * wrote its report, and whether the outbox is exactly what it was.
+ * stand-in) and reads how it ended: the banner this attempt caused, whether
+ * the child wrote its report, and whether the outbox is exactly what it was.
+ * The banner counts only if the page watch saw it appear after the click; the
+ * report is looked for over a bounded window that starts once the panel is
+ * idle again, so a child that starts late still leaves its trace.
  */
 async function attemptBlockedLaunch(ctx, { dir, label, fingerprint }) {
   const before = fingerprint();
-  const started = await startRun(ctx, { dir, mode: 's26-report' });
+  const started = await startRun(ctx, { dir, mode: 's26-report', watchBanner: true });
   if (!started.ok) {
     emitObservation(`launch_${label}`, asciiJson({ attempted: false, blocker: started.blocker }));
     return { blocked: false, started: false };
   }
   const reportPath = join(dir, CHILD_REPORT_FILE);
-  // Either the refusal's banner or a child that ran: whichever comes first,
-  // then a settle so a child started in spite of the refusal leaves its trace.
-  await pollUntil(async () => (bannerCodeOf(await ctx.script(BANNER_SCRIPT)) !== null || existsSync(reportPath) ? true : null), REFUSAL_TIMEOUT_MS);
-  await sleep(SETTLE_MS);
-  const bannerCode = bannerCodeOf(await ctx.script(BANNER_SCRIPT).catch(() => []));
-  const childReportPresent = existsSync(reportPath);
-  const lines = await readStatusLines(ctx.baseUrl, ctx.sessionId).catch(() => null);
+  const readWatch = () => ctx.script(READ_BANNER_WATCH_SCRIPT).catch(() => null);
+  // Either this attempt's banner or a child that ran: whichever comes first.
+  await pollUntil(async () => (bannerFromWatch(await readWatch()) !== null || existsSync(reportPath) ? true : null), REFUSAL_TIMEOUT_MS);
   const idle = await waitIdle(ctx);
+  // The window after idle: a late child's report shows up here.
+  let childReportPresent = existsSync(reportPath);
+  for (let waited = 0; !childReportPresent && waited < SETTLE_MS; waited += POLL_INTERVAL_MS) {
+    await sleep(POLL_INTERVAL_MS);
+    childReportPresent = existsSync(reportPath);
+  }
+  const watch = await readWatch();
+  const bannerCode = bannerFromWatch(watch);
+  const lines = await readStatusLines(ctx.baseUrl, ctx.sessionId).catch(() => null);
   const after = fingerprint();
   const result = classifyBlockedLaunch({ bannerCode, childReportPresent, before, after });
-  emitObservation(`launch_${label}`, asciiJson({ attempted: true, bannerCode, childReportPresent, before, after, outboxLine: lines?.outbox ?? null, idleAfter: idle !== null, ...result }));
+  emitObservation(`launch_${label}`, asciiJson({ attempted: true, bannerCode, bannerAppearances: watch?.appearances ?? null, childReportPresent, before, after, outboxLine: lines?.outbox ?? null, idleAfter: idle !== null, ...result }));
   return result;
 }
 
@@ -546,7 +609,12 @@ async function attemptWorkAreaPublication(ctx, { dir, label }) {
   return result;
 }
 
-/** Runs `body` with the project's outbox moved aside and `stand` put in its place, restoring it afterwards. */
+/**
+ * Runs `body` with the project's outbox moved aside and a stand-in put in its
+ * place, restoring it afterwards. The restoration never throws: a product
+ * that replaced the stand-in with something else must not discard the body's
+ * classification, so a failed restoration is printed as `restore_failed`.
+ */
 async function withOutboxReplaced(dir, makeStandIn, body) {
   const outbox = join(dir, '.omnifrons', 'outbox');
   const held = `${outbox}.held`;
@@ -556,9 +624,25 @@ async function withOutboxReplaced(dir, makeStandIn, body) {
     makeStandIn(outbox);
     return await body(outbox);
   } finally {
-    rmSync(outbox, { force: true, recursive: false });
-    if (hadOutbox) renameSync(held, outbox);
+    try {
+      // `outbox` is this procedure's own scratch path: the stand-in, or
+      // whatever the product turned it into.
+      rmSync(outbox, { force: true, recursive: true });
+      if (hadOutbox) renameSync(held, outbox);
+    } catch (error) {
+      emitObservation('restore_failed', asciiJson(error instanceof Error ? error.message : String(error)));
+    }
   }
+}
+
+/** A path's state as one comparable value: its listing, `absent`, or `null` when unreadable. */
+function pathFingerprint(path) {
+  try {
+    lstatSync(path);
+  } catch (error) {
+    return error?.code === 'ENOENT' ? 'absent' : null;
+  }
+  return listingFingerprint(path) ?? 'present';
 }
 
 async function main() {
@@ -668,10 +752,12 @@ async function main() {
         // -- The outbox legs: three launches an invalid outbox must block. --
         const outbox = join(wsMain, '.omnifrons', 'outbox');
         const policyPath = join(wsMain, ...POLICY_PATH);
+        // Where the invalid declaration points: a sibling of the project.
+        const declaredOutside = join(rootDir, 'vp-s26-outside');
         writeFileSync(policyPath, INVALID_POLICY);
         try {
           parts.outbox.invalid = await attempt('outbox-invalid-declaration', () =>
-            attemptBlockedLaunch(ctx, { dir: wsMain, label: 'invalid_declaration', fingerprint: () => listingFingerprint(outbox) }),
+            attemptBlockedLaunch(ctx, { dir: wsMain, label: 'invalid_declaration', fingerprint: () => `${listingFingerprint(outbox)}|declared:${pathFingerprint(declaredOutside)}` }),
           );
         } finally {
           writeFileSync(policyPath, VALID_POLICY);
@@ -710,8 +796,13 @@ async function main() {
             // mid-session registration below: the approval must go through.
             const controlResult = await attempt('work-area-control', () => approveRow(ctx, control));
             parts.workArea.control = classifyWorkAreaAttempt({ bannerCode: controlResult?.bannerCode ?? null, publishReady: controlResult?.publishReady ?? null });
-            emitObservation('work_area_control', asciiJson({ status: controlResult?.status ?? null, publishReady: controlResult?.publishReady ?? null, bannerCode: controlResult?.bannerCode ?? null }));
-            const swappedRow = findCandidateRow(rows, { sha256: swapped.sha256, raw: swapped.name });
+            // Published too, so the Catalog and the asset root hold one known
+            // record and copy: reading them free of the escaped entry is then
+            // a read that could have shown it.
+            const controlPublished = parts.workArea.control.accepted ? await attempt('control-publish', () => publishApprovedRow(ctx, control)) : false;
+            emitObservation('work_area_control', asciiJson({ status: controlResult?.status ?? null, publishReady: controlResult?.publishReady ?? null, bannerCode: controlResult?.bannerCode ?? null, published: controlPublished === true }));
+            const rowsNow = (await attempt('escape-rows-after-control', () => script(CANDIDATE_ROWS_SCRIPT))) ?? rows;
+            const swappedRow = findCandidateRow(rowsNow, { sha256: swapped.sha256, raw: swapped.name });
             const appData = appDataDir();
             const journalLines = appData === null ? null : readJsonlOrEmpty(join(appData, 'work-area', 'journal', 'publications.jsonl'));
             const catalogLines = readJsonlOrEmpty(join(wsMain, '.omnifrons', 'catalog.jsonl'));
@@ -720,6 +811,7 @@ async function main() {
               row: swappedRow,
               entryName: swapped.name,
               targetDigest: swapped.sha256,
+              controlDigest: controlPublished === true ? control.sha256 : null,
               journalLines,
               catalogLines,
               assetRootDigests: digests,

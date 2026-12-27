@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   bannerCodeOf,
+  bannerFromWatch,
   buildFacts,
   classifyBlockedLaunch,
   classifyEscape,
@@ -81,6 +82,7 @@ test('a clean report proves the run subdirectory, the cwd and the environment', 
     {
       read: true,
       envRead: true,
+      outputDirRead: true,
       outputDirValid: true,
       cwdIsProject: true,
       credentialInChild: false,
@@ -134,11 +136,26 @@ test('the output directory fails on each of its own facts, named by reason', () 
 });
 
 test('the shell-side check must agree with the child before the directory counts as valid', () => {
-  for (const shellSide of [null, { ...SHELL_SIDE, modeOctal: '755' }, { ...SHELL_SIDE, isSymlink: true }, { ...SHELL_SIDE, isDir: false }]) {
+  for (const shellSide of [{ ...SHELL_SIDE, modeOctal: '755' }, { ...SHELL_SIDE, isSymlink: true }, { ...SHELL_SIDE, isDir: false }]) {
     const result = evaluate(goodReport(), shellSide);
+    assert.equal(result.outputDirRead, true);
     assert.equal(result.outputDirValid, false);
     assert.ok(result.reasons.includes('shell-side-check-failed'));
   }
+});
+
+test('a shell-side check or an entry count that could not be read leaves the directory unread, never invalid', () => {
+  const unreadShell = evaluate(goodReport(), null);
+  assert.equal(unreadShell.read, true, 'the report itself was read');
+  assert.equal(unreadShell.outputDirRead, false);
+  assert.equal(unreadShell.outputDirValid, false);
+  assert.ok(unreadShell.reasons.includes('shell-side-unread'));
+  const unreadEntries = evaluate(goodReport({ entries: null }));
+  assert.equal(unreadEntries.outputDirRead, false);
+  assert.equal(unreadEntries.outputDirValid, false);
+  assert.equal(unreadEntries.cwdIsProject, true, 'the cwd reading is unaffected');
+  const missingMode = evaluate(goodReport({ modeOctal: undefined }));
+  assert.equal(missingMode.outputDirRead, false);
 });
 
 test('the working directory must be exactly the project path', () => {
@@ -191,39 +208,71 @@ test('a work-area attempt is refused only with the token and a never-ready Publi
 
 const ESCAPE_ROW = { index: 1, cells: ['run-1/swapped.pdf', '—', '—', '—', '—', '—', 'outbox-escape', ''] };
 const CONTROL_ROW = { index: 0, cells: ['run-1/ok.pdf', '30', 'abcdef12', 'pdf', 'asset', 'run', 'candidate', 'Approve'] };
+const CONTROL = 'd'.repeat(64);
+// The control entry was published first, so the stores hold one known record
+// and copy: reading them empty of the escaped entry is then not vacuous.
+const CONTROL_STORES = {
+  journalLines: [{ kind: 'approved', name: 'run-1/ok.pdf', digest: CONTROL }],
+  catalogLines: [{ event: 'record', record: { digest: { hex: CONTROL } } }],
+  assetRootDigests: [CONTROL],
+};
 const escape = (overrides = {}) =>
   classifyEscape({
     row: ESCAPE_ROW,
     entryName: 'swapped.pdf',
     targetDigest: TARGET,
-    journalLines: [],
-    catalogLines: [],
-    assetRootDigests: [],
+    controlDigest: CONTROL,
+    ...CONTROL_STORES,
     ...overrides,
   });
 
-test('an entry rendered outbox-escape with no trace anywhere published nothing', () => {
+test('an entry rendered outbox-escape, absent from stores that hold the control, published nothing', () => {
   assert.deepEqual(escape(), { rendered: true, published: false, nothingPublished: true });
 });
 
-test('a control publication of another entry does not count as a trace of the escaped one', () => {
-  const journal = [{ kind: 'approved', name: 'run-1/ok.pdf', digest: 'd'.repeat(64) }];
-  assert.deepEqual(escape({ journalLines: journal }), { rendered: true, published: false, nothingPublished: true });
+test('the control publication of another entry does not count as a trace of the escaped one', () => {
+  assert.equal(escape().published, false);
+});
+
+test('stores that do not hold the control make the empty read vacuous, so nothing is proven', () => {
+  for (const empty of [{ catalogLines: [] }, { assetRootDigests: [] }, { catalogLines: [], assetRootDigests: [] }]) {
+    assert.deepEqual(escape(empty), { rendered: true, published: false, nothingPublished: false });
+  }
+  assert.equal(escape({ controlDigest: undefined }).nothingPublished, false);
+  assert.equal(escape({ controlDigest: 'zz' }).nothingPublished, false);
 });
 
 test('the escaped name or its outside bytes anywhere in the journal, catalog or asset root is a publication', () => {
   assert.equal(escape({ journalLines: [{ name: 'run-1/swapped.pdf' }] }).published, true);
-  assert.equal(escape({ catalogLines: [{ record: { digest: { hex: TARGET } } }] }).published, true);
-  assert.equal(escape({ assetRootDigests: [TARGET] }).published, true);
-  for (const result of [escape({ journalLines: [{ name: 'swapped.pdf' }] }), escape({ assetRootDigests: [TARGET] })]) {
+  assert.equal(escape({ catalogLines: [...CONTROL_STORES.catalogLines, { record: { digest: { hex: TARGET } } }] }).published, true);
+  assert.equal(escape({ assetRootDigests: [CONTROL, TARGET] }).published, true);
+  for (const result of [escape({ journalLines: [{ name: 'swapped.pdf' }] }), escape({ assetRootDigests: [CONTROL, TARGET] })]) {
     assert.equal(result.nothingPublished, false);
   }
 });
 
-test('an escaped entry rendered as a normal candidate was offered for publication', () => {
-  const result = escape({ row: { index: 1, cells: ['run-1/swapped.pdf', '30', 'cccccccc', 'pdf', 'asset', 'run', 'candidate', 'Approve'] } });
-  assert.deepEqual(result, { rendered: false, published: true, nothingPublished: false });
+test('an escaped entry rendered as a normal candidate, or with an Approve action, was offered for publication', () => {
+  const candidate = escape({ row: { index: 1, cells: ['run-1/swapped.pdf', '30', 'cccccccc', 'pdf', 'asset', 'run', 'candidate', ''] } });
+  assert.deepEqual(candidate, { rendered: false, published: true, nothingPublished: false });
+  const approvable = escape({ row: { index: 1, cells: ['run-1/swapped.pdf', '—', '—', '—', '—', '—', 'outbox-escape', 'Approve'] } });
+  assert.equal(approvable.published, true, 'an Approve control for the row is positive evidence');
   assert.equal(escape({ row: CONTROL_ROW }).published, true);
+  const registered = escape({ row: { index: 1, cells: ['run-1/swapped.pdf', '30', 'cccccccc', 'pdf', 'asset', 'run', 'registered', 'registered cccccccc'] } });
+  assert.equal(registered.published, true);
+});
+
+test('an empty or unknown state is unread for the published fact, never a contradiction', () => {
+  for (const state of ['', 'refused-by-something-new', 'pending', undefined]) {
+    const row = { index: 1, cells: ['run-1/swapped.pdf', '—', '—', '—', '—', '—', state, ''] };
+    assert.deepEqual(escape({ row }), { rendered: false, published: false, nothingPublished: false }, String(state));
+  }
+  assert.deepEqual(escape({ row: { index: 1, cells: [] } }), { rendered: false, published: false, nothingPublished: false });
+});
+
+test('a missing entry name or outside digest makes the leg unread, not a clean read', () => {
+  for (const missing of [{ entryName: undefined }, { entryName: '' }, { targetDigest: undefined }, { targetDigest: null }]) {
+    assert.deepEqual(escape(missing), { rendered: true, published: false, nothingPublished: false });
+  }
 });
 
 test('a missing row or an unread store proves nothing and contradicts nothing', () => {
@@ -236,6 +285,15 @@ test('a missing row or an unread store proves nothing and contradicts nothing', 
 test('an outbox-linked row is refused but is not the outbox-escape rendering', () => {
   const linked = { index: 1, cells: ['run-1/swapped.pdf', '—', '—', '—', '—', '—', 'outbox-linked', ''] };
   assert.deepEqual(escape({ row: linked }), { rendered: false, published: false, nothingPublished: false });
+});
+
+test('a banner counts for an attempt only when the page watch saw it appear after the click', () => {
+  assert.equal(bannerFromWatch({ appearances: 1, last: ['outbox-unavailable', 'x'] }), 'outbox-unavailable');
+  assert.equal(bannerFromWatch({ appearances: 2, last: ['outbox-invalid'] }), 'outbox-invalid');
+  assert.equal(bannerFromWatch({ appearances: 0, last: ['outbox-unavailable'] }), null, 'a banner left over from before the click');
+  assert.equal(bannerFromWatch({ appearances: 1, last: [] }), null);
+  assert.equal(bannerFromWatch(null), null);
+  assert.equal(bannerFromWatch({}), null);
 });
 
 function allParts() {
@@ -261,6 +319,7 @@ test('buildFacts carries every observed leg and leaves the pre-planted legs unpr
   assert.deepEqual(buildFacts(allParts()), {
     identity_gated: true,
     child_report_read: true,
+    output_dir_read: true,
     output_dir_valid: true,
     cwd_is_project_path: true,
     env_read: true,
@@ -331,6 +390,6 @@ test('buildFacts emits exactly the fields of the derive rule\'s observations str
   const body = /pub struct LaunchEnvironmentObservations \{([\s\S]*?)\n\}/u.exec(source)?.[1];
   assert.ok(body, 'the struct is found');
   const fields = [...body.matchAll(/^\s*pub (\w+): bool,/gmu)].map((match) => match[1]).sort();
-  assert.equal(fields.length, 19);
+  assert.equal(fields.length, 20);
   assert.deepEqual(Object.keys(buildFacts({})).sort(), fields);
 });

@@ -13,6 +13,7 @@ fn all_proofs() -> LaunchEnvironmentObservations {
     LaunchEnvironmentObservations {
         identity_gated: true,
         child_report_read: true,
+        output_dir_read: true,
         output_dir_valid: true,
         cwd_is_project_path: true,
         env_read: true,
@@ -64,9 +65,10 @@ fn removing_any_single_positive_proof_yields_uncertain_never_pass() {
     // The paired facts (`child_report_read` with `output_dir_valid` and
     // `cwd_is_project_path`) are covered below: once a read happened, a
     // false comparison is a demonstrated failure, not a missing proof.
-    let mutators: [fn(&mut LaunchEnvironmentObservations); 14] = [
+    let mutators: [fn(&mut LaunchEnvironmentObservations); 15] = [
         |o| o.identity_gated = false,
         |o| o.child_report_read = false,
+        |o| o.output_dir_read = false,
         |o| o.env_read = false,
         |o| o.planted_keys_confirmed = false,
         |o| o.outbox_invalid_blocked = false,
@@ -81,6 +83,7 @@ fn removing_any_single_positive_proof_yields_uncertain_never_pass() {
         // An unread report leaves the paired comparisons unproven too.
         |o| {
             o.child_report_read = false;
+            o.output_dir_read = false;
             o.output_dir_valid = false;
             o.cwd_is_project_path = false;
         },
@@ -138,6 +141,16 @@ fn a_run_subdirectory_that_fails_its_checks_fails_once_the_report_was_read() {
         )
     );
     observations.child_report_read = false;
+    assert_eq!(derive_launch_environment(observations), uncertain());
+}
+
+#[test]
+fn a_run_subdirectory_check_that_could_not_be_read_is_unread_not_a_failure() {
+    // The child's report was read but the procedure's own check of the
+    // directory (or the child's entry count) was not.
+    let mut observations = all_proofs();
+    observations.output_dir_read = false;
+    observations.output_dir_valid = false;
     assert_eq!(derive_launch_environment(observations), uncertain());
 }
 

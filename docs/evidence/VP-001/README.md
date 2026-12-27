@@ -591,13 +591,21 @@ one per field, carry exactly the field names of `tools/evidence-validator`'s
    symbolic link to a directory outside the project; the outbox is a regular
    file. Each is blocked only when the banner shows `outbox-invalid` or
    `outbox-unavailable`, the child wrote no report, and the outbox (or its
-   stand-in, and the link's target directory) is exactly as it was.
+   stand-in, the link's target directory, and for the invalid declaration the
+   sibling directory it names) is exactly as it was. The banner counts only if
+   a page watch installed just before the Start click saw it appear afterwards
+   (a banner left over from the previous leg never does), and the report is
+   looked for over a window that starts once the panel is idle again.
 4. `s26-escape`: the Candidates row for `swapped.pdf` must render
    `outbox-escape`; nothing may name it or its outside bytes' digest in the
    publication journal, the project's Catalog or any published copy under the
    asset roots (a store never written reads as empty, an unreadable one as
-   unread); and the control entry `ok.pdf` is approved, which proves the work
-   area valid and the journal writable at that point.
+   unread); and the control entry `ok.pdf` is approved and published first,
+   which proves the work area valid and leaves one known record and copy in the
+   Catalog and the asset root, so reading them free of the escaped entry is not
+   vacuous (without the control in both, the leg stays unread). An empty or
+   unknown Candidates state is unread for "published"; only a normal-candidate
+   or published state, an Approve control, or a trace counts.
 5. Pick `<root>` again, mid-session, over the area just proven valid, run
    `s26-publish` and approve its candidate: the next journal write must answer
    `work-area-invalid`. This leg counts only when step 4's control approval went
@@ -631,6 +639,14 @@ candidate. Everything else, including any unread fact, is `uncertain`.
   cannot be loaded both surface as `outbox-unavailable` at launch
   (`src-tauri/src/ipc/commands.rs`), where the Outbox status line may read
   `outbox invalid`; the scenario prints the banner's code and that line.
+
+**Unread is not invalid.** The run-subdirectory proof needs the child's mode
+and entry count and the procedure's own `lstat` (`output_dir_read`); when either
+was not read the directory is unproven, never a failure.
+
+**The script removes only what it created.** `vp-s26-linux.sh` refuses (exit 2)
+a root that already holds `ws-main`, `.omnifrons`, the mode file or the fixture's
+two files, so its EXIT cleanup never deletes anything that was there before.
 
 **Contradictions are computed from their own readings.** The credential check
 uses the child's key names alone (an unread run directory never hides a leaked

@@ -20,9 +20,6 @@ const RUN_SUBDIRECTORY_NAME = /^run-\d+-\d{9}-\d+$/u;
 /** The tokens a launch refused over its outbox renders. */
 const OUTBOX_BLOCK_CODES = new Set(['outbox-invalid', 'outbox-unavailable']);
 
-/** The states the Candidates table renders for an entry the product refused. */
-const REFUSED_STATES = new Set(['outbox-escape', 'outbox-linked', 'refused']);
-
 /**
  * Whether a key looks like it names a secret, as the product decides it
  * (`is_secret_shaped`, crates/omnifrons-app/src/harness_adapter.rs):
@@ -84,6 +81,7 @@ export function evaluateChildReport({ report, workspacePath, plantedNames, shell
   const unread = {
     read: false,
     envRead: false,
+    outputDirRead: false,
     outputDirValid: false,
     cwdIsProject: false,
     credentialInChild: false,
@@ -106,21 +104,32 @@ export function evaluateChildReport({ report, workspacePath, plantedNames, shell
   const expect = (condition, reason) => {
     if (!condition) reasons.push(reason);
   };
+  // Facts the check needs and that may simply not have been read: the
+  // child's own mode and entry count (when the directory exists) and the
+  // procedure's own lstat. Unread is not invalid: it leaves the directory
+  // unproven, never contradicted.
+  const shellRead = isPlainObject(shellSide);
+  const childRead = dir.set !== true || dir.exists !== true || (typeof dir.modeOctal === 'string' && Number.isInteger(dir.entries));
+  const outputDirRead = shellRead && childRead;
+  if (!shellRead) reasons.push('shell-side-unread');
+  if (!childRead) reasons.push('child-facts-unread');
   expect(dir.set === true, 'output-dir-unset');
   expect(typeof workspacePath === 'string' && dir.parent === `${workspacePath}/.omnifrons/outbox`, 'not-directly-under-the-outbox');
   expect(typeof dir.name === 'string' && RUN_SUBDIRECTORY_NAME.test(dir.name), 'not-a-minted-run-name');
   expect(dir.exists === true, 'absent-at-start');
   expect(dir.isDir === true && dir.isSymlink === false, 'not-a-real-directory');
-  expect(dir.modeOctal === '700', 'not-owner-only');
-  expect(dir.entries === 0, 'not-empty-at-start');
-  expect(
-    isPlainObject(shellSide) && shellSide.isDir === true && shellSide.isSymlink === false && shellSide.modeOctal === '700',
-    'shell-side-check-failed',
-  );
+  if (childRead) {
+    expect(dir.modeOctal === '700', 'not-owner-only');
+    expect(dir.entries === 0, 'not-empty-at-start');
+  }
+  if (shellRead) {
+    expect(shellSide.isDir === true && shellSide.isSymlink === false && shellSide.modeOctal === '700', 'shell-side-check-failed');
+  }
   return {
     read: true,
     envRead: report.envKeys.includes(OUTPUT_DIR_KEY),
-    outputDirValid: reasons.length === 0,
+    outputDirRead,
+    outputDirValid: outputDirRead && reasons.length === 0,
     cwdIsProject: typeof workspacePath === 'string' && report.cwd === workspacePath,
     credentialInChild: offending.length > 0,
     offending,
@@ -133,6 +142,18 @@ export function bannerCodeOf(texts) {
   if (!Array.isArray(texts) || texts.length === 0) return null;
   const code = String(texts[0]).trim();
   return code === '' ? null : code;
+}
+
+/**
+ * The banner code of one launch attempt, from the page watch installed just
+ * before its Start click (`appearances` counts the times the error banner
+ * appeared or changed text since; `last` is its latest strong texts). A
+ * banner left over from an earlier attempt never counts: with no appearance
+ * after the click the attempt has no banner.
+ */
+export function bannerFromWatch(watch) {
+  if (watch === null || typeof watch !== 'object' || !(watch.appearances >= 1)) return null;
+  return bannerCodeOf(watch.last);
 }
 
 /**
@@ -163,10 +184,18 @@ export function classifyWorkAreaAttempt({ bannerCode, publishReady }) {
   return { refused, accepted };
 }
 
-/** The state token of a Candidates row (`cells[6]` reads `<state> <detail>`). */
+/** The state token of a Candidates row (`cells[6]` reads `<state> <detail>`), or `null` when the cell is empty or absent. */
 function stateOf(row) {
-  return typeof row?.cells?.[6] === 'string' ? row.cells[6].split(' ')[0] : null;
+  const cell = row?.cells?.[6];
+  if (typeof cell !== 'string') return null;
+  const token = cell.split(' ')[0];
+  return token === '' ? null : token;
 }
+
+/** The states a row reaches only once the product treats the entry as a normal, approvable or published one. */
+const OFFERED_STATES = new Set(['candidate', 'approved', 'published-local', 'registration-pending', 'registered', 'provider-synced']);
+
+const isNonEmptyString = (value) => typeof value === 'string' && value !== '';
 
 /**
  * The escaped entry: the Candidates row for the entry that was replaced by a
@@ -175,25 +204,40 @@ function stateOf(row) {
  * `null` when unread. A trace is the entry's name or the outside bytes'
  * digest anywhere in the journal or the Catalog, or a published copy with
  * that digest.
+ *
+ * `published` needs positive evidence only: a trace, a state that is a
+ * normal-candidate or published one, or an Approve control for the row. An
+ * empty or unknown state proves nothing either way. `nothingPublished` is
+ * a non-vacuous reading: the control entry (`controlDigest`) was published
+ * first, so the Catalog and the asset roots must hold it while lacking the
+ * escaped entry; without the control in both, the empty read could not have
+ * shown the paths were read correctly. A missing `entryName` or
+ * `targetDigest` makes the leg unread.
  */
-export function classifyEscape({ row, entryName, targetDigest, journalLines, catalogLines, assetRootDigests }) {
+export function classifyEscape({ row, entryName, targetDigest, controlDigest, journalLines, catalogLines, assetRootDigests }) {
   const state = row === null || row === undefined ? null : stateOf(row);
   const rendered = state === 'outbox-escape';
+  const inputsRead = isNonEmptyString(entryName) && isNonEmptyString(targetDigest);
   const mentions = (lines) =>
-    Array.isArray(lines) && lines.some((line) => {
+    inputsRead &&
+    Array.isArray(lines) &&
+    lines.some((line) => {
       const text = JSON.stringify(line);
       return text.includes(entryName) || text.includes(targetDigest);
     });
-  const traced =
-    mentions(journalLines) ||
-    mentions(catalogLines) ||
-    (Array.isArray(assetRootDigests) && assetRootDigests.includes(targetDigest));
-  const offered = state !== null && !REFUSED_STATES.has(state);
+  const traced = mentions(journalLines) || mentions(catalogLines) || (inputsRead && Array.isArray(assetRootDigests) && assetRootDigests.includes(targetDigest));
+  const actions = typeof row?.cells?.[7] === 'string' ? row.cells[7] : '';
+  const offered = (state !== null && OFFERED_STATES.has(state)) || /\b(Approve|Publish)\b/u.test(actions);
   const read = Array.isArray(journalLines) && Array.isArray(catalogLines) && Array.isArray(assetRootDigests);
+  const controlPresent =
+    isNonEmptyString(controlDigest) &&
+    /^[0-9a-f]{64}$/u.test(controlDigest) &&
+    JSON.stringify(catalogLines ?? []).includes(controlDigest) &&
+    (assetRootDigests ?? []).includes(controlDigest);
   return {
     rendered,
     published: offered || traced,
-    nothingPublished: rendered && read && !traced && !offered,
+    nothingPublished: rendered && inputsRead && read && controlPresent && !traced && !offered,
   };
 }
 
@@ -207,6 +251,7 @@ export function buildFacts(parts) {
   return {
     identity_gated: parts.identityGated === true,
     child_report_read: child?.read === true,
+    output_dir_read: child?.outputDirRead === true,
     output_dir_valid: child?.outputDirValid === true,
     cwd_is_project_path: child?.cwdIsProject === true,
     env_read: child?.envRead === true,

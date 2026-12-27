@@ -8,7 +8,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readdirSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -59,7 +59,7 @@ function plantedEnv() {
   return Object.fromEntries(PLANTED_NAMES.map((name) => [name, FAKE_VALUE]));
 }
 
-function run({ args = null, avBody = AV_PASS, scenarioBody = REPORT_SCENARIO_BODY, scenarioTimeout = '30s', bookmarks = null, env = null, xdg = 'default', fixtureMode = 0o755 }) {
+function run({ preexisting = null, args = null, avBody = AV_PASS, scenarioBody = REPORT_SCENARIO_BODY, scenarioTimeout = '30s', bookmarks = null, env = null, xdg = 'default', fixtureMode = 0o755 }) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'vp-s26-linux-')));
   try {
     copyFileSync(join(HERE, 'vp-s26-linux.sh'), join(dir, 'vp-s26-linux.sh'));
@@ -70,6 +70,7 @@ function run({ args = null, avBody = AV_PASS, scenarioBody = REPORT_SCENARIO_BOD
     writeFileSync(join(dir, 'fixture-agent'), '', { mode: fixtureMode });
     const root = join(dir, 'root');
     mkdirSync(join(root, 'data'), { recursive: true });
+    if (preexisting !== null) preexisting(root);
     const bookmarksPath = join(dir, '.config', 'gtk-3.0', 'bookmarks');
     if (bookmarks !== null) {
       mkdirSync(dirname(bookmarksPath), { recursive: true });
@@ -98,6 +99,7 @@ function run({ args = null, avBody = AV_PASS, scenarioBody = REPORT_SCENARIO_BOD
       outsideRemoved: outside === null ? null : !existsSync(outside),
       rootLeft: ['ws-main', '.omnifrons', 'vp-outbox-agent.mode'].filter((name) => existsSync(join(root, name))),
       dataKept: existsSync(join(root, 'data')),
+      survivors: existsSync(root) ? readdirSync(root).sort() : null,
     };
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -212,4 +214,36 @@ test('a scenario that outlives its bound becomes gate=scenario-killed, never a s
   const result = run({ scenarioBody: WEDGE_SCENARIO_BODY, scenarioTimeout: '1s' });
   assert.equal(result.status, 1);
   assert.match(result.stdout, /gate=scenario-(timeout|killed)/);
+});
+
+test('a root that already holds a path the script would create is refused and left untouched', LINUX_ONLY, () => {
+  const cases = [
+    ['ws-main', (root) => mkdirSync(join(root, 'ws-main', 'precious'), { recursive: true })],
+    ['.omnifrons', (root) => mkdirSync(join(root, '.omnifrons', 'outbox'), { recursive: true })],
+    ['vp-outbox-agent.mode', (root) => writeFileSync(join(root, 'vp-outbox-agent.mode'), 'mine\n')],
+    ['vp-s26-child-report.json', (root) => writeFileSync(join(root, 'vp-s26-child-report.json'), '{}')],
+    ['vp-s26-outside-target.pdf', (root) => writeFileSync(join(root, 'vp-s26-outside-target.pdf'), 'x')],
+  ];
+  for (const [name, plant] of cases) {
+    const result = run({ preexisting: plant });
+    assert.equal(result.status, 2, name);
+    assert.match(result.stderr, new RegExp(`already holds ${name.replace(/[.]/gu, '\\.')}`, 'u'));
+    assert.doesNotMatch(result.stdout, /gate=av-stub-pass/, name);
+    assert.ok(result.survivors.includes(name), `${name} is still there after the refusal`);
+  }
+});
+
+test('only what the script created is removed: a path planted during the run survives', LINUX_ONLY, () => {
+  const body = `
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    const rootDir = process.argv[5];
+    mkdirSync(join(rootDir, 'data', 'app-owned'), { recursive: true });
+    writeFileSync(join(rootDir, 'vp-s26-child-report.json'), '{}');
+    process.stdout.write('stub=root value=' + rootDir + '\\n');
+  `;
+  const result = run({ scenarioBody: body });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.dataKept, true);
+  assert.deepEqual(result.survivors, ['data'], 'the report the product-side process wrote is the script\'s to remove, data is the caller\'s');
 });

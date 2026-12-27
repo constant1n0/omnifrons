@@ -41,7 +41,8 @@
 # VP001_AV_TIMEOUT (default: 120s), VP001_SCENARIO_TIMEOUT (default: 900s)
 # Exit: 0, 1, or 2 (a usage error, including a non-64-hex digest, a fixture
 # that is not an executable file, a root that is not a directory, an
-# XDG_DATA_HOME other than <root>/data, or a missing planted key). Each
+# XDG_DATA_HOME other than <root>/data, a root that already holds a path the
+# script would create, or a missing planted key). Each
 # `timeout`-wrapped leg's status is mapped through leg-status.sh's
 # `map_leg_status`, for leg=av-feasibility-check/scenario (vp-s3-linux.sh's
 # own contract). A scenario that observes `uncertain` or `fail` still exits
@@ -85,6 +86,15 @@ if [[ "${XDG_DATA_HOME:-}" != "${root_dir}/data" ]]; then
   exit 2
 fi
 
+# The EXIT trap removes these paths under the root, so the script only runs
+# when none of them exists yet: whatever it removes, it created.
+for created in ws-main .omnifrons vp-outbox-agent.mode vp-s26-child-report.json vp-s26-outside-target.pdf; do
+  if [[ -e "${root_dir}/${created}" || -L "${root_dir}/${created}" ]]; then
+    echo "vp-s26-linux.sh: root already holds ${created}; refusing to reuse or remove it: ${root_dir}" >&2
+    exit 2
+  fi
+done
+
 # The names of the keys the caller planted in the launch environment: a
 # provider credential, a secret-shaped key and a key that is neither. Only
 # names are ever read or printed here.
@@ -119,7 +129,7 @@ fi
 
 # The EXIT trap removes what this script created (the scratch directory for
 # the link-outbox leg, the two workspaces' `.omnifrons` and mode files, and
-# `ws-main`) and restores (or removes) the bookmark seeded below. The
+# `ws-main`: all checked absent above, so all created here) and restores (or removes) the bookmark seeded below. The
 # product's own data under `<root>/data` is not removed here, nor is the
 # root: the caller owns both.
 scratch_root="$(mktemp -d)"

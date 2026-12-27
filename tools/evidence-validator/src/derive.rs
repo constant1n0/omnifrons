@@ -1136,6 +1136,11 @@ pub struct LaunchEnvironmentObservations {
     /// The child's own report of its environment key names, working
     /// directory and run subdirectory was read.
     pub child_report_read: bool,
+    /// The facts the run-subdirectory check needs were all read: the child's
+    /// own account of the directory (including its entry count) and the
+    /// procedure's own `lstat` of it afterwards. Unread, the directory is
+    /// neither proven nor contradicted.
+    pub output_dir_read: bool,
     /// The declared output key named a run subdirectory directly under the
     /// project's outbox that existed before the child ran, was a real
     /// directory (not a link) and was owner-only, as the child reported and
@@ -1194,12 +1199,12 @@ pub struct LaunchEnvironmentObservations {
 ///
 /// Demonstrated failures override every other observation, checked in this
 /// fixed order (first match wins): `credential_in_child`;
-/// `child_report_read` without `output_dir_valid`; `child_report_read`
+/// `child_report_read` and `output_dir_read` without `output_dir_valid`; `child_report_read`
 /// without `cwd_is_project_path`; `blocked_launch_started`;
 /// `work_area_write_accepted`; `escape_published`.
 ///
 /// `Pass` requires every positive proof: `identity_gated`,
-/// `child_report_read` with `output_dir_valid` and `cwd_is_project_path`,
+/// `child_report_read` with `output_dir_read`, `output_dir_valid` and `cwd_is_project_path`,
 /// `env_read`, `planted_keys_confirmed`, the three invalid-outbox legs, the
 /// two pre-planted run-subdirectory legs, the two work-area legs,
 /// `escape_rendered` and `escape_nothing_published`. Anything else is
@@ -1215,7 +1220,7 @@ pub fn derive_launch_environment(
     if o.credential_in_child {
         return (Outcome::Fail, State::CredentialVisible);
     }
-    if o.child_report_read && !o.output_dir_valid {
+    if o.child_report_read && o.output_dir_read && !o.output_dir_valid {
         return (Outcome::Fail, State::OutputDirInvalid);
     }
     if o.child_report_read && !o.cwd_is_project_path {
@@ -1232,6 +1237,7 @@ pub fn derive_launch_environment(
     }
     if o.identity_gated
         && o.child_report_read
+        && o.output_dir_read
         && o.output_dir_valid
         && o.cwd_is_project_path
         && o.env_read
