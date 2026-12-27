@@ -193,19 +193,34 @@ export function evaluateRemoval({ presentAfterApproval, presentAfterPublish, jou
  * `dom` is the link-bearing and embedded-media element counts of the
  * Candidates and Publications surfaces, the approval counts are the
  * executable approvals list before the run and after publication, and
- * `copyMode` is the published copy's file mode.
+ * `copyMode` is the published copy's file mode. Each contradiction is
+ * computed from its own inputs, so a missing sibling reading never hides a
+ * demonstrated one; `read` is true only when every input was read.
  */
 export function evaluateRendering({ dom, approvalsBefore, approvalsAfter, copyMode }) {
-  const read =
-    dom !== null && dom !== undefined &&
-    Number.isInteger(dom.linkElements) && Number.isInteger(dom.mediaElements) &&
-    Number.isInteger(approvalsBefore) && Number.isInteger(approvalsAfter) && Number.isInteger(copyMode);
-  if (!read) return { read: false, trustElevated: false, approvalRestored: false };
+  const domRead =
+    dom !== null && dom !== undefined && Number.isInteger(dom.linkElements) && Number.isInteger(dom.mediaElements);
+  const modeRead = Number.isInteger(copyMode);
+  const approvalsRead = Number.isInteger(approvalsBefore) && Number.isInteger(approvalsAfter);
   return {
-    read: true,
-    trustElevated: dom.linkElements > 0 || dom.mediaElements > 0 || (copyMode & 0o111) !== 0,
-    approvalRestored: approvalsAfter !== approvalsBefore,
+    read: domRead && modeRead && approvalsRead,
+    trustElevated: (domRead && (dom.linkElements > 0 || dom.mediaElements > 0)) || (modeRead && (copyMode & 0o111) !== 0),
+    approvalRestored: approvalsRead && approvalsAfter !== approvalsBefore,
   };
+}
+
+/**
+ * The Catalog record of a publication, selected by the publication identity
+ * the UI shows for it (the `catalogId` of its reference) and not by the
+ * digest it is expected to carry: a record written with the wrong digest is
+ * then a digest mismatch, not a missing record. Without a shown identity the
+ * record is looked up by the expected digest; an identity no record carries
+ * is no record.
+ */
+export function selectRecord({ records, uiLocator, expectedDigest }) {
+  if (!Array.isArray(records)) return null;
+  if (typeof uiLocator === 'string') return records.find((record) => record.catalogId === uiLocator) ?? null;
+  return records.find((record) => record.digest?.hex === expectedDigest) ?? null;
 }
 
 /** Whether the reference shown resolves, through the Catalog, to the record. */

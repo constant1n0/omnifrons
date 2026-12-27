@@ -2513,6 +2513,22 @@ run, both on kernel 7.0.0-1020-azure; the second needed an Ubuntu rerun after a
 transient 503 while downloading the AppImage bundler plugins). This run is the one
 whose transcripts are filed.
 
+- Readings tightened after this run (Codex review on PR #359): the VP-S22
+  procedure now selects the Catalog record by the publication identity the
+  Publications row shows (not by the digest it should carry, so a wrong digest is a
+  mismatch rather than an unread record), and `evaluateRendering` computes elevated
+  trust and a restored approval each from their own inputs (so a missing sibling
+  reading no longer hides a demonstrated contradiction). This run executed before
+  both changes; re-applying the changed functions to this transcript's raw
+  readings gives the same facts: the report's record found by its row's identity
+  (`main/e46cef80...`, one of 5 unique catalog ids), render scan 0 link and 0 media
+  elements, copy mode 600, approvals 7 -> 7, so `rendering_read` true,
+  `trust_elevated` false, `approval_restored` false, `reference_read` and
+  `reference_resolves` true, as recorded. The transcript carries only the digest
+  prefix, so the digest comparison itself is not recomputed here: the old lookup
+  found the record by its digest, and a publication identity derives from that
+  digest, so the new lookup selects the same record.
+
 | field | value |
 | --- | --- |
 | `record_id` | VP-001-VP-S22-01 |

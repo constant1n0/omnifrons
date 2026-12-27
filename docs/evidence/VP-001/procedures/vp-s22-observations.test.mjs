@@ -24,6 +24,7 @@ import {
   hazardsOf,
   loadedApprovalCount,
   parseApprovalBlock,
+  selectRecord,
   parseJsonl,
   stripForDisplay,
 } from './vp-s22-observations.mjs';
@@ -353,4 +354,41 @@ test('buildFacts emits exactly the fields of the derive rule\'s observations str
   assert.ok(body, 'the struct is found');
   const fields = [...body.matchAll(/^\s*pub (\w+): bool,/gmu)].map((match) => match[1]).sort();
   assert.deepEqual(Object.keys(buildFacts({})).sort(), fields);
+});
+
+test('the record is selected by the publication identity the UI shows, whatever its digest says', () => {
+  const wrongDigest = { ...RECORD, digest: { algorithm: 'sha256', hex: 'c'.repeat(64) } };
+  const other = { ...RECORD, publicationId: 'e'.repeat(64), catalogId: `main/${'e'.repeat(64)}`, digest: { algorithm: 'sha256', hex: DIGEST } };
+  const selected = selectRecord({ records: [other, wrongDigest], uiLocator: CATALOG_ID, expectedDigest: DIGEST });
+  assert.equal(selected, wrongDigest, 'the record with the shown identity wins over a digest match elsewhere');
+  const evaluation = evaluateRecord({ record: selected, expected: EXPECTED });
+  assert.equal(evaluation.read, true, 'a wrong digest is a read comparison, not an unread record');
+  assert.equal(evaluation.digestMatchesHandle, false);
+});
+
+test('without a shown identity the record falls back to its digest, and an unmatched identity is no record', () => {
+  assert.equal(selectRecord({ records: [RECORD], uiLocator: null, expectedDigest: DIGEST }), RECORD);
+  assert.equal(selectRecord({ records: [RECORD], uiLocator: null, expectedDigest: 'c'.repeat(64) }), null);
+  assert.equal(selectRecord({ records: [RECORD], uiLocator: 'main/unknown', expectedDigest: DIGEST }), null);
+  assert.equal(selectRecord({ records: null, uiLocator: CATALOG_ID, expectedDigest: DIGEST }), null);
+});
+
+test('an executable copy is elevated trust even when the DOM scan is missing', () => {
+  const result = evaluateRendering({ dom: null, approvalsBefore: 1, approvalsAfter: 1, copyMode: 0o755 });
+  assert.equal(result.trustElevated, true);
+  assert.equal(result.read, false);
+});
+
+test('a link or embedded element is elevated trust even when the copy mode is missing', () => {
+  const result = evaluateRendering({ dom: { linkElements: 1, mediaElements: 0 }, approvalsBefore: 1, approvalsAfter: 1, copyMode: null });
+  assert.equal(result.trustElevated, true);
+  assert.equal(result.read, false);
+});
+
+test('a changed approvals list is a restored approval even when the DOM scan or the copy mode is missing', () => {
+  const result = evaluateRendering({ dom: null, approvalsBefore: 1, approvalsAfter: 2, copyMode: null });
+  assert.equal(result.approvalRestored, true);
+  assert.equal(result.trustElevated, false);
+  assert.equal(result.read, false);
+  assert.equal(evaluateRendering({ dom: null, approvalsBefore: null, approvalsAfter: 2, copyMode: 0o600 }).approvalRestored, false);
 });

@@ -69,6 +69,7 @@ import {
   parseApprovalBlock,
   loadedApprovalCount,
   parseJsonl,
+  selectRecord,
 } from './vp-s22-observations.mjs';
 
 function emit(key, value) {
@@ -615,7 +616,11 @@ async function main() {
         const catalogLines = parseJsonl(readTextOrNull(join(workspaceDir, '.omnifrons', 'catalog.jsonl')));
         const records = catalogLines === null ? null : catalogLines.filter((line) => line.event === 'record').map((line) => line.record);
         const recordFor = (entry) => records?.find((record) => record.digest?.hex === entry.sha256) ?? null;
-        const record = recordFor(report);
+        // The report's publication is the Publications row for its display
+        // name; its record is the one carrying that row's identity, so a
+        // record written with a wrong digest is still found and compared.
+        const reportCells = (publicationRows ?? []).find((cells) => cells[0] === report.name) ?? null;
+        const record = selectRecord({ records, uiLocator: reportCells === null ? null : reportCells[3], expectedDigest: report.sha256 });
         emitObservation('catalog_records', records === null ? null : records.length);
         emitObservation('journal_lines', journalLines === null ? null : journalLines.length);
 
@@ -641,7 +646,6 @@ async function main() {
         parts.journal = journal;
         parts.removal = evaluateRemoval({ presentAfterApproval, presentAfterPublish, journal });
         parts.rendering = evaluateRendering({ dom: scan, approvalsBefore, approvalsAfter, copyMode });
-        const reportCells = (publicationRows ?? []).find((cells) => cells[0] === report.name) ?? null;
         parts.reference = evaluateReference({
           uiLocator: reportCells === null ? null : reportCells[3],
           record,

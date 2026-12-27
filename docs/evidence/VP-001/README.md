@@ -459,6 +459,13 @@ including any unread fact, is `uncertain`.
   value=attachment-class` says why. What is observed instead is the absence of
   elevation: no link or embedded element, a non-executable copy, an unchanged
   approvals list.
+**Contradictions survive missing siblings.** The report's Catalog record is
+selected by the publication identity its Publications row shows, not by the
+digest it should carry, so a record with a wrong digest is a digest mismatch
+(`fail`), not an unread record; and elevated trust (a link or embedded element, an
+executable copy) and a restored approval are each computed from their own
+readings, so a failed DOM scan or an unread copy mode never hides the other.
+
 **What a partial run keeps.** Each reading is folded into the facts as it
 completes and every exit path (a thrown WebDriver call, a blocker, the normal
 end) emits what was read: an unread part stays "not proven", a part already read
