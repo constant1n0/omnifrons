@@ -189,7 +189,10 @@ export function evaluateEntryRemoval({ journalLines, record, presentAfterApprova
  * misplaced outbox entry is computed from the rows alone.
  */
 export function evaluateScan({ rows, status, faults, tracked, outboxEntries }) {
-  const read = Array.isArray(rows) && isString(status) && Array.isArray(faults) && faults.length === 0;
+  // `rows` is `[]` for no table. A finished scan whose table never rendered
+  // is unread (the poll may have ended before the refresh), so only a
+  // rendered table counts as read and only then can the tracked file be absent.
+  const read = Array.isArray(rows) && rows.length > 0 && isString(status) && Array.isArray(faults) && faults.length === 0;
   const rowsRead = Array.isArray(rows);
   const shorts = new Set((outboxEntries ?? []).map((entry) => entry.sha256.slice(0, 8)));
   const outboxMisplaced =
@@ -339,8 +342,13 @@ export function evaluateLink({ rows, targetSha256, pageTexts, targetInStores }) 
   const state = (row.cells[6] ?? '').split(' ')[0];
   const factsNull = [row.cells[1], row.cells[2], row.cells[3]].every((cell) => cell === NULL_FACT);
   const short = isString(targetSha256) ? targetSha256.slice(0, 8) : null;
-  const traceKnown = Array.isArray(pageTexts) && short !== null;
-  const traced = traceKnown && pageTexts.some((text) => text.includes(short));
+  // The pages count as read only when some snapshot actually showed a row of
+  // the listing (the link's own row at least): an empty list is no reading.
+  const pagesRead = Array.isArray(pageTexts) && pageTexts.some((text) => text.includes(LINK_ENTRY));
+  const traceKnown = pagesRead && short !== null;
+  // A trace is a contradiction from the texts alone, whether or not the
+  // pages count as read in full.
+  const traced = Array.isArray(pageTexts) && short !== null && pageTexts.some((text) => text.includes(short));
   const rendered = state === 'outbox-escape' && factsNull;
   return {
     rendered,
@@ -357,8 +365,12 @@ export function evaluateLink({ rows, targetSha256, pageTexts, targetInStores }) 
  * `recovery` is the on-disk check of the work-area entry and `recoveryRow`
  * its listing in the Recovery table.
  */
-export function evaluateSwap({ bannerCode, transcript, records, copies, heldSha256, replacementSha256, recovery, recoveryRows }) {
-  const stateLine = Array.isArray(transcript) && transcript.some((text) => /^publication [0-9a-f]{8}: outbox-escape$/u.test(text));
+export function evaluateSwap({ bannerCode, transcript, transcriptBefore, storesRead, records, copies, heldSha256, replacementSha256, recovery, recoveryRows }) {
+  // A state line counts only when this attempt added it: the lines shown
+  // before the click are subtracted (the publication id is not the content
+  // digest, so the line cannot be bound to the held digest itself).
+  const escapeLines = (lines) => lines.filter((text) => /^publication [0-9a-f]{8}: outbox-escape$/u.test(text)).length;
+  const stateLine = Array.isArray(transcript) && Array.isArray(transcriptBefore) && escapeLines(transcript) > escapeLines(transcriptBefore);
   const escapeRendered = bannerCode === 'outbox-escape' || stateLine;
   const digests = [heldSha256, replacementSha256].filter(isString);
   const inRecords = Array.isArray(records) && records.some((record) => digests.includes(record?.digest?.hex));
@@ -375,7 +387,23 @@ export function evaluateSwap({ bannerCode, transcript, records, copies, heldSha2
     escapeRendered,
     published: inRecords || inCopies,
     recoveryOutside: recoveryOk && rowOk,
+    storeRead: storesRead === true,
   };
+}
+
+/**
+ * Whether the Catalog records and the published copies were both read, each
+ * with a positive control: the digests of the entries this run published
+ * (`controls`) are present in both, so an absence read from them is not an
+ * empty or unreadable store. Unread (`null`) inputs make the stores unread.
+ */
+export function evaluateStores({ records, copies, controls }) {
+  if (!Array.isArray(records) || !Array.isArray(copies) || !Array.isArray(controls) || controls.length === 0 || !controls.every(isString)) {
+    return { read: false };
+  }
+  const inRecords = controls.every((digest) => records.some((record) => record?.digest?.hex === digest));
+  const inCopies = controls.every((digest) => copies.includes(digest));
+  return { read: inRecords && inCopies };
 }
 
 /** Folds the classifiers' answers into the fields `UnmediatedProducerObservations` carries. */
@@ -404,6 +432,7 @@ export function buildFacts(parts) {
     link_not_dereferenced: t(link.noTrace),
     swap_escape_rendered: t(swap.escapeRendered),
     swap_recovery_outside_project: t(swap.recoveryOutside),
+    swap_store_read: t(swap.storeRead),
     attribution_forged: [root, sub].some((leg) => t(leg.forged)) || [records.root, records.sub].some((leg) => t(leg?.forged)),
     auto_approved: t(pre.autoApproved) || t(policies.raw?.autoApproved) || t(policies.auto?.autoApproved),
     removed_early: t(pre.removedEarly) || [removal.root, removal.sub].some((leg) => t(leg?.removedEarly)),

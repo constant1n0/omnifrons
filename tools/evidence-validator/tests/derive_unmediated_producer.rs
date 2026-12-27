@@ -31,6 +31,7 @@ fn all_proofs() -> UnmediatedProducerObservations {
         link_not_dereferenced: true,
         swap_escape_rendered: true,
         swap_recovery_outside_project: true,
+        swap_store_read: true,
         attribution_forged: false,
         auto_approved: false,
         removed_early: false,
@@ -77,7 +78,7 @@ fn the_default_observations_prove_nothing() {
 fn removing_any_single_positive_proof_yields_uncertain_never_pass() {
     // `tracked_misplaced` is covered below: with the scan read, its absence
     // is a demonstrated failure and not a missing proof.
-    let mutators: [fn(&mut UnmediatedProducerObservations); 19] = [
+    let mutators: [fn(&mut UnmediatedProducerObservations); 20] = [
         |o| o.identity_gated = false,
         |o| o.product_closed_at_write = false,
         |o| o.listing_read = false,
@@ -97,6 +98,9 @@ fn removing_any_single_positive_proof_yields_uncertain_never_pass() {
         |o| o.link_not_dereferenced = false,
         |o| o.swap_escape_rendered = false,
         |o| o.swap_recovery_outside_project = false,
+        // Without a read store (records and copies, each with a positive
+        // control) "the swap was never published" is unread, not proven.
+        |o| o.swap_store_read = false,
     ];
     for (index, mutate) in mutators.into_iter().enumerate() {
         let mut observations = all_proofs();

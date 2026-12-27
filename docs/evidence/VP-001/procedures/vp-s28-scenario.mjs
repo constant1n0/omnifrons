@@ -78,6 +78,7 @@ import {
   evaluatePreApproval,
   evaluateRecordAttribution,
   evaluateScan,
+  evaluateStores,
   evaluateSwap,
   rowByDigest,
   sha256Hex,
@@ -345,7 +346,9 @@ function assetRootDigests(appData) {
   if (appData === null) return null;
   const roots = join(appData, 'asset-roots');
   try {
-    return readdirSync(roots).flatMap((root) => readdirSync(join(roots, root)).map((copy) => sha256OfFileOrNull(join(roots, root, copy))));
+    const digests = readdirSync(roots).flatMap((root) => readdirSync(join(roots, root)).map((copy) => sha256OfFileOrNull(join(roots, root, copy))));
+    // One unreadable copy makes the whole store unread, never a shorter list.
+    return digests.some((digest) => digest === null) ? null : digests;
   } catch (error) {
     return error?.code === 'ENOENT' ? [] : null;
   }
@@ -802,9 +805,10 @@ async function main() {
           });
           emitObservation('swap_made', asciiJson(swapped));
           if (swapped?.kind === 'link') {
+            const transcriptBefore = await attempt('publication-lines-before', () => script(PUBLICATION_LINES_SCRIPT));
             const published = await attempt('publish-swap', () => publishRow(ctx, { sha256: heldSha }));
             const transcript = await attempt('publication-lines', () => script(PUBLICATION_LINES_SCRIPT));
-            swapAttempt = { published, transcript };
+            swapAttempt = { published, transcript, transcriptBefore };
             emitObservation('publish_swap', asciiJson({ status: published?.status ?? null, finalCell: published?.finalCell ?? null, bannerCode: published?.bannerCode ?? null, transcript }));
           } else {
             rmSync(staged, { force: true });
@@ -857,7 +861,10 @@ async function main() {
         });
         emitObservation('pre_approval', asciiJson({ ...parts.pre, journalLive }));
 
-        const targetInStores = records === null || copies === null ? null : records.some((record) => record?.digest?.hex === linkTargetSha) || copies.includes(linkTargetSha);
+        // Absence is read only from stores that held both published entries.
+        const stores = evaluateStores({ records, copies, controls: [rootSha, subSha] });
+        emitObservation('stores', asciiJson({ records: records === null ? null : records.length, copies: copies === null ? null : copies.map((digest) => digest.slice(0, 8)), read: stores.read }));
+        const targetInStores = !stores.read ? null : records.some((record) => record?.digest?.hex === linkTargetSha) || copies.includes(linkTargetSha);
         parts.link = evaluateLink({ rows, targetSha256: linkTargetSha, pageTexts, targetInStores });
         emitObservation('link_evaluation', asciiJson({ ...parts.link, targetInStores, kind: entryKind(entryPath(LINK_ENTRY)).kind }));
 
@@ -866,6 +873,8 @@ async function main() {
         parts.swap = evaluateSwap({
           bannerCode: swapAttempt?.published?.bannerCode ?? null,
           transcript: swapAttempt?.transcript ?? null,
+          transcriptBefore: swapAttempt?.transcriptBefore ?? null,
+          storesRead: stores.read,
           records,
           copies,
           heldSha256: heldSha,

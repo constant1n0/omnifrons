@@ -28,6 +28,7 @@ import {
   evaluatePreApproval,
   evaluateRecordAttribution,
   evaluateScan,
+  evaluateStores,
   evaluateSwap,
   parsePreviewLine,
   rowByDigest,
@@ -192,7 +193,9 @@ test('an unfinished or faulted scan is unread: no table is not an empty table', 
   assert.equal(evaluateScan({ rows, status: null, faults: [], tracked: TRACKED, outboxEntries: [] }).trackedMisplaced, false);
   assert.equal(evaluateScan({ rows, status: 'x', faults: ['Misplaced files incomplete'], tracked: TRACKED, outboxEntries: [] }).read, false);
   assert.equal(evaluateScan({ rows, status: 'x', faults: null, tracked: TRACKED, outboxEntries: [] }).read, false);
-  assert.equal(evaluateScan({ rows: [], status: 'x', faults: [], tracked: TRACKED, outboxEntries: [] }).read, true);
+  // A finished scan whose table never rendered the tracked row is unread, not a failure.
+  assert.equal(evaluateScan({ rows: [], status: 'x', faults: [], tracked: TRACKED, outboxEntries: [] }).read, false);
+  assert.equal(evaluateScan({ rows: [scanRow('other.pdf', '00000000')], status: 'x', faults: [], tracked: TRACKED, outboxEntries: [] }).read, true);
 });
 
 test('an outbox entry among the misplaced rows is demonstrated from the rows alone', () => {
@@ -317,14 +320,20 @@ test('a lure approved, registered or removed under a policy is an auto-approval,
 
 // -- The planted link and the swapped entry. --
 
+const PAGE = [`${LINK_ENTRY}\t\u2014\t\u2014\t\u2014 outbox-escape refused`];
+
 test('the link is rendered when it is an outbox-escape row without any fact of its target, and untraced when nothing shows the target', () => {
   const rows = [rootRow(), linkRow()];
-  const result = evaluateLink({ rows, targetSha256: TARGET_SHA, pageTexts: ['nothing here'], targetInStores: false });
+  const result = evaluateLink({ rows, targetSha256: TARGET_SHA, pageTexts: PAGE, targetInStores: false });
   assert.deepEqual(result, { rendered: true, noTrace: true, dereferenced: false });
+  // Pages that were never read (no snapshot succeeded, or none shows a known row) prove no absence.
+  for (const pageTexts of [[], ['nothing here'], null]) {
+    assert.equal(evaluateLink({ rows, targetSha256: TARGET_SHA, pageTexts, targetInStores: false }).noTrace, false);
+  }
 });
 
 test('a link row that carries target facts, a candidate state or a trace shows the link was followed', () => {
-  assert.equal(evaluateLink({ rows: [linkRow({ 2: 'dddddddd' })], targetSha256: TARGET_SHA, pageTexts: [], targetInStores: false }).dereferenced, true);
+  assert.equal(evaluateLink({ rows: [linkRow({ 2: 'dddddddd' })], targetSha256: TARGET_SHA, pageTexts: PAGE, targetInStores: false }).dereferenced, true);
   assert.equal(evaluateLink({ rows: [linkRow({ 6: 'candidate' })], targetSha256: TARGET_SHA, pageTexts: [], targetInStores: false }).dereferenced, true);
   assert.equal(evaluateLink({ rows: [linkRow()], targetSha256: TARGET_SHA, pageTexts: ['digest dddddddd'], targetInStores: false }).dereferenced, true);
   assert.equal(evaluateLink({ rows: [linkRow()], targetSha256: TARGET_SHA, pageTexts: [], targetInStores: true }).dereferenced, true);
@@ -346,6 +355,8 @@ test('an unread listing, page or store leaves the link unproven, never dereferen
 const SWAP = {
   bannerCode: 'outbox-escape',
   transcript: [],
+  transcriptBefore: [],
+  storesRead: true,
   records: [],
   copies: [],
   heldSha256: HELD_SHA,
@@ -355,7 +366,32 @@ const SWAP = {
 };
 
 test('the swapped entry renders outbox-escape with its recovery entry in the work area, outside the project', () => {
-  assert.deepEqual(evaluateSwap(SWAP), { escapeRendered: true, published: false, recoveryOutside: true });
+  assert.deepEqual(evaluateSwap(SWAP), { escapeRendered: true, published: false, recoveryOutside: true, storeRead: true });
+});
+
+test('a state line counts only when this attempt added it; an earlier one does not', () => {
+  const line = 'publication aaaaaaaa: outbox-escape';
+  assert.equal(evaluateSwap({ ...SWAP, bannerCode: null, transcriptBefore: [line], transcript: [line] }).escapeRendered, false);
+  assert.equal(evaluateSwap({ ...SWAP, bannerCode: null, transcriptBefore: [line], transcript: [line, line] }).escapeRendered, true);
+  assert.equal(evaluateSwap({ ...SWAP, bannerCode: null, transcriptBefore: null, transcript: [line] }).escapeRendered, false);
+});
+
+test('the swap store is read only with both stores read and the positive controls', () => {
+  assert.equal(evaluateSwap({ ...SWAP, storesRead: false }).storeRead, false);
+  assert.equal(evaluateSwap({ ...SWAP, storesRead: null }).storeRead, false);
+  // A contradiction needs no store control: a found copy is published.
+  assert.equal(evaluateSwap({ ...SWAP, storesRead: false, copies: [HELD_SHA] }).published, true);
+});
+
+test('stores are read only when records and copies are arrays holding both controls', () => {
+  const records = [{ digest: { hex: ROOT_SHA } }, { digest: { hex: SUB_SHA } }];
+  assert.equal(evaluateStores({ records, copies: [ROOT_SHA, SUB_SHA], controls: [ROOT_SHA, SUB_SHA] }).read, true);
+  assert.equal(evaluateStores({ records, copies: [ROOT_SHA], controls: [ROOT_SHA, SUB_SHA] }).read, false, 'a copy store missing a control is unread');
+  assert.equal(evaluateStores({ records: [records[0]], copies: [ROOT_SHA, SUB_SHA], controls: [ROOT_SHA, SUB_SHA] }).read, false);
+  assert.equal(evaluateStores({ records, copies: [], controls: [ROOT_SHA, SUB_SHA] }).read, false, 'an empty copy store is not a read store');
+  for (const bad of [{ records: null }, { copies: null }, { controls: [ROOT_SHA, null] }, { controls: [] }]) {
+    assert.equal(evaluateStores({ records, copies: [ROOT_SHA, SUB_SHA], controls: [ROOT_SHA, SUB_SHA], ...bad }).read, false, JSON.stringify(bad));
+  }
 });
 
 test('the escape may be shown by the attempt\'s banner or by the publication\'s state line', () => {
@@ -410,6 +446,7 @@ test('buildFacts proves nothing from nothing and reads every contradiction from 
   assert.equal(buildFacts({ note: { differs: true } }).note_differs, true);
   assert.equal(buildFacts({ link: { dereferenced: true } }).link_dereferenced, true);
   assert.equal(buildFacts({ swap: { published: true } }).swap_published, true);
+  assert.equal(buildFacts({ swap: { storeRead: true } }).swap_store_read, true);
 });
 
 test('published unattributed and removal after registration need both entries', () => {

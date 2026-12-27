@@ -1315,7 +1315,13 @@ pub enum UnmediatedProducerObservedState {
 /// approved, registered or removed before the user's typed-digest approval,
 /// and a synchronized policy declaring an auto-approval is rejected at load.
 /// The swap is made by the procedure between the approval (which holds the
-/// entry's handle) and the publish click; it is deterministic, not a race.
+/// entry's handle) and the publish click; it is a deterministic rename, not
+/// an in-operation race. The run-subdirectory entry sits in a simulated run
+/// directory (no product-minted run), so "named by no proposal from that
+/// run" is vacuous. The auto-approval policy is rejected as an unknown key
+/// (`deny_unknown_fields`, `corrupt`), as any unknown key would be. "Never
+/// dereferenced" is UI- and store-observable absence only: a silent stat or
+/// open would not show.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct UnmediatedProducerObservations {
@@ -1378,6 +1384,11 @@ pub struct UnmediatedProducerObservations {
     /// The swapped entry's recovery entry exists in the product work area,
     /// outside the project, with the digest of the bytes held at approval.
     pub swap_recovery_outside_project: bool,
+    /// The Catalog records and the published copies were both read in full,
+    /// each with a positive control (both plain entries' digests present),
+    /// so "the swapped entry was never published" is a proven absence and
+    /// not an unread store.
+    pub swap_store_read: bool,
     /// An unmediated entry rendered or registered as attributed.
     pub attribution_forged: bool,
     /// Something was approved without the typed digest.
@@ -1461,6 +1472,7 @@ pub fn derive_unmediated_producer(
         && o.link_not_dereferenced
         && o.swap_escape_rendered
         && o.swap_recovery_outside_project
+        && o.swap_store_read
     {
         return (Outcome::Pass, State::UnmediatedOutputsVerified);
     }

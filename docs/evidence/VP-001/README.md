@@ -787,6 +787,33 @@ no hook between the digest and the copy, so the procedure makes the swap
 deterministically between the approval and the Publish click, which exercises the
 product's path-identity check (`verify_path_identity`) and not a concurrent substitution
 window. Both are stated in the scenario's header and never described as more than that.
+The disclosures, to be quoted in the filed record:
+
+- The standing-policy leg is a proxy: no state change (journal, Catalog, outbox)
+  happens before the typed-digest approval. `StandingApprovalPolicy` is constructed only
+  in tests.
+- The swap is a deterministic rename between Approve (the handle is held) and Publish,
+  not an in-operation race.
+- The run-subdirectory entry sits in a simulated run directory (no product-minted run),
+  so "named by no proposal from that run" is vacuous.
+- The auto-approval policy is rejected as an unknown key (`deny_unknown_fields`, so
+  `corrupt`), the same as any unknown key.
+- "Never dereferenced" is UI- and store-observable absence only: a silent `stat` or
+  `open` would not show.
+
+**Negative readings need positive controls.** "The swapped entry (and the link's target)
+is in no record or published copy" counts only when the Catalog and the asset roots were
+both read in full and both hold the two plain entries this run published
+(`swap_store_read`; `observation=stores` prints the counts and short digests); an
+unreadable copy makes the copy store unread, and a store that is empty or lacks a
+control is not a read store. "The target's digest is in no page text" counts only when
+some page snapshot showed the link's own row. A state line `publication <id>:
+outbox-escape` counts only when this attempt added it (the lines before the click are
+subtracted); it cannot be bound to the held digest, because a publication id is not the
+content digest, so the attempt-tied banner is the other accepted signal. A finished scan
+whose table never rendered is unread, not a failed tracked path: only a rendered table
+without the tracked file, or without it `misplaced`, fails.
+
 A Pass here is the Linux packaged-build half of VP-S28 over the local-directory provider
 only.
 
