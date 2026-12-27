@@ -54,6 +54,7 @@ import {
   sendKeysToElement,
 } from './webdriver-session.mjs';
 import { driveChooserWithPath, WORKSPACE_CHOOSER_STRATEGIES } from './vp-s6-xdotool.mjs';
+import { asciiJson } from './transcript-text.mjs';
 import {
   approvalIdFromWire,
   attachmentClassShown,
@@ -299,11 +300,6 @@ async function approveFixture(baseUrl, sessionId, fixturePath) {
 
 
 // -- Reads of what the product left behind (Linux only, like the rest of this procedure). --
-
-/** JSON with every non-ASCII character escaped, so a hostile name never reaches the transcript raw. */
-function asciiJson(value) {
-  return JSON.stringify(value).replace(/[^\x20-\x7e]/gu, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
-}
 
 function emitObservation(name, value) {
   emit('observation', `${name} value=${value}`);
