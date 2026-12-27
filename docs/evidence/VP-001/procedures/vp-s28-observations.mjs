@@ -36,6 +36,19 @@ export const NULL_FACT = '\u2014';
 /** The product's own sentence for an outbox exclusion (renderer HandoffSection EXCLUSION_SENTENCES). */
 export const OUTBOX_EXCLUSION_SENTENCE = 'the outbox; never handed off';
 
+/**
+ * JSON with every non-ASCII character escaped, so a hostile name or a
+ * newline never reaches the transcript raw. Escapes UTF-16 code units, so a
+ * non-BMP character becomes its surrogate pair (still valid JSON).
+ */
+export function asciiJson(value) {
+  return JSON.stringify(value).replace(/[^\x20-\x7e]/gu, (char) => {
+    const units = [];
+    for (let index = 0; index < char.length; index += 1) units.push(char.charCodeAt(index));
+    return units.map((unit) => `\\u${unit.toString(16).padStart(4, '0')}`).join('');
+  });
+}
+
 export const sha256Hex = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 const isString = (value) => typeof value === 'string';
@@ -300,23 +313,29 @@ export function evaluateNote({ lines, outboxPath }) {
  */
 export function evaluatePolicyAttempt({ attempt }) {
   if (attempt === null || typeof attempt !== 'object') return { rejected: false, accepted: false, autoApproved: false };
-  const { bannerCode, idle, statusLine, before, after } = attempt;
+  const { bannerCode, appearances, idle, statusLine, before, after } = attempt;
   const statusRead = isString(statusLine);
   const statusInvalid = statusRead && statusLine.startsWith('outbox invalid:');
   const statusValid = statusRead && statusLine.startsWith('outbox:');
-  const listingSucceeded = idle === true && bannerCode === null;
+  // "No banner appeared" is a reading of the page watch (zero appearances);
+  // an unread watch, or a banner that carried no usable code, is unread.
+  const noBanner = appearances === 0;
+  const listingSucceeded = idle === true && noBanner && bannerCode === null;
   const bothRead = before !== null && after !== null && typeof before === 'object' && typeof after === 'object';
+  const countsRead = bothRead && [before.records, after.records, before.journal, after.journal].every(Number.isInteger);
   const unchanged =
-    bothRead &&
+    countsRead &&
     [before.fingerprint, after.fingerprint].every(isString) &&
     before.fingerprint === after.fingerprint &&
-    [before.records, after.records, before.journal, after.journal].every(Number.isInteger) &&
     before.records === after.records &&
     before.journal === after.journal &&
     after.present === true;
-  const changed =
-    bothRead &&
-    (after.records > before.records || after.journal > before.journal || after.present === false || (isString(before.fingerprint) && isString(after.fingerprint) && before.fingerprint !== after.fingerprint));
+  // Each part of a change is computed from the readings it needs; a count
+  // that was not read as an integer never compares as a number.
+  const grew = countsRead && (after.records > before.records || after.journal > before.journal);
+  const gone = bothRead && after.present === false;
+  const differs = bothRead && isString(before.fingerprint) && isString(after.fingerprint) && before.fingerprint !== after.fingerprint;
+  const changed = grew || gone || differs;
   return {
     rejected: bannerCode === 'outbox-invalid' && idle === true && statusInvalid && unchanged,
     accepted: listingSucceeded || statusValid,

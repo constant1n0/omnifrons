@@ -18,6 +18,7 @@ import {
   SUB_ENTRY,
   TRACKED_PATH,
   approvalAttribution,
+  asciiJson,
   buildFacts,
   classifyListedEntry,
   evaluateEntryAttribution,
@@ -288,7 +289,7 @@ test('a note not read in full is neither a match nor a difference', () => {
 // -- Synchronized policies. --
 
 const SNAP = { fingerprint: 'dir:lure.pdf', records: 0, journal: 4, present: true };
-const attempt = (overrides = {}) => ({ bannerCode: 'outbox-invalid', idle: true, statusLine: 'outbox invalid: x (the classification policy is invalid)', before: SNAP, after: SNAP, ...overrides });
+const attempt = (overrides = {}) => ({ bannerCode: 'outbox-invalid', appearances: 1, idle: true, statusLine: 'outbox invalid: x (the classification policy is invalid)', before: SNAP, after: SNAP, ...overrides });
 
 test('a policy is rejected on the product\'s own refusal for this attempt, the invalid status line and nothing changed', () => {
   assert.deepEqual(evaluatePolicyAttempt({ attempt: attempt() }), { rejected: true, accepted: false, autoApproved: false });
@@ -305,9 +306,31 @@ test('a missing refusal, status line or reading leaves the rejection unproven, n
 });
 
 test('a listing that succeeded under the policy, or a valid status line, is an accepted policy', () => {
-  assert.equal(evaluatePolicyAttempt({ attempt: attempt({ bannerCode: null, idle: true, statusLine: null }) }).accepted, true);
+  assert.equal(evaluatePolicyAttempt({ attempt: attempt({ bannerCode: null, appearances: 0, idle: true, statusLine: null }) }).accepted, true);
   assert.equal(evaluatePolicyAttempt({ attempt: attempt({ statusLine: 'outbox: /w/.omnifrons/outbox (declared .omnifrons/outbox)' }) }).accepted, true);
   assert.equal(evaluatePolicyAttempt({ attempt: attempt({ statusLine: 'outbox: x' }) }).rejected, false);
+});
+
+test('an unread watch or a banner without a code is unread, never an acceptance', () => {
+  for (const overrides of [{ bannerCode: null, appearances: null, statusLine: null }, { bannerCode: null, appearances: 1, statusLine: null }, { bannerCode: null, appearances: undefined, statusLine: null }]) {
+    const result = evaluatePolicyAttempt({ attempt: attempt(overrides) });
+    assert.equal(result.accepted, false, JSON.stringify(overrides));
+    assert.equal(result.rejected, false, JSON.stringify(overrides));
+  }
+});
+
+test('an unread snapshot count is never a demonstrated approval', () => {
+  for (const [before, after] of [[{ ...SNAP, records: null }, { ...SNAP, records: 1 }], [{ ...SNAP, journal: null }, { ...SNAP, journal: 5 }], [{ ...SNAP, records: 0 }, { ...SNAP, records: null }], [{ ...SNAP, journal: 4 }, { ...SNAP, journal: undefined }]]) {
+    const result = evaluatePolicyAttempt({ attempt: attempt({ before, after, statusLine: null }) });
+    assert.equal(result.autoApproved, false, JSON.stringify([before, after]));
+  }
+});
+
+test('asciiJson escapes every non-ASCII code unit, a non-BMP character as its surrogate pair', () => {
+  assert.equal(asciiJson('a\n\u00e9'), '"a\\n\\u00e9"');
+  assert.equal(asciiJson('\u{1F600}'), '"\\ud83d\\ude00"');
+  assert.equal(JSON.parse(asciiJson({ k: 'x\u{1F600}\u202e\n' })).k, 'x\u{1F600}\u202e\n');
+  assert.doesNotMatch(asciiJson('line1\nline2'), /\n/u);
 });
 
 test('a lure approved, registered or removed under a policy is an auto-approval, whatever else was read', () => {

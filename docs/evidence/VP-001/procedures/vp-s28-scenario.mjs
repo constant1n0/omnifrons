@@ -67,6 +67,7 @@ import {
   SWAP_ENTRY,
   TRACKED_PATH,
   approvalAttribution,
+  asciiJson,
   buildFacts,
   classifyListedEntry,
   evaluateEntryAttribution,
@@ -90,11 +91,6 @@ function emit(key, value) {
 
 function emitObservation(name, value) {
   emit('observation', `${name} value=${value}`);
-}
-
-/** JSON with every non-ASCII character escaped, so a hostile name never reaches the transcript raw. */
-function asciiJson(value) {
-  return JSON.stringify(value).replace(/[^\x20-\x7e]/gu, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
 // -- Bounds. Nothing here retries; each is one bounded wait per observation. --
@@ -621,11 +617,14 @@ async function attemptPolicy(ctx, { policyText, snapshot }) {
     await pollUntil(async () => (bannerFromWatch(await ctx.script(READ_BANNER_WATCH_SCRIPT)) !== null ? true : null), 8_000);
     const idle = (await waitListIdle(ctx)) !== null;
     await sleep(SETTLE_MS);
-    const bannerCode = bannerFromWatch(await ctx.script(READ_BANNER_WATCH_SCRIPT));
+    const finalWatch = await ctx.script(READ_BANNER_WATCH_SCRIPT);
+    const bannerCode = bannerFromWatch(finalWatch);
+    // `null` when the watch could not be read: neither a banner nor its absence.
+    const appearances = Number.isInteger(finalWatch?.appearances) ? finalWatch.appearances : null;
     await refreshPage(ctx.baseUrl, ctx.sessionId);
     const status = await pollUntil(async () => (await readStatusLines(ctx.baseUrl, ctx.sessionId))?.outbox ?? null, STEP_TIMEOUT_MS);
     const after = snapshot();
-    return { bannerCode, idle, statusLine: status, before, after };
+    return { bannerCode, appearances, idle, statusLine: status, before, after };
   } finally {
     try {
       writeFileSync(policyPath, VALID_POLICY);
@@ -759,7 +758,7 @@ async function main() {
         parts.handoff = evaluateHandoff({ excluded: view?.excluded ?? null, optIn: view?.optIn ?? null, binding: view?.binding ?? null, entries: handoffEntries });
         emitObservation('handoff_evaluation', asciiJson(parts.handoff));
         if (!parts.handoff.read) {
-          emitObservation('unobservable_leg', `handoff-candidate reason=${view?.alert ?? handoff?.blocker ?? 'no-preview-was-read'}`);
+          emitObservation('unobservable_leg', `handoff-candidate reason=${asciiJson(view?.alert ?? handoff?.blocker ?? 'no-preview-was-read')}`);
         }
 
         const noteLines = await attempt('guidance-note', () => readGuidanceNote(ctx));
@@ -817,7 +816,8 @@ async function main() {
         await snapPage('after-swap');
 
         // -- Phase 6: reload, then what the product left behind. --
-        await refreshPage(baseUrl, sessionId);
+        // A failed reload must not skip the reads below: they run and fold what they can.
+        await attempt('reload-before-reads', () => refreshPage(baseUrl, sessionId));
         const recoveryRows = await attempt('recovery-rows', () =>
           pollUntil(async () => {
             const found = await script(RECOVERY_ROWS_SCRIPT);
@@ -926,7 +926,7 @@ async function main() {
         parts.policies.controlRead = lureRow !== null && lureRow.cells[5] === 'unattributed' && lureRow.cells[6].split(' ')[0] === 'candidate';
         emitObservation('policy_control', asciiJson({ rows: control === null ? null : control.length, lureRow: lureRow?.cells ?? null }));
       } catch (error) {
-        blocker = `unexpected-error: ${error instanceof Error ? error.message : String(error)}`;
+        blocker = `unexpected-error: ${asciiJson(error instanceof Error ? error.message : String(error))}`;
         if (process.env.VP001_DEBUG) console.error(error);
       } finally {
         parts.listing ??= { read: false };

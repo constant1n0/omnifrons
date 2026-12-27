@@ -77,8 +77,9 @@ fn the_default_observations_prove_nothing() {
 #[test]
 fn removing_any_single_positive_proof_yields_uncertain_never_pass() {
     // `tracked_misplaced` is covered below: with the scan read, its absence
-    // is a demonstrated failure and not a missing proof.
-    let mutators: [fn(&mut UnmediatedProducerObservations); 20] = [
+    // is a demonstrated failure and not a missing proof. An unread scan
+    // leaves the row uncertain.
+    let mutators: [fn(&mut UnmediatedProducerObservations); 21] = [
         |o| o.identity_gated = false,
         |o| o.product_closed_at_write = false,
         |o| o.listing_read = false,
@@ -87,6 +88,7 @@ fn removing_any_single_positive_proof_yields_uncertain_never_pass() {
         |o| o.not_pre_approved = false,
         |o| o.published_unattributed = false,
         |o| o.removal_after_registration = false,
+        |o| o.scan_read = false,
         |o| o.handoff_read = false,
         |o| o.handoff_outbox_excluded = false,
         |o| o.note_read = false,
