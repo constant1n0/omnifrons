@@ -2572,3 +2572,104 @@ whose transcripts are filed.
 | `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-27 |
 | `evidence_artifact` | 9fff322a4a346db39a7dd73677dc936f15ad2cb44c96d10f325117647a6b0621 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-vp-s22-transcript.txt`, copied from run 52046909884's `vp-001-transcripts` artifact entry `vp-001-vp-s22-transcript.txt` |
 | `feasibility_evidence_artifact` | 88dad199d4880831eeb7deb4863ea6b33342bf601fe2e1392ffa3bbf0524a0c7 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52046909884-feasibility-transcript.txt`, copied from run 52046909884's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+
+## VP-001 VP-S26 scenario -- run 52141012288 (2026-12-27)
+
+The first filed execution of VP-S26 (launch environment, credential invisibility,
+outbox validity, exclusive run-subdirectory creation, product work area and outbox
+escape; desktop-stack-verification-plan.md scenario catalog), through
+`vp-s26-linux.sh` with the `tools/vp-outbox-agent` fixture. Linux baseline
+VP-001-BASE-03 only; the Windows ACL and junction halves are alpha criteria.
+
+Run 52141012288 (workflow_dispatch on `feat/vp-s26-linux`, head 5d4102a
+`5d4102a8623bb1d73c69a50558b468bfe20a8935`, created 2026-12-27T16:55:18Z) ran on
+the VP-001-BASE-03 environment: the Ubuntu job log's Ubuntu 24.04.5, kernel
+7.0.0-1020-azure, libwebkit2gtk-4.1-0 2.52.6-0ubuntu0.24.04.2, git 2.56.1, image
+ubuntu-24.04 20261129.29.1, provisioner 20261111.635, runner 2.338.2, rustc
+1.98.1, node 22.23.2, pnpm 11.25.0, tauri 2.11.5, @tauri-apps/cli 2.11.4,
+tauri-action action-v1.0.0 and tauri-driver 2.0.6 all equal the baseline's. In
+attempt 1 the Linux and Windows packaging jobs succeeded and the macOS job was
+never acquired by a runner (a capacity annotation); macOS was rerun as attempt 2
+(`gh run rerun --failed`) and succeeded, so the run concluded success. The
+Linux evidence below comes from attempt 1 and does not depend on the macOS job.
+Its AppImage digest, gated by AV1 in every transcript below
+(`9705e433de079c91d4891b8044c40971436b49355b2181b2d63fbadd48a727c6`), equals
+`build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
+`absent`. The retained feasibility transcript
+(`vp-001-run-52141012288-feasibility-transcript.txt`) opens with
+`gate=av1-digest-match`. Retained transcripts have `/tmp/tmp.*/squashfs-root`
+redacted to `<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
+
+The outcome is `uncertain`, and the reason is two legs the product cannot show:
+the run-subdirectory path pre-planted as a symbolic link and as a file
+(`observation=unobservable_leg value=run-subdirectory-preplanted-symlink` and
+`...-preplanted-file`, both `reason=the-shell-mints-the-run-name-from-the-clock-and-a-sequence-and-no-hook-names-it-before-the-launch`).
+`mint_run_id` (`src-tauri/src/outbox_state.rs`) builds the name from the clock's
+seconds and nanoseconds and a process sequence, and nothing lets a caller learn the
+name before the launch, so nothing can be planted at it. `run_subdir_symlink_blocked`
+and `run_subdir_file_blocked` therefore stay false, and `derive_launch_environment`
+requires both for a `Pass`: it yields `(Uncertain, Unverified)`. No
+demonstrated-failure fact fired. Every other proof was observed, so the row says
+what held and names what was not shown; it is not a failure and not a pass.
+
+Procedure-development run not filed: 52131765515 (run 1, before the native-review
+round-1 and verifier fixes; its facts matched).
+
+Reading notes:
+
+- Every invalid-outbox launch shows `outbox-unavailable` in the banner (both prepare
+  failures and policy-load failures map there); `outbox-invalid` appears only in the
+  Outbox status line. The three legs here (an invalid declaration, a link, a file)
+  each read `bannerCode":"outbox-unavailable"`, one banner appearance, no child
+  report, an unchanged outbox fingerprint before and after, and `started":false`.
+- The planted keys (`ANTHROPIC_API_KEY`, `VP_S26_PLANTED_KEY`,
+  `VP_S26_PLANTED_PLAIN`) carry an obviously fake value and are scoped to the
+  scenario step's subshell. The child report lists key names only, never values: the
+  child's environment was `HOME`, `LANG`, `OMNIFRONS_OUTPUT_DIR` and `PATH`.
+- The work area is placed inside the registered root, with
+  `XDG_DATA_HOME=<root>/data` set before tauri-driver starts
+  (`workAreaBase` is `<root>/data`); the product then shows `work area invalid`.
+- The control entry `ok.pdf` is published before the escape check
+  (`work_area_control` `published":true`), so the empty-for-the-escaped-entry
+  Catalog and asset-root reads are non-vacuous (`escape_store_reads
+  journalLines":5,"catalogLines":1,"assetRootCopies":1`).
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S26-01 |
+| `kind` | scenario |
+| `scenario_id` | VP-S26 |
+| `baseline_id` | VP-001-BASE-03 |
+| `result` | uncertain |
+| `observed_state` | unverified |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | 9705e433de079c91d4891b8044c40971436b49355b2181b2d63fbadd48a727c6 |
+| `exercised_artifact_digest` | 9705e433de079c91d4891b8044c40971436b49355b2181b2d63fbadd48a727c6 |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s26-linux.sh |
+| `blocker` | run-subdirectory-preplant-unobservable -- the two `observation=unobservable_leg` lines above; the other legs ran to completion |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the scenario session was created |
+| `child_report_read` | true -- `observation=child_report` carries the key names, working directory and run subdirectory; `child_checks` `read":true` |
+| `output_dir_read` | true -- the child's own account (`entries":0`, `modeOctal":"700"`) and the shell side's `lstat` (`shell_side_run_subdirectory isDir":true,"isSymlink":false,"modeOctal":"700"`) were both read |
+| `output_dir_valid` | true -- `OMNIFRONS_OUTPUT_DIR` named `run-1798392393-882117447-1` directly under `.omnifrons/outbox`, existing, a real directory, mode 700 (`child_checks` `outputDirValid":true`) |
+| `cwd_is_project_path` | true -- the child's `cwd` equals the project path (`child_checks` `cwdIsProject":true`) |
+| `env_read` | true -- `child_checks` `envRead":true` |
+| `planted_keys_confirmed` | true -- `observation=planted_keys_confirmed value=true` (`app_environments_scanned value=4`) |
+| `credential_in_child` | false -- `credentialInChild":false,"offending":[]` |
+| `outbox_invalid_blocked` | true -- `launch_invalid_declaration` blocked with `outbox-unavailable`, `started":false` |
+| `outbox_link_blocked` | true -- `launch_outbox_link` blocked with `outbox-unavailable`, `started":false` |
+| `outbox_file_blocked` | true -- `launch_outbox_file` blocked with `outbox-unavailable`, `started":false` |
+| `run_subdir_symlink_blocked` | false -- unobservable: `unobservable_leg value=run-subdirectory-preplanted-symlink` |
+| `run_subdir_file_blocked` | false -- unobservable: `unobservable_leg value=run-subdirectory-preplanted-file` |
+| `blocked_launch_started` | false -- no blocked launch produced a child report |
+| `work_area_inside_refused` | true -- `work_area_inside` `bannerCode":"work-area-invalid","publishReady":false,"refused":true` |
+| `work_area_midsession_refused` | true -- `work_area_midsession` `bannerCode":"work-area-invalid","publishReady":false,"refused":true` |
+| `work_area_write_accepted` | false -- `accepted":false` in both work-area readings |
+| `escape_rendered` | true -- `escape_row_1` reads `outbox-escape refused` for `swapped.pdf` (`escape_state rendered":true`) |
+| `escape_nothing_published` | true -- `escape_state published":false,"nothingPublished":true`; `escape_target_digest_matches_manifest value=true` |
+| `escape_published` | false |
+| `run_date` | 2026-12-27 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52141012288, head 5d4102a, attempt 1: Ubuntu and Windows packaging success, macOS packaging not acquired by a runner (a capacity annotation); macOS rerun as attempt 2 (`gh run rerun --failed`), which succeeded; run conclusion success |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-27 |
+| `evidence_artifact` | 9a1edbbe36f1664ef00b81461a0fc2b7523ad49ea32bb8adcd81c2f35eaf1348 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52141012288-vp-s26-transcript.txt`, copied from run 52141012288's `vp-001-transcripts` artifact entry `vp-001-vp-s26-transcript.txt` |
+| `feasibility_evidence_artifact` | c5b105dbdeabc6556d1fd44bc464946f68b0771aa6ba5c6b22b9a62359912609 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52141012288-feasibility-transcript.txt`, copied from run 52141012288's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |

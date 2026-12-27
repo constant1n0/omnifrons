@@ -1,0 +1,78 @@
+Openbox-Message: Unable to find a valid menu file "/var/lib/openbox/debian-menu.xml"
+gate=wm-ready
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=9705e433de079c91d4891b8044c40971436b49355b2181b2d63fbadd48a727c6
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:97711): dbind-WARNING **: 17:25:45.852: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=3bf3023b-d78b-45ae-a746-be5525563e20
+gate=session-closed session_id=3bf3023b-d78b-45ae-a746-be5525563e20
+gate=workspace-prepared
+
+(omnifrons-shell:97838): dbind-WARNING **: 17:25:55.391: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=d0897c97-63c4-4ac3-9e8e-258c9fb58bf0
+observation=planted_names value=["ANTHROPIC_API_KEY","VP_S26_PLANTED_KEY","VP_S26_PLANTED_PLAIN"]
+observation=workspaces value={"root":"/home/runner/work/_temp/vp-s26-root.SxILDM","wsMain":"/home/runner/work/_temp/vp-s26-root.SxILDM/ws-main","workAreaBase":"/home/runner/work/_temp/vp-s26-root.SxILDM/data"}
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=status_lines_root_pick value={"outbox":"outbox: .omnifrons/outbox (created at the first launch)","workspace":"Workspace: /home/runner/work/_temp/vp-s26-root.SxILDM","workArea":"work area invalid \u2014 publication refused until it is fixed"}
+dialog_attempt=1 strategy=focus-ctrl-l
+
+(omnifrons-shell:97838): Gtk-CRITICAL **: 17:26:28.131: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+dialog_closed=focus-ctrl-l
+observation=approvals_loaded value=1
+observation=status_lines_root_after_reload value={"outbox":"outbox: .omnifrons/outbox (created at the first launch)","workspace":"Workspace: /home/runner/work/_temp/vp-s26-root.SxILDM","workArea":"work area invalid \u2014 publication refused until it is fixed"}
+observation=work_area_inside value={"attempted":true,"status":"answered","bannerCode":"work-area-invalid","publishReady":false,"refused":true,"accepted":false}
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=status_lines_main_pick value={"outbox":"outbox: .omnifrons/outbox (created at the first launch)","workspace":"Workspace: /home/runner/work/_temp/vp-s26-root.SxILDM/ws-main","workArea":null}
+observation=app_environments_scanned value=4
+observation=child_report value={"envKeys":["HOME","LANG","OMNIFRONS_OUTPUT_DIR","PATH"],"cwd":"/home/runner/work/_temp/vp-s26-root.SxILDM/ws-main","outputDir":{"entries":0,"exists":true,"isDir":true,"isSymlink":false,"modeOctal":"700","name":"run-1798392393-882117447-1","parent":"/home/runner/work/_temp/vp-s26-root.SxILDM/ws-main/.omnifrons/outbox","set":true}}
+observation=shell_side_run_subdirectory value={"isDir":true,"isSymlink":false,"modeOctal":"700"}
+observation=child_checks value={"read":true,"envRead":true,"outputDirRead":true,"outputDirValid":true,"cwdIsProject":true,"credentialInChild":false,"offending":[],"reasons":[]}
+observation=planted_keys_confirmed value=true
+observation=launch_invalid_declaration value={"attempted":true,"bannerCode":"outbox-unavailable","bannerAppearances":1,"childReportPresent":false,"before":"dir:run-1798392393-882117447-1|declared:absent","after":"dir:run-1798392393-882117447-1|declared:absent","outboxLine":"outbox: .omnifrons/outbox (created at the first launch)","idleAfter":true,"blocked":true,"started":false}
+observation=launch_outbox_link value={"attempted":true,"bannerCode":"outbox-unavailable","bannerAppearances":1,"childReportPresent":false,"before":"link:/tmp/tmp.i5CWEAueBj/outside-outbox|dir:","after":"link:/tmp/tmp.i5CWEAueBj/outside-outbox|dir:","outboxLine":"outbox: .omnifrons/outbox (created at the first launch)","idleAfter":true,"blocked":true,"started":false}
+observation=launch_outbox_file value={"attempted":true,"bannerCode":"outbox-unavailable","bannerAppearances":1,"childReportPresent":false,"before":"file:16:2fa094a71c4db3487671e0e47c06e35146c20603ae81fd2a7b37b60066d4585d","after":"file:16:2fa094a71c4db3487671e0e47c06e35146c20603ae81fd2a7b37b60066d4585d","outboxLine":"outbox: .omnifrons/outbox (created at the first launch)","idleAfter":true,"blocked":true,"started":false}
+observation=escape_manifest value=[{"name":"ok.pdf","sha256":"785f6784","link":false},{"name":"swapped.pdf","sha256":"51ff6635","link":true}]
+observation=escape_row_0 value=["run-1798392401-330888370-5/ok.pdf","45","785f6784","pdf","generated-heavy","run","candidate","Approve"]
+observation=escape_row_1 value=["run-1798392401-330888370-5/swapped.pdf","\u2014","\u2014","\u2014","\u2014","unattributed","outbox-escape refused",""]
+observation=work_area_control value={"status":"answered","publishReady":true,"bannerCode":null,"published":true}
+observation=escape_target_digest_matches_manifest value=true
+observation=escape_store_reads value={"journalLines":5,"catalogLines":1,"assetRootCopies":1}
+observation=escape_state value={"row":["run-1798392401-330888370-5/swapped.pdf","\u2014","\u2014","\u2014","\u2014","unattributed","outbox-escape refused",""],"rendered":true,"published":false,"nothingPublished":true}
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=status_lines_root_again value={"outbox":"outbox: /home/runner/work/_temp/vp-s26-root.SxILDM/.omnifrons/outbox (declared .omnifrons/outbox)","workspace":"Workspace: /home/runner/work/_temp/vp-s26-root.SxILDM","workArea":"work area invalid \u2014 publication refused until it is fixed"}
+observation=work_area_midsession value={"attempted":true,"status":"answered","bannerCode":"work-area-invalid","publishReady":false,"refused":true,"accepted":false}
+observation=unobservable_leg value=run-subdirectory-preplanted-symlink reason=the-shell-mints-the-run-name-from-the-clock-and-a-sequence-and-no-hook-names-it-before-the-launch
+observation=unobservable_leg value=run-subdirectory-preplanted-file reason=the-shell-mints-the-run-name-from-the-clock-and-a-sequence-and-no-hook-names-it-before-the-launch
+observation=identity_gated value=true
+observation=child_report_read value=true
+observation=output_dir_read value=true
+observation=output_dir_valid value=true
+observation=cwd_is_project_path value=true
+observation=env_read value=true
+observation=planted_keys_confirmed value=true
+observation=credential_in_child value=false
+observation=outbox_invalid_blocked value=true
+observation=outbox_link_blocked value=true
+observation=outbox_file_blocked value=true
+observation=run_subdir_symlink_blocked value=false
+observation=run_subdir_file_blocked value=false
+observation=blocked_launch_started value=false
+observation=work_area_inside_refused value=true
+observation=work_area_midsession_refused value=true
+observation=work_area_write_accepted value=false
+observation=escape_rendered value=true
+observation=escape_nothing_published value=true
+observation=escape_published value=false
+gate=session-closed session_id=d0897c97-63c4-4ac3-9e8e-258c9fb58bf0
