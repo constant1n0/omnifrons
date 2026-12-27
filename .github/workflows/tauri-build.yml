@@ -739,6 +739,61 @@ jobs:
             "${GITHUB_WORKSPACE}/target/release/vp-outbox-agent" \
             | tee "${transcript}"
 
+      - name: VP-001 VP-S26 scenario (evidence run)
+        # desktop-stack-verification-plan.md, catalog row VP-S26 (launch
+        # environment, credential invisibility, outbox validity, exclusive
+        # run-subdirectory creation, product work area, and outbox escape).
+        # Same gating and shape as the VP-S22 step above, which built the
+        # fixture it reuses (tools/vp-outbox-agent, new S26 modes). Two
+        # things must be true before tauri-driver starts, because the app
+        # inherits the driver's environment: XDG_DATA_HOME names a directory
+        # inside the root the scenario registers as a workspace (so the
+        # product work area, <app data>/work-area, resolves inside a
+        # registered workspace root), and the planted keys are set. Their
+        # values are obviously fake and are never printed; the scenario
+        # checks only that the child does not see their NAMES. The keys are
+        # set by name in a loop, never as written assignments, so no line
+        # reads as a credential. derive_launch_environment
+        # (tools/evidence-validator) is the only place a result is decided;
+        # an `uncertain` or `fail` observation still exits 0
+        # (vp-s26-linux.sh header).
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.vp001_scenario && hashFiles('rust-toolchain.toml') != '' && hashFiles('src-tauri/tauri.conf.json') != ''
+        timeout-minutes: 25
+        env:
+          VP001_DIGEST_PATHS: ${{ steps.digest.outputs.paths }}
+          VP001_DIGEST_FILE: ${{ runner.temp }}/vp-001-artifact-digest.txt
+        run: |
+          set -euo pipefail
+          transcript="${RUNNER_TEMP}/vp-001-vp-s26-transcript.txt"
+          artifact_path="$(printf '%s\n' "${VP001_DIGEST_PATHS}" | grep -m1 '\.AppImage$' || true)"
+          if [[ -z "${artifact_path}" ]]; then
+            echo "gate=artifact-not-found" | tee "${transcript}"
+            exit 1
+          fi
+          build_channel_digest="$(
+            awk -v name="$(basename "${artifact_path}")" '$2 == name { print $1 }' "${VP001_DIGEST_FILE}"
+          )"
+          if [[ -z "${build_channel_digest}" ]]; then
+            echo "gate=digest-lookup-failed artifact=$(basename "${artifact_path}")" | tee "${transcript}"
+            exit 1
+          fi
+          # `mktemp -d` under the runner's temp directory: the root the
+          # scenario registers as a workspace, and the base of the product's
+          # data directory (vp-s26-linux.sh checks both).
+          vp26_root="$(mktemp -d "${RUNNER_TEMP}/vp-s26-root.XXXXXX")"
+          # with-webdriver.sh owns tauri-driver (start, /status wait, stop);
+          # a driver that never answers or exits early fails this step.
+          xvfb-run --auto-servernum -- bash -c '
+            set -euo pipefail
+            export XDG_DATA_HOME="$4/data"
+            for name in ANTHROPIC_API_KEY VP_S26_PLANTED_KEY VP_S26_PLANTED_PLAIN; do
+              export "${name}=vp-s26-planted-fake-value-not-a-credential"
+            done
+            docs/evidence/VP-001/procedures/with-openbox.sh docs/evidence/VP-001/procedures/with-webdriver.sh docs/evidence/VP-001/procedures/vp-s26-linux.sh "$1" "$2" "$3" "$4"
+          ' vp-s26-scenario "${artifact_path}" "${build_channel_digest}" \
+            "${GITHUB_WORKSPACE}/target/release/vp-outbox-agent" "${vp26_root}" \
+            | tee "${transcript}"
+
       - name: Upload VP-001 transcripts
         # Kept even when a gate fails: a blocked run is evidence of the
         # blocker, not something to discard. The .xwd screenshot only exists
@@ -760,6 +815,7 @@ jobs:
             ${{ runner.temp }}/vp-001-vp-s16-transcript.txt
             ${{ runner.temp }}/vp-001-vp-s17-transcript.txt
             ${{ runner.temp }}/vp-001-vp-s22-transcript.txt
+            ${{ runner.temp }}/vp-001-vp-s26-transcript.txt
             ${{ runner.temp }}/vp-001-vp-s3-static-inventory.txt
             ${{ runner.temp }}/vp-001-vp-s13-static-boundary.txt
             ${{ runner.temp }}/vp-001-vp-s14-static-identity.txt
