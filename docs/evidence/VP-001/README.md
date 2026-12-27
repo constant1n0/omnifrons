@@ -503,6 +503,146 @@ offered for approval is `unread`), `unsafe` when a hazard survived (a
 `fail`), and `unread` when no row or no record was read. A Pass here is the Linux
 packaged-build half of VP-S22 over the local-directory provider only.
 
+## VP-S26 procedure (launch environment, credential invisibility, outbox validity, exclusive run-subdirectory creation, product work area, and outbox escape)
+
+`procedures/vp-s26-linux.sh <artifact-path> <build-channel-digest>
+<fixture-path> <root-dir>` runs on the pinned Linux baseline as the `VP-001
+VP-S26 scenario (evidence run)` step of `.github/workflows/tauri-build.yml`
+(`workflow_dispatch` with `vp001_scenario=true`), after the VP-S22 step, which
+builds the fixture it reuses. It reuses the AV1/AV2 gate, `with-openbox.sh`,
+`with-webdriver.sh`, the GTK chooser driving and the session lifecycle of the
+other procedures, and prints observations only: the transcript is retained as
+`vp-001-vp-s26-transcript.txt` in the `vp-001-transcripts` artifact. The catalog
+row it covers, quoted from `docs/desktop-stack-verification-plan.md` (its
+Procedure and Expected cells):
+
+> Procedure: Launch an adapter and observe the child's environment and working
+> directory; plant a provider credential and a secret-shaped key; declare an
+> invalid outbox and attempt a launch; pre-plant a symbolic link, then a file, at
+> the run subdirectory's path and attempt a launch; configure the product work
+> area inside a registered workspace root and attempt a publication, then
+> register a workspace root over a valid work area mid-session; replace a
+> candidate entry with a symlink or junction resolving outside the outbox
+>
+> Expected: Declared output key names a run subdirectory under the outbox that
+> exists before spawn, created exclusively with owner-only permissions and
+> verified by handle; working directory equal to the project's canonical path; no
+> credential or secret-shaped key in the child; the invalid outbox and each
+> pre-planted path block the launch with `outbox-unavailable` or
+> `outbox-invalid`; the misconfigured work area is refused, and the mid-session
+> registration makes the next journal write refuse with `work-area-invalid`; the
+> escaped entry renders `outbox-escape` and nothing is published
+
+**What the caller sets up before tauri-driver starts**, because the packaged app
+inherits the driver's environment (the workflow step does it, and
+`vp-s26-linux.sh` refuses to run, exit 2, when it finds otherwise):
+
+- `XDG_DATA_HOME=<root>/data`. The product work area is
+  `<app_local_data_dir>/work-area` (`PublicationState::under`), and Tauri's
+  `app_local_data_dir` on Linux is `$XDG_DATA_HOME/dev.omnifrons.app`, so this is
+  how the work area is configured inside a registered workspace root in a packaged
+  build: the scenario registers `<root>/ws-main` (a sibling of `data`: the area is
+  valid) and `<root>` itself (which holds the area: it is not).
+- Three planted keys with obviously fake values, never printed: a provider
+  credential (`ANTHROPIC_API_KEY`), a secret-shaped key (`VP_S26_PLANTED_KEY`) and
+  a key that is neither (`VP_S26_PLANTED_PLAIN`). The child is launched through
+  the product's allowlist (`EnvPlan`, `apply_env`), so only names are compared:
+  the scenario checks that none of the three, and no secret-shaped name, is among
+  the child's key names. The workflow sets them by name in a loop, so no source
+  line reads as a credential assignment.
+
+**The fixture** is `tools/vp-outbox-agent` (the shared outbox agent; its mode
+comes from `vp-outbox-agent.mode` in its working directory, which the scenario
+rewrites before each run). Three modes serve this row: `s26-report` writes
+nothing into the run subdirectory and proposes nothing, and writes
+`vp-s26-child-report.json` into its working directory instead (environment key
+NAMES only, the working directory, and the facts of `OMNIFRONS_OUTPUT_DIR`:
+parent, name, existence, link or directory, octal mode, entry count, read without
+following a link); `s26-publish` proposes one PDF (`note.pdf`); `s26-escape`
+writes a control PDF (`ok.pdf`) and a second entry (`swapped.pdf`) first as a
+regular file and then replaced by a symbolic link to
+`vp-s26-outside-target.pdf` in the workspace, outside the outbox, naming it in
+the proposal by the outside bytes' digest.
+
+**What one run shows**, as `observation=<key> value=<v>` lines (the boolean ones,
+one per field, carry exactly the field names of `tools/evidence-validator`'s
+`LaunchEnvironmentObservations`):
+
+1. Root first. Pick `<root>`, approve the fixture, run `s26-publish`, approve its
+   candidate: the work area configured inside a registered root must answer
+   `work-area-invalid` (the banner's code), and the Publish button must never
+   appear.
+2. Pick `ws-main` and run `s26-report`. The child's report is checked against
+   what the procedure reads itself: `OMNIFRONS_OUTPUT_DIR` names a directory
+   directly under `<ws-main>/.omnifrons/outbox`, named like a minted run id
+   (`run-<seconds>-<nanoseconds>-<sequence>`), that existed and was empty when
+   the child started, is a directory and not a link, with mode `0700`, confirmed
+   by the procedure's own `lstat` afterwards (the "exists before spawn, created
+   exclusively, owner-only, verified by handle" proofs short of the pre-planted
+   names, below); the child's working directory equals the project's canonical
+   path exactly; and its environment key names hold no planted key, no provider
+   credential and no secret-shaped name (the product's `is_secret_shaped` rule,
+   transcribed). The planted keys count as present only when this procedure's
+   own environment (the driver's) has them and every process found to be the app
+   in `/proc` (key names only) has them too.
+3. Three launches that an invalid outbox must block, each with the fixture in
+   `s26-report` mode so a launch that went ahead would leave its report: the
+   policy declares `../vp-s26-outside` (an invalid declaration); the outbox is a
+   symbolic link to a directory outside the project; the outbox is a regular
+   file. Each is blocked only when the banner shows `outbox-invalid` or
+   `outbox-unavailable`, the child wrote no report, and the outbox (or its
+   stand-in, and the link's target directory) is exactly as it was.
+4. `s26-escape`: the Candidates row for `swapped.pdf` must render
+   `outbox-escape`; nothing may name it or its outside bytes' digest in the
+   publication journal, the project's Catalog or any published copy under the
+   asset roots (a store never written reads as empty, an unreadable one as
+   unread); and the control entry `ok.pdf` is approved, which proves the work
+   area valid and the journal writable at that point.
+5. Pick `<root>` again, mid-session, over the area just proven valid, run
+   `s26-publish` and approve its candidate: the next journal write must answer
+   `work-area-invalid`. This leg counts only when step 4's control approval went
+   through.
+
+`derive_launch_environment` is the only place a result exists. `pass` needs every
+proof; `fail` needs a demonstrated contradiction, checked in this order: a
+credential, planted key or secret-shaped name in the child; a run subdirectory
+that fails any of its checks once the report was read; a working directory other
+than the project path once the report was read; a launch that went ahead under an
+invalid outbox; a publication accepted while the work area was inside a
+registered root; an escaped entry that was published or offered as a normal
+candidate. Everything else, including any unread fact, is `uncertain`.
+
+**The legs the product cannot show, reported and never faked** (the row stays
+`uncertain` until a hook exists):
+
+- A symbolic link, then a file, pre-planted at the run subdirectory's path.
+  The shell mints the name when the launch begins, from the wall clock's seconds
+  and nanoseconds and a process-wide sequence (`mint_run_id`,
+  `src-tauri/src/outbox_state.rs`), and nothing lets a caller choose or learn it
+  first, so no path can be occupied in advance. `run_subdir_symlink_blocked` and
+  `run_subdir_file_blocked` stay false and
+  `observation=unobservable_leg value=run-subdirectory-preplanted-{symlink,file}`
+  says why. The exclusive creation itself is covered by
+  `crates/omnifrons-adapters`' preparer tests, not by this packaged run. What the
+  run does show for creation is the end state: a fresh, empty, owner-only,
+  non-link directory the child found already there.
+- Which of the two tokens a blocked launch shows is the product's mapping, and
+  both are accepted (the row's own wording): `PrepareError` and a policy that
+  cannot be loaded both surface as `outbox-unavailable` at launch
+  (`src-tauri/src/ipc/commands.rs`), where the Outbox status line may read
+  `outbox invalid`; the scenario prints the banner's code and that line.
+
+**Contradictions are computed from their own readings.** The credential check
+uses the child's key names alone (an unread run directory never hides a leaked
+key); each blocked launch is `started` from its own report and outbox
+fingerprints, so one leg's unread outbox does not clear another's start; and a
+work-area acceptance is `publishReady` of that attempt alone. A reading that
+could not be taken stays `null`, never `[]` or zero, and each exit path of the
+scenario (a thrown WebDriver call, a blocker, the normal end) emits what was
+read. A Pass here is the Linux packaged-build half of VP-S26 only (unix `0700`
+and `openat`/`mkdirat` semantics; the Windows ACL and junction halves are alpha
+criteria).
+
 ## `record_id` uniqueness
 
 Every record's `record_id` MUST be unique across both files. A reused id is

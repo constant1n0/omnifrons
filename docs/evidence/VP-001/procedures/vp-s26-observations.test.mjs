@@ -4,7 +4,10 @@
 // CI-only path.
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import {
   bannerCodeOf,
@@ -320,4 +323,14 @@ test('a future harness can prove the pre-planted legs through the same facts', (
   assert.equal(facts.run_subdir_file_blocked, true);
   parts.runSubdir.file = { blocked: false, started: true };
   assert.equal(buildFacts(parts).blocked_launch_started, true);
+});
+
+test('buildFacts emits exactly the fields of the derive rule\'s observations struct', () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const source = readFileSync(join(here, '..', '..', '..', '..', 'tools', 'evidence-validator', 'src', 'derive.rs'), 'utf8');
+  const body = /pub struct LaunchEnvironmentObservations \{([\s\S]*?)\n\}/u.exec(source)?.[1];
+  assert.ok(body, 'the struct is found');
+  const fields = [...body.matchAll(/^\s*pub (\w+): bool,/gmu)].map((match) => match[1]).sort();
+  assert.equal(fields.length, 19);
+  assert.deepEqual(Object.keys(buildFacts({})).sort(), fields);
 });
