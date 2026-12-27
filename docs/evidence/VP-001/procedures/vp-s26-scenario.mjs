@@ -76,7 +76,7 @@ import {
 } from './webdriver-session.mjs';
 import { driveChooserWithPath, WORKSPACE_CHOOSER_STRATEGIES } from './vp-s6-xdotool.mjs';
 import { asciiJson } from './transcript-text.mjs';
-import { findCandidateRow, loadedApprovalCount, parseApprovalBlock, parseJsonl } from './vp-s22-observations.mjs';
+import { findCandidateRow, foldCopyReads, loadedApprovalCount, parseApprovalBlock, parseJsonl, pollKeepingLast } from './vp-s22-observations.mjs';
 import {
   bannerCodeOf,
   bannerFromWatch,
@@ -84,7 +84,6 @@ import {
   classifyBlockedLaunch,
   classifyEscape,
   classifyWorkAreaAttempt,
-  composeFingerprint,
   envKeyNames,
   evaluateChildReport,
   plantedKeysConfirmed,
@@ -468,17 +467,31 @@ function appDataDir() {
   return existsSync(dir) ? dir : null;
 }
 
-/** The SHA-256 of every published copy under the asset roots; `[]` with none; `null` when unreadable. */
+/**
+ * The SHA-256 of every published copy under the asset roots, as
+ * `{ digests, complete }`: the copies that could be read (a hit among them
+ * is a publication) and whether every copy was. `digests` is `[]` with no
+ * asset roots yet and `null` when the store could not be listed at all.
+ */
 function assetRootDigests(appData) {
-  if (appData === null) return null;
+  if (appData === null) return { digests: null, complete: false };
   const roots = join(appData, 'asset-roots');
+  const reads = [];
   try {
-    return readdirSync(roots).flatMap((root) =>
-      readdirSync(join(roots, root)).map((copy) => sha256Of(readFileSync(join(roots, root, copy)))),
-    );
+    for (const root of readdirSync(roots)) {
+      let copies;
+      try {
+        copies = readdirSync(join(roots, root));
+      } catch {
+        reads.push(null);
+        continue;
+      }
+      for (const copy of copies) reads.push(fileDigestOrNull(join(roots, root, copy)));
+    }
   } catch (error) {
-    return error?.code === 'ENOENT' ? [] : null;
+    return error?.code === 'ENOENT' ? { digests: [], complete: true } : { digests: null, complete: false };
   }
+  return foldCopyReads(reads);
 }
 
 function listingFingerprint(path) {
@@ -489,12 +502,15 @@ function listingFingerprint(path) {
   }
 }
 
+/** The link and the listing of where it points, as components: one unread never hides a change in the other. */
 function linkFingerprint(path, outsideDir) {
+  let target = null;
   try {
-    return composeFingerprint([`link:${readlinkSync(path)}`, listingFingerprint(outsideDir)]);
+    target = `link:${readlinkSync(path)}`;
   } catch {
-    return null;
+    // Unread: the component stays `null`.
   }
+  return [target, listingFingerprint(outsideDir)];
 }
 
 function fileFingerprint(path) {
@@ -558,7 +574,13 @@ function appEnvironmentKeyNames() {
  */
 async function attemptBlockedLaunch(ctx, { dir, label, fingerprint }) {
   const before = fingerprint();
-  const started = await startRun(ctx, { dir, mode: 's26-report', watchBanner: true });
+  // A WebDriver failure around the Start click may still have started the
+  // child: keep observing (the banner is needed to call a launch blocked, so
+  // this can only add a start, never a block).
+  const started = await startRun(ctx, { dir, mode: 's26-report', watchBanner: true }).catch((error) => {
+    emitObservation('read_failed', `start-run-${label} reason=${asciiJson(error instanceof Error ? error.message : String(error))}`);
+    return { ok: true, threw: true };
+  });
   if (!started.ok) {
     emitObservation(`launch_${label}`, asciiJson({ attempted: false, blocker: started.blocker }));
     return { blocked: false, started: false };
@@ -757,7 +779,7 @@ async function main() {
         writeFileSync(policyPath, INVALID_POLICY);
         try {
           parts.outbox.invalid = await attempt('outbox-invalid-declaration', () =>
-            attemptBlockedLaunch(ctx, { dir: wsMain, label: 'invalid_declaration', fingerprint: () => composeFingerprint([listingFingerprint(outbox), pathFingerprint(declaredOutside)]) }),
+            attemptBlockedLaunch(ctx, { dir: wsMain, label: 'invalid_declaration', fingerprint: () => [listingFingerprint(outbox), pathFingerprint(declaredOutside)] }),
           );
         } finally {
           writeFileSync(policyPath, VALID_POLICY);
@@ -780,16 +802,23 @@ async function main() {
           const control = manifest?.files.find((file) => file.name === 'ok.pdf');
           const swapped = manifest?.files.find((file) => file.name === 'swapped.pdf');
           emitObservation('escape_manifest', asciiJson(manifest === null ? null : manifest.files.map((file) => ({ name: file.name, sha256: file.sha256.slice(0, 8), link: file.link }))));
-          const rows =
+          // The wait keeps the rows it read: a swapped entry shown as a
+          // normal candidate is a contradiction even if the control entry's
+          // row never appeared and the wait timed out.
+          const waited =
             control === undefined || swapped === undefined
-              ? null
-              : await pollUntil(async () => {
-                  const found = await script(CANDIDATE_ROWS_SCRIPT);
-                  return found !== null && found.length >= 2 && findCandidateRow(found, { sha256: control.sha256, raw: control.name }) !== null ? found : null;
-                }, RUN_TIMEOUT_MS);
+              ? { accepted: null, last: null }
+              : await pollKeepingLast({
+                  read: () => script(CANDIDATE_ROWS_SCRIPT),
+                  accept: (found) => found.length >= 2 && findCandidateRow(found, { sha256: control.sha256, raw: control.name }) !== null,
+                  timeoutMs: RUN_TIMEOUT_MS,
+                });
+          const rows = waited.accepted;
           await waitIdle(ctx);
+          let controlPublished = false;
+          let rowsNow = waited.last;
           if (rows === null) {
-            emitObservation('escape_rows', 'null');
+            emitObservation('escape_rows', asciiJson(waited.last === null ? null : waited.last.map((row) => row.cells)));
           } else {
             for (const row of rows) emitObservation(`escape_row_${row.index}`, asciiJson(row.cells));
             // The control entry proves the work area valid before the
@@ -799,25 +828,30 @@ async function main() {
             // Published too, so the Catalog and the asset root hold one known
             // record and copy: reading them free of the escaped entry is then
             // a read that could have shown it.
-            const controlPublished = parts.workArea.control.accepted ? await attempt('control-publish', () => publishApprovedRow(ctx, control)) : false;
-            emitObservation('work_area_control', asciiJson({ status: controlResult?.status ?? null, publishReady: controlResult?.publishReady ?? null, bannerCode: controlResult?.bannerCode ?? null, published: controlPublished === true }));
-            const rowsNow = (await attempt('escape-rows-after-control', () => script(CANDIDATE_ROWS_SCRIPT))) ?? rows;
+            controlPublished = parts.workArea.control.accepted ? (await attempt('control-publish', () => publishApprovedRow(ctx, control))) === true : false;
+            emitObservation('work_area_control', asciiJson({ status: controlResult?.status ?? null, publishReady: controlResult?.publishReady ?? null, bannerCode: controlResult?.bannerCode ?? null, published: controlPublished }));
+            rowsNow = (await attempt('escape-rows-after-control', () => script(CANDIDATE_ROWS_SCRIPT))) ?? rows;
+          }
+          // The stores are read whether or not the listing landed: a trace
+          // of the escaped entry in them is a publication on its own.
+          if (swapped !== undefined) {
             const swappedRow = findCandidateRow(rowsNow, { sha256: swapped.sha256, raw: swapped.name });
             const appData = appDataDir();
             const journalLines = appData === null ? null : readJsonlOrEmpty(join(appData, 'work-area', 'journal', 'publications.jsonl'));
             const catalogLines = readJsonlOrEmpty(join(wsMain, '.omnifrons', 'catalog.jsonl'));
-            const digests = assetRootDigests(appData);
+            const copies = assetRootDigests(appData);
             parts.escape = classifyEscape({
               row: swappedRow,
               entryName: swapped.name,
               targetDigest: swapped.sha256,
-              controlDigest: controlPublished === true ? control.sha256 : null,
+              controlDigest: controlPublished ? control.sha256 : null,
               journalLines,
               catalogLines,
-              assetRootDigests: digests,
+              assetRootDigests: copies.digests,
+              assetRootsComplete: copies.complete,
             });
             emitObservation('escape_target_digest_matches_manifest', fileDigestOrNull(join(wsMain, 'vp-s26-outside-target.pdf')) === swapped.sha256);
-            emitObservation('escape_store_reads', asciiJson({ journalLines: journalLines?.length ?? null, catalogLines: catalogLines?.length ?? null, assetRootCopies: digests?.length ?? null }));
+            emitObservation('escape_store_reads', asciiJson({ journalLines: journalLines?.length ?? null, catalogLines: catalogLines?.length ?? null, assetRootCopies: copies.digests?.length ?? null, assetRootsComplete: copies.complete }));
             emitObservation('escape_state', asciiJson({ row: swappedRow?.cells ?? null, ...parts.escape }));
           }
         } else {

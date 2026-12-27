@@ -385,3 +385,14 @@ export async function pollKeepingLast({ read, accept, timeoutMs, intervalMs = 25
     await sleep(intervalMs);
   }
 }
+
+/**
+ * The published copies of an asset-root store, from the digest read of each
+ * copy (`null` for a copy that could not be read). A copy that was read
+ * still counts as a hit; `complete` is true only when every copy was read,
+ * so an unread copy never makes a shorter list look like the whole store.
+ */
+export function foldCopyReads(reads) {
+  const digests = reads.filter((digest) => typeof digest === 'string');
+  return { digests, complete: digests.length === reads.length };
+}

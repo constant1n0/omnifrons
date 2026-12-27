@@ -643,13 +643,17 @@ candidate. Everything else, including any unread fact, is `uncertain`.
 **A wrong kind needs no entry count.** The fixture reads `entries` only for a
 directory, so a link or a regular file as the output directory, identified as such
 by the child and the shell side, is a complete reading and a demonstrated failure.
-A fingerprint is one value only when every part was read (`composeFingerprint`): a
-part that could not be read makes the whole fingerprint unread, never a string that
+A fingerprint is a list of components, compared one by one: a component read on both
+sides that differs is a start whatever the others read, and a blocked launch needs
+every component read and unchanged, so an unread component is never a string that
 looks read.
 
 **Unread is not invalid.** The run-subdirectory proof needs the child's mode
 and entry count and the procedure's own `lstat` (`output_dir_read`); when either
-was not read the directory is unproven, never a failure.
+was not read the directory is unproven, never a failure. A fact that was read and
+fails (a mode other than `700`, a parent that is not the outbox) is a demonstrated
+failure on its own, without the shell side or the entry count; a credential key in
+the child is found from `envKeys` alone.
 
 **The script removes only what it created.** `vp-s26-linux.sh` refuses (exit 2)
 a root that already holds `ws-main`, `.omnifrons`, the mode file or the fixture's

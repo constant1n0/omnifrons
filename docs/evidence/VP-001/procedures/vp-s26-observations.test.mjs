@@ -16,7 +16,6 @@ import {
   classifyBlockedLaunch,
   classifyEscape,
   classifyWorkAreaAttempt,
-  composeFingerprint,
   envKeyNames,
   evaluateChildReport,
   isSecretShapedKey,
@@ -94,7 +93,7 @@ test('a clean report proves the run subdirectory, the cwd and the environment', 
 });
 
 test('an unreadable or malformed report proves nothing and contradicts nothing', () => {
-  for (const report of [null, undefined, {}, { envKeys: 'PATH', cwd: WORKSPACE, outputDir: {} }, { envKeys: [1], cwd: WORKSPACE, outputDir: {} }, []]) {
+  for (const report of [null, undefined, {}, { envKeys: 'PATH', outputDir: {} }, { envKeys: [1], outputDir: {} }, []]) {
     const result = evaluate(report);
     assert.equal(result.read, false);
     assert.equal(result.outputDirValid, false);
@@ -409,24 +408,75 @@ test('a symlink or a regular file as the output directory is a demonstrated fail
   }
 });
 
-test('an unread shell side still leaves a wrong-kind directory unread, and a real directory still needs its entry count', () => {
+test('a wrong-kind directory the child reported is a demonstrated failure without the shell side, and a real directory still needs its entry count', () => {
   const wrongKind = evaluate(goodReport({ isSymlink: true, isDir: false, entries: undefined }), null);
-  assert.equal(wrongKind.outputDirRead, false);
+  assert.deepEqual([wrongKind.outputDirRead, wrongKind.outputDirValid], [true, false]);
   assert.equal(evaluate(goodReport({ entries: undefined })).outputDirRead, false, 'a real directory without a count is unread');
 });
 
-test('a composite fingerprint with any unread part is unread, never a string that looks read', () => {
-  assert.equal(composeFingerprint(['dir:a', 'declared:absent']), 'dir:a|declared:absent');
-  assert.equal(composeFingerprint(['dir:a', null]), null);
-  assert.equal(composeFingerprint([null, null]), null);
-  assert.equal(composeFingerprint([undefined, 'x']), null);
-  assert.equal(composeFingerprint([]), null);
-  assert.equal(composeFingerprint(null), null);
+test('a launch compares fingerprint components one by one: a component read on both sides that differs is a start', () => {
+  const base = { bannerCode: 'outbox-unavailable', childReportPresent: false };
+  assert.deepEqual(classifyBlockedLaunch({ ...base, before: ['dir:a', 'declared:absent'], after: ['dir:a', 'declared:absent'] }), { blocked: true, started: false });
+  assert.deepEqual(classifyBlockedLaunch({ ...base, before: ['dir:a', 'declared:absent'], after: ['dir:a,run-1', null] }), { blocked: false, started: true });
+  assert.deepEqual(classifyBlockedLaunch({ ...base, before: [null, 'declared:absent'], after: ['dir:a', 'declared:nondir:3'] }), { blocked: false, started: true });
 });
 
-test('two unread fingerprint components plus a refusal banner never prove a blocked launch', () => {
-  const unread = composeFingerprint([null, 'declared:absent']);
-  assert.equal(unread, null);
-  const result = classifyBlockedLaunch({ bannerCode: 'outbox-unavailable', childReportPresent: false, before: unread, after: unread });
-  assert.deepEqual(result, { blocked: false, started: false });
+test('a fingerprint component that is unread on either side never proves a blocked launch', () => {
+  const base = { bannerCode: 'outbox-unavailable', childReportPresent: false };
+  for (const [before, after] of [[[null, 'declared:absent'], [null, 'declared:absent']], [['dir:a', 'declared:absent'], ['dir:a', null]], [['dir:a'], ['dir:a', 'x']], [[], []]]) {
+    assert.deepEqual(classifyBlockedLaunch({ ...base, before, after }), { blocked: false, started: false });
+  }
+});
+
+// -- A contradiction is computed from its own inputs (issue #362). --
+
+test('a credential key in the child is found whatever else the report lacks', () => {
+  const key = PLANTED[1];
+  for (const report of [{ envKeys: ['PATH', key] }, { envKeys: ['PATH', key], cwd: WORKSPACE }, { envKeys: ['PATH', key, 7], cwd: WORKSPACE, outputDir: 'x' }]) {
+    const result = evaluate(report);
+    assert.equal(result.credentialInChild, true, JSON.stringify(report));
+    assert.deepEqual(result.offending, [key]);
+    assert.equal(result.envRead, false);
+    assert.equal(result.outputDirValid, false);
+  }
+  assert.equal(evaluate({ envKeys: ['PATH'] }).credentialInChild, false);
+});
+
+test('a working directory that is not the project is read whatever else the report lacks, and a missing one is unread', () => {
+  const wrong = evaluate({ cwd: '/tmp/elsewhere' });
+  assert.deepEqual([wrong.read, wrong.cwdIsProject], [true, false]);
+  const missing = evaluate({ envKeys: ['PATH'], outputDir: {} });
+  assert.deepEqual([missing.read, missing.cwdIsProject], [false, false]);
+});
+
+test('an output directory fact that fails is a demonstrated invalid directory without the shell side or the entry count', () => {
+  for (const [overrides, reason] of [
+    [{ modeOctal: '755', entries: undefined }, 'not-owner-only'],
+    [{ parent: '/tmp/elsewhere', entries: undefined }, 'not-directly-under-the-outbox'],
+    [{ name: 'run-1', modeOctal: undefined }, 'not-a-minted-run-name'],
+  ]) {
+    const result = evaluate(goodReport(overrides), null);
+    assert.deepEqual([result.outputDirRead, result.outputDirValid], [true, false], reason);
+    assert.ok(result.reasons.includes(reason));
+  }
+  const shellOnly = evaluate(goodReport({ modeOctal: undefined }), { ...SHELL_SIDE, modeOctal: '755' });
+  assert.deepEqual([shellOnly.outputDirRead, shellOnly.outputDirValid], [true, false]);
+  // Nothing demonstrated and a fact missing stays unread, never valid.
+  const unread = evaluate(goodReport({ entries: undefined }), null);
+  assert.deepEqual([unread.outputDirRead, unread.outputDirValid], [false, false]);
+});
+
+test('a trace of the escaped entry is found from the name alone or the digest alone', () => {
+  assert.equal(escape({ targetDigest: undefined, journalLines: [{ name: 'run-1/swapped.pdf' }] }).published, true);
+  assert.equal(escape({ entryName: '', catalogLines: [...CONTROL_STORES.catalogLines, { record: { digest: { hex: TARGET } } }] }).published, true);
+  assert.equal(escape({ entryName: undefined, assetRootDigests: [CONTROL, TARGET] }).published, true);
+  // Still no proof of absence without both inputs.
+  assert.equal(escape({ targetDigest: undefined }).nothingPublished, false);
+});
+
+test('a published copy found among the readable asset-root copies is a publication, but absence needs every copy read', () => {
+  const partial = { assetRootDigests: [CONTROL, TARGET], assetRootsComplete: false };
+  assert.deepEqual(escape(partial), { rendered: true, published: true, nothingPublished: false });
+  assert.deepEqual(escape({ assetRootsComplete: false }), { rendered: true, published: false, nothingPublished: false });
+  assert.equal(escape({ assetRootsComplete: true }).nothingPublished, true);
 });

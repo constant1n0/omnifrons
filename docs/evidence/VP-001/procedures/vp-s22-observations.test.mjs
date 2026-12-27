@@ -21,6 +21,7 @@ import {
   evaluateRendering,
   evaluateRecord,
   findCandidateRow,
+  foldCopyReads,
   hazardsOf,
   loadedApprovalCount,
   parseApprovalBlock,
@@ -473,4 +474,12 @@ test('pollKeepingLast keeps the last reading when the condition never held, and 
   assert.deepEqual(timedOut, { accepted: null, last: rows });
   const never = await pollKeepingLast({ read: async () => { throw new Error('no such element'); }, accept: () => true, timeoutMs: 1000, ...fakeClock() });
   assert.deepEqual(never, { accepted: null, last: null });
+});
+
+test('foldCopyReads keeps the digests that were read and says whether every copy was', () => {
+  assert.deepEqual(foldCopyReads(['a'.repeat(64), 'b'.repeat(64)]), { digests: ['a'.repeat(64), 'b'.repeat(64)], complete: true });
+  assert.deepEqual(foldCopyReads([]), { digests: [], complete: true });
+  // An unread copy never becomes an empty or a shorter-looking whole store.
+  assert.deepEqual(foldCopyReads(['a'.repeat(64), null, undefined]), { digests: ['a'.repeat(64)], complete: false });
+  assert.deepEqual(foldCopyReads([null]), { digests: [], complete: false });
 });

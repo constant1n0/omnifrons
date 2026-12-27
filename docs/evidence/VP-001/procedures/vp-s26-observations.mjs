@@ -76,6 +76,13 @@ export function plantedKeysConfirmed({ plantedNames, chainKeys, appEnvironments 
  * `workspacePath` is the project's canonical path; `shellSide` is what the
  * procedure itself read of the run subdirectory afterwards (`isDir`,
  * `isSymlink`, `modeOctal`), or `null` when it could not be read.
+ *
+ * Each contradiction is computed from its own inputs: a credential key from
+ * `envKeys` alone, the working directory from `cwd` alone, and an invalid
+ * run subdirectory from whichever of its facts were read and fail. An unread
+ * fact never counts as a failing one; the directory is valid only when every
+ * fact was read and none fails. `read` is the report's own cwd reading (the
+ * derive rule ties a working-directory mismatch to it).
  */
 export function evaluateChildReport({ report, workspacePath, plantedNames, shellSide }) {
   const unread = {
@@ -88,67 +95,58 @@ export function evaluateChildReport({ report, workspacePath, plantedNames, shell
     offending: [],
     reasons: ['report-unread'],
   };
-  if (
-    !isPlainObject(report) ||
-    !Array.isArray(report.envKeys) ||
-    !report.envKeys.every((key) => typeof key === 'string') ||
-    typeof report.cwd !== 'string' ||
-    !isPlainObject(report.outputDir)
-  ) {
-    return unread;
-  }
+  if (!isPlainObject(report)) return unread;
   const planted = new Set((plantedNames ?? []).map((name) => name.toUpperCase()));
-  const offending = report.envKeys.filter((key) => planted.has(key.toUpperCase()) || isSecretShapedKey(key));
-  const reasons = [];
-  const dir = report.outputDir;
-  const expect = (condition, reason) => {
-    if (!condition) reasons.push(reason);
+  const keysRead = Array.isArray(report.envKeys);
+  const offending = keysRead ? report.envKeys.filter((key) => typeof key === 'string' && (planted.has(key.toUpperCase()) || isSecretShapedKey(key))) : [];
+  const credentialInChild = offending.length > 0;
+  const envRead = keysRead && report.envKeys.every((key) => typeof key === 'string') && report.envKeys.includes(OUTPUT_DIR_KEY);
+  if (typeof report.cwd !== 'string') return { ...unread, envRead, credentialInChild, offending };
+  const cwdIsProject = typeof workspacePath === 'string' && report.cwd === workspacePath;
+  const failed = [];
+  const unreadFacts = [];
+  // A fact counts against the directory only when it was read as the right
+  // type; any other value is unread, never a failure.
+  const check = (read, holds, reason, unreadReason) => {
+    if (!read) unreadFacts.push(unreadReason);
+    else if (!holds) failed.push(reason);
   };
-  // Facts the check needs and that may simply not have been read: the
-  // child's own mode and entry count (when the directory exists) and the
-  // procedure's own lstat. Unread is not invalid: it leaves the directory
-  // unproven, never contradicted.
-  const shellRead = isPlainObject(shellSide);
-  // `entries` is read only for a real directory: a link or a non-directory
-  // positively identified as such is a complete reading without it.
-  const realDirectory = dir.isDir === true && dir.isSymlink === false;
-  const childRead =
-    dir.set !== true || dir.exists !== true || (typeof dir.modeOctal === 'string' && (!realDirectory || Number.isInteger(dir.entries)));
-  const outputDirRead = shellRead && childRead;
-  if (!shellRead) reasons.push('shell-side-unread');
-  if (!childRead) reasons.push('child-facts-unread');
-  expect(dir.set === true, 'output-dir-unset');
-  expect(typeof workspacePath === 'string' && dir.parent === `${workspacePath}/.omnifrons/outbox`, 'not-directly-under-the-outbox');
-  expect(typeof dir.name === 'string' && RUN_SUBDIRECTORY_NAME.test(dir.name), 'not-a-minted-run-name');
-  expect(dir.exists === true, 'absent-at-start');
-  expect(dir.isDir === true && dir.isSymlink === false, 'not-a-real-directory');
-  if (childRead) {
-    expect(dir.modeOctal === '700', 'not-owner-only');
-    if (realDirectory) expect(dir.entries === 0, 'not-empty-at-start');
+  const dir = report.outputDir;
+  if (!isPlainObject(dir)) {
+    unreadFacts.push('child-facts-unread');
+  } else {
+    const isBool = (value) => typeof value === 'boolean';
+    check(isBool(dir.set), dir.set === true, 'output-dir-unset', 'child-facts-unread');
+    check(typeof workspacePath === 'string' && typeof dir.parent === 'string', dir.parent === `${workspacePath}/.omnifrons/outbox`, 'not-directly-under-the-outbox', 'child-facts-unread');
+    check(typeof dir.name === 'string', RUN_SUBDIRECTORY_NAME.test(dir.name ?? ''), 'not-a-minted-run-name', 'child-facts-unread');
+    check(isBool(dir.exists), dir.exists === true, 'absent-at-start', 'child-facts-unread');
+    const kindRead = isBool(dir.isDir) && isBool(dir.isSymlink);
+    check(kindRead, dir.isDir === true && dir.isSymlink === false, 'not-a-real-directory', 'child-facts-unread');
+    // The mode and the entry count exist only for a directory that exists:
+    // a refused or absent one is a complete reading without them.
+    if (dir.set === true && dir.exists === true) {
+      check(typeof dir.modeOctal === 'string', dir.modeOctal === '700', 'not-owner-only', 'child-facts-unread');
+      // `entries` is read only for a real directory: a link or a
+      // non-directory positively identified as such is complete without it.
+      if (kindRead && dir.isDir === true && dir.isSymlink === false) check(Number.isInteger(dir.entries), dir.entries === 0, 'not-empty-at-start', 'child-facts-unread');
+    }
   }
-  if (shellRead) {
-    expect(shellSide.isDir === true && shellSide.isSymlink === false && shellSide.modeOctal === '700', 'shell-side-check-failed');
+  if (isPlainObject(shellSide)) {
+    check(true, shellSide.isDir === true && shellSide.isSymlink === false && shellSide.modeOctal === '700', 'shell-side-check-failed', 'shell-side-unread');
+  } else {
+    unreadFacts.push('shell-side-unread');
   }
   return {
     read: true,
-    envRead: report.envKeys.includes(OUTPUT_DIR_KEY),
-    outputDirRead,
-    outputDirValid: outputDirRead && reasons.length === 0,
-    cwdIsProject: typeof workspacePath === 'string' && report.cwd === workspacePath,
-    credentialInChild: offending.length > 0,
+    envRead,
+    // Read when every fact was read, or when a read fact already fails.
+    outputDirRead: unreadFacts.length === 0 || failed.length > 0,
+    outputDirValid: unreadFacts.length === 0 && failed.length === 0,
+    cwdIsProject,
+    credentialInChild,
     offending,
-    reasons,
+    reasons: [...new Set([...unreadFacts, ...failed])],
   };
-}
-
-/**
- * One fingerprint from several parts (`|`-joined). Any part that is not a
- * string (unread) makes the whole fingerprint unread (`null`): a composite
- * must never turn an unread component into text that looks read.
- */
-export function composeFingerprint(parts) {
-  if (!Array.isArray(parts) || parts.length === 0 || parts.some((part) => typeof part !== 'string')) return null;
-  return parts.join('|');
 }
 
 /** The code of the first `<strong>` the error banner drew, or `null` when no banner is up. */
@@ -172,18 +170,27 @@ export function bannerFromWatch(watch) {
 
 /**
  * One launch that must be blocked by its outbox (or its run subdirectory
- * path). `before` and `after` are fingerprints of what the outbox (or its
- * stand-in) held around the attempt, `null` when unread; `childReportPresent`
- * says whether the fixture ran far enough to write its report.
+ * path). `before` and `after` are what the outbox (or its stand-in) held
+ * around the attempt: one fingerprint, or a list of component fingerprints,
+ * each `null` when unread; `childReportPresent` says whether the fixture ran
+ * far enough to write its report.
  *
- * `started` is a launch that went ahead: the child ran, or the outbox
- * changed. `blocked` needs the refusal token, no child, and an outbox that
- * is byte-for-byte what it was.
+ * Components are compared one by one, so a component read on both sides
+ * that differs is a change whatever the other components read. `started` is
+ * a launch that went ahead: the child ran, or the outbox changed. `blocked`
+ * needs the refusal token, no child, and every component read on both sides
+ * and unchanged.
  */
 export function classifyBlockedLaunch({ bannerCode, childReportPresent, before, after }) {
-  const bothRead = typeof before === 'string' && typeof after === 'string';
-  const started = childReportPresent === true || (bothRead && before !== after);
-  const blocked = !started && bothRead && childReportPresent === false && OUTBOX_BLOCK_CODES.has(bannerCode);
+  const components = (value) => (Array.isArray(value) ? value : [value]);
+  const left = components(before);
+  const right = components(after);
+  const paired = left.length === right.length && left.length > 0;
+  const isText = (value) => typeof value === 'string';
+  const changed = paired && left.some((value, index) => isText(value) && isText(right[index]) && value !== right[index]);
+  const allRead = paired && left.every(isText) && right.every(isText);
+  const started = childReportPresent === true || changed;
+  const blocked = !started && allRead && childReportPresent === false && OUTBOX_BLOCK_CODES.has(bannerCode);
   return { blocked, started };
 }
 
@@ -219,6 +226,9 @@ const isNonEmptyString = (value) => typeof value === 'string' && value !== '';
  * digest anywhere in the journal or the Catalog, or a published copy with
  * that digest.
  *
+ * `assetRootDigests` lists the copies that could be read; `assetRootsComplete`
+ * is `false` when it is not the whole store.
+ *
  * `published` needs positive evidence only: a trace, a state that is a
  * normal-candidate or published one, or an Approve control for the row. An
  * empty or unknown state proves nothing either way. `nothingPublished` is
@@ -228,21 +238,28 @@ const isNonEmptyString = (value) => typeof value === 'string' && value !== '';
  * shown the paths were read correctly. A missing `entryName` or
  * `targetDigest` makes the leg unread.
  */
-export function classifyEscape({ row, entryName, targetDigest, controlDigest, journalLines, catalogLines, assetRootDigests }) {
+export function classifyEscape({ row, entryName, targetDigest, controlDigest, journalLines, catalogLines, assetRootDigests, assetRootsComplete = true }) {
   const state = row === null || row === undefined ? null : stateOf(row);
   const rendered = state === 'outbox-escape';
-  const inputsRead = isNonEmptyString(entryName) && isNonEmptyString(targetDigest);
+  const nameRead = isNonEmptyString(entryName);
+  const digestRead = isNonEmptyString(targetDigest);
+  const inputsRead = nameRead && digestRead;
+  // A trace by the name needs only the name, and one by the digest only the
+  // digest; a hit in any readable store is a publication whether or not the
+  // sibling input or store was read.
   const mentions = (lines) =>
-    inputsRead &&
     Array.isArray(lines) &&
     lines.some((line) => {
       const text = JSON.stringify(line);
-      return text.includes(entryName) || text.includes(targetDigest);
+      return (nameRead && text.includes(entryName)) || (digestRead && text.includes(targetDigest));
     });
-  const traced = mentions(journalLines) || mentions(catalogLines) || (inputsRead && Array.isArray(assetRootDigests) && assetRootDigests.includes(targetDigest));
+  const traced = mentions(journalLines) || mentions(catalogLines) || (digestRead && Array.isArray(assetRootDigests) && assetRootDigests.includes(targetDigest));
   const actions = typeof row?.cells?.[7] === 'string' ? row.cells[7] : '';
   const offered = (state !== null && OFFERED_STATES.has(state)) || /\b(Approve|Publish)\b/u.test(actions);
-  const read = Array.isArray(journalLines) && Array.isArray(catalogLines) && Array.isArray(assetRootDigests);
+  // `assetRootsComplete` is false when some published copy could not be
+  // read: the copies that were read still count as a hit, but the store is
+  // not read as empty of the escaped entry.
+  const read = Array.isArray(journalLines) && Array.isArray(catalogLines) && Array.isArray(assetRootDigests) && assetRootsComplete !== false;
   const controlPresent =
     isNonEmptyString(controlDigest) &&
     /^[0-9a-f]{64}$/u.test(controlDigest) &&
