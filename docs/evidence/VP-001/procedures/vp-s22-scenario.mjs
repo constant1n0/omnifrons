@@ -651,6 +651,7 @@ async function main() {
           record,
           listedCatalogIds: publicationRows === null ? null : publicationRows.map((cells) => cells[3]),
           publicationId: record?.publicationId ?? null,
+          catalogRead: Array.isArray(records),
         });
 
         const legs = parts.legs;

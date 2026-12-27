@@ -223,10 +223,17 @@ export function selectRecord({ records, uiLocator, expectedDigest }) {
   return records.find((record) => record.digest?.hex === expectedDigest) ?? null;
 }
 
-/** Whether the reference shown resolves, through the Catalog, to the record. */
-export function evaluateReference({ uiLocator, record, listedCatalogIds, publicationId }) {
-  const read = typeof uiLocator === 'string' && record !== null && record !== undefined && Array.isArray(listedCatalogIds);
-  if (!read) return { read: false, resolves: false };
+/**
+ * Whether the reference shown resolves, through the Catalog, to the record.
+ * A shown locator that no record of a read Catalog carries (`catalogRead`
+ * with no `record`) is read and unresolved -- a demonstrated failure, not
+ * missing proof; without a read Catalog it stays unread.
+ */
+export function evaluateReference({ uiLocator, record, listedCatalogIds, publicationId, catalogRead = false }) {
+  if (typeof uiLocator !== 'string' || !Array.isArray(listedCatalogIds)) return { read: false, resolves: false };
+  if (record === null || record === undefined) {
+    return catalogRead === true ? { read: true, resolves: false } : { read: false, resolves: false };
+  }
   const resolves =
     uiLocator === record.catalogId &&
     record.catalogId === `${record.assetRootId}/${record.publicationId}` &&

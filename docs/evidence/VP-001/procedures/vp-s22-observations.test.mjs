@@ -240,6 +240,16 @@ test('the reference resolves when its locator is the record identity the Catalog
   assert.equal(evaluateReference({ uiLocator: CATALOG_ID, record: { ...RECORD, catalogId: 'main/mismatch' }, listedCatalogIds: ['main/mismatch'], publicationId: PUB }).resolves, false);
   assert.equal(evaluateReference({ uiLocator: null, record: RECORD, listedCatalogIds: listed, publicationId: PUB }).read, false);
   assert.equal(evaluateReference({ uiLocator: CATALOG_ID, record: RECORD, listedCatalogIds: null, publicationId: PUB }).read, false);
+  // A shown locator that no record of a read Catalog carries is unresolved,
+  // not unread; without a read Catalog it stays unread.
+  assert.deepEqual(
+    evaluateReference({ uiLocator: CATALOG_ID, record: null, listedCatalogIds: listed, publicationId: null, catalogRead: true }),
+    { read: true, resolves: false },
+  );
+  assert.deepEqual(
+    evaluateReference({ uiLocator: CATALOG_ID, record: null, listedCatalogIds: listed, publicationId: null, catalogRead: false }),
+    { read: false, resolves: false },
+  );
 });
 
 test('the attachment class is shown only by a product-owned class label, never by a name', () => {

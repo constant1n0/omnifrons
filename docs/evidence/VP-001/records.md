@@ -2518,8 +2518,10 @@ whose transcripts are filed.
   Publications row shows (not by the digest it should carry, so a wrong digest is a
   mismatch rather than an unread record), and `evaluateRendering` computes elevated
   trust and a restored approval each from their own inputs (so a missing sibling
-  reading no longer hides a demonstrated contradiction). This run executed before
-  both changes; re-applying the changed functions to this transcript's raw
+  reading no longer hides a demonstrated contradiction), and `evaluateReference`
+  reads a shown locator that no record of a read Catalog carries as an unresolved
+  reference rather than an unread one. This run executed before these changes;
+  re-applying the changed functions to this transcript's raw
   readings gives the same facts: the report's record found by its row's identity
   (`main/e46cef80...`, one of 5 unique catalog ids), render scan 0 link and 0 media
   elements, copy mode 600, approvals 7 -> 7, so `rendering_read` true,
