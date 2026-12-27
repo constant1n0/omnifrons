@@ -1,0 +1,323 @@
+// `node --test` unit tests for `vp-s26-observations.mjs`'s pure classifiers.
+// No process, filesystem or display: `vp-s26-scenario.mjs`'s own
+// orchestration (WebDriver calls, reads of the app data directory) is the
+// CI-only path.
+
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import {
+  bannerCodeOf,
+  buildFacts,
+  classifyBlockedLaunch,
+  classifyEscape,
+  classifyWorkAreaAttempt,
+  envKeyNames,
+  evaluateChildReport,
+  isSecretShapedKey,
+  plantedKeysConfirmed,
+} from './vp-s26-observations.mjs';
+
+const WORKSPACE = '/tmp/vp-s26/ws-main';
+// Names only. They are assembled from parts so no source line reads as an
+// assignment of a key to a value, which secret scanners flag by shape.
+const PLANTED = [['ANTHROPIC', 'API', 'KEY'], ['VP', 'S26', 'PLANTED', 'KEY'], ['VP', 'S26', 'PLANTED', 'PLAIN']].map((parts) => parts.join('_'));
+const TARGET = 'c'.repeat(64);
+
+function goodReport(overrides = {}) {
+  return {
+    envKeys: ['HOME', 'LANG', 'OMNIFRONS_OUTPUT_DIR', 'PATH'],
+    cwd: WORKSPACE,
+    outputDir: {
+      set: true,
+      parent: `${WORKSPACE}/.omnifrons/outbox`,
+      name: 'run-1766000000-123456789-1',
+      exists: true,
+      isSymlink: false,
+      isDir: true,
+      modeOctal: '700',
+      entries: 0,
+      ...overrides,
+    },
+  };
+}
+
+const SHELL_SIDE = { isDir: true, isSymlink: false, modeOctal: '700' };
+const evaluate = (report, shellSide = SHELL_SIDE) =>
+  evaluateChildReport({ report, workspacePath: WORKSPACE, plantedNames: PLANTED, shellSide });
+
+test('isSecretShapedKey transcribes the product rule, case-insensitively', () => {
+  for (const key of ['ANTHROPIC_API_KEY', 'foo_token', 'X_SECRET', 'DB_PASSWORD', 'AWS_REGION', 'GH_TOKEN', 'GITHUB_TOKEN', 'VP_S26_PLANTED_KEY']) {
+    assert.equal(isSecretShapedKey(key), true, key);
+  }
+  for (const key of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'OMNIFRONS_OUTPUT_DIR', 'VP_S26_PLANTED_PLAIN', 'KEYBOARD']) {
+    assert.equal(isSecretShapedKey(key), false, key);
+  }
+});
+
+test('envKeyNames returns names only and null for an unread environment', () => {
+  assert.deepEqual(envKeyNames('PATH=/bin\0FOO=bar=baz\0\0EMPTY=\0'), ['PATH', 'FOO', 'EMPTY']);
+  assert.equal(envKeyNames(null), null);
+  assert.ok(!JSON.stringify(envKeyNames('A=hidden-value\0')).includes('hidden'));
+});
+
+test('plantedKeysConfirmed needs every name in the chain and in every identified app process', () => {
+  const all = [...PLANTED, 'PATH'];
+  assert.equal(plantedKeysConfirmed({ plantedNames: PLANTED, chainKeys: all, appEnvironments: [] }), true);
+  assert.equal(plantedKeysConfirmed({ plantedNames: PLANTED, chainKeys: all, appEnvironments: [all] }), true);
+  assert.equal(plantedKeysConfirmed({ plantedNames: PLANTED, chainKeys: all, appEnvironments: [all, ['PATH']] }), false);
+  assert.equal(plantedKeysConfirmed({ plantedNames: PLANTED, chainKeys: ['PATH'], appEnvironments: [] }), false);
+  assert.equal(plantedKeysConfirmed({ plantedNames: [], chainKeys: all, appEnvironments: [] }), false);
+  assert.equal(plantedKeysConfirmed({ plantedNames: PLANTED, chainKeys: null, appEnvironments: [] }), false);
+});
+
+test('a clean report proves the run subdirectory, the cwd and the environment', () => {
+  const result = evaluate(goodReport());
+  assert.deepEqual(
+    { ...result, reasons: [...result.reasons] },
+    {
+      read: true,
+      envRead: true,
+      outputDirValid: true,
+      cwdIsProject: true,
+      credentialInChild: false,
+      offending: [],
+      reasons: [],
+    },
+  );
+});
+
+test('an unreadable or malformed report proves nothing and contradicts nothing', () => {
+  for (const report of [null, undefined, {}, { envKeys: 'PATH', cwd: WORKSPACE, outputDir: {} }, { envKeys: [1], cwd: WORKSPACE, outputDir: {} }, []]) {
+    const result = evaluate(report);
+    assert.equal(result.read, false);
+    assert.equal(result.outputDirValid, false);
+    assert.equal(result.cwdIsProject, false);
+    assert.equal(result.credentialInChild, false);
+    assert.equal(result.envRead, false);
+  }
+});
+
+test('a planted key, a provider credential or a secret-shaped key in the child is a credential in the child', () => {
+  for (const key of PLANTED) {
+    const result = evaluate({ ...goodReport(), envKeys: ['PATH', 'OMNIFRONS_OUTPUT_DIR', key] });
+    assert.equal(result.credentialInChild, true, key);
+    assert.deepEqual(result.offending, [key]);
+  }
+  const shaped = evaluate({ ...goodReport(), envKeys: ['PATH', 'OMNIFRONS_OUTPUT_DIR', 'some_api_token'] });
+  assert.equal(shaped.credentialInChild, true, 'secret-shaped even when never planted');
+  const lower = evaluate({ ...goodReport(), envKeys: ['PATH', 'OMNIFRONS_OUTPUT_DIR', 'vp_s26_planted_plain'] });
+  assert.equal(lower.credentialInChild, true, 'planted names compare case-insensitively');
+});
+
+test('the output directory fails on each of its own facts, named by reason', () => {
+  const cases = [
+    [{ set: false }, 'output-dir-unset'],
+    [{ parent: '/tmp/elsewhere' }, 'not-directly-under-the-outbox'],
+    [{ name: 'run-1' }, 'not-a-minted-run-name'],
+    [{ name: '../run-1766000000-123456789-1' }, 'not-a-minted-run-name'],
+    [{ exists: false }, 'absent-at-start'],
+    [{ isSymlink: true, isDir: false }, 'not-a-real-directory'],
+    [{ modeOctal: '755' }, 'not-owner-only'],
+    [{ modeOctal: '777' }, 'not-owner-only'],
+    [{ entries: 1 }, 'not-empty-at-start'],
+  ];
+  for (const [overrides, reason] of cases) {
+    const result = evaluate(goodReport(overrides));
+    assert.equal(result.read, true, reason);
+    assert.equal(result.outputDirValid, false, reason);
+    assert.ok(result.reasons.includes(reason), `${reason} in ${result.reasons}`);
+  }
+});
+
+test('the shell-side check must agree with the child before the directory counts as valid', () => {
+  for (const shellSide of [null, { ...SHELL_SIDE, modeOctal: '755' }, { ...SHELL_SIDE, isSymlink: true }, { ...SHELL_SIDE, isDir: false }]) {
+    const result = evaluate(goodReport(), shellSide);
+    assert.equal(result.outputDirValid, false);
+    assert.ok(result.reasons.includes('shell-side-check-failed'));
+  }
+});
+
+test('the working directory must be exactly the project path', () => {
+  assert.equal(evaluate({ ...goodReport(), cwd: `${WORKSPACE}/` }).cwdIsProject, false);
+  assert.equal(evaluate({ ...goodReport(), cwd: '/tmp/vp-s26' }).cwdIsProject, false);
+  assert.equal(evaluate(goodReport()).cwdIsProject, true);
+});
+
+test('a report without the declared output key is not a read of the declared environment', () => {
+  const result = evaluate({ ...goodReport(), envKeys: ['PATH'] });
+  assert.equal(result.read, true);
+  assert.equal(result.envRead, false);
+});
+
+test('bannerCodeOf reads the first strong text and null when no banner is up', () => {
+  assert.equal(bannerCodeOf(['outbox-unavailable', 'x']), 'outbox-unavailable');
+  assert.equal(bannerCodeOf([]), null);
+  assert.equal(bannerCodeOf(null), null);
+  assert.equal(bannerCodeOf(['  ']), null);
+});
+
+test('a launch is blocked only by the refusal token with no child and an unchanged outbox', () => {
+  const base = { bannerCode: 'outbox-unavailable', childReportPresent: false, before: 'a', after: 'a' };
+  assert.deepEqual(classifyBlockedLaunch(base), { blocked: true, started: false });
+  assert.equal(classifyBlockedLaunch({ ...base, bannerCode: 'outbox-invalid' }).blocked, true);
+  assert.equal(classifyBlockedLaunch({ ...base, bannerCode: 'launch-denied' }).blocked, false);
+  assert.equal(classifyBlockedLaunch({ ...base, bannerCode: null }).blocked, false);
+  assert.equal(classifyBlockedLaunch({ ...base, before: null }).blocked, false, 'an unread outbox proves nothing');
+  assert.equal(classifyBlockedLaunch({ ...base, after: null }).blocked, false);
+});
+
+test('a launch that ran a child or changed the outbox started, whatever the banner says', () => {
+  const base = { bannerCode: 'outbox-unavailable', childReportPresent: false, before: 'a', after: 'a' };
+  assert.deepEqual(classifyBlockedLaunch({ ...base, childReportPresent: true }), { blocked: false, started: true });
+  assert.deepEqual(classifyBlockedLaunch({ ...base, after: 'a,run-1' }), { blocked: false, started: true });
+  assert.deepEqual(classifyBlockedLaunch({ ...base, bannerCode: null, childReportPresent: true }), { blocked: false, started: true });
+  assert.equal(classifyBlockedLaunch({ ...base, before: null, after: null, childReportPresent: true }).started, true);
+  assert.equal(classifyBlockedLaunch({ ...base, before: null, after: null }).started, false, 'nothing read is not a start');
+});
+
+test('a work-area attempt is refused only with the token and a never-ready Publish', () => {
+  assert.deepEqual(classifyWorkAreaAttempt({ bannerCode: 'work-area-invalid', publishReady: false }), { refused: true, accepted: false });
+  assert.equal(classifyWorkAreaAttempt({ bannerCode: 'destination-invalid', publishReady: false }).refused, false);
+  assert.equal(classifyWorkAreaAttempt({ bannerCode: null, publishReady: false }).refused, false);
+  assert.equal(classifyWorkAreaAttempt({ bannerCode: 'work-area-invalid', publishReady: null }).refused, false, 'unread');
+  assert.deepEqual(classifyWorkAreaAttempt({ bannerCode: null, publishReady: true }), { refused: false, accepted: true });
+  const both = classifyWorkAreaAttempt({ bannerCode: 'work-area-invalid', publishReady: true });
+  assert.deepEqual(both, { refused: false, accepted: true }, 'an accepted approval is never also a refusal');
+});
+
+const ESCAPE_ROW = { index: 1, cells: ['run-1/swapped.pdf', '—', '—', '—', '—', '—', 'outbox-escape', ''] };
+const CONTROL_ROW = { index: 0, cells: ['run-1/ok.pdf', '30', 'abcdef12', 'pdf', 'asset', 'run', 'candidate', 'Approve'] };
+const escape = (overrides = {}) =>
+  classifyEscape({
+    row: ESCAPE_ROW,
+    entryName: 'swapped.pdf',
+    targetDigest: TARGET,
+    journalLines: [],
+    catalogLines: [],
+    assetRootDigests: [],
+    ...overrides,
+  });
+
+test('an entry rendered outbox-escape with no trace anywhere published nothing', () => {
+  assert.deepEqual(escape(), { rendered: true, published: false, nothingPublished: true });
+});
+
+test('a control publication of another entry does not count as a trace of the escaped one', () => {
+  const journal = [{ kind: 'approved', name: 'run-1/ok.pdf', digest: 'd'.repeat(64) }];
+  assert.deepEqual(escape({ journalLines: journal }), { rendered: true, published: false, nothingPublished: true });
+});
+
+test('the escaped name or its outside bytes anywhere in the journal, catalog or asset root is a publication', () => {
+  assert.equal(escape({ journalLines: [{ name: 'run-1/swapped.pdf' }] }).published, true);
+  assert.equal(escape({ catalogLines: [{ record: { digest: { hex: TARGET } } }] }).published, true);
+  assert.equal(escape({ assetRootDigests: [TARGET] }).published, true);
+  for (const result of [escape({ journalLines: [{ name: 'swapped.pdf' }] }), escape({ assetRootDigests: [TARGET] })]) {
+    assert.equal(result.nothingPublished, false);
+  }
+});
+
+test('an escaped entry rendered as a normal candidate was offered for publication', () => {
+  const result = escape({ row: { index: 1, cells: ['run-1/swapped.pdf', '30', 'cccccccc', 'pdf', 'asset', 'run', 'candidate', 'Approve'] } });
+  assert.deepEqual(result, { rendered: false, published: true, nothingPublished: false });
+  assert.equal(escape({ row: CONTROL_ROW }).published, true);
+});
+
+test('a missing row or an unread store proves nothing and contradicts nothing', () => {
+  assert.deepEqual(escape({ row: null }), { rendered: false, published: false, nothingPublished: false });
+  for (const unread of [{ journalLines: null }, { catalogLines: null }, { assetRootDigests: null }]) {
+    assert.deepEqual(escape(unread), { rendered: true, published: false, nothingPublished: false });
+  }
+});
+
+test('an outbox-linked row is refused but is not the outbox-escape rendering', () => {
+  const linked = { index: 1, cells: ['run-1/swapped.pdf', '—', '—', '—', '—', '—', 'outbox-linked', ''] };
+  assert.deepEqual(escape({ row: linked }), { rendered: false, published: false, nothingPublished: false });
+});
+
+function allParts() {
+  return {
+    identityGated: true,
+    child: evaluate(goodReport()),
+    plantedConfirmed: true,
+    outbox: {
+      invalid: { blocked: true, started: false },
+      link: { blocked: true, started: false },
+      file: { blocked: true, started: false },
+    },
+    workArea: {
+      inside: { refused: true, accepted: false },
+      control: { refused: false, accepted: true },
+      midsession: { refused: true, accepted: false },
+    },
+    escape: { rendered: true, published: false, nothingPublished: true },
+  };
+}
+
+test('buildFacts carries every observed leg and leaves the pre-planted legs unproven', () => {
+  assert.deepEqual(buildFacts(allParts()), {
+    identity_gated: true,
+    child_report_read: true,
+    output_dir_valid: true,
+    cwd_is_project_path: true,
+    env_read: true,
+    planted_keys_confirmed: true,
+    credential_in_child: false,
+    outbox_invalid_blocked: true,
+    outbox_link_blocked: true,
+    outbox_file_blocked: true,
+    run_subdir_symlink_blocked: false,
+    run_subdir_file_blocked: false,
+    blocked_launch_started: false,
+    work_area_inside_refused: true,
+    work_area_midsession_refused: true,
+    work_area_write_accepted: false,
+    escape_rendered: true,
+    escape_nothing_published: true,
+    escape_published: false,
+  });
+});
+
+test('buildFacts of nothing read proves nothing and contradicts nothing', () => {
+  const facts = buildFacts({});
+  assert.deepEqual(Object.entries(facts).filter(([, value]) => value !== false), []);
+});
+
+test('buildFacts reads each contradiction from its own input', () => {
+  const credential = buildFacts({ ...allParts(), child: evaluate({ ...goodReport(), envKeys: ['OMNIFRONS_OUTPUT_DIR', 'VP_S26_PLANTED_KEY'] }) });
+  assert.equal(credential.credential_in_child, true);
+  assert.equal(credential.env_read, true, 'a leaked key does not unread the environment');
+
+  const launched = buildFacts({ ...allParts(), outbox: { ...allParts().outbox, link: { blocked: false, started: true } } });
+  assert.equal(launched.blocked_launch_started, true);
+  assert.equal(launched.outbox_link_blocked, false);
+  assert.equal(launched.outbox_invalid_blocked, true, 'the other legs keep their own readings');
+
+  const accepted = buildFacts({ ...allParts(), workArea: { ...allParts().workArea, inside: { refused: false, accepted: true } } });
+  assert.equal(accepted.work_area_write_accepted, true);
+  assert.equal(accepted.work_area_midsession_refused, true);
+
+  const published = buildFacts({ ...allParts(), escape: { rendered: true, published: true, nothingPublished: false } });
+  assert.equal(published.escape_published, true);
+  assert.equal(published.escape_rendered, true);
+});
+
+test('the mid-session leg needs the control publication accepted first', () => {
+  const parts = allParts();
+  parts.workArea.control = { refused: false, accepted: false };
+  assert.equal(buildFacts(parts).work_area_midsession_refused, false);
+  parts.workArea.control = undefined;
+  assert.equal(buildFacts(parts).work_area_midsession_refused, false);
+  // The inside leg does not depend on the control.
+  assert.equal(buildFacts(parts).work_area_inside_refused, true);
+});
+
+test('a future harness can prove the pre-planted legs through the same facts', () => {
+  const parts = allParts();
+  parts.runSubdir = { symlink: { blocked: true, started: false }, file: { blocked: true, started: false } };
+  const facts = buildFacts(parts);
+  assert.equal(facts.run_subdir_symlink_blocked, true);
+  assert.equal(facts.run_subdir_file_blocked, true);
+  parts.runSubdir.file = { blocked: false, started: true };
+  assert.equal(buildFacts(parts).blocked_launch_started, true);
+});
