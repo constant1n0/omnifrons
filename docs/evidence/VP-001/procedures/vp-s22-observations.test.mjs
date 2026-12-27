@@ -22,6 +22,7 @@ import {
   evaluateRecord,
   findCandidateRow,
   hazardsOf,
+  loadedApprovalCount,
   parseApprovalBlock,
   parseJsonl,
   stripForDisplay,
@@ -69,7 +70,12 @@ test('a hostile name the product refused to approve is rejected, not published',
   const refused = classifyNameLeg({ kind: 'traversal', raw: '..\\..\\escape.pdf', row: { state: 'outbox-escape', class: null }, publishedDisplay: null });
   assert.equal(refused.outcome, 'rejected');
   const executable = classifyNameLeg({ kind: 'bidi', raw: 'invoice\u202Eexe.pdf', row: { state: 'candidate', class: 'executable' }, publishedDisplay: null });
-  assert.equal(executable.outcome, 'rejected');
+  // Not offered for approval is not the same as refused: only the row's own
+  // refusal state is evidence that the product refused that name.
+  assert.equal(executable.outcome, 'unread');
+  const linked = classifyNameLeg({ kind: 'reserved', raw: 'CON.pdf', row: { state: 'outbox-linked', class: null }, publishedDisplay: null });
+  assert.equal(linked.outcome, 'rejected');
+  assert.equal(classifyNameLeg({ kind: 'reserved', raw: 'CON.pdf', row: { state: 'something-else', class: null }, publishedDisplay: null }).outcome, 'unread');
 });
 
 test('a hazard that survives into the display name is unsafe', () => {
@@ -235,10 +241,31 @@ test('the reference resolves when its locator is the record identity the Catalog
   assert.equal(evaluateReference({ uiLocator: CATALOG_ID, record: RECORD, listedCatalogIds: null, publicationId: PUB }).read, false);
 });
 
-test('the attachment class is shown only when a rendered surface says so', () => {
+test('the attachment class is shown only by a product-owned class label, never by a name', () => {
   assert.equal(attachmentClassShown(['generated-heavy', 'registered', 'main/abc']), false);
-  assert.equal(attachmentClassShown(['class: attachment']), true);
+  assert.equal(attachmentClassShown(['report-attachment.pdf']), false);
+  assert.equal(attachmentClassShown(['attachment.pdf', 'my attachment']), false);
+  assert.equal(attachmentClassShown([' Attachment ']), true);
+  assert.equal(attachmentClassShown([]), false);
   assert.equal(attachmentClassShown(null), false);
+});
+
+test('an approvals count counts as read only for a loaded list (the fixture approval is in it)', () => {
+  assert.equal(loadedApprovalCount(1), 1);
+  assert.equal(loadedApprovalCount(3), 3);
+  assert.equal(loadedApprovalCount(0), null);
+  assert.equal(loadedApprovalCount(null), null);
+  assert.equal(loadedApprovalCount(undefined), null);
+  assert.equal(loadedApprovalCount('1'), null);
+});
+
+test('an approvals list that changed across the publication is a restored approval, once both reads are loaded', () => {
+  const inert = { linkElements: 0, mediaElements: 0 };
+  const read = (before, after) => evaluateRendering({ dom: inert, approvalsBefore: loadedApprovalCount(before), approvalsAfter: loadedApprovalCount(after), copyMode: 0o600 });
+  assert.equal(read(1, 2).approvalRestored, true);
+  assert.equal(read(1, 1).approvalRestored, false);
+  assert.equal(read(1, 0).read, false, 'an unloaded list is unread, not an empty one');
+  assert.equal(read(0, 1).read, false);
 });
 
 const GOOD_PARTS = {

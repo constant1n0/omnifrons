@@ -429,8 +429,10 @@ one per field, carry exactly the field names of `tools/evidence-validator`'s
   decimal u64 the file carries) against the launch's, the journal's step order
   (`published-local`, `registered`, then `cleanup`, in line order and in time), the
   outbox entry's presence after approval and after publication, the copy's file
-  mode, the executable approvals list before the run and after publication, and
-  the link-bearing (`href`, `src`, `action`, `formaction`, `xlink:href`) and
+  mode, the executable approvals list before the run and after publication and a page
+  reload (the list is fetched only on mount and after its own approve actions, so
+  a count read before the reload would be the same fetch; an empty or missing
+  list is unread, never zero), and the link-bearing (`href`, `src`, `action`, `formaction`, `xlink:href`) and
   embedded-media elements of the Candidates and Publications sections;
 - after a reload (the Publications table then comes from `publications_list`, the
   Catalog), the `report.pdf` row's reference locator against the record's
@@ -452,7 +454,8 @@ including any unread fact, is `uncertain`.
 - The attachment class. RCS-001's attachment content class has no rendered
   surface: a registered artifact is a plain-text row (`PublicationRow`,
   `renderer/src/AgentPanel.tsx`) with no content-class label, so
-  `attachment_class_observed` stays false and `observation=unobservable_leg
+  `attachment_class_observed` stays false (only an element the product marks
+  `data-testid="content-class"` can set it, never a file name) and `observation=unobservable_leg
   value=attachment-class` says why. What is observed instead is the absence of
   elevation: no link or embedded element, a non-executable copy, an unchanged
   approvals list.
@@ -461,8 +464,8 @@ including any unread fact, is `uncertain`.
 prefix: `CON.<247 x l>.pdf` is 255 bytes and its sanitized form `_CON.<247 x l>.pd`
 must stay at 255 (the prefix counts against the cap; before PR #358 it came out at
 256). The leg is `normalized` when the Catalog's display name is at most 255
-bytes (UTF-8) and starts with `_CON.`, `rejected` when the row was listed but not
-published, and `unsafe` (a `fail` through `display_name_unsafe`) when the name is
+bytes (UTF-8) and starts with `_CON.`, `rejected` when the row carries the product's
+refusal state, and `unsafe` (a `fail` through `display_name_unsafe`) when the name is
 over 255 bytes or kept its reserved stem. A raw name that cannot overflow with the
 prefix is `unobservable` (the `unobservable_leg value=length` line is printed only
 then).
@@ -474,8 +477,9 @@ therefore judged from the Catalog record's `names` on disk, and the tables are
 used only to find the row (by the table's short digest, else by the stripped
 name). A name is `normalized` when it carries none of the hazards (a separator
 or `.`/`..` component, a control or bidirectional character, a reserved device
-stem, more than 255 bytes, a trailing dot or space), `rejected` when its row was
-listed but the product would not publish it, `unsafe` when a hazard survived (a
+stem, more than 255 bytes, a trailing dot or space), `rejected` when its row carries the
+product's own refusal state (`outbox-escape` or `outbox-linked`; a row merely not
+offered for approval is `unread`), `unsafe` when a hazard survived (a
 `fail`), and `unread` when no row or no record was read. A Pass here is the Linux
 packaged-build half of VP-S22 over the local-directory provider only.
 

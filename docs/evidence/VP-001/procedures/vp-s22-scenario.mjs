@@ -67,6 +67,7 @@ import {
   evaluateRendering,
   findCandidateRow,
   parseApprovalBlock,
+  loadedApprovalCount,
   parseJsonl,
 } from './vp-s22-observations.mjs';
 
@@ -193,7 +194,10 @@ const RENDER_SCAN_SCRIPT = `
       if (mediaTags.includes(element.tagName)) { mediaElements += 1; }
     }
   }
-  return { linkElements, mediaElements, texts: sections.map((section) => section.textContent) };
+  // Only an element the product itself marks as a content-class label can
+  // name the attachment class; table text carries producer-supplied names.
+  const classLabels = Array.from(document.querySelectorAll('[data-testid="content-class"]')).map((node) => node.textContent);
+  return { linkElements, mediaElements, classLabels };
 `;
 
 const START_STATE_SCRIPT = `
@@ -460,7 +464,7 @@ async function main() {
         const executableApprovalId = approvalIdFromWire(selectedApproval);
         emit('gate', `controls-selected adapter=${ADAPTER_ID} approval_id=${selectedApproval}`);
         emitObservation('executable_approval_id_decimal', executableApprovalId);
-        const approvalsBefore = await script(APPROVALS_COUNT_SCRIPT);
+        const approvalsBefore = await pollUntil(async () => loadedApprovalCount(await script(APPROVALS_COUNT_SCRIPT)), STEP_TIMEOUT_MS);
         emitObservation('approvals_before', approvalsBefore);
 
         // -- The run: type the prompt, Start, wait for the run-end inventory. --
@@ -520,11 +524,9 @@ async function main() {
         emitObservation('entry_present_after_publish', presentAfterPublish);
 
         // -- What the surfaces show once everything is published. --
-        const approvalsAfter = await script(APPROVALS_COUNT_SCRIPT);
-        emitObservation('approvals_after', approvalsAfter);
         const scan = await script(RENDER_SCAN_SCRIPT);
         emitObservation('render_scan', asciiJson(scan === null ? null : { linkElements: scan.linkElements, mediaElements: scan.mediaElements }));
-        const attachmentShown = scan === null ? false : attachmentClassShown(scan.texts);
+        const attachmentShown = scan === null ? false : attachmentClassShown(scan.classLabels);
         emitObservation('attachment_class_surface', attachmentShown ? 'present' : 'absent');
         if (!attachmentShown) {
           emitObservation('unobservable_leg', 'attachment-class reason=no-rendered-surface-names-a-content-class-for-a-registered-artifact');
@@ -537,6 +539,17 @@ async function main() {
           const rows = await script(PUBLICATION_ROWS_SCRIPT);
           return rows !== null && rows.length >= 1 ? rows : null;
         }, STEP_TIMEOUT_MS);
+        // The approvals list fetches only on mount and after its own approve
+        // actions, so a count taken before this reload would be the same
+        // fetch as the one before the run. Read it after the reload, once
+        // the list holds the fixture's approval (an empty list is unloaded).
+        const approvalsAfter = await pollUntil(async () => {
+          const count = loadedApprovalCount(await script(APPROVALS_COUNT_SCRIPT));
+          if (count === null) return null;
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          return loadedApprovalCount(await script(APPROVALS_COUNT_SCRIPT));
+        }, STEP_TIMEOUT_MS);
+        emitObservation('approvals_after', approvalsAfter);
         for (const [index, cells] of (publicationRows ?? []).entries()) emitObservation(`publication_row_${index}`, asciiJson(cells));
 
         // -- The files the product wrote. --

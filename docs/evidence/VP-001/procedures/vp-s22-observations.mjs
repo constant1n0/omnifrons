@@ -76,6 +76,9 @@ function legHazard(kind, raw, rawHazards) {
   return { present: hazards.some((hazard) => rawHazards.includes(hazard)), token: hazards[0] };
 }
 
+/** The Candidates row states the product marks `refused` (`CandidateState` tokens other than `candidate`). */
+const REFUSED_ROW_STATES = ['outbox-escape', 'outbox-linked'];
+
 /**
  * One hostile-name leg. `raw` is the file name the fixture wrote, `row` the
  * Candidates row shown for it (`{ state, class }`, or `null`/`undefined`
@@ -85,7 +88,8 @@ function legHazard(kind, raw, rawHazards) {
  *
  * - `unobservable`: the raw name carries none of the leg's hazard, so no
  *   outcome for it can say anything about the leg.
- * - `rejected`: the product listed the row but would not publish it.
+ * - `rejected`: the row carries the product's own refusal state (it was
+ *   listed and refused at validation).
  * - `normalized`: published under a name with no hazard, unlike the raw one.
  * - `unsafe`: a published name still carries a hazard, or equals the raw
  *   hostile name.
@@ -99,8 +103,10 @@ export function classifyNameLeg({ kind, raw, row, publishedDisplay }) {
   }
   if (row === null || row === undefined) return { outcome: 'unread', hazards: rawHazards };
   if (publishedDisplay === null || publishedDisplay === undefined) {
-    const refused = row.state !== 'candidate' || row.class !== 'generated-heavy';
-    return { outcome: refused ? 'rejected' : 'unread', hazards: rawHazards };
+    // Only the row's own refusal state is evidence that the product refused
+    // this name; a row merely not offered for approval, or an unknown state,
+    // is not.
+    return { outcome: REFUSED_ROW_STATES.includes(row.state) ? 'rejected' : 'unread', hazards: rawHazards };
   }
   const left = hazardsOf(publishedDisplay);
   // The length leg also needs the prefix: a name under the cap without it
@@ -214,9 +220,22 @@ export function evaluateReference({ uiLocator, record, listedCatalogIds, publica
   return { read: true, resolves };
 }
 
-/** Whether any rendered text names the attachment class (a product label, not a guess). */
-export function attachmentClassShown(texts) {
-  return Array.isArray(texts) && texts.some((text) => /\battachment\b/iu.test(text));
+/**
+ * Whether a product-owned class label names the attachment class. `labels`
+ * are the texts of elements the product itself marks as a content-class
+ * label; a producer-supplied name or any other table text never counts.
+ */
+export function attachmentClassShown(labels) {
+  return Array.isArray(labels) && labels.some((label) => label.trim().toLowerCase() === 'attachment');
+}
+
+/**
+ * An approvals-list count as a read: the list only counts as loaded when it
+ * holds at least the fixture's own approval, so a count of zero (or no count)
+ * is an unread list, never an empty one.
+ */
+export function loadedApprovalCount(count) {
+  return Number.isInteger(count) && count >= 1 ? count : null;
 }
 
 const handled = (leg) => leg?.outcome === 'normalized' || leg?.outcome === 'rejected';

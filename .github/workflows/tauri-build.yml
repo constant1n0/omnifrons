@@ -697,6 +697,7 @@ jobs:
         # their publication by digest; its mode comes from a file the
         # scenario driver writes (no credentials, no network).
         if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.vp001_scenario && hashFiles('rust-toolchain.toml') != '' && hashFiles('src-tauri/tauri.conf.json') != ''
+        timeout-minutes: 20
         run: cargo build --release -p vp-outbox-agent
 
       - name: VP-001 VP-S22 scenario (evidence run)
