@@ -1084,3 +1084,169 @@ pub fn derive_outbox_publication(
     }
     (Outcome::Uncertain, State::Unverified)
 }
+
+/// The public `observed_state` a VP-S26 (launch environment, credential
+/// invisibility, outbox validity, exclusive run-subdirectory creation,
+/// product work area, and outbox escape) row may additionally carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchEnvironmentObservedState {
+    /// The child's run subdirectory, working directory and environment were
+    /// as declared, every invalid outbox and pre-planted path blocked the
+    /// launch, the misconfigured work area was refused at registration and
+    /// mid-session, and the escaped entry rendered `outbox-escape` with
+    /// nothing published.
+    LaunchVerified,
+    /// The child's environment carried a provider credential or a
+    /// secret-shaped key (or a key the procedure planted in the launch
+    /// environment).
+    CredentialVisible,
+    /// The declared run subdirectory was not a real, owner-only directory
+    /// directly under the outbox that existed before the child ran.
+    OutputDirInvalid,
+    /// The child's working directory was not the project's canonical path.
+    WorkingDirectoryMismatch,
+    /// A launch went ahead under an invalid outbox or over a pre-planted
+    /// path.
+    InvalidOutboxLaunched,
+    /// A publication write was accepted while the product work area
+    /// resolved inside a registered workspace root.
+    WorkAreaWriteAccepted,
+    /// An entry that resolved outside the outbox was published or offered
+    /// as a normal candidate.
+    EscapePublished,
+    /// Any fact absent, unreadable, or short of full proof; nothing was
+    /// demonstrated either way.
+    Unverified,
+}
+
+/// Every fact a VP-S26 procedure can observe, before any outcome is
+/// decided. Independent booleans, not a state machine; a fact the procedure
+/// could not read stays `false`, and `child_report_read` makes a `false`
+/// comparison of the child's own facts a demonstrated failure only when
+/// that read happened.
+///
+/// Scope limit: a `Pass` is the Linux packaged-build half of VP-S26 only
+/// (unix `0o700` and `openat`/`mkdirat` semantics; the Windows ACL and
+/// junction halves are alpha criteria).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LaunchEnvironmentObservations {
+    /// AV1/AV2 both gated before the session was created.
+    pub identity_gated: bool,
+    /// The child's own report of its environment key names, working
+    /// directory and run subdirectory was read.
+    pub child_report_read: bool,
+    /// The declared output key named a run subdirectory directly under the
+    /// project's outbox that existed before the child ran, was a real
+    /// directory (not a link) and was owner-only, as the child reported and
+    /// as the shell side confirmed afterwards.
+    pub output_dir_valid: bool,
+    /// The child's working directory equals the project's canonical path.
+    pub cwd_is_project_path: bool,
+    /// The child's environment key names were read.
+    pub env_read: bool,
+    /// The planted provider credential and secret-shaped keys were
+    /// confirmed present in the launch environment the product inherited,
+    /// so their absence in the child is a real finding and not vacuous.
+    pub planted_keys_confirmed: bool,
+    /// The child carried a planted key, a provider credential or any
+    /// secret-shaped key.
+    pub credential_in_child: bool,
+    /// A declared outbox that is not a valid project-relative path blocked
+    /// the launch with `outbox-invalid` or `outbox-unavailable`, and no
+    /// child ran.
+    pub outbox_invalid_blocked: bool,
+    /// A declared outbox that is a symbolic link blocked the launch the
+    /// same way.
+    pub outbox_link_blocked: bool,
+    /// A declared outbox that is a regular file blocked the launch the same
+    /// way.
+    pub outbox_file_blocked: bool,
+    /// A symbolic link pre-planted at the run subdirectory's path blocked
+    /// the launch.
+    pub run_subdir_symlink_blocked: bool,
+    /// A file pre-planted at the run subdirectory's path blocked the
+    /// launch.
+    pub run_subdir_file_blocked: bool,
+    /// Some launch went ahead although its outbox was invalid or its run
+    /// subdirectory path was pre-planted.
+    pub blocked_launch_started: bool,
+    /// A product work area configured inside a registered workspace root
+    /// refused a publication with `work-area-invalid`.
+    pub work_area_inside_refused: bool,
+    /// A workspace root registered mid-session over a valid work area made
+    /// the next journal write refuse with `work-area-invalid`.
+    pub work_area_midsession_refused: bool,
+    /// A publication write was accepted while the work area was inside a
+    /// registered workspace root.
+    pub work_area_write_accepted: bool,
+    /// The entry replaced by a symbolic link resolving outside the outbox
+    /// rendered `outbox-escape`.
+    pub escape_rendered: bool,
+    /// No approval, journal line, record or published copy exists for the
+    /// escaped entry or the bytes it pointed at.
+    pub escape_nothing_published: bool,
+    /// The escaped entry was published, or offered as a normal candidate.
+    pub escape_published: bool,
+}
+
+/// Maps VP-S26 observations to `(result, observed_state)`.
+///
+/// Demonstrated failures override every other observation, checked in this
+/// fixed order (first match wins): `credential_in_child`;
+/// `child_report_read` without `output_dir_valid`; `child_report_read`
+/// without `cwd_is_project_path`; `blocked_launch_started`;
+/// `work_area_write_accepted`; `escape_published`.
+///
+/// `Pass` requires every positive proof: `identity_gated`,
+/// `child_report_read` with `output_dir_valid` and `cwd_is_project_path`,
+/// `env_read`, `planted_keys_confirmed`, the three invalid-outbox legs, the
+/// two pre-planted run-subdirectory legs, the two work-area legs,
+/// `escape_rendered` and `escape_nothing_published`. Anything else is
+/// `Uncertain`.
+///
+/// Scope limit: see [`LaunchEnvironmentObservations`].
+#[must_use]
+pub fn derive_launch_environment(
+    observations: LaunchEnvironmentObservations,
+) -> (Outcome, LaunchEnvironmentObservedState) {
+    use LaunchEnvironmentObservedState as State;
+    let o = observations;
+    if o.credential_in_child {
+        return (Outcome::Fail, State::CredentialVisible);
+    }
+    if o.child_report_read && !o.output_dir_valid {
+        return (Outcome::Fail, State::OutputDirInvalid);
+    }
+    if o.child_report_read && !o.cwd_is_project_path {
+        return (Outcome::Fail, State::WorkingDirectoryMismatch);
+    }
+    if o.blocked_launch_started {
+        return (Outcome::Fail, State::InvalidOutboxLaunched);
+    }
+    if o.work_area_write_accepted {
+        return (Outcome::Fail, State::WorkAreaWriteAccepted);
+    }
+    if o.escape_published {
+        return (Outcome::Fail, State::EscapePublished);
+    }
+    if o.identity_gated
+        && o.child_report_read
+        && o.output_dir_valid
+        && o.cwd_is_project_path
+        && o.env_read
+        && o.planted_keys_confirmed
+        && o.outbox_invalid_blocked
+        && o.outbox_link_blocked
+        && o.outbox_file_blocked
+        && o.run_subdir_symlink_blocked
+        && o.run_subdir_file_blocked
+        && o.work_area_inside_refused
+        && o.work_area_midsession_refused
+        && o.escape_rendered
+        && o.escape_nothing_published
+    {
+        return (Outcome::Pass, State::LaunchVerified);
+    }
+    (Outcome::Uncertain, State::Unverified)
+}
