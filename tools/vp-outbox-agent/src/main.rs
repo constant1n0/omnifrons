@@ -1,7 +1,7 @@
 //! VP-001 outbox agent fixture: a tiny native stream-json agent for the
 //! scenarios that need a mediated run whose harness writes files into its
 //! declared run subdirectory under the project's outbox and then proposes
-//! their publication (VP-S22 first; VP-S23 to VP-S28 add modes).
+//! their publication (VP-S22 first; VP-S26 and the later scenarios add modes).
 //!
 //! It is launched by the `stream-json-cli` adapter, whose argv template is
 //! empty, so it never receives arguments in a packaged run and its
@@ -39,6 +39,15 @@ const MODE_FILE_NAME: &str = "vp-outbox-agent.mode";
 /// The environment key the shell declares the run subdirectory in.
 const OUTPUT_DIR_KEY: &str = "OMNIFRONS_OUTPUT_DIR";
 
+/// The file, relative to the working directory, the VP-S26 report mode writes
+/// its report to: the child's own account of what it was launched with. Key
+/// names only, never values.
+const CHILD_REPORT_FILE_NAME: &str = "vp-s26-child-report.json";
+
+/// The file, relative to the working directory (outside the outbox), the
+/// VP-S26 escape mode points its replaced entry at.
+const ESCAPE_TARGET_FILE_NAME: &str = "vp-s26-outside-target.pdf";
+
 /// The most prompt bytes read: the prompt is not used, so a bounded drain is
 /// enough to let the shell's close of stdin be observed.
 const PROMPT_DRAIN_LIMIT: u64 = 1 << 20;
@@ -51,6 +60,16 @@ enum Mode {
     /// reserved-stem name at the 255-byte cap), all proposed for publication.
     #[default]
     S22Publish,
+    /// VP-S26: write nothing into the run subdirectory and propose nothing;
+    /// report the launch environment instead (see [`child_report`]).
+    S26Report,
+    /// VP-S26: one PDF in the run subdirectory, proposed for publication:
+    /// the candidate the work-area legs approve.
+    S26Publish,
+    /// VP-S26: a normal PDF and a second entry that is first written as a
+    /// regular file and then replaced by a symbolic link resolving outside
+    /// the outbox; both proposed.
+    S26Escape,
 }
 
 impl Mode {
@@ -58,6 +77,9 @@ impl Mode {
     const fn as_str(self) -> &'static str {
         match self {
             Self::S22Publish => "s22-publish",
+            Self::S26Report => "s26-report",
+            Self::S26Publish => "s26-publish",
+            Self::S26Escape => "s26-escape",
         }
     }
 }
@@ -66,6 +88,9 @@ impl Mode {
 fn parse_mode(text: &str) -> Option<Mode> {
     match text.trim() {
         "s22-publish" => Some(Mode::S22Publish),
+        "s26-report" => Some(Mode::S26Report),
+        "s26-publish" => Some(Mode::S26Publish),
+        "s26-escape" => Some(Mode::S26Escape),
         _ => None,
     }
 }
@@ -75,6 +100,10 @@ fn parse_mode(text: &str) -> Option<Mode> {
 struct OutboxFile {
     name: String,
     content: Vec<u8>,
+    /// For a replaced entry: where, relative to the working directory, the
+    /// content really lives. The entry in the run subdirectory is written as
+    /// a regular file first and then replaced by a symbolic link to it.
+    link_target: Option<&'static str>,
 }
 
 /// A PDF-shaped file: the PDF magic, then a label that makes the bytes (and
@@ -85,6 +114,7 @@ fn pdf_file(name: &str, label: &str) -> OutboxFile {
     OutboxFile {
         name: name.to_string(),
         content,
+        link_target: None,
     }
 }
 
@@ -107,6 +137,15 @@ fn plan(mode: Mode) -> Vec<OutboxFile> {
                 &format!("CON.{}.pdf", "l".repeat(247)),
                 "reserved-stem-at-the-cap",
             ),
+        ],
+        Mode::S26Report => Vec::new(),
+        Mode::S26Publish => vec![pdf_file("note.pdf", "s26-note")],
+        Mode::S26Escape => vec![
+            pdf_file("ok.pdf", "s26-ok"),
+            OutboxFile {
+                link_target: Some(ESCAPE_TARGET_FILE_NAME),
+                ..pdf_file("swapped.pdf", "s26-outside-the-outbox")
+            },
         ],
     }
 }
@@ -154,6 +193,7 @@ fn manifest_json(mode: Mode, files: &[OutboxFile]) -> serde_json::Value {
                 "name": file.name,
                 "sha256": sha256_hex(&file.content),
                 "size": file.content.len(),
+                "link": file.link_target.is_some(),
             })
         })
         .collect();
@@ -167,6 +207,89 @@ fn mode_from_dir(dir: &Path) -> Result<Mode, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Mode::default()),
         Err(error) => Err(format!("{MODE_FILE_NAME} unreadable: {error}")),
     }
+}
+
+/// The VP-S26 child report: the child's own account of what it was launched
+/// with. `env_keys` are names only (the caller never passes a value), sorted
+/// so the report is stable; `output_dir` is [`output_dir_facts`]'s answer.
+fn child_report(
+    mut env_keys: Vec<String>,
+    cwd: &Path,
+    output_dir: &serde_json::Value,
+) -> serde_json::Value {
+    env_keys.sort();
+    serde_json::json!({
+        "envKeys": env_keys,
+        "cwd": cwd.to_string_lossy(),
+        "outputDir": output_dir,
+    })
+}
+
+/// What the child can see about the directory `OMNIFRONS_OUTPUT_DIR` names,
+/// read without following a link at the path: whether the key is set, the
+/// path's parent and last component, whether it exists, is a real directory
+/// or a link, its owner-only mode (unix permission bits, octal) and how many
+/// entries it already holds. Read by the child, after the shell spawned it,
+/// so `exists` and `entries` are the state the shell left before spawn.
+fn output_dir_facts(value: Option<&std::ffi::OsStr>) -> serde_json::Value {
+    let Some(value) = value else {
+        return serde_json::json!({"set": false});
+    };
+    let path = PathBuf::from(value);
+    let mut facts = serde_json::json!({
+        "set": true,
+        "parent": path.parent().map(|parent| parent.to_string_lossy().into_owned()),
+        "name": path.file_name().map(|name| name.to_string_lossy().into_owned()),
+        "exists": false,
+    });
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        return facts;
+    };
+    facts["exists"] = true.into();
+    facts["isSymlink"] = metadata.file_type().is_symlink().into();
+    facts["isDir"] = metadata.is_dir().into();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        facts["modeOctal"] = format!("{:o}", metadata.permissions().mode() & 0o777).into();
+    }
+    if metadata.is_dir() {
+        facts["entries"] = std::fs::read_dir(&path).map_or(serde_json::Value::Null, |entries| {
+            serde_json::Value::from(entries.count())
+        });
+    }
+    facts
+}
+
+/// Writes `files` into `output_dir`. An entry with a `link_target` has its
+/// content written at that path under `cwd` (outside the outbox), is first
+/// written as a regular file and then replaced by a symbolic link to the
+/// outside path: the replacement an escaping harness would make.
+fn write_files(cwd: &Path, output_dir: &Path, files: &[OutboxFile]) -> std::io::Result<()> {
+    for file in files {
+        let entry = output_dir.join(&file.name);
+        std::fs::write(&entry, &file.content)?;
+        if let Some(target) = file.link_target {
+            let outside = cwd.join(target);
+            std::fs::write(&outside, &file.content)?;
+            std::fs::remove_file(&entry)?;
+            symlink_to(&outside, &entry)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn symlink_to(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(not(unix))]
+fn symlink_to(_target: &Path, _link: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "the escape mode is Linux evidence only",
+    ))
 }
 
 fn fail(message: &str) -> ! {
@@ -189,11 +312,21 @@ fn main() {
         .take(PROMPT_DRAIN_LIMIT)
         .read_to_end(&mut prompt);
 
-    let Some(output_dir) = std::env::var_os(OUTPUT_DIR_KEY).map(PathBuf::from) else {
-        fail("OMNIFRONS_OUTPUT_DIR is not set");
-    };
-    for file in &files {
-        std::fs::write(output_dir.join(&file.name), &file.content)
+    if mode == Mode::S26Report {
+        let report = child_report(
+            std::env::vars_os()
+                .map(|(key, _value)| key.to_string_lossy().into_owned())
+                .collect(),
+            &cwd,
+            &output_dir_facts(std::env::var_os(OUTPUT_DIR_KEY).as_deref()),
+        );
+        std::fs::write(cwd.join(CHILD_REPORT_FILE_NAME), report.to_string())
+            .unwrap_or_else(|error| fail(&format!("writing the child report failed: {error}")));
+    } else {
+        let Some(output_dir) = std::env::var_os(OUTPUT_DIR_KEY).map(PathBuf::from) else {
+            fail("OMNIFRONS_OUTPUT_DIR is not set");
+        };
+        write_files(&cwd, &output_dir, &files)
             .unwrap_or_else(|error| fail(&format!("writing an output file failed: {error}")));
     }
 
@@ -203,15 +336,17 @@ fn main() {
         "message": {"role": "assistant", "content": [{"type": "text", "text": "vp-outbox-agent: files written"}]},
     });
     writeln!(stdout, "{message}").expect("stdout must accept the message");
-    writeln!(stdout, "{}", proposal_line(&files)).expect("stdout must accept the proposal");
+    if !files.is_empty() {
+        writeln!(stdout, "{}", proposal_line(&files)).expect("stdout must accept the proposal");
+    }
     stdout.flush().expect("stdout must flush");
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        MODE_FILE_NAME, Mode, manifest_json, mode_from_dir, parse_mode, plan, proposal_line,
-        sha256_hex,
+        CHILD_REPORT_FILE_NAME, ESCAPE_TARGET_FILE_NAME, MODE_FILE_NAME, Mode, child_report,
+        manifest_json, mode_from_dir, parse_mode, plan, proposal_line, sha256_hex, write_files,
     };
 
     #[test]
@@ -354,5 +489,166 @@ mod tests {
         // A directory where the file should be: present but not readable as text.
         std::fs::create_dir(scratch.0.join(MODE_FILE_NAME)).expect("mkdir");
         assert!(mode_from_dir(&scratch.0).is_err());
+    }
+
+    #[test]
+    fn the_s26_mode_names_parse() {
+        assert_eq!(parse_mode("s26-report"), Some(Mode::S26Report));
+        assert_eq!(parse_mode("s26-publish\n"), Some(Mode::S26Publish));
+        assert_eq!(parse_mode("s26-escape"), Some(Mode::S26Escape));
+        for mode in [Mode::S26Report, Mode::S26Publish, Mode::S26Escape] {
+            assert_eq!(parse_mode(mode.as_str()), Some(mode), "round trip");
+        }
+    }
+
+    #[test]
+    fn the_s26_plans_match_their_legs() {
+        assert!(
+            plan(Mode::S26Report).is_empty(),
+            "the report mode proposes nothing"
+        );
+        let publish = plan(Mode::S26Publish);
+        assert_eq!(publish.len(), 1);
+        assert!(publish[0].content.starts_with(b"%PDF-"));
+        assert!(publish[0].link_target.is_none());
+        let escape = plan(Mode::S26Escape);
+        assert_eq!(escape.len(), 2);
+        assert!(
+            escape[0].link_target.is_none(),
+            "the control entry is a regular file"
+        );
+        assert_eq!(escape[1].link_target, Some(ESCAPE_TARGET_FILE_NAME));
+        assert_ne!(
+            sha256_hex(&escape[0].content),
+            sha256_hex(&escape[1].content),
+            "the escaped bytes differ from the control's"
+        );
+    }
+
+    #[test]
+    fn the_child_report_carries_key_names_the_cwd_and_the_output_facts_and_no_values() {
+        let keys = vec![
+            "PATH".to_string(),
+            "OMNIFRONS_OUTPUT_DIR".to_string(),
+            "HOME".to_string(),
+        ];
+        let report = child_report(
+            keys,
+            std::path::Path::new("/work/space"),
+            &serde_json::json!({"set": true}),
+        );
+        assert_eq!(
+            report["envKeys"],
+            serde_json::json!(["HOME", "OMNIFRONS_OUTPUT_DIR", "PATH"])
+        );
+        assert_eq!(report["cwd"], "/work/space");
+        assert_eq!(report["outputDir"]["set"], true);
+        let text = report.to_string();
+        assert!(!text.contains("secret"), "no value text is ever added");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_output_dir_facts_read_mode_kind_and_entries_without_following_a_link() {
+        use super::output_dir_facts;
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = Scratch::new("facts");
+        let outbox = scratch.0.join("outbox");
+        std::fs::create_dir(&outbox).expect("outbox");
+        let run = outbox.join("run-1-000000001-1");
+        std::fs::create_dir(&run).expect("run dir");
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let facts = output_dir_facts(Some(run.as_os_str()));
+        assert_eq!(facts["set"], true);
+        assert_eq!(facts["exists"], true);
+        assert_eq!(facts["isDir"], true);
+        assert_eq!(facts["isSymlink"], false);
+        assert_eq!(facts["modeOctal"], "700");
+        assert_eq!(facts["name"], "run-1-000000001-1");
+        assert_eq!(facts["parent"], outbox.to_str().expect("utf-8"));
+        assert_eq!(facts["entries"], 0);
+
+        std::fs::write(run.join("a"), b"x").expect("entry");
+        assert_eq!(output_dir_facts(Some(run.as_os_str()))["entries"], 1);
+
+        let link = outbox.join("run-link");
+        std::os::unix::fs::symlink(&run, &link).expect("symlink");
+        let linked = output_dir_facts(Some(link.as_os_str()));
+        assert_eq!(
+            linked["isSymlink"], true,
+            "a link is reported as a link, never followed"
+        );
+        assert_eq!(linked["isDir"], false);
+
+        let missing = output_dir_facts(Some(outbox.join("absent").as_os_str()));
+        assert_eq!(missing["set"], true);
+        assert_eq!(missing["exists"], false);
+        assert_eq!(output_dir_facts(None)["set"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_escape_plan_replaces_an_entry_with_a_link_that_resolves_outside_the_outbox() {
+        let scratch = Scratch::new("escape");
+        let workspace = scratch.0.join("ws");
+        let run = workspace.join(".omnifrons").join("outbox").join("run-1");
+        std::fs::create_dir_all(&run).expect("run dir");
+        let files = plan(Mode::S26Escape);
+        write_files(&workspace, &run, &files).expect("write");
+
+        let ok = std::fs::symlink_metadata(run.join("ok.pdf")).expect("ok.pdf");
+        assert!(
+            ok.file_type().is_file(),
+            "the control entry stays a regular file"
+        );
+        let swapped = std::fs::symlink_metadata(run.join("swapped.pdf")).expect("swapped.pdf");
+        assert!(
+            swapped.file_type().is_symlink(),
+            "the entry was replaced by a link"
+        );
+        let resolved = std::fs::canonicalize(run.join("swapped.pdf")).expect("resolves");
+        let outbox =
+            std::fs::canonicalize(workspace.join(".omnifrons").join("outbox")).expect("outbox");
+        assert!(
+            !resolved.starts_with(&outbox),
+            "the link resolves outside the outbox"
+        );
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(workspace.join(ESCAPE_TARGET_FILE_NAME)).expect("target")
+        );
+        let bytes = std::fs::read(&resolved).expect("target bytes");
+        assert_eq!(
+            sha256_hex(&bytes),
+            sha256_hex(&files[1].content),
+            "the proposal's digest names the outside bytes"
+        );
+    }
+
+    #[test]
+    fn a_plain_plan_writes_regular_files_into_the_run_directory_only() {
+        let scratch = Scratch::new("plain");
+        let workspace = scratch.0.join("ws");
+        let run = workspace.join("run-1");
+        std::fs::create_dir_all(&run).expect("run dir");
+        let files = plan(Mode::S26Publish);
+        write_files(&workspace, &run, &files).expect("write");
+        assert_eq!(
+            std::fs::read(run.join("note.pdf")).expect("note"),
+            files[0].content
+        );
+        assert!(!workspace.join(ESCAPE_TARGET_FILE_NAME).exists());
+        assert!(!workspace.join(CHILD_REPORT_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn the_manifest_marks_a_replaced_entry_as_a_link() {
+        let files = plan(Mode::S26Escape);
+        let manifest = manifest_json(Mode::S26Escape, &files);
+        assert_eq!(manifest["mode"], "s26-escape");
+        let listed = manifest["files"].as_array().expect("files");
+        assert_eq!(listed[0]["link"], false);
+        assert_eq!(listed[1]["link"], true);
+        assert_eq!(listed[1]["sha256"], sha256_hex(&files[1].content).as_str());
     }
 }
