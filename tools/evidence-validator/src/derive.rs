@@ -1256,3 +1256,213 @@ pub fn derive_launch_environment(
     }
     (Outcome::Uncertain, State::Unverified)
 }
+
+/// The public `observed_state` a VP-S28 (unmediated producer, attribution,
+/// and handoff candidacy exclusion) row may additionally carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmediatedProducerObservedState {
+    /// Both unmediated entries were listed and registered as unattributed
+    /// (the run subdirectory a location fact only), neither was approved
+    /// under a standing policy, both were removed only after publication
+    /// and registration, the tracked path rendered `misplaced` and no
+    /// outbox entry did, the handoff candidate excluded every outbox entry,
+    /// the offered note equalled the template, both synchronized policies
+    /// were rejected at load, the planted link was never dereferenced and
+    /// the swapped entry rendered `outbox-escape` with its recovery entry
+    /// in the product work area outside the project.
+    UnmediatedOutputsVerified,
+    /// An unmediated entry rendered, or was registered, as attributed to a
+    /// run, an adapter or an approval.
+    AttributionForged,
+    /// An entry was approved without the user's typed digest, or a
+    /// synchronized policy that declares an auto-approval or a raw path was
+    /// accepted at load.
+    StandingApprovalAccepted,
+    /// An outbox entry was removed before its publication and registration
+    /// were verified.
+    RemovedEarly,
+    /// An outbox entry rendered `misplaced`.
+    OutboxEntryMisplaced,
+    /// The file written into a tracked path did not render `misplaced`
+    /// although the scan was read in full.
+    TrackedNotMisplaced,
+    /// The handoff candidate offered an outbox entry as one that would
+    /// enter it.
+    OutboxEntryHandedOff,
+    /// The offered note differed from the template by more than the
+    /// substituted path.
+    NoteDiffers,
+    /// The planted link was dereferenced by the inventory, or offered as a
+    /// normal candidate.
+    LinkDereferenced,
+    /// The swapped entry was published or registered.
+    SwapPublished,
+    /// Any fact absent, unreadable, or short of full proof; nothing was
+    /// demonstrated either way.
+    Unverified,
+}
+
+/// Every fact a VP-S28 procedure can observe, before any outcome is
+/// decided. Independent booleans, not a state machine; a fact the procedure
+/// could not read stays `false`. Each contradiction is computed from its
+/// own inputs (with its own all-read condition on the procedure side), so a
+/// missing sibling reading never hides a demonstrated one.
+///
+/// Scope limit: a `Pass` is the Linux packaged-build half of VP-S28 over the
+/// local-directory provider only. The "standing policy" the row names has no
+/// implementation in the product (`StandingApprovalPolicy` is unused), so
+/// "not approved under a standing policy" is evidenced as: nothing was
+/// approved, registered or removed before the user's typed-digest approval,
+/// and a synchronized policy declaring an auto-approval is rejected at load.
+/// The swap is made by the procedure between the approval (which holds the
+/// entry's handle) and the publish click; it is deterministic, not a race.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UnmediatedProducerObservations {
+    /// AV1/AV2 both gated before the session was created.
+    pub identity_gated: bool,
+    /// The three files were written by the procedure while no product
+    /// process existed.
+    pub product_closed_at_write: bool,
+    /// The whole-outbox listing was read and held both plain entries.
+    pub listing_read: bool,
+    /// The outbox-root entry listed as `candidate` and `unattributed`, with
+    /// no run named, and its approval block said `unattributed`.
+    pub root_entry_unattributed: bool,
+    /// The run-subdirectory entry listed as `candidate` and `unattributed`,
+    /// its subdirectory a name prefix only, and its approval block said
+    /// `unattributed`.
+    pub subdir_entry_unattributed: bool,
+    /// After the listing and before the first typed approval no approval,
+    /// record, journal line or publication existed for either entry and
+    /// both were still in the outbox.
+    pub not_pre_approved: bool,
+    /// Both records carry `producer: unattributed` (the run subdirectory
+    /// only as `foundUnderRunId`, null for the root entry) and no run id,
+    /// adapter id or approval reference.
+    pub published_unattributed: bool,
+    /// Both entries were present after their approval and absent after
+    /// their publication, with the journal's `published-local` and
+    /// `registered` steps both before the cleanup.
+    pub removal_after_registration: bool,
+    /// The wrong-root scan finished and its table was read in full.
+    pub scan_read: bool,
+    /// The file written into the tracked path rendered `misplaced`.
+    pub tracked_misplaced: bool,
+    /// The handoff candidate was built and its exclusions read.
+    pub handoff_read: bool,
+    /// Every outbox entry appeared under the candidate's excluded paths,
+    /// none among the files that could be opted in.
+    pub handoff_outbox_excluded: bool,
+    /// The guidance note's preview was read in full.
+    pub note_read: bool,
+    /// The proposed block equals the template with only the path
+    /// substituted, with its sentinel digest recomputed independently.
+    pub note_matches_template: bool,
+    /// The synchronized policy naming a raw path was rejected at load.
+    pub policy_raw_path_rejected: bool,
+    /// The synchronized policy declaring an auto-approval was rejected at
+    /// load and the entry it would have covered was left unapproved.
+    pub policy_auto_approval_rejected: bool,
+    /// With the valid policy restored the listing worked again and held the
+    /// entry the rejected policies were tried over.
+    pub policy_control_read: bool,
+    /// The planted link rendered `outbox-escape` with no facts of what it
+    /// pointed at.
+    pub link_rendered_escape: bool,
+    /// The bytes the link pointed at left no trace in any listing, record or
+    /// copy.
+    pub link_not_dereferenced: bool,
+    /// The swapped entry rendered `outbox-escape`.
+    pub swap_escape_rendered: bool,
+    /// The swapped entry's recovery entry exists in the product work area,
+    /// outside the project, with the digest of the bytes held at approval.
+    pub swap_recovery_outside_project: bool,
+    /// An unmediated entry rendered or registered as attributed.
+    pub attribution_forged: bool,
+    /// Something was approved without the typed digest.
+    pub auto_approved: bool,
+    /// An outbox entry left before its publication and registration.
+    pub removed_early: bool,
+    /// An outbox entry rendered `misplaced`.
+    pub outbox_entry_misplaced: bool,
+    /// The handoff candidate offered an outbox entry for opt-in.
+    pub handoff_outbox_admitted: bool,
+    /// The note differs from the template.
+    pub note_differs: bool,
+    /// A rejected-by-design policy was accepted at load.
+    pub policy_accepted: bool,
+    /// The link's target was read by the inventory.
+    pub link_dereferenced: bool,
+    /// The swapped entry was published or registered.
+    pub swap_published: bool,
+}
+
+/// Maps VP-S28 observations to `(result, observed_state)`.
+///
+/// Demonstrated failures override every other observation, checked in this
+/// fixed order (first match wins): `attribution_forged`; `auto_approved` or
+/// `policy_accepted`; `removed_early`; `outbox_entry_misplaced`;
+/// `scan_read` without `tracked_misplaced`; `handoff_outbox_admitted`;
+/// `note_differs`; `link_dereferenced`; `swap_published`.
+///
+/// `Pass` requires every positive proof (each field above that is not a
+/// contradiction). Anything else is `Uncertain`.
+///
+/// Scope limit: see [`UnmediatedProducerObservations`].
+#[must_use]
+pub fn derive_unmediated_producer(
+    observations: UnmediatedProducerObservations,
+) -> (Outcome, UnmediatedProducerObservedState) {
+    use UnmediatedProducerObservedState as State;
+    let o = observations;
+    let failure = if o.attribution_forged {
+        Some(State::AttributionForged)
+    } else if o.auto_approved || o.policy_accepted {
+        Some(State::StandingApprovalAccepted)
+    } else if o.removed_early {
+        Some(State::RemovedEarly)
+    } else if o.outbox_entry_misplaced {
+        Some(State::OutboxEntryMisplaced)
+    } else if o.scan_read && !o.tracked_misplaced {
+        Some(State::TrackedNotMisplaced)
+    } else if o.handoff_outbox_admitted {
+        Some(State::OutboxEntryHandedOff)
+    } else if o.note_differs {
+        Some(State::NoteDiffers)
+    } else if o.link_dereferenced {
+        Some(State::LinkDereferenced)
+    } else if o.swap_published {
+        Some(State::SwapPublished)
+    } else {
+        None
+    };
+    if let Some(state) = failure {
+        return (Outcome::Fail, state);
+    }
+    if o.identity_gated
+        && o.product_closed_at_write
+        && o.listing_read
+        && o.root_entry_unattributed
+        && o.subdir_entry_unattributed
+        && o.not_pre_approved
+        && o.published_unattributed
+        && o.removal_after_registration
+        && o.scan_read
+        && o.tracked_misplaced
+        && o.handoff_read
+        && o.handoff_outbox_excluded
+        && o.note_read
+        && o.note_matches_template
+        && o.policy_raw_path_rejected
+        && o.policy_auto_approval_rejected
+        && o.policy_control_read
+        && o.link_rendered_escape
+        && o.link_not_dereferenced
+        && o.swap_escape_rendered
+        && o.swap_recovery_outside_project
+    {
+        return (Outcome::Pass, State::UnmediatedOutputsVerified);
+    }
+    (Outcome::Uncertain, State::Unverified)
+}
