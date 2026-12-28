@@ -84,7 +84,7 @@ const refusalSurface = (buttons = []) => [{ text: 'second.pdf', sentence: LOCATO
 test('a refusal is rendered when the row, the Catalog reason and the fixed sentence agree', () => {
   const b = entryRead([row(idB, 'registered', 'failed', 'local')], recordB);
   const result = evaluateRefusal({ entry: b, catalogReason: 'locator-broken', actions: refusalSurface(), entryName: 'second.pdf' });
-  assert.deepEqual(result, { rendered: true, notRetryable: true, retryable: false, falseCompletion: false, read: true });
+  assert.deepEqual(result, { rendered: true, notRetryable: true, retryable: false, offersRetry: false, refused: true, falseCompletion: false, read: true });
 });
 
 test('the refusal needs its own reason, its own sentence and a read action list', () => {
@@ -287,4 +287,21 @@ test('a resumed entry that reads synced with no upload and listing after the ret
   assert.equal(evaluateUnconfirmedCompletion({ entry, calls: [], after: 0, publicationId: PUB_A }), false);
   assert.equal(evaluateUnconfirmedCompletion({ entry: { read: false }, calls: earlier, after: 2, publicationId: PUB_A }), false);
   assert.equal(evaluateUnconfirmedCompletion({ entry: { ...entry, provider: 'unavailable' }, calls: earlier, after: 2, publicationId: PUB_A }), false);
+});
+
+test('foldRefusals: a refused entry that later changes state and offers Retry is still a refused entry offering a retry', () => {
+  const failed = entryRead([row(idB, 'registered', 'failed', 'local')], recordB);
+  const unavailable = entryRead([row(idB, 'registered', 'unavailable', 'local')], recordB);
+  const refusal = evaluateRefusal({ entry: failed, catalogReason: 'locator-broken', actions: refusalSurface(), entryName: 'second.pdf' });
+  const later = evaluateRefusal({ entry: unavailable, catalogReason: 'locator-broken', actions: refusalSurface(['Retry upload']), entryName: 'second.pdf' });
+  const folded = foldRefusals([refusal, refusal, later]);
+  assert.equal(folded.retryable, true, 'the Retry offered after the refusal is the contradiction');
+  assert.equal(folded.notRetryable, false, 'and never a proof of no Retry');
+  // Without a read refusal before it, a Retry on an entry that never read `failed` demonstrates nothing.
+  const unreadFirst = evaluateRefusal({ entry: entryRead(null, recordB), catalogReason: 'locator-broken', actions: null, entryName: 'second.pdf' });
+  assert.equal(foldRefusals([unreadFirst, later]).retryable, false);
+  assert.equal(foldRefusals([later, refusal]).retryable, false, 'a Retry before the refusal is not after it');
+  // A `failed` row whose action list was unread still marks the refusal for the later snapshots.
+  const failedUnreadList = evaluateRefusal({ entry: failed, catalogReason: 'locator-broken', actions: null, entryName: 'second.pdf' });
+  assert.equal(foldRefusals([failedUnreadList, later]).retryable, true);
 });

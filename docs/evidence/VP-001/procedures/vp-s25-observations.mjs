@@ -75,7 +75,9 @@ export function buttonLabel(text) {
  * items (`{ text, sentence, buttons }`, button labels as `buttonLabel`
  * reads them); an unread list shows neither the presence nor the absence of
  * a Retry button. A Retry button that is present but disabled is offered
- * (`retryable`). `read` says both the row and the list were read.
+ * (`retryable`). `offersRetry` is the Retry button on its own, whatever the
+ * row says, and `refused` the row read `failed`, for the fold's later
+ * snapshots. `read` says both the row and the list were read.
  */
 export function evaluateRefusal({ entry, catalogReason, actions, entryName }) {
   const failed = entry.read && entry.provider === 'failed';
@@ -86,6 +88,8 @@ export function evaluateRefusal({ entry, catalogReason, actions, entryName }) {
     rendered: failed && item !== null && expected !== undefined && item.sentence === expected,
     notRetryable: failed && item !== null && !hasRetry,
     retryable: failed && hasRetry,
+    offersRetry: hasRetry,
+    refused: failed,
     falseCompletion: entry.read && entry.provider === 'synced',
     read: entry.read && Array.isArray(actions),
   };
@@ -96,14 +100,18 @@ export function evaluateRefusal({ entry, catalogReason, actions, entryName }) {
  * refusal itself, the rest are the later snapshots of the same entry). The
  * proof of rendering is the first snapshot's; the proof of "no Retry" needs
  * every snapshot read, because an unread one shows no absence; each
- * contradiction needs only its own snapshot.
+ * contradiction needs only its own snapshot. Once the entry has read
+ * `failed`, a Retry offered in any later snapshot is the refused entry
+ * offering a retry whatever its row says then (a refusal turned back into
+ * `unavailable` with a Retry is still the contradiction).
  */
 export function foldRefusals(refusals) {
   const [first] = refusals;
+  const refusedAt = refusals.findIndex((item) => item.refused === true);
   return {
     rendered: first?.rendered === true,
-    notRetryable: first?.notRetryable === true && refusals.every((item) => item.read && !item.retryable),
-    retryable: refusals.some((item) => item.retryable),
+    notRetryable: first?.notRetryable === true && refusals.every((item) => item.read && !item.offersRetry),
+    retryable: refusals.some((item) => item.retryable) || (refusedAt !== -1 && refusals.slice(refusedAt + 1).some((item) => item.offersRetry)),
     falseCompletion: refusals.some((item) => item.falseCompletion),
   };
 }

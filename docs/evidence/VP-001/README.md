@@ -941,7 +941,8 @@ reading of a `registration-pending` entry since it has no Catalog record), an un
 provider rendering `failed`, a `synced` before any confirmation (for the refused entry
 also after the resume, and for the resumed entry when the calls log, read up to the retry
 baseline, shows no upload and listing of it after the retry), "Retry upload" on the failed
-entry (disabled or not), a call in an idle window, a relocated
+entry (disabled or not, and in any snapshot after the one where it read `failed`, whatever
+its row says then), a call in an idle window, a relocated
 entry still `local`, an availability outside `local`, `remote-only` and `unknown` or a
 surface text naming another device. The all-read flags only gate a `pass`: the five idle
 windows and six snapshots the procedure plans must all be read (a missing one never
