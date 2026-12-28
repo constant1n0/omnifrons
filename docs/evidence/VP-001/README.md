@@ -1254,8 +1254,13 @@ count of files scanned: just before the first **Scan** the procedure writes
 never heavy, so never a finding), and the scan is accepted only when its count is the
 run-end scan's count plus one; the rescan, after the `.gitignore`, only when it is the first
 scan's plus one. A reading with any other count, or taken with no count before the click,
-is unread. The marker is not one of the five placed files, is not a move while it holds,
-and a marker that disappears is one. The facts are folded on every exit path.
+is unread. The panel draws the new scan line before its findings refresh lands, so the
+table on screen can still be the previous scan's under the new count; once the count is
+accepted the procedure reloads the page and reads the table from the reload (fetched on
+mount, after the scan completed), and a reload whose table does not agree with the scan's
+findings count leaves that reading's rows unread. The marker is not one of the five placed
+files, is not a move while it holds, and a marker that disappears is one. The facts are
+folded on every exit path.
 
 **Disclosures, to be quoted in the filed record:**
 

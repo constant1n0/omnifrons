@@ -602,18 +602,22 @@ test('a filesystem failure is printed by its code, never its message, and other 
  */
 function startScriptedPage(answers) {
   const calls = {};
+  let refreshed = 0;
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (chunk) => (body += chunk));
     req.on('end', () => {
       let value = null;
-      for (const [needle, answer] of Object.entries(answers)) {
-        if (body.includes(needle)) {
-          calls[needle] = (calls[needle] ?? 0) + 1;
-          value = typeof answer === 'function' ? answer(calls[needle]) : answer;
-          break;
+      // A page reload (POST .../refresh) is counted so an answer can change after it.
+      if (req.url.endsWith('/refresh')) refreshed += 1;
+      else
+        for (const [needle, answer] of Object.entries(answers)) {
+          if (body.includes(needle)) {
+            calls[needle] = (calls[needle] ?? 0) + 1;
+            value = typeof answer === 'function' ? answer(calls[needle], refreshed) : answer;
+            break;
+          }
         }
-      }
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ value }));
     });
@@ -703,4 +707,34 @@ test('the marker is no placed file and no move while it holds, and a marker that
   const gone = {};
   scenario.foldFacts({ ctx, parts: gone });
   assert.equal(buildFacts(gone).misplaced_file_moved, true, 'a marker that disappeared is a change');
+});
+
+test('takeScan: the table is read after a reload, never the previous scan\'s table under the new count', async () => {
+  // renderer handleScan sets the scan line before the findings refresh lands, so the count can be new while the table is old.
+  const status = 'output discipline: advisory (scope advisory) \u2014 x; scanned, findings 1';
+  const line = 'scan: 9 scanned, 1 findings, 0 ignored, 2 excluded, 0 unreadable';
+  const oldRow = ['docs/a.pdf', 'pdf', '50 B', 'git-tracked', 'aaaaaaaa', 'misplaced: old reason', 'Publish to outbox'];
+  const newRow = ['docs/a.pdf', 'pdf', '50 B', 'git-tracked', 'aaaaaaaa', 'misplaced: new reason', 'Publish to outbox'];
+  const page = await startScriptedPage({
+    "=== 'Scan'": 'clicked',
+    'Misplaced files unavailable': (_count, refreshed) => ({ scan: refreshed === 0 ? line : null, status, fault: null, rows: [refreshed === 0 ? oldRow : newRow], disclosures: null }),
+  });
+  try {
+    const taken = await scenario.takeScan({ baseUrl: page.baseUrl, sessionId: 's', label: 'x', expectedScanned: 9, timeoutMs: 2000 });
+    assert.equal(taken.reading?.summary?.scanned, 9, 'the summary is the accepted scan\'s');
+    assert.deepEqual(taken.reading?.rows, [newRow], 'the rows are the reload\'s, fetched after the scan completed');
+  } finally {
+    await page.close();
+  }
+  // A reload whose table cannot be read leaves the rows unread, never the stale ones.
+  const broken = await startScriptedPage({
+    "=== 'Scan'": 'clicked',
+    'Misplaced files unavailable': (_count, refreshed) => (refreshed === 0 ? { scan: line, status, fault: null, rows: [oldRow], disclosures: null } : { scan: null, status, fault: 'unavailable', rows: [], disclosures: null }),
+  });
+  try {
+    const taken = await scenario.takeScan({ baseUrl: broken.baseUrl, sessionId: 's', label: 'x', expectedScanned: 9, timeoutMs: 2000, reloadTimeoutMs: 600 });
+    assert.equal(taken.reading?.rows, null);
+  } finally {
+    await broken.close();
+  }
 });

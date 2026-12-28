@@ -506,7 +506,7 @@ const scanSettled = (reading, expectedScanned) =>
  * unread. A timeout returns only a reading that has the expected count, never
  * proof that the scan settled.
  */
-export async function takeScan({ baseUrl, sessionId, label, expectedScanned, timeoutMs = SCAN_TIMEOUT_MS }) {
+export async function takeScan({ baseUrl, sessionId, label, expectedScanned, timeoutMs = SCAN_TIMEOUT_MS, reloadTimeoutMs = STEP_TIMEOUT_MS }) {
   const script = (source, args = []) => withDeadline(executeScript(baseUrl, sessionId, source, args), 'script');
   const clicked = await script(CLICK_SCAN_SCRIPT);
   if (clicked !== 'clicked') return { clicked, reading: null };
@@ -518,7 +518,32 @@ export async function takeScan({ baseUrl, sessionId, label, expectedScanned, tim
     intervalMs: POLL_INTERVAL_MS,
   });
   const last = known !== null && polled.last !== null && polled.last.summary?.scanned === known ? polled.last : null;
-  return { clicked, reading: polled.accepted ?? last };
+  const settled = polled.accepted ?? last;
+  if (settled === null) return { clicked, reading: null };
+  // The renderer sets the scan line before the findings refresh lands
+  // (renderer/src/AgentPanel.tsx handleScan, then refreshWrongRoot), so the
+  // table on screen can still be the previous scan's under the new count. A
+  // reload refetches the status and the findings on mount, after this scan
+  // completed in the shell: the table is read from it. A reload whose table
+  // does not agree with this scan's findings count leaves the rows unread.
+  await refreshPage(baseUrl, sessionId);
+  const reloaded = await pollKeepingLast({
+    read: async () => shapeReading(label, await script(WRONG_ROOTS_SCRIPT)),
+    accept: (reading) =>
+      reading !== null &&
+      reading.fault === null &&
+      Array.isArray(reading.rows) &&
+      reading.status?.scanned === true &&
+      reading.status.findings === settled.summary.findings &&
+      reading.rows.length === settled.summary.findings,
+    timeoutMs: reloadTimeoutMs,
+    intervalMs: POLL_INTERVAL_MS,
+  });
+  const table = reloaded.accepted;
+  return {
+    clicked,
+    reading: table === null ? { ...settled, rows: null } : { ...settled, rows: table.rows, status: table.status, disclosures: table.disclosures ?? settled.disclosures },
+  };
 }
 
 /** The label and the disclosures as drawn now, recorded under `label`. */
