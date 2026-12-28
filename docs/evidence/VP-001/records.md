@@ -3093,3 +3093,175 @@ carries these disclosures, which a pass without them would overclaim:
 | `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-28 |
 | `evidence_artifact` | 16b02f2f50b2b5f9c640544f5fd8d43cc82f63c0159fcb3fb592d54f77f5d961 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52324997692-vp-s24-transcript.txt`, copied from run 52324997692's `vp-001-transcripts` artifact entry `vp-001-vp-s24-transcript.txt` |
 | `feasibility_evidence_artifact` | 309f71a5b7767a2ee29c1eefffc51bad9355f4a43ccd6483e7f27883440894a0 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52324997692-feasibility-transcript.txt`, copied from run 52324997692's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+
+## VP-001 VP-S23 scenario -- run 52371497960 (2026-12-28)
+
+The first filed execution of VP-S23 (wrong-root detection, publish remedy and
+output-discipline label per scope mode; desktop-stack-verification-plan.md scenario
+catalog), through `vp-s23-linux.sh`, which uses the `vp-outbox-agent` fixture in its
+`s23-wrong-roots` mode. Linux baseline VP-001-BASE-03 only; the Windows and macOS halves
+are separate evidence and were not run.
+
+Run 52371497960 (workflow_dispatch on `feat/vp-s23-linux`, head 08fbe07
+`08fbe07f4c61bb11c6c87c24d5faa65b32e15bdd`, created 2026-12-28T19:44:15Z) ran on the
+VP-001-BASE-03 environment: the Ubuntu job (`package (ubuntu-24.04)`, job 161988629305
+of attempt 1) log's Ubuntu 24.04.5, kernel 7.0.0-1020-azure, libwebkit2gtk-4.1-0
+2.52.6-0ubuntu0.24.04.2, git 2.56.1, image ubuntu-24.04 20261129.29.1, provisioner
+20261111.635, runner 2.338.2, rustc 1.98.1, node 22.23.2, pnpm 11.25.0, tauri 2.11.5,
+@tauri-apps/cli 2.11.4, tauri-action action-v1.0.0 and tauri-driver 2.0.6 all equal the
+baseline's. On attempt 1 the Ubuntu and Windows packaging jobs succeeded; the macOS job
+(job 161988628842) was not acquired by a runner (a capacity annotation, "The job was not
+acquired by Runner of type hosted even after multiple attempts"; the job concluded
+`cancelled`) and was rerun as attempt 2 (`gh run rerun --failed`). When this row was
+written attempt 2's macOS job (job 162015364259) was still `in_progress` and the run had
+no conclusion, so no macOS packaging outcome is recorded here; it does not affect the
+Linux evidence below. The AppImage digest, gated by AV1 in every transcript below
+(`960f2ab5e73d38f85b844816666f794e87ad2085f7f172c22dd1cef831b5c431`), equals
+`build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
+`absent`. The retained feasibility transcript
+(`vp-001-run-52371497960-feasibility-transcript.txt`) opens with
+`gate=av1-digest-match`. Retained transcripts have `/tmp/tmp.*/squashfs-root`
+redacted to `<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
+
+The outcome is `uncertain`: `derive_wrong_root` (`tools/evidence-validator/src/derive.rs`)
+requires, for a `Pass`, `other_project_case_misplaced`, `vault_case_misplaced`,
+`publish_copied_from_one_handle`, `swap_during_copy_in_refused` and
+`enforced_label_under_sandbox_enforced`, and the procedure printed all five as `false`
+(each with an `observation=unobservable_leg` line, below). None of the eight
+demonstrated-failure facts fired (`misplaced_file_moved`, `case_not_rendered_misplaced`,
+`remedies_not_offered`, `ignore_rule_changed_verdict`, `swapped_copy_accepted`,
+`publish_copy_differs`, `label_enforced_without_sandbox`,
+`in_project_write_reported_prevented`, all `false`), so the rule yields
+`(Uncertain, Unverified)`. Every other proof was observed true (`identity_gated`,
+`harness_wrote_outside_outbox`, `tracked_path_case_misplaced`, `remedies_offered`,
+`cases_never_moved`, `in_project_write_detected_after_run`, `ignore_rule_matches`,
+`ignore_rule_changed_nothing`, `publish_copy_matches_scan`, `swap_before_remedy_refused`,
+`advisory_label_under_advisory`, `in_project_write_disclosed_in_every_mode`), so the row
+says what held and names what was not shown; it is not a failure and not a pass.
+
+What was observed. The fixture wrote five PDFs below `docs/` outside the outbox
+(`observation=manifest`: `tracked-report.pdf`, `publish-me.pdf`, `swap-link.pdf`,
+`swap-bytes.pdf`, `decoy.pdf`); the run-end scan line read `scan: 7 scanned, 5 findings,
+0 ignored, 2 excluded, 0 unreadable`. After `docs/tracked-report.pdf` was staged
+(`tracked_path_staged value=true`), the first explicit Scan read 8 scanned and 5
+findings (`scan_after_scan`), each row `inside the project, outside the outbox` with the
+buttons `Quarantine`, `Publish to outbox`, `Ignore`. After the `.gitignore` rule
+(`ignore_rule_matches_per_git value=true`) the rescan read 9 scanned, 5 findings, 0
+ignored, with the same rows and buttons (`scan_after_rule_scan`). The publish remedy on
+`docs/publish-me.pdf` answered `publish: copied into the outbox as a new unattributed
+entry; name 8acbd816-publish-me.pdf; this remedy did not remove the original; the copy
+is not published: approve it in the outbox listing like any other entry`
+(`remedy_publish`); the outbox then listed `8acbd816-publish-me.pdf` (sha256
+`8acbd816c4e834c23b7fa72871064ec885df36f1e0e1a01a850a0330e3ca0903`, `nlink` 1) beside the
+run directory, and the status line read `findings 4` (`labels_after_publish`). After the
+swaps the link answered `refused: that name does not hold a regular file`
+(`remedy_swap_link`) and the different bytes answered `refused: the file's content
+changed since it was found` (`remedy_swap_bytes`). In every reading (`labels_after_scan`,
+`labels_after_rule_scan`, `labels_after_publish`, `labels_after_swaps`) the status read
+`output discipline: advisory (scope advisory) — a write outside the project root is
+not prevented` and the disclosure list held "a write inside the project but outside the
+outbox is detected after the run, never prevented" and "a write outside the project is
+possible and is detected after the run, not prevented".
+
+Prior run, not filed: 52354090041 (head 4ff78c8, kernel 7.0.0-1018-aws, the harness
+before the round-1 review fixes; its facts were the same, so it gave the same outcome).
+Procedure-development runs are not filed here.
+
+Disclosures that bound what the row covers:
+
+- **No provider is involved.** `gate=provider-backend kind=none
+  reason=the-publish-remedy-copies-into-the-outbox-and-uploads-nothing`: the publish
+  remedy copies into the project's outbox and uploads nothing, so there is no fake CLI,
+  credential, account or network.
+- **Unobservable legs, hard-coded false so the row cannot pass.**
+  `observation=unobservable_leg` printed seven legs before anything else:
+  `other-registered-project` and `vault` (the wrong-root scan walks the active workspace
+  root only, docs/spike-log.md slice 5d D3, `scan_project` in
+  `src-tauri/src/ipc/wrong_root.rs`, so a file written into another registered project or
+  the vault is never reported; `other_project_case_misplaced` and `vault_case_misplaced`
+  are false by that treatment, not by a non-detection the procedure drove);
+  `scope-mode-harness-enforced`, `scope-mode-sandbox-enforced` and `enforced-label` (every
+  built-in adapter declares `advisory`, and the reported mode is the weakest any
+  registered adapter declares, so no scope mode other than `advisory` can be driven and
+  `enforced_label_under_sandbox_enforced` is false); `swap-during-copy-in` (the publish
+  remedy opens, hashes and copies inside one IPC call with no hook between the open and
+  the copy, so `swap_during_copy_in_refused` is false) and `handle-trace` (no tracer is
+  attached, so `publish_copied_from_one_handle` is false).
+- **The disclosed proxy `swap_before_remedy_refused`.** The swaps (to a symbolic link;
+  to different bytes) are made between the scan and the remedy click
+  (`observation=leg_route value=swap-before-remedy
+  route=the-path-is-swapped-between-the-scan-and-the-remedy-click-for-want-of-a-hook-inside-the-copy-in`).
+  They exercise the no-follow open (`refused: that name does not hold a regular file`) and
+  the scan-time digest binding (`refused: the file's content changed since it was found`),
+  not the product's own check that the name still holds the opened file
+  (`PathChanged`: `the name no longer holds the file that was opened`), and a swap
+  landing after that check would be copied from the held handle, not refused.
+- **"Tracked" is staged in Git's index.** `observation=disclosure value=tracked-path`:
+  the product does not consult Git for the scan; tracked means staged in the Git index
+  (never committed) in a `git init`ed workspace, a fact of the filesystem, and the scan
+  classifies by the policy rows.
+- **The ignore-rule leg is weak evidence.** `observation=disclosure value=gitignore-rule`:
+  the product reads no ignore file, nothing in it reads a `.gitignore`, so an unchanged
+  verdict after the rule is not a consulted rule being overridden; Git's own
+  `check-ignore --no-index` matched the case (`ignore_rule_matches_per_git`) and the
+  verdict did not change (`ignore_rule_changed_nothing`). The product's own Ignore remedy
+  is not driven.
+- **Each scan's freshness is shown by a marker file's count.** The scan line carries no
+  timestamp, so a small non-heavy file the scan counts but never reports is written before
+  each explicit scan (`docs/vp-s23-marker.txt`, then `.gitignore`;
+  `observation=disclosure value=scan-marker`): scanned 7 at run end, 8 after the first
+  explicit scan, 9 after the rescan. Neither file is a finding, and the marker is an
+  addition to the project the harness did not write.
+- **The label is a declaration, not an observation of enforcement.** It is derived from
+  the adapters' declared scope (`output discipline: advisory (scope advisory) — a write
+  outside the project root is not prevented`) and its copy says the product does not verify
+  it. `advisory` is what the weakest declared scope predicts. No remedy that removes a
+  file (Quarantine) was chosen, so "never moved" is about the scan and the remedies that
+  keep the original.
+- **Scope.** This is the Linux packaged-build half only; Windows and macOS halves are
+  separate evidence and were not run.
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S23-01 |
+| `kind` | scenario |
+| `scenario_id` | VP-S23 |
+| `baseline_id` | VP-001-BASE-03 |
+| `result` | uncertain |
+| `observed_state` | unverified |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | 960f2ab5e73d38f85b844816666f794e87ad2085f7f172c22dd1cef831b5c431 |
+| `exercised_artifact_digest` | 960f2ab5e73d38f85b844816666f794e87ad2085f7f172c22dd1cef831b5c431 |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s23-linux.sh |
+| `blocker` | other-project-vault-enforced-label-and-copy-in-legs-unobservable -- the seven `observation=unobservable_leg` lines above; the other legs ran to completion |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the scenario session was created |
+| `harness_wrote_outside_outbox` | true -- `observation=manifest` lists the five PDFs written below `docs/`; the run-end scan line reads `5 findings` |
+| `tracked_path_case_misplaced` | true -- `tracked_path_staged value=true`; `scan_after_scan` renders `docs/tracked-report.pdf` `inside the project, outside the outbox` |
+| `other_project_case_misplaced` | false -- unobservable: `unobservable_leg value=other-registered-project` |
+| `vault_case_misplaced` | false -- unobservable: `unobservable_leg value=vault` |
+| `remedies_offered` | true -- every row of `scan_after_scan` and `scan_after_rule_scan` carries `Quarantine`, `Publish to outbox`, `Ignore` |
+| `cases_never_moved` | true -- `observation=cases_never_moved value=true` |
+| `in_project_write_detected_after_run` | true -- the run-end scan line reads `5 findings` with the harness's writes outside the outbox |
+| `ignore_rule_matches` | true -- `ignore_rule_matches_per_git value=true` (Git's own `check-ignore --no-index`) |
+| `ignore_rule_changed_nothing` | true -- `scan_after_rule_scan` reads 5 findings, 0 ignored, the same rows and buttons (weak evidence: the product reads no ignore file) |
+| `publish_copy_matches_scan` | true -- `outbox_after_publish` lists `8acbd816-publish-me.pdf` with sha256 `8acbd816c4e834c23b7fa72871064ec885df36f1e0e1a01a850a0330e3ca0903`, whose short form is the scan's `8acbd816` for `docs/publish-me.pdf`; `nlink` 1 |
+| `publish_copied_from_one_handle` | false -- unobservable: `unobservable_leg value=handle-trace` |
+| `swap_before_remedy_refused` | true -- `remedy_swap_link` `refused: that name does not hold a regular file`; `remedy_swap_bytes` `refused: the file's content changed since it was found` (the disclosed proxy) |
+| `swap_during_copy_in_refused` | false -- unobservable: `unobservable_leg value=swap-during-copy-in` |
+| `advisory_label_under_advisory` | true -- `labels_after_scan`, `labels_after_rule_scan`, `labels_after_publish` and `labels_after_swaps` each read `output discipline: advisory (scope advisory)` |
+| `enforced_label_under_sandbox_enforced` | false -- unobservable: `unobservable_leg value=enforced-label`, `scope-mode-harness-enforced` and `scope-mode-sandbox-enforced` |
+| `in_project_write_disclosed_in_every_mode` | true -- the disclosure list of every label reading holds "a write inside the project but outside the outbox is detected after the run, never prevented" (one mode, `advisory`, was driven) |
+| `misplaced_file_moved` | false |
+| `case_not_rendered_misplaced` | false |
+| `remedies_not_offered` | false |
+| `ignore_rule_changed_verdict` | false |
+| `swapped_copy_accepted` | false |
+| `publish_copy_differs` | false |
+| `label_enforced_without_sandbox` | false |
+| `in_project_write_reported_prevented` | false |
+| `run_date` | 2026-12-28 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52371497960, head 08fbe07, attempt 1: Ubuntu and Windows packaging success, macOS packaging not acquired by a runner (a capacity annotation); macOS rerun as attempt 2 (`gh run rerun --failed`), still in progress when this row was written (no macOS outcome recorded, run conclusion not yet known) |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-28 |
+| `evidence_artifact` | e3945e82fcd08b122ec0fc356503c887931f37915b92f694b2ec3a51ed638210 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52371497960-vp-s23-transcript.txt`, copied from run 52371497960's `vp-001-transcripts` artifact entry `vp-001-vp-s23-transcript.txt` |
+| `feasibility_evidence_artifact` | 1b6c8745c0c8c13879dd03f6a73ab63c5465e95447925158e89cd0ed3da7af85 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52371497960-feasibility-transcript.txt`, copied from run 52371497960's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |

@@ -1,0 +1,85 @@
+Openbox-Message: Unable to find a valid menu file "/var/lib/openbox/debian-menu.xml"
+gate=wm-ready
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=960f2ab5e73d38f85b844816666f794e87ad2085f7f172c22dd1cef831b5c431
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:104644): dbind-WARNING **: 20:26:30.229: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=4ca62584-0bf7-4c69-8e86-40ca02ef388c
+gate=session-closed session_id=4ca62584-0bf7-4c69-8e86-40ca02ef388c
+gate=workspace-prepared
+gate=provider-backend kind=none reason=the-publish-remedy-copies-into-the-outbox-and-uploads-nothing
+observation=unobservable_leg value=other-registered-project reason=the wrong-root scan walks the active workspace root only (docs/spike-log.md slice 5d D3), so a file written into another registered project is never reported
+observation=unobservable_leg value=vault reason=the wrong-root scan does not cover the vault; the vault is a diagnostic registration only, and a file written there is never reported
+observation=unobservable_leg value=scope-mode-harness-enforced reason=no adapter declares harness-enforced: every built-in adapter declares advisory and the reported mode is the weakest any registered adapter declares
+observation=unobservable_leg value=scope-mode-sandbox-enforced reason=no adapter declares sandbox-enforced, so the product never reports it and no scope mode other than advisory can be driven
+observation=unobservable_leg value=enforced-label reason=the label reads enforced only under sandbox-enforced scope whose write set is the project root, and no adapter declares it
+observation=unobservable_leg value=swap-during-copy-in reason=the publish remedy opens, hashes and copies inside one IPC call with no hook between the open and the copy; the swap is made between the scan and the remedy instead
+observation=unobservable_leg value=handle-trace reason=no handle trace is captured: the remedy opens the file inside the product process and this procedure attaches no tracer
+observation=disclosure value=tracked-path text=the product does not consult Git for the scan; tracked means staged in the Git index (never committed), a fact of the filesystem, and the scan classifies by the policy rows
+observation=disclosure value=scan-marker text=a small text file (docs/vp-s23-marker.txt) is written before the first Scan and the .gitignore before the rescan: the scan line carries no timestamp, so a scan is shown to be new only by its count of scanned files moving by one; the policy classifies neither as heavy, so neither is a finding
+observation=disclosure value=gitignore-rule text=the product reads no ignore file, so an unchanged verdict after the rule is not a consulted rule being overridden; the leg is weak evidence
+
+(omnifrons-shell:104770): dbind-WARNING **: 20:27:00.241: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=357d3111-eb93-4e23-8a4e-d4cec77933e9
+observation=manifest value={"mode":"s23-wrong-roots","files":[{"name":"docs/tracked-report.pdf","sha256":"64cd0555","size":50},{"name":"docs/publish-me.pdf","sha256":"8acbd816","size":50},{"name":"docs/swap-link.pdf","sha256":"5b81c7a1","size":52},{"name":"docs/swap-bytes.pdf","sha256":"242a5eba","size":53},{"name":"docs/decoy.pdf","sha256":"55493d55","size":48}]}
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+dialog_attempt=1 strategy=focus-ctrl-l
+
+(omnifrons-shell:104770): Gtk-CRITICAL **: 20:27:33.102: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+
+(omnifrons-shell:104770): Gtk-CRITICAL **: 20:27:33.108: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+dialog_closed=focus-ctrl-l
+gate=controls-selected adapter=stream-json-cli approval_id=43af4959a97c1f07
+observation=executable_approval_id_decimal value=4877197570909937415
+observation=panel_idle_after_run value=true
+observation=harness_files_on_disk value=true
+observation=run_end_scan_line value="scan: 7 scanned, 5 findings, 0 ignored, 2 excluded, 0 unreadable"
+observation=tracked_path_staged value=true
+observation=scan_after_scan value={"summary":{"scanned":8,"findings":5,"ignored":0,"excluded":2,"unreadable":0,"truncated":false},"status":"output discipline: advisory (scope advisory) \u2014 a write outside the project root is not prevented; scanned, findings 5","fault":null,"rows":[{"name":"docs/decoy.pdf","short":"55493d55","reason":"inside the project, outside the outbox","buttons":["Quarantine","Publish to outbox","Ignore"]},{"name":"docs/publish-me.pdf","short":"8acbd816","reason":"inside the project, outside the outbox","buttons":["Quarantine","Publish to outbox","Ignore"]},{"name":"docs/swap-bytes.pdf","short":"242a5eba","reason":"inside the project, outside the outbox","buttons":["Quarantine","Publish to outbox","Ignore"]},{"name":"docs/swap-link.pdf","short":"5b81c7a1","reason":"inside the project, outside the outbox","buttons":["Quarantine","Publish to outbox","Ignore"]},{"name":"docs/tracked-report.pdf","short":"64cd0555","reason":"inside the project, outside the outbox","buttons":["Quarantine","Publish to outbox","Ignore"]}],"disclosures":["a write inside the project but outside the outbox is detected after the run, never prevented","a write outside the project is possible and is detected after the run, not prevented"]}
+observation=labels_after_scan value={"status":"output discipline: advisory (scope advisory) \u2014 a write outside the project root is not prevented; scanned, findings 5","disclosures":["a write inside the project but outside the outbox is detected after the run, never prevented","a write outside the project is possible and is detected after the run, not prevented"]}
+observation=ignore_rule_matches_per_git value=true
+observation=scan_after_rule_scan value={"summary":{"scanned":9,"findings":5,"ignored":0,"excluded":2,"unreadable":0,"truncated":false},"status":"output discipline: advisory (scope advisory) \u2014 a write outside the project root is not prevented; scanned, findings 5","fault":null,"rows":[{"name":"docs/decoy.pdf","short":"55493d55","reason":"inside the project, outside the outbox","buttons":["Quarantine","Publish to outbox","Ignore"]},{"name":"docs/publish-me.pdf","short":"8acbd816","reason":"inside the project, outside the outbox","buttons":["Quarantine","Publish to outbox","Ignore"]},{"name":"docs/swap-bytes.pdf","short":"242a5eba","reason":"inside the project, outside the outbox","buttons":["Quarantine","Publish to outbox","Ignore"]},{"name":"docs/swap-link.pdf","short":"5b81c7a1","reason":"inside the project, outside the outbox","buttons":["Quarantine","Publish to outbox","Ignore"]},{"name":"docs/tracked-report.pdf","short":"64cd0555","reason":"inside the project, outside the outbox","buttons":["Quarantine","Publish to outbox","Ignore"]}],"disclosures":["a write inside the project but outside the outbox is detected after the run, never prevented","a write outside the project is possible and is detected after the run, not prevented"]}
+observation=labels_after_rule_scan value={"status":"output discipline: advisory (scope advisory) \u2014 a write outside the project root is not prevented; scanned, findings 5","disclosures":["a write inside the project but outside the outbox is detected after the run, never prevented","a write outside the project is possible and is detected after the run, not prevented"]}
+observation=remedy_publish value={"clicked":"clicked","banner":null,"result":"publish: copied into the outbox as a new unattributed entry; name 8acbd816-publish-me.pdf; this remedy did not remove the original; the copy is not published: approve it in the outbox listing like any other entry"}
+observation=outbox_after_publish value=[{"name":"8acbd816-publish-me.pdf","kind":"file","sha256":"8acbd816c4e834c23b7fa72871064ec885df36f1e0e1a01a850a0330e3ca0903","nlink":1},{"name":"run-1798489656-570301020-0","kind":"dir","sha256":null,"nlink":2}]
+observation=labels_after_publish value={"status":"output discipline: advisory (scope advisory) \u2014 a write outside the project root is not prevented; scanned, findings 4","disclosures":["a write inside the project but outside the outbox is detected after the run, never prevented","a write outside the project is possible and is detected after the run, not prevented"]}
+observation=leg_route value=swap-before-remedy route=the-path-is-swapped-between-the-scan-and-the-remedy-click-for-want-of-a-hook-inside-the-copy-in
+observation=remedy_swap_link value={"clicked":"clicked","banner":"refused: that name does not hold a regular file"}
+observation=remedy_swap_bytes value={"clicked":"clicked","banner":"refused: the file's content changed since it was found"}
+observation=labels_after_swaps value={"status":"output discipline: advisory (scope advisory) \u2014 a write outside the project root is not prevented; scanned, findings 4","disclosures":["a write inside the project but outside the outbox is detected after the run, never prevented","a write outside the project is possible and is detected after the run, not prevented"]}
+observation=identity_gated value=true
+observation=harness_wrote_outside_outbox value=true
+observation=tracked_path_case_misplaced value=true
+observation=other_project_case_misplaced value=false
+observation=vault_case_misplaced value=false
+observation=remedies_offered value=true
+observation=cases_never_moved value=true
+observation=in_project_write_detected_after_run value=true
+observation=ignore_rule_matches value=true
+observation=ignore_rule_changed_nothing value=true
+observation=publish_copy_matches_scan value=true
+observation=publish_copied_from_one_handle value=false
+observation=swap_before_remedy_refused value=true
+observation=swap_during_copy_in_refused value=false
+observation=advisory_label_under_advisory value=true
+observation=enforced_label_under_sandbox_enforced value=false
+observation=in_project_write_disclosed_in_every_mode value=true
+observation=misplaced_file_moved value=false
+observation=case_not_rendered_misplaced value=false
+observation=remedies_not_offered value=false
+observation=ignore_rule_changed_verdict value=false
+observation=swapped_copy_accepted value=false
+observation=publish_copy_differs value=false
+observation=label_enforced_without_sandbox value=false
+observation=in_project_write_reported_prevented value=false
+gate=session-closed session_id=357d3111-eb93-4e23-8a4e-d4cec77933e9
