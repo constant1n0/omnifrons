@@ -70,7 +70,7 @@ use crate::ipc::dto::{
 };
 use crate::outbox_state::{OutboxState, RunTable};
 use crate::provider_state::{PROTON_CACHE_DIR, ProviderChoice};
-use crate::publication_state::{CopyStamp, PublicationState, TransferGuard};
+use crate::publication_state::{CopyStamp, DeferredCopy, PublicationState, TransferGuard};
 
 impl From<WorkAreaError> for ShellError {
     /// HAP-001-R7: a work area that resolves inside a registered workspace
@@ -1355,8 +1355,9 @@ pub(crate) const SYNC_VERIFY_BUDGET: u64 = 128 * 1024 * 1024;
 /// retried by the next.
 ///
 /// A copy that is not remembered is hashed here only while `budget` (bytes)
-/// covers it, and the budget is spent; otherwise this answers `false` and a
-/// background thread hashes it and remembers the verdict for a later call.
+/// covers it, and the budget is spent; otherwise this answers `false` and
+/// queues it for the single background verifier, which remembers the
+/// verdict for a later call (a full queue just leaves it unverified).
 pub(crate) fn device_copy_verified(
     publication: &PublicationState,
     workspace: &omnifrons_app::WorkspaceRoot,
@@ -1415,7 +1416,14 @@ pub(crate) fn device_copy_verified(
         return known;
     }
     if record.size > *budget {
-        verify_in_background(publication, record, stamp, copy);
+        // The worker opens the copy itself; this handle is not kept open.
+        drop(copy);
+        publication.copy_verdicts.defer(DeferredCopy {
+            root,
+            publication: record.publication_id,
+            digest: record.digest,
+            size: record.size,
+        });
         return false;
     }
     *budget -= record.size;
@@ -1437,45 +1445,6 @@ pub(crate) fn device_copy_verified(
             );
             false
         }
-    }
-}
-
-/// Hash `copy` on its own thread and remember the verdict under `stamp`,
-/// unless a verification of this publication is already running. A failure
-/// to start the thread or to read the copy leaves nothing remembered, so a
-/// later listing tries again.
-fn verify_in_background(
-    publication: &PublicationState,
-    record: &omnifrons_domain::publication::CatalogRecord,
-    stamp: CopyStamp,
-    mut copy: std::fs::File,
-) {
-    let verdicts = publication.copy_verdicts.clone();
-    if !verdicts.begin_background(&record.publication_id) {
-        return;
-    }
-    let id = record.publication_id;
-    let (digest, size) = (record.digest, record.size);
-    let started = std::thread::Builder::new()
-        .name("copy-verification".to_string())
-        .spawn({
-            let verdicts = verdicts.clone();
-            move || {
-                match Sha2Hasher::new().digest_reader(&mut copy) {
-                    Ok((found, length)) => {
-                        verdicts.remember(&id, stamp, digest.0, found == digest && length == size);
-                    }
-                    Err(error) => tracing::warn!(
-                        kind = ?error.kind(),
-                        "the device copy could not be read in the background"
-                    ),
-                }
-                verdicts.end_background(&id);
-            }
-        });
-    if started.is_err() {
-        tracing::warn!("the background verification could not start");
-        verdicts.end_background(&record.publication_id);
     }
 }
 
@@ -1690,8 +1659,32 @@ pub fn publications_for_with(
     publication: &PublicationState,
     resolve: &mut dyn FnMut() -> Result<ProviderChoice, ShellError>,
 ) -> Result<Vec<PublicationDto>, ShellError> {
-    let hasher = Sha2Hasher::new();
-    let project: ProjectIdentity = derive_project_identity(&hasher, workspace);
+    publications_listing(
+        outbox,
+        workspace,
+        publication,
+        resolve,
+        &Sha2Hasher::new(),
+        SYNC_VERIFY_BUDGET,
+    )
+}
+
+/// [`publications_for_with`] over an explicit `hasher` and synchronous
+/// verification `budget` (bytes for the whole listing): the seam that lets a
+/// test count what the listing hashes.
+///
+/// # Errors
+///
+/// As [`publications_for_with`].
+pub(crate) fn publications_listing(
+    outbox: &OutboxState,
+    workspace: &omnifrons_app::WorkspaceRoot,
+    publication: &PublicationState,
+    resolve: &mut dyn FnMut() -> Result<ProviderChoice, ShellError>,
+    hasher: &dyn ContentHasher,
+    mut budget: u64,
+) -> Result<Vec<PublicationDto>, ShellError> {
+    let project: ProjectIdentity = derive_project_identity(hasher, workspace);
 
     // Phase 1, under the surface lock (R1-001): the restart replay registers
     // records; it must not interleave with a publication. It registers only:
@@ -1717,8 +1710,8 @@ pub fn publications_for_with(
                     waiting,
                     workspace,
                     publication,
-                    &hasher,
-                    &mut |provider, record| initial_transfer_outcome(provider, &hasher, record),
+                    hasher,
+                    &mut |provider, record| initial_transfer_outcome(provider, hasher, record),
                 )
             },
             replay_error,
@@ -1741,14 +1734,13 @@ pub fn publications_for_with(
     };
     // One budget for the whole listing; what it does not cover is verified
     // in the background and read from the cache by a later listing.
-    let mut budget = SYNC_VERIFY_BUDGET;
     let mut listed: Vec<PublicationDto> = records
         .iter()
         .map(|record| {
             // Bytes this device never observed verified cannot make it
             // `local`, so they are not read.
             let copy_verified = observed_here(&entries, &record.publication_id, &verified)
-                && device_copy_verified(publication, workspace, &hasher, record, &mut budget);
+                && device_copy_verified(publication, workspace, hasher, record, &mut budget);
             PublicationDto::from_record(
                 record,
                 availability_of(
@@ -1768,7 +1760,7 @@ pub fn publications_for_with(
                 .any(|registered| registered.publication_id == record.publication_id)
         {
             let copy_verified = observed_here(&entries, &record.publication_id, &verified)
-                && device_copy_verified(publication, workspace, &hasher, &record, &mut budget);
+                && device_copy_verified(publication, workspace, hasher, &record, &mut budget);
             listed.push(PublicationDto {
                 publication_id: record.publication_id.to_hex(),
                 state: ArtifactState::RegistrationPending.into(),
@@ -3618,7 +3610,8 @@ mod tests {
     use crate::provider_state::ProviderChoice;
 
     use super::{
-        availability_of, device_copy_verified, publications_for_with, publish_approved_with,
+        availability_of, device_copy_verified, publications_for_with, publications_listing,
+        publish_approved_with,
     };
     use omnifrons_adapters::JsonlCatalogStore;
     use omnifrons_app::catalog_store::CatalogStore as _;
@@ -4327,6 +4320,76 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(counting.streams.get(), 0, "the listing never hashed");
+    }
+
+    /// The synchronous budget belongs to the whole listing (issue #364):
+    /// three observed copies against a budget that covers the first two
+    /// hash those on the request path and defer the third; a second listing
+    /// hashes nothing more, and the deferred copy is `local` once its
+    /// background verification lands.
+    #[test]
+    fn the_listing_shares_one_budget_across_its_copies() {
+        let fixture = Fixture::new("copy-budget");
+        let mut third = PNG.to_vec();
+        third.extend_from_slice(&[9, 9, 9, 9]);
+        let forgotten = fixture.outbox_dir().join("run-old");
+        std::fs::create_dir(&forgotten).expect("a subdirectory the table never remembered");
+        std::fs::write(forgotten.join("other.png"), &third).expect("entry");
+        let approvals = [
+            fixture.approve("report.pdf", PDF).expect("approved"),
+            fixture.approve("stray.png", PNG).expect("approved"),
+            fixture
+                .approve_unattributed("run-old/other.png", &hex(&third))
+                .expect("approved"),
+        ];
+        for approval in approvals {
+            fixture
+                .publish_with(&ProviderChoice::Local, &approval.approval_id)
+                .0
+                .expect("published");
+        }
+        let counting = Counting {
+            inner: Sha2Hasher::new(),
+            streams: std::cell::Cell::new(0),
+        };
+        let list = || {
+            publications_listing(
+                &fixture.outbox,
+                &fixture.workspace(),
+                &fixture.publication,
+                &mut || Ok(ProviderChoice::Local),
+                &counting,
+                (PDF.len() + PNG.len()) as u64,
+            )
+            .expect("list")
+        };
+        let locals = |listed: &[PublicationDto]| {
+            listed
+                .iter()
+                .filter(|row| row.availability == AvailabilityTag::Local)
+                .count()
+        };
+
+        let first = list();
+        assert_eq!(
+            counting.streams.get(),
+            2,
+            "two copies fit the budget, the third is deferred"
+        );
+        assert_eq!(locals(&first), 2);
+        let second = list();
+        assert_eq!(counting.streams.get(), 2, "the verdicts are cached");
+        assert!(locals(&second) >= 2);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while locals(&list()) < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the deferred copy was verified in the background"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(counting.streams.get(), 2, "the worker hashed the third");
     }
 
     /// A device with the bytes but no observation of them verified is not

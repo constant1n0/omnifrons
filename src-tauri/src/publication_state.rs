@@ -23,9 +23,14 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
+use omnifrons_adapters::{LocalDirBlobStore, Sha2Hasher};
+use omnifrons_app::blob_store::BlobStoreError;
+use omnifrons_app::content_hasher::ContentHasher as _;
+use omnifrons_domain::executable::Sha256Digest;
 use omnifrons_domain::publication::PublicationIdentity;
 
 use crate::provider_state::VerifiedCopiesStore;
@@ -79,21 +84,101 @@ struct CopyVerdict {
     matched: bool,
 }
 
+/// How many device copies may wait for the background verifier. A copy
+/// that finds the queue full is simply not verified this time.
+const BACKGROUND_QUEUE: usize = 16;
+
+type VerdictMap = Arc<Mutex<HashMap<String, CopyVerdict>>>;
+
+/// A device copy the listing had no budget to hash: where it is and what it
+/// must hash to.
+#[derive(Debug)]
+pub struct DeferredCopy {
+    /// The canonical device asset path holding the copy.
+    pub root: PathBuf,
+    /// The publication the copy belongs to.
+    pub publication: PublicationIdentity,
+    /// The record's digest.
+    pub digest: Sha256Digest,
+    /// The record's size.
+    pub size: u64,
+}
+
+/// The right to verify one publication's copy in the background, released
+/// on drop: also when the verifier panics, so a panic never leaves a
+/// publication unverifiable until restart.
+#[derive(Debug)]
+pub struct CopyClaim {
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for CopyClaim {
+    fn drop(&mut self) {
+        crate::lock_recovery::lock(&self.in_flight, "copy_verdicts_in_flight").remove(&self.key);
+    }
+}
+
+/// One queued verification; its claim is released wherever it ends.
+struct Job {
+    copy: DeferredCopy,
+    _claim: CopyClaim,
+}
+
 /// This process's memory of which device copies verified by digest, so a
 /// listing hashes a heavy asset only when its file's identity changed
 /// (HAP-001-R27, issue #364). Only a verdict is remembered, never a path
 /// outside the process, and nothing here is an observation that survives a
-/// restart. Clones share one memory: a background verification records its
-/// verdict through its own clone.
-#[derive(Debug, Clone, Default)]
+/// restart.
+///
+/// Copies a listing has no budget to hash go to one long-lived worker
+/// through a bounded, deduplicated queue: never a thread per copy, never
+/// more than one open device copy at a time, and a full queue just means
+/// "not verified this time". Clones share one memory.
+#[derive(Debug, Clone)]
 pub struct CopyVerdicts {
-    verdicts: Arc<Mutex<HashMap<String, CopyVerdict>>>,
-    /// The publications a background verification is running for, so a
-    /// second listing does not start a second hash of the same copy.
+    verdicts: VerdictMap,
+    /// The publications queued or being verified, so a second listing does
+    /// not queue the same copy twice.
     in_flight: Arc<Mutex<HashSet<String>>>,
+    /// The queue's sending side, once the worker was started. The worker
+    /// ends when the last clone of this memory is dropped.
+    worker: Arc<Mutex<Option<SyncSender<Job>>>>,
+    queue: usize,
+    #[cfg(test)]
+    workers: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    gate: Arc<Mutex<()>>,
+}
+
+impl std::fmt::Debug for Job {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Job")
+    }
+}
+
+impl Default for CopyVerdicts {
+    fn default() -> Self {
+        Self::with_queue(BACKGROUND_QUEUE)
+    }
 }
 
 impl CopyVerdicts {
+    /// A memory whose background queue holds `queue` copies.
+    #[must_use]
+    pub fn with_queue(queue: usize) -> Self {
+        Self {
+            verdicts: Arc::default(),
+            in_flight: Arc::default(),
+            worker: Arc::default(),
+            queue,
+            #[cfg(test)]
+            workers: Arc::default(),
+            #[cfg(test)]
+            gate: Arc::default(),
+        }
+    }
+
     /// The remembered verdict for `publication` when its copy still has
     /// `stamp` and the verdict was reached against `digest`; `None` when the
     /// copy must be hashed again.
@@ -121,28 +206,90 @@ impl CopyVerdicts {
         digest: [u8; 32],
         matched: bool,
     ) {
-        crate::lock_recovery::lock(&self.verdicts, "copy_verdicts").insert(
-            publication.to_hex(),
-            CopyVerdict {
-                stamp,
-                digest,
-                matched,
-            },
-        );
+        remember_into(&self.verdicts, publication, stamp, digest, matched);
     }
 
-    /// Claim the background verification of `publication`: `false` when one
-    /// is already running for it.
+    /// Claim `publication`'s background verification: `None` when one is
+    /// already queued or running for it. Dropping the claim releases it.
     #[must_use]
-    pub fn begin_background(&self, publication: &PublicationIdentity) -> bool {
+    pub fn claim(&self, publication: &PublicationIdentity) -> Option<CopyClaim> {
+        let key = publication.to_hex();
         crate::lock_recovery::lock(&self.in_flight, "copy_verdicts_in_flight")
-            .insert(publication.to_hex())
+            .insert(key.clone())
+            .then(|| CopyClaim {
+                in_flight: Arc::clone(&self.in_flight),
+                key,
+            })
     }
 
-    /// Release the claim [`Self::begin_background`] made.
-    pub fn end_background(&self, publication: &PublicationIdentity) {
-        crate::lock_recovery::lock(&self.in_flight, "copy_verdicts_in_flight")
-            .remove(&publication.to_hex());
+    /// Queue `copy` for the background worker, starting it on first use.
+    /// `false` when the copy is already queued, the queue is full, or the
+    /// worker could not start: it is not verified this time, nothing is
+    /// held, and the caller never waits.
+    pub fn defer(&self, copy: DeferredCopy) -> bool {
+        let Some(claim) = self.claim(&copy.publication) else {
+            return false;
+        };
+        let sender = {
+            let mut worker = crate::lock_recovery::lock(&self.worker, "copy_verdicts_worker");
+            if worker.is_none() {
+                *worker = self.start_worker();
+            }
+            worker.clone()
+        };
+        let Some(sender) = sender else {
+            return false;
+        };
+        match sender.try_send(Job {
+            copy,
+            _claim: claim,
+        }) {
+            Ok(()) => true,
+            // The refused job is dropped here, and its claim with it.
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Disconnected(_)) => {
+                *crate::lock_recovery::lock(&self.worker, "copy_verdicts_worker") = None;
+                false
+            }
+        }
+    }
+
+    fn start_worker(&self) -> Option<SyncSender<Job>> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(self.queue);
+        let verdicts = Arc::clone(&self.verdicts);
+        #[cfg(test)]
+        let gate = Arc::clone(&self.gate);
+        let started = std::thread::Builder::new()
+            .name("copy-verification".to_string())
+            .spawn(move || {
+                run_worker(
+                    &receiver,
+                    &verdicts,
+                    #[cfg(test)]
+                    &gate,
+                );
+            });
+        if started.is_err() {
+            tracing::warn!("the background verification could not start");
+            return None;
+        }
+        #[cfg(test)]
+        self.workers
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(sender)
+    }
+
+    /// How many workers this memory started: for tests that assert one.
+    #[cfg(test)]
+    pub fn workers_started(&self) -> usize {
+        self.workers.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A lock the worker takes before each job: for tests that hold it to
+    /// keep the queue full.
+    #[cfg(test)]
+    pub fn worker_gate(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.gate)
     }
 
     /// Whether no verdict is remembered: for tests that assert nothing was
@@ -150,6 +297,75 @@ impl CopyVerdicts {
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         crate::lock_recovery::lock(&self.verdicts, "copy_verdicts").is_empty()
+    }
+}
+
+fn remember_into(
+    verdicts: &VerdictMap,
+    publication: &PublicationIdentity,
+    stamp: CopyStamp,
+    digest: [u8; 32],
+    matched: bool,
+) {
+    crate::lock_recovery::lock(verdicts, "copy_verdicts").insert(
+        publication.to_hex(),
+        CopyVerdict {
+            stamp,
+            digest,
+            matched,
+        },
+    );
+}
+
+/// The worker: one job at a time, so one open device copy at a time. A
+/// panic in a job is contained, and its claim is released by the unwind.
+fn run_worker(receiver: &Receiver<Job>, verdicts: &VerdictMap, #[cfg(test)] gate: &Mutex<()>) {
+    while let Ok(job) = receiver.recv() {
+        #[cfg(test)]
+        let _held = crate::lock_recovery::lock(gate, "copy_verdicts_gate");
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            verify_deferred(&job.copy, verdicts);
+        }));
+        if outcome.is_err() {
+            tracing::warn!("a background verification panicked; the copy is not verified");
+        }
+    }
+}
+
+/// Hash one deferred copy from its own handle and remember the verdict
+/// under the identity that handle reports.
+fn verify_deferred(copy: &DeferredCopy, verdicts: &VerdictMap) {
+    let mut file = match LocalDirBlobStore::open_device_copy(&copy.root, &copy.publication) {
+        Ok(file) => file,
+        Err(BlobStoreError::NotFound) => return,
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                "the device copy could not be opened in the background"
+            );
+            return;
+        }
+    };
+    let Ok(metadata) = file.metadata() else {
+        tracing::warn!("the device copy could not be inspected in the background");
+        return;
+    };
+    if metadata.len() != copy.size {
+        return;
+    }
+    let stamp = CopyStamp::of(&copy.root, &metadata);
+    match Sha2Hasher::new().digest_reader(&mut file) {
+        Ok((found, length)) => remember_into(
+            verdicts,
+            &copy.publication,
+            stamp,
+            copy.digest.0,
+            found == copy.digest && length == copy.size,
+        ),
+        Err(error) => tracing::warn!(
+            kind = ?error.kind(),
+            "the device copy could not be read in the background"
+        ),
     }
 }
 
@@ -482,5 +698,90 @@ mod tests {
         assert_eq!(report.removed, 0);
         assert_eq!(report.failures, 0);
         assert!(fifo.exists(), "the owned FIFO remains");
+    }
+
+    // -- the background verifier (issue #364) --
+
+    fn deferred(n: u8) -> super::DeferredCopy {
+        super::DeferredCopy {
+            root: std::path::PathBuf::from("/nonexistent/omnifrons-copy-verifier"),
+            publication: PublicationIdentity(omnifrons_domain::executable::Sha256Digest([n; 32])),
+            digest: omnifrons_domain::executable::Sha256Digest([0; 32]),
+            size: 1,
+        }
+    }
+
+    fn settled(verdicts: &super::CopyVerdicts, ids: &[u8]) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        for n in ids {
+            let id = PublicationIdentity(omnifrons_domain::executable::Sha256Digest([*n; 32]));
+            while verdicts.claim(&id).is_none() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the claim was released"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// A claim is released when its holder panics, so a panic while hashing
+    /// or remembering cannot leave a publication unverifiable until restart.
+    #[test]
+    fn a_claim_is_released_when_its_holder_panics() {
+        let verdicts = super::CopyVerdicts::default();
+        let id = PublicationIdentity(omnifrons_domain::executable::Sha256Digest([1; 32]));
+        let claim = verdicts.claim(&id).expect("claimed");
+        assert!(verdicts.claim(&id).is_none(), "one claim per publication");
+        let holder = std::thread::spawn(move || {
+            let _claim = claim;
+            panic!("hashing panicked");
+        });
+        assert!(holder.join().is_err());
+        assert!(verdicts.claim(&id).is_some(), "released by the unwind");
+    }
+
+    /// Background verification is one worker, however many copies are
+    /// deferred: never a thread per copy.
+    #[test]
+    fn deferred_copies_share_one_worker() {
+        let verdicts = super::CopyVerdicts::with_queue(4);
+        for n in 0..40 {
+            let _ = verdicts.defer(deferred(n));
+        }
+        settled(&verdicts, &(0..40).collect::<Vec<u8>>());
+        assert_eq!(verdicts.workers_started(), 1);
+    }
+
+    /// The queue is bounded: with the worker held, only the queue and the
+    /// one job in hand are accepted, the rest are refused at once with
+    /// their claims released, and nothing blocks.
+    #[test]
+    fn a_full_queue_refuses_a_copy_without_blocking() {
+        let verdicts = super::CopyVerdicts::with_queue(1);
+        let gate = verdicts.worker_gate();
+        let held = gate.lock().expect("gate");
+        let mut accepted = Vec::new();
+        let mut refused = Vec::new();
+        for n in 0..6u8 {
+            if verdicts.defer(deferred(n)) {
+                accepted.push(n);
+            } else {
+                refused.push(n);
+            }
+        }
+        assert!(
+            (1..=2).contains(&accepted.len()),
+            "queue of 1 plus the job in hand, got {accepted:?}"
+        );
+        for n in &refused {
+            let id = PublicationIdentity(omnifrons_domain::executable::Sha256Digest([*n; 32]));
+            assert!(
+                verdicts.claim(&id).is_some(),
+                "a refused copy holds no claim"
+            );
+        }
+        drop(held);
+        settled(&verdicts, &accepted);
     }
 }
