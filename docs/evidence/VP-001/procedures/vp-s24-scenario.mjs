@@ -608,14 +608,22 @@ async function awaitProviderCalls(label, held) {
 
 // -- The publication of the fixture entry, and the page readings between steps. --
 
-/** Starts one run of the fixture and waits for its candidate row; returns a blocker name or `null`. */
-async function startRun({ baseUrl, sessionId, entry }) {
+/**
+ * Starts one run of the fixture and waits for its candidate row; returns a
+ * blocker name or `null`. The adapter and approval choices live in the
+ * renderer's state, which a reload resets, so Start is only clicked once it is
+ * read enabled (a disabled Start would otherwise look like a run that never
+ * produced a candidate: the first VP-S24 evidence run's `candidates-timeout`).
+ */
+export async function startRun({ baseUrl, sessionId, entry, startReadyMs = STEP_TIMEOUT_MS }) {
   const script = (source, args = []) => withDeadline(executeScript(baseUrl, sessionId, source, args), 'script');
   const prompt = await waitForElement(baseUrl, sessionId, 'css selector', '#agent-prompt', ELEMENT_READY_TIMEOUT_MS);
   if (prompt === null) return 'prompt-not-found';
   await sendKeysToElement(baseUrl, sessionId, prompt, PROMPT);
   const startButton = await waitForElement(baseUrl, sessionId, 'xpath', `${AGENT_SECTION}//button[text()='Start']`, ELEMENT_READY_TIMEOUT_MS);
   if (startButton === null) return 'start-button-not-found';
+  const startReady = await pollUntil(async () => ((await script(START_STATE_SCRIPT))?.startDisabled === false ? true : null), startReadyMs);
+  if (startReady === null) return 'start-button-disabled';
   await clickElement(baseUrl, sessionId, startButton);
   const inventory = await pollKeepingLast({
     read: () => script(CANDIDATE_ROWS_SCRIPT),
@@ -969,8 +977,6 @@ async function restartAndKillAfterRegistration({ ctx, baseUrl, sessionId, worksp
 async function repeatThenResume({ ctx, baseUrl, sessionId, fixturePath, workspaceDir }) {
   const opened = await openWorkspace({ baseUrl, sessionId, workspaceDir, label: 'restart_2' });
   if (opened !== null) return void (ctx.blocker = opened);
-  const controls = await selectControls({ baseUrl, sessionId, fixturePath });
-  if (controls.blocker !== undefined) return void (ctx.blocker = controls.blocker);
   const { entry } = ctx;
   const record = () => recordOf(readCatalogLines(workspaceDir), entry.sha256);
 
@@ -979,7 +985,10 @@ async function repeatThenResume({ ctx, baseUrl, sessionId, fixturePath, workspac
   ctx.catalogStates.push(catalogStateOf(workspaceDir, ctx.publicationId));
   emitObservation('restart_2_row', asciiJson(entryIn(ctx, restarted, record())));
 
-  // The repeated publish request, for the same bytes.
+  // The repeated publish request, for the same bytes. The snapshot reloaded the
+  // page, which resets the adapter and approval choices: select them again.
+  const controls = await selectControls({ baseUrl, sessionId, fixturePath });
+  if (controls.blocker !== undefined) return void (ctx.blocker = controls.blocker);
   const blocker = await startRun({ baseUrl, sessionId, entry });
   if (blocker !== null) return void (ctx.blocker = blocker);
   const repeated = await publishFile({ baseUrl, sessionId, entry }).catch((error) => ({ status: `error: ${error instanceof Error ? error.message : String(error)}`, finalCell: null, banner: null, transcript: null }));

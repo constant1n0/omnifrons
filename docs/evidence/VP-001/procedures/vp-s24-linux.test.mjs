@@ -363,3 +363,40 @@ test('listFiles walks a store and answers null for one that cannot be read; matc
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// -- startRun against a fake WebDriver: a Start button the renderer keeps disabled is a blocker of its own. --
+
+const { startRun } = await import(new URL('./vp-s24-scenario.mjs', import.meta.url));
+
+function startFakePage({ startDisabled }) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => (body += chunk));
+    req.on('end', () => {
+      requests.push(`${req.method} ${req.url} ${body.includes('startDisabled') ? 'start-state' : ''}`.trim());
+      let value = null;
+      if (req.url.endsWith('/element')) value = { 'element-6066-11e4-a52e-4f735466cecf': 'el-1' };
+      else if (body.includes('startDisabled')) value = { startDisabled };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ value }));
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolve({ baseUrl: `http://127.0.0.1:${server.address().port}`, requests, close: () => new Promise((done) => server.close(done).closeAllConnections()) });
+    });
+  });
+}
+
+test('startRun does not click a Start button the page reads disabled, and says so', async () => {
+  const page = await startFakePage({ startDisabled: true });
+  try {
+    const blocker = await startRun({ baseUrl: page.baseUrl, sessionId: 's', entry: { sha256: 'a'.repeat(64), name: 'heavy.pdf' }, startReadyMs: 300 });
+    assert.equal(blocker, 'start-button-disabled');
+    assert.ok(page.requests.some((request) => request.endsWith('start-state')), 'the Start state was read');
+    assert.ok(!page.requests.some((request) => request.includes('/click')), 'no click was sent');
+  } finally {
+    await page.close();
+  }
+});
