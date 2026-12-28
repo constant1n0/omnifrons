@@ -52,23 +52,59 @@ export function evaluateOffline(entries) {
   };
 }
 
+/** The button label the product renders for a retry (renderer PublicationList). */
+export const RETRY_LABEL = 'Retry upload';
+const DISABLED_SUFFIX = ' (disabled)';
+
+/**
+ * Label contract between the scenario's "Publication actions" page script and
+ * this module: a button's `text` is its visible label, and the script appends
+ * ` (disabled)` to the label of a button that is disabled (a busy panel).
+ * A disabled button is still offered, so the suffix is stripped here and the
+ * label is compared on its own.
+ */
+export function buttonLabel(text) {
+  const label = typeof text === 'string' ? text : '';
+  return label.endsWith(DISABLED_SUFFIX) ? label.slice(0, -DISABLED_SUFFIX.length) : label;
+}
+
 /**
  * The refusal on the second entry: its row says `failed`, its Catalog
  * provider-state line carries a reason, and the surface says the app's fixed
  * sentence for that reason. `actions` are the "Publication actions" list
- * items (`{ text, sentence, buttons }`); an unread list shows neither the
- * presence nor the absence of a Retry button.
+ * items (`{ text, sentence, buttons }`, button labels as `buttonLabel`
+ * reads them); an unread list shows neither the presence nor the absence of
+ * a Retry button. A Retry button that is present but disabled is offered
+ * (`retryable`). `read` says both the row and the list were read.
  */
 export function evaluateRefusal({ entry, catalogReason, actions, entryName }) {
   const failed = entry.read && entry.provider === 'failed';
   const item = Array.isArray(actions) ? (actions.find((candidate) => candidate.text === entryName) ?? null) : null;
-  const hasRetry = item !== null && Array.isArray(item.buttons) && item.buttons.includes('Retry upload');
+  const hasRetry = item !== null && Array.isArray(item.buttons) && item.buttons.some((button) => buttonLabel(button) === RETRY_LABEL);
   const expected = typeof catalogReason === 'string' ? SENTENCE_FOR_REASON[catalogReason] : undefined;
   return {
     rendered: failed && item !== null && expected !== undefined && item.sentence === expected,
     notRetryable: failed && item !== null && !hasRetry,
     retryable: failed && hasRetry,
     falseCompletion: entry.read && entry.provider === 'synced',
+    read: entry.read && Array.isArray(actions),
+  };
+}
+
+/**
+ * Folds the refusal readings of every planned snapshot (the first is the
+ * refusal itself, the rest are the later snapshots of the same entry). The
+ * proof of rendering is the first snapshot's; the proof of "no Retry" needs
+ * every snapshot read, because an unread one shows no absence; each
+ * contradiction needs only its own snapshot.
+ */
+export function foldRefusals(refusals) {
+  const [first] = refusals;
+  return {
+    rendered: first?.rendered === true,
+    notRetryable: first?.notRetryable === true && refusals.every((item) => item.read && !item.retryable),
+    retryable: refusals.some((item) => item.retryable),
+    falseCompletion: refusals.some((item) => item.falseCompletion),
   };
 }
 
@@ -132,13 +168,15 @@ export function evaluateConfirmation({ calls, after, publicationId, remoteSize, 
 /**
  * Every availability cell of every snapshot is in the closed vocabulary and
  * no surface text names another device. `shown` is a hit from what was read;
- * `read` needs every planned snapshot (`expected`) and the texts.
+ * `read` needs every planned snapshot (`expected`), each with at least
+ * `minRows` rows (an empty table is not a read of a vocabulary that should be
+ * on show), and the texts.
  */
-export function evaluateVocabulary({ snapshots, texts, expected = 1 }) {
+export function evaluateVocabulary({ snapshots, texts, expected = 1, minRows = 1 }) {
   const strayCell = snapshots.some((rows) => Array.isArray(rows) && rows.some((cells) => !AVAILABILITY_VOCABULARY.includes(cells[5])));
   const named = Array.isArray(texts) && texts.some((text) => typeof text === 'string' && OTHER_DEVICE.test(text));
   return {
-    read: snapshots.length >= expected && snapshots.every((rows) => Array.isArray(rows)) && Array.isArray(texts) && texts.every((text) => typeof text === 'string'),
+    read: snapshots.length >= expected && snapshots.every((rows) => Array.isArray(rows) && rows.length >= minRows) && Array.isArray(texts) && texts.every((text) => typeof text === 'string'),
     shown: strayCell || named,
   };
 }

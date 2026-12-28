@@ -40,9 +40,11 @@
 //   move on disk is the only route, and the row stays `uncertain` on
 //   `device_path_changed_through_product`. What the product then renders is
 //   still read: HAP-001-R27 and R29 require `unknown` (R29 also names
-//   `relocated-pending-upload`) until the bytes are re-verified; availability
-//   comes from the device's own journal, never from the path, so the
-//   product is expected to keep saying `local` (observed, not assumed);
+//   `relocated-pending-upload`) until the bytes are re-verified; since issue
+//   #364 the product renders `local` only while the device copy verifies by
+//   digest, so it is expected to say `unknown` after the move and `local`
+//   once the root is back (observed, not assumed: `local` after the move is
+//   the contradiction);
 // - "the pending upload resumes": an explicit "Retry upload" after the
 //   directory is moved back (HAP-001-R30: nothing retries silently).
 //
@@ -69,6 +71,7 @@ import {
   evaluateRelocation,
   evaluateSilence,
   evaluateVocabulary,
+  foldRefusals,
   providerStateRecords,
 } from './vp-s25-observations.mjs';
 
@@ -100,7 +103,8 @@ const PROVIDER_CACHE_DIR = 'proton-drive-cache';
 const RELOCATED_SUFFIX = '.vp-s25-relocated';
 const UNREACHABLE_MODE = 'network-error\n';
 const REACHABLE_MODE = '';
-const PUBLISHED_CELL = /^(registered|published-local|registration-pending|provider-synced|integrity-mismatch|duplicate-publication|outbox-escape|outbox-linked|refused) [0-9a-f]{8}$/u;
+/** A terminal Candidates cell: success and refusals alike, so reaching it says only that the row settled, never that it published. */
+const SETTLED_CELL = /^(registered|published-local|registration-pending|provider-synced|integrity-mismatch|duplicate-publication|outbox-escape|outbox-linked|refused) [0-9a-f]{8}$/u;
 
 // -- Page scripts (read-only except the named clicks). --
 
@@ -190,6 +194,8 @@ const ACTION_ITEMS_SCRIPT = `
     text: item.firstElementChild ? item.firstElementChild.textContent.trim() : '',
     sentence: (Array.from(item.querySelectorAll('p')).find((node) => !node.hasAttribute('role')) || { textContent: null }).textContent,
     alert: (item.querySelector('p[role="alert"]') || { textContent: null }).textContent,
+    // Label contract with vp-s25-observations.mjs (buttonLabel): the visible label,
+    // with ' (disabled)' appended for a disabled button (a disabled button is still offered).
     buttons: Array.from(item.querySelectorAll('button')).map((node) => node.textContent.trim() + (node.disabled ? ' (disabled)' : '')),
   }));
 `;
@@ -381,20 +387,39 @@ function readCatalog(workspaceDir) {
   return { lines, records: lines === null ? null : lines.filter((line) => line.event === 'record').map((line) => line.record) };
 }
 
-/** Moves the asset root's directory aside and puts an empty one where it was: the device path now holds none of the bytes. */
-function relocateAssetRoot(appData, assetRootId) {
+/**
+ * Moves the asset root's directory aside and puts an empty one where it was:
+ * the device path now holds none of the bytes. `track` receives the
+ * relocation as soon as the directory has moved, before the replacement is
+ * created, so the caller's `finally` can restore it whatever happens next; if
+ * the replacement cannot be created the move is rolled back here (and `track`
+ * told, `null`), and the error is rethrown.
+ */
+function relocateAssetRoot(appData, assetRootId, track) {
   const original = join(appData, 'asset-roots', assetRootId);
   const moved = `${original}${RELOCATED_SUFFIX}`;
   if (existsSync(moved)) throw new Error('relocation target already exists');
   const mode = statSync(original).mode & 0o777;
   renameSync(original, moved);
-  mkdirSync(original, { mode });
-  return { original, moved };
+  const relocation = { original, moved };
+  track(relocation);
+  try {
+    mkdirSync(original, { mode });
+  } catch (error) {
+    try {
+      restoreAssetRoot(relocation);
+      track(null);
+    } catch {
+      // Still tracked: the caller's `finally` retries the restore and reports a failure.
+    }
+    throw error;
+  }
+  return relocation;
 }
 
-/** Undoes `relocateAssetRoot`; removes only the empty directory this procedure created, so a non-empty one throws and loses nothing. */
+/** Undoes `relocateAssetRoot`; removes only the empty directory this procedure created (when it exists), so a non-empty one throws and loses nothing. */
 function restoreAssetRoot({ original, moved }) {
-  rmdirSync(original);
+  if (existsSync(original)) rmdirSync(original);
   renameSync(moved, original);
 }
 
@@ -403,7 +428,10 @@ function restoreAssetRoot({ original, moved }) {
 /**
  * Approves and publishes one fixture file through the Candidates table:
  * Approve, the typed short digest, Approve publication, Publish. Never throws
- * for a product refusal; the returned `status` says how far it got.
+ * for a product refusal; the returned `status` says how far it got. `settled`
+ * means the row reached a terminal cell, which may be a refusal: the cell
+ * itself (`finalCell`) says which, and the Publications table decides what is
+ * proven.
  */
 async function publishFile({ baseUrl, sessionId, entry }) {
   const call = (label, promise) => withDeadline(promise, label);
@@ -441,9 +469,9 @@ async function publishFile({ baseUrl, sessionId, entry }) {
   if (publishClick === null) return { status: 'publish-click-timeout', finalCell: null };
   const finalCell = await pollUntil(async () => {
     const cell = (await readRows())?.[row.index]?.cells[7] ?? null;
-    return cell !== null && PUBLISHED_CELL.test(cell) ? cell : null;
+    return cell !== null && SETTLED_CELL.test(cell) ? cell : null;
   }, PUBLISH_TIMEOUT_MS);
-  return { status: finalCell === null ? 'publish-timeout' : 'published', finalCell };
+  return { status: finalCell === null ? 'publish-timeout' : 'settled', finalCell };
 }
 
 /**
@@ -486,9 +514,14 @@ async function retryUpload({ baseUrl, sessionId, entryName, settled }) {
   return { status: done.accepted === null ? 'retry-timeout' : 'retried' };
 }
 
-/** Samples the calls log, waits an idle window, and samples again: no click, no reload in between. */
-async function idleWindow(cacheDir) {
-  const before = callCount(cacheDir);
+/**
+ * Waits an idle window and samples the calls log again. `before` is the count
+ * sampled right after the last deliberate action (a click, a file move, a mode
+ * change) and before the reload or mode change that opens the window, so a
+ * call the product makes on its own in between (on mount, or when the
+ * provider is reachable again) lies inside the window and counts as silent.
+ */
+async function idleWindow(cacheDir, before) {
   await sleep(IDLE_WINDOW_MS);
   return { before, after: callCount(cacheDir) };
 }
@@ -496,8 +529,10 @@ async function idleWindow(cacheDir) {
 // -- The scenario. --
 
 /** The idle windows and snapshots a proof of silence or of the closed vocabulary must span. */
-const EXPECTED_WINDOWS = 4;
+const EXPECTED_WINDOWS = 5;
 const EXPECTED_SNAPSHOTS = 6;
+/** The snapshots that read the refused entry (every one after its refusal), in order. */
+const REFUSAL_LABELS = ['refused', 'relocated-unreachable', 'relocated-reachable', 'restored', 'resumed'];
 
 const FIRST = 'first.pdf';
 const SECOND = 'second.pdf';
@@ -587,9 +622,12 @@ async function continueFromOffline({ baseUrl, sessionId, ctx, workspaceDir }) {
   emitObservation('records_found', asciiJson({ first: recordA !== null, second: recordB !== null }));
   if (recordA === null || recordB === null) return void (ctx.blocker = 'catalog-records-not-found');
 
+  // Every idle window below starts from a count sampled right after the last
+  // deliberate action, before the reload or mode change that opens it.
   // 1. Offline: both registered, `unavailable`, `local`; the provider was called and failed.
+  let before = callCount(cacheDir);
   await snapshot({ baseUrl, sessionId, ctx, label: 'offline' });
-  ctx.windows.push(await idleWindow(cacheDir));
+  ctx.windows.push(await idleWindow(cacheDir, before));
 
   // 2. The refusal on the second entry: its device copy goes, the provider is
   // reachable for the one explicit retry, then unreachable again.
@@ -604,19 +642,22 @@ async function continueFromOffline({ baseUrl, sessionId, ctx, workspaceDir }) {
     settled: (reading) => entryRead(reading.rows, recordB).provider === 'failed' || (reading.actions ?? []).some((item) => item.text === SECOND && item.alert !== null),
   });
   emitObservation('refusal_retry', asciiJson(retried));
+  before = callCount(cacheDir);
   setFakeMode(cacheDir, UNREACHABLE_MODE);
   await snapshot({ baseUrl, sessionId, ctx, label: 'refused' });
-  ctx.windows.push(await idleWindow(cacheDir));
+  ctx.windows.push(await idleWindow(cacheDir, before));
 
   // 3. The device asset path changes (a directory move; no product surface does it).
-  ctx.relocation = relocateAssetRoot(ctx.appData, recordA.assetRootId);
+  before = callCount(cacheDir);
+  ctx.relocation = relocateAssetRoot(ctx.appData, recordA.assetRootId, (relocation) => void (ctx.relocation = relocation));
   await snapshot({ baseUrl, sessionId, ctx, label: 'relocated-unreachable' });
-  ctx.windows.push(await idleWindow(cacheDir));
+  ctx.windows.push(await idleWindow(cacheDir, before));
 
   // 4. Reachability is restored; the bytes are still not at the device path.
+  before = callCount(cacheDir);
   setFakeMode(cacheDir, REACHABLE_MODE);
   await snapshot({ baseUrl, sessionId, ctx, label: 'relocated-reachable' });
-  ctx.windows.push(await idleWindow(cacheDir));
+  ctx.windows.push(await idleWindow(cacheDir, before));
 
   // 5. Re-verification: the bytes are back at the device path, then an explicit retry resumes the upload.
   restoreAssetRoot(ctx.relocation);
@@ -630,7 +671,10 @@ async function continueFromOffline({ baseUrl, sessionId, ctx, workspaceDir }) {
     settled: (reading) => entryRead(reading.rows, recordA).provider === 'synced',
   });
   emitObservation('resume_retry', asciiJson(resumed));
+  // The resume is the last deliberate action: nothing may call the provider again on its own.
+  before = callCount(cacheDir);
   await snapshot({ baseUrl, sessionId, ctx, label: 'resumed' });
+  ctx.windows.push(await idleWindow(cacheDir, before));
 }
 
 /**
@@ -651,22 +695,20 @@ function foldFacts({ ctx, workspaceDir, parts }) {
   const offline = evaluateOffline([entryRead(rowsOf('offline'), recordA), entryRead(rowsOf('offline'), recordB)]);
   const reasonB = recordB === null ? null : (providerStateRecords(catalog.lines)?.[recordB.publicationId]?.reason ?? null);
   emitObservation('refusal_catalog_reason', asciiJson(reasonB));
-  const refusals = ['refused', 'relocated-unreachable', 'relocated-reachable', 'restored'].map((label) =>
-    evaluateRefusal({ entry: entryRead(rowsOf(label), recordB), catalogReason: reasonB, actions: taken(label)?.actions ?? null, entryName: SECOND }),
+  const refusal = foldRefusals(
+    REFUSAL_LABELS.map((label) =>
+      evaluateRefusal({ entry: entryRead(rowsOf(label), recordB), catalogReason: reasonB, actions: taken(label)?.actions ?? null, entryName: SECOND }),
+    ),
   );
-  const refusal = {
-    rendered: refusals[0].rendered,
-    notRetryable: refusals[0].notRetryable && refusals.every((item) => !item.retryable),
-    retryable: refusals.some((item) => item.retryable),
-    falseCompletion: refusals.some((item) => item.falseCompletion),
-  };
   const calls = ctx.cacheDir === null ? null : callsSummary(readCalls(ctx.cacheDir));
   const silence = evaluateSilence({ windows: ctx.windows, controlRead: calls !== null && calls.length > 0, expected: EXPECTED_WINDOWS });
   const relocation = evaluateRelocation([entryRead(rowsOf('relocated-unreachable'), recordA), entryRead(rowsOf('relocated-reachable'), recordA)]);
-  // A `synced` before the resume is a false completion, whichever entry shows it.
-  const earlyFalse = ['refused', 'relocated-unreachable', 'relocated-reachable', 'restored'].some((label) =>
-    [recordA, recordB].some((record) => evaluateOffline([entryRead(rowsOf(label), record)]).falseCompletion),
-  );
+  // A `synced` before the resume is a false completion, whichever entry shows
+  // it; the refused entry is also read in the `resumed` snapshot, where the
+  // first entry is expected to be `synced` and the second must not be.
+  const falseIn = (label, record) => evaluateOffline([entryRead(rowsOf(label), record)]).falseCompletion;
+  const earlyFalse =
+    ['refused', 'relocated-unreachable', 'relocated-reachable', 'restored'].some((label) => [recordA, recordB].some((record) => falseIn(label, record))) || falseIn('resumed', recordB);
   const resumedRead = entryRead(rowsOf('resumed'), recordA);
   const remoteSize = recordA === null || ctx.cacheDir === null ? null : sizeOrNull(join(ctx.cacheDir, 'fake', 'remote', 'Omnifrons', recordA.assetRootId, recordA.publicationId));
   const confirmation = evaluateConfirmation({
@@ -676,7 +718,7 @@ function foldFacts({ ctx, workspaceDir, parts }) {
     remoteSize,
     recordSize: recordA?.size ?? null,
   });
-  const vocabulary = evaluateVocabulary({ snapshots: ctx.snapshots.map((item) => item.rows), texts: ctx.snapshots.map((item) => item.text), expected: EXPECTED_SNAPSHOTS });
+  const vocabulary = evaluateVocabulary({ snapshots: ctx.snapshots.map((item) => item.rows), texts: ctx.snapshots.map((item) => item.text), expected: EXPECTED_SNAPSHOTS, minRows: 2 });
 
   if (calls !== null) {
     const counts = {};
@@ -715,7 +757,7 @@ async function main() {
       try {
         await drive({ baseUrl, sessionId, fixturePath, providerPath, workspaceDir, ctx });
       } catch (error) {
-        ctx.blocker = `unexpected-error: ${error instanceof Error ? error.message : String(error)}`;
+        ctx.blocker = `unexpected-error: ${asciiJson(error instanceof Error ? error.message : String(error))}`;
         if (process.env.VP001_DEBUG) console.error(error);
       } finally {
         // State first: the directory this procedure moved goes back before

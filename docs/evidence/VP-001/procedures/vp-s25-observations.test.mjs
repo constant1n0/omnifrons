@@ -17,6 +17,7 @@ import {
   evaluateOffline,
   evaluateRefusal,
   evaluateRelocation,
+  foldRefusals,
   evaluateSilence,
   evaluateVocabulary,
   providerStateRecords,
@@ -81,7 +82,7 @@ const refusalSurface = (buttons = []) => [{ text: 'second.pdf', sentence: LOCATO
 test('a refusal is rendered when the row, the Catalog reason and the fixed sentence agree', () => {
   const b = entryRead([row(idB, 'registered', 'failed', 'local')], recordB);
   const result = evaluateRefusal({ entry: b, catalogReason: 'locator-broken', actions: refusalSurface(), entryName: 'second.pdf' });
-  assert.deepEqual(result, { rendered: true, notRetryable: true, retryable: false, falseCompletion: false });
+  assert.deepEqual(result, { rendered: true, notRetryable: true, retryable: false, falseCompletion: false, read: true });
 });
 
 test('the refusal needs its own reason, its own sentence and a read action list', () => {
@@ -105,6 +106,32 @@ test('Retry upload offered for the failed entry is a contradiction, found withou
   const result = evaluateRefusal({ entry: b, catalogReason: null, actions: refusalSurface(['Retry upload']), entryName: 'second.pdf' });
   assert.equal(result.retryable, true);
   assert.equal(result.notRetryable, false);
+});
+
+test('a Retry button the page marked disabled is still offered: the label contract is `<label> (disabled)`', () => {
+  const b = entryRead([row(idB, 'registered', 'failed', 'local')], recordB);
+  const disabled = evaluateRefusal({ entry: b, catalogReason: 'locator-broken', actions: refusalSurface(['Retry upload (disabled)']), entryName: 'second.pdf' });
+  assert.equal(disabled.retryable, true, 'a busy panel does not hide the contradiction');
+  assert.equal(disabled.notRetryable, false);
+  const other = evaluateRefusal({ entry: b, catalogReason: 'locator-broken', actions: refusalSurface(['Dismiss (disabled)', 'Retry uploads']), entryName: 'second.pdf' });
+  assert.equal(other.retryable, false, 'only the Retry upload label counts');
+  assert.equal(other.notRetryable, true);
+});
+
+test('foldRefusals: the proof needs every planned snapshot read, each contradiction needs only its own', () => {
+  const b = entryRead([row(idB, 'registered', 'failed', 'local')], recordB);
+  const unreadB = entryRead(null, recordB);
+  const good = evaluateRefusal({ entry: b, catalogReason: 'locator-broken', actions: refusalSurface(), entryName: 'second.pdf' });
+  const unread = evaluateRefusal({ entry: unreadB, catalogReason: 'locator-broken', actions: null, entryName: 'second.pdf' });
+  assert.deepEqual(foldRefusals([good, good, good]), { rendered: true, notRetryable: true, retryable: false, falseCompletion: false });
+  const partial = foldRefusals([good, good, unread]);
+  assert.equal(partial.notRetryable, false, 'an unread later snapshot is not a read absence of Retry');
+  assert.equal(partial.rendered, true);
+  const retry = evaluateRefusal({ entry: b, catalogReason: 'locator-broken', actions: refusalSurface(['Retry upload (disabled)']), entryName: 'second.pdf' });
+  assert.equal(foldRefusals([good, unread, retry]).retryable, true, 'a contradiction survives an unread sibling');
+  const synced = evaluateRefusal({ entry: entryRead([row(idB, 'provider-synced', 'synced', 'local')], recordB), catalogReason: 'locator-broken', actions: null, entryName: 'second.pdf' });
+  assert.equal(foldRefusals([good, good, synced]).falseCompletion, true, 'a refused entry synced in the last snapshot');
+  assert.deepEqual(foldRefusals([]), { rendered: false, notRetryable: false, retryable: false, falseCompletion: false });
 });
 
 test('an unread refusal row proves nothing, and a synced refused entry is a false completion', () => {
@@ -136,6 +163,15 @@ test('silence and the vocabulary need every window and snapshot the procedure pl
   assert.deepEqual(evaluateVocabulary({ snapshots, texts: [], expected: 1 }), { read: true, shown: false });
   const stray = evaluateVocabulary({ snapshots: [[row(idA, 'registered', 'unavailable', 'phone')]], texts: [], expected: 3 });
   assert.equal(stray.shown, true, 'a stray token is a hit whatever else was never read');
+});
+
+test('a snapshot without rows is not a read of the vocabulary when rows were expected', () => {
+  const full = [row(idA, 'registered', 'unavailable', 'local'), row(idB, 'registered', 'unavailable', 'local')];
+  assert.deepEqual(evaluateVocabulary({ snapshots: [full, []], texts: [], minRows: 2 }), { read: false, shown: false });
+  assert.deepEqual(evaluateVocabulary({ snapshots: [full, full], texts: [], minRows: 2 }), { read: true, shown: false });
+  assert.deepEqual(evaluateVocabulary({ snapshots: [[], []], texts: [] }), { read: false, shown: false }, 'rows are expected by default');
+  const stray = evaluateVocabulary({ snapshots: [[row(idA, 'registered', 'unavailable', 'phone')], []], texts: [], minRows: 2 });
+  assert.deepEqual(stray, { read: false, shown: true });
 });
 
 test('an unread surface text leaves the vocabulary unread', () => {

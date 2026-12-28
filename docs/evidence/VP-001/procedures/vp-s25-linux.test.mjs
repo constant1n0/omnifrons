@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DIGEST = 'd'.repeat(64);
 const LINUX_ONLY = process.platform === 'linux' ? {} : { skip: 'vp-s25-linux.sh needs GNU timeout and /proc (Linux only)' };
+const DERIVE_SOURCE = join(HERE, '..', '..', '..', '..', 'tools', 'evidence-validator', 'src', 'derive.rs');
 const AV_PASS = 'echo "gate=av-stub-pass"; exit 0';
 
 // Reports what the driver handed over: the argument shape, the workspace, the
@@ -91,6 +92,24 @@ function run({ preexisting = null, args = null, avBody = AV_PASS, scenarioBody =
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+/**
+ * The `pub <name>: bool` field names of a Rust struct, read from its source
+ * text (CRLF normalized: Windows CI checks the sources out with CRLF).
+ */
+function rustFieldNames(source, structName) {
+  const text = source.replace(/\r\n?/gu, '\n');
+  const body = new RegExp(`pub struct ${structName} \\{\\n([\\s\\S]*?)\\n\\}`, 'u').exec(text);
+  if (body === null) return [];
+  return [...body[1].matchAll(/^\s*pub ([a-z0-9_]+): bool,\s*$/gmu)].map((match) => match[1]);
+}
+
+test('rustFieldNames reads the fields of one struct, LF or CRLF, and no other', () => {
+  const source = 'pub struct Other {\n    pub nope: bool,\n}\n\n/// docs\npub struct Wanted {\n    /// a\n    pub alpha: bool,\n    pub beta_2: bool,\n    pub skipped: u32,\n}\n';
+  assert.deepEqual(rustFieldNames(source, 'Wanted'), ['alpha', 'beta_2']);
+  assert.deepEqual(rustFieldNames(source.replace(/\n/gu, '\r\n'), 'Wanted'), ['alpha', 'beta_2']);
+  assert.deepEqual(rustFieldNames(source, 'Missing'), []);
+});
 
 test('usage errors exit 2 before any gate', LINUX_ONLY, () => {
   const wrongCount = run({ args: ['only-one'] });
@@ -280,30 +299,8 @@ test('a scenario that cannot read the fixture manifest discloses the fake, block
         .filter((match) => match !== null)
         .map((match) => [match[1], match[2] === 'true']),
     );
-    const expected = [
-      'identity_gated',
-      'provider_approved',
-      'adapter_exercised',
-      'offline_published',
-      'offline_availability_local',
-      'offline_unavailable_rendered',
-      'refusal_rendered',
-      'refusal_not_retryable',
-      'not_retried_silently',
-      'relocation_read',
-      'relocation_rendered_uncertain',
-      'device_path_changed_through_product',
-      'upload_resumed',
-      'confirmation_observed',
-      'availability_vocabulary_read',
-      'offline_publication_blocked',
-      'offline_rendered_failed',
-      'false_completion',
-      'refused_retryable',
-      'silent_retry',
-      'stale_local_after_relocation',
-      'other_device_availability_shown',
-    ];
+    const expected = rustFieldNames(readFileSync(DERIVE_SOURCE, 'utf8'), 'ProviderFailureObservations');
+    assert.ok(expected.length > 0 && expected.includes('identity_gated'), 'the Rust struct was found and parsed');
     assert.deepEqual(Object.keys(facts).sort(), [...expected].sort(), 'exactly the fields of ProviderFailureObservations');
     for (const field of expected) assert.equal(facts[field], field === 'identity_gated', field);
     assert.equal(fake.requests.filter((request) => request.startsWith('DELETE')).length, 1, 'the session is deleted once');

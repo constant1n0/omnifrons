@@ -873,8 +873,13 @@ as this run's); and no `omnifrons-shell` process. The workspace carries the defa
 asset policy and `vp-outbox-agent.mode` naming `s25-publish` (`first.pdf`, `second.pdf`).
 
 **What one run drives, in the row's order**, each step followed by a reload (the
-Publications list is fetched on mount) and an idle window (the fake's call count sampled,
-four seconds, sampled again, with no click in between):
+Publications list is fetched on mount) and an idle window. A window's first count is
+sampled right after the last deliberate action (a click, a directory move, a mode
+change) and before the reload or mode change that opens it, then four seconds pass and
+the count is sampled again, so a call the product makes on its own in between (on mount,
+or when the provider is reachable again) is a silent retry; the steps below open a
+window after the offline entries, the refusal, the move, the restored reachability and
+the resume (five in all):
 
 1. Pick the workspace, approve the fixture agent, choose and approve the fake as the
    provider, set the fake to `network-error`, run the agent, and approve and publish both
@@ -890,7 +895,11 @@ four seconds, sampled again, with no click in between):
    copy, makes the fake reachable for one explicit "Retry upload", and makes it
    unreachable again. The row must say `failed`, the Catalog's latest `provider-state`
    line must carry a reason, the Publication actions list must say the app's fixed
-   sentence for that reason, and no "Retry upload" button may be offered for it.
+   sentence for that reason, and no "Retry upload" button may be offered for it, in the
+   refusal snapshot and in every later one including the one after the resume. The page
+   script appends ` (disabled)` to the label of a disabled button; a disabled "Retry
+   upload" is still an offered one (a busy panel does not hide the contradiction), so
+   the classifier compares the label without that suffix.
 3. The device asset path changes. **No product surface changes it** (the path is
    `asset-roots/<id>` under the product data directory), so the procedure moves the
    directory aside and puts an empty one in its place, prints
@@ -904,33 +913,45 @@ four seconds, sampled again, with no click in between):
    publication followed by a listing, and the remote object at the recorded size (the
    adapter's own confirmation, read from the fake's remote tree).
 
-**What the product does about relocation, read from the code.** It does not notice it.
-`availability_of` (`src-tauri/src/ipc/publication.rs`) derives `local` from the device's
-own journal (`published-local` here, or a recorded hydrate) and never inspects the
-device asset path, so a moved asset root still renders `local`; the `unknown` that
-HAP-001-R27 and the `relocated-pending-upload` state that HAP-001-R29 require have no
-implementation (`grep` finds the token only in the contract). A retry after the move, with
-the remote lacking the object, would take the `locator-broken` route of step 2 and end the
-record `failed` for good. The scenario reads what the surface shows and does not assume
-it: an availability of `local` after the move is the demonstrated contradiction
+**What the product does about relocation, read from the code.** Since issue #364,
+`availability_of` (`src-tauri/src/ipc/publication.rs`) renders `local` only while the bytes
+at this device's asset path still hash to the record's digest and size (HAP-001-R27);
+otherwise the row reads `remote-only` when the record's provider state is `synced`, else `unknown`
+(`derive_availability`, `omnifrons-domain`). A
+moved asset root therefore renders `unknown` for an entry the remote does not hold, and
+`local` again once the root is back and the copy verifies. A copy larger than the
+listing's synchronous verification budget is verified in the background and can read
+`unknown` until a later listing (issue #365); the scenario's files are a few dozen bytes.
+The `relocated-pending-upload` state that HAP-001-R29 names still has no implementation
+(`grep` finds the token only in the contract). A retry after the move, with the remote
+lacking the object, takes the `locator-broken` route of step 2 and ends the record `failed`
+for good. The scenario reads what the surface shows and does not assume it: an
+availability of `local` after the move is the demonstrated contradiction
 `stale_local_after_relocation` (a `fail`, `observed_state` `StaleLocalAfterRelocation`),
 and `unknown` on every reading is the proof `relocation_rendered_uncertain`.
 
 **Readings and the all-read rule.** Every `observation <field> value=<bool>` line carries
 exactly the field names of `tools/evidence-validator`'s `ProviderFailureObservations`
-(a node test pins that equality on the scenario's blocker path). Each contradiction is
+(a node test reads them from `tools/evidence-validator/src/derive.rs` and compares them
+with the scenario's names on its blocker path, so a field added or renamed only in Rust
+turns it red). Each contradiction is
 computed from its own inputs and survives a missing sibling reading: an offline entry not
 registered, an unreachable provider rendering `failed`, a `synced` before any
-confirmation, "Retry upload" on the failed entry, a call in an idle window, a relocated
+confirmation (for the refused entry also after the resume), "Retry upload" on the failed
+entry (disabled or not), a call in an idle window, a relocated
 entry still `local`, an availability outside `local`, `remote-only` and `unknown` or a
-surface text naming another device. The all-read flags only gate a `pass`: the four idle
+surface text naming another device. The all-read flags only gate a `pass`: the five idle
 windows and six snapshots the procedure plans must all be read (a missing one never
-proves silence or the closed vocabulary), "not retried silently" needs the calls log read
+proves silence or the closed vocabulary; a snapshot with no rows is not a read of the
+vocabulary, since both entries are expected), the refused entry must be read, failed and
+without a Retry button in all five snapshots that show it, "not retried silently" needs the calls log read
 with a known positive entry, and a table or action list that could not be read proves
 neither the presence nor the absence of a button. Rows are selected by the record's
 Catalog identity (the digest of the file the procedure wrote, then the asset root id and
 the first eight characters of the publication id), never by name, and the cell under
-test is then compared. In the `finally`, the moved directory goes back first, the facts
+test is then compared. The move is tracked as soon as the directory has moved (before its
+empty replacement is created) and rolled back if the replacement cannot be created. In
+the `finally`, the moved directory goes back first, the facts
 read so far are folded on every exit path, and a restore that fails (the directory this
 procedure created is not empty) prints `observation=restore_failed` and moves nothing.
 
