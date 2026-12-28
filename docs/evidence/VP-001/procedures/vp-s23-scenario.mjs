@@ -56,6 +56,9 @@ import { driveChooserWithPath, WORKSPACE_CHOOSER_STRATEGIES } from './vp-s6-xdot
 import { asciiJson } from './transcript-text.mjs';
 import { approvalIdFromWire, pollKeepingLast } from './vp-s22-observations.mjs';
 import {
+  NAME_CELL,
+  REASON_CELL,
+  SHORT_DIGEST_CELL,
   buildFacts,
   evaluateCases,
   evaluateDisclosures,
@@ -122,6 +125,12 @@ export const UNOBSERVABLE_LEGS = Object.freeze([
   ['handle-trace', 'no handle trace is captured: the remedy opens the file inside the product process and this procedure attaches no tracer'],
 ]);
 
+/** Caveats on how far the evidence reaches, printed before any run. */
+export const DISCLOSURES = Object.freeze([
+  ['tracked-path', 'the product does not consult Git for the scan; tracked means staged in the Git index (never committed), a fact of the filesystem, and the scan classifies by the policy rows'],
+  ['gitignore-rule', 'the product reads no ignore file, so an unchanged verdict after the rule is not a consulted rule being overridden; the leg is weak evidence'],
+]);
+
 // -- Page scripts (read-only except the named clicks). --
 
 const SELECT_CONTROLS_SCRIPT = `
@@ -156,19 +165,16 @@ const CLICK_START_SCRIPT = `
   return 'clicked';
 `;
 
-const WORKSPACE_LINE_SCRIPT = `
-  const node = Array.from(document.querySelectorAll('section[aria-label="Agent"] p')).find((item) => item.textContent.trim().startsWith('Workspace:'));
-  return node ? node.textContent.trim() : null;
-`;
-
 const TRANSCRIPT_LINES_SCRIPT = `
   const list = document.querySelector('ul[aria-label="Agent transcript"]');
   return list ? Array.from(list.querySelectorAll('li')).map((node) => node.textContent.trim()) : null;
 `;
 
-// The Wrong roots region as drawn. `rows` is `null` when the region says the
-// listing is unavailable or incomplete (an empty table is not a read), and
-// `[]` only for a region that drew no table at all.
+// The Wrong roots region as drawn. `fault` names why the listing is not a
+// read (`unavailable` or `incomplete`, from the region's own status lines) and
+// is `null` otherwise; `rows` is `[]` for a region that drew no table, which
+// `shapeReading` treats as unread whenever `fault` is set. `scan` is the scan
+// line, present only after an explicit Scan.
 const WRONG_ROOTS_SCRIPT = `
   const section = document.querySelector('section[aria-label="Wrong roots"]');
   if (!section) { return null; }
@@ -242,6 +248,19 @@ async function pollUntil(checkFn, timeoutMs) {
   }
 }
 
+/**
+ * A failure as the transcript may carry it: a filesystem error by its `code`
+ * alone (its message names a local path), anything else as the ASCII-escaped
+ * message. Never a raw message.
+ */
+export function describeFailure(error) {
+  if (typeof error?.code === 'string') return error.code;
+  return asciiJson(error instanceof Error ? error.message : String(error));
+}
+
+/** A blocker name with the failure that caused it, safe to print. */
+export const blockerFor = (name, error) => `${name}: ${describeFailure(error)}`;
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function waitForElement(baseUrl, sessionId, using, value, timeoutMs) {
@@ -253,7 +272,7 @@ async function attempt(label, read) {
   try {
     return await read();
   } catch (error) {
-    emitObservation('read_failed', `${label} reason=${asciiJson(error instanceof Error ? error.message : String(error))}`);
+    emitObservation('read_failed', `${label} reason=${describeFailure(error)}`);
     return null;
   }
 }
@@ -328,19 +347,26 @@ export function captureProject(root) {
 }
 
 /**
- * The outbox root's own entries (run directories included), each described
- * without following a link. `null` when the outbox could not be read, which
+ * Every entry under the outbox, run directories and what they hold included,
+ * each described without following a link. `null` when the outbox could not be read, which
  * is not an empty one.
  */
 export function listOutbox(workspaceDir) {
-  const dir = join(workspaceDir, ...OUTBOX_PATH);
+  const root = join(workspaceDir, ...OUTBOX_PATH);
+  const entries = [];
+  // Depth-first, never through a link: a copy that lands in a run
+  // subdirectory is still in the outbox. Names are outbox-relative paths.
+  const walk = (relative) => {
+    for (const name of readdirSync(join(root, relative)).sort()) {
+      const path = relative === '' ? name : `${relative}/${name}`;
+      const entry = describeEntry(join(root, path));
+      entries.push({ name: path, kind: entry.kind, sha256: entry.sha256 ?? null, nlink: entry.nlink });
+      if (entry.kind === 'dir') walk(path);
+    }
+  };
   try {
-    return readdirSync(dir)
-      .sort()
-      .map((name) => {
-        const entry = describeEntry(join(dir, name));
-        return { name, kind: entry.kind, sha256: entry.sha256 ?? null, nlink: entry.nlink };
-      });
+    walk('');
+    return entries;
   } catch {
     return null;
   }
@@ -434,7 +460,7 @@ export function foldFacts({ ctx, parts }) {
   return parts;
 }
 
-const rowFacts = (row) => ({ name: row.cells?.[0] ?? null, short: row.cells?.[4] ?? null, reason: row.cells?.[5] ?? null, buttons: row.buttons ?? null });
+const rowFacts = (row) => ({ name: row.cells?.[NAME_CELL] ?? null, short: row.cells?.[SHORT_DIGEST_CELL] ?? null, reason: row.cells?.[REASON_CELL] ?? null, buttons: row.buttons ?? null });
 
 /** What a scan reading holds, for the transcript: no path, only project-relative names. */
 function describeReading(reading) {
@@ -450,30 +476,38 @@ function describeReading(reading) {
 
 function shapeReading(label, raw) {
   if (raw === null || raw === undefined) return null;
-  return { label, summary: parseScanSummary(raw.scan), status: parseStatusLine(raw.status), disclosures: raw.disclosures, fault: raw.fault, rows: raw.fault === null ? raw.rows : null };
+  return { label, scanText: raw.scan ?? null, summary: parseScanSummary(raw.scan), status: parseStatusLine(raw.status), disclosures: raw.disclosures, fault: raw.fault, rows: raw.fault === null ? raw.rows : null };
 }
 
 /** A scan's own result: the table agrees with the count, the status line says scanned with that count, and (for a rescan) the count of files scanned moved. */
-const scanSettled = (reading, previousScanned) =>
-  scanIsCurrent(reading) && reading.status?.scanned === true && reading.status.findings === reading.summary.findings && (previousScanned === null || reading.summary.scanned !== previousScanned);
+const scanSettled = (reading, previousScanned, previousText) =>
+  scanIsCurrent(reading) &&
+  reading.status?.scanned === true &&
+  reading.status.findings === reading.summary.findings &&
+  reading.scanText !== previousText &&
+  (previousScanned === null || reading.summary.scanned !== previousScanned);
 
 /**
  * Clicks Scan and reads the Wrong roots region once it settles. A rescan
- * after a new file settles when the count of scanned files moved; a reading
- * that never did is the previous scan's and is not returned. A timeout still
+ * settles when its scan line differs from the one on screen before the click
+ * (and, for a rescan after a new file, the count of scanned files moved); a
+ * reading that never did is the previous scan's and is not returned. A timeout still
  * returns what was last read, never proof that the scan settled.
  */
 export async function takeScan({ baseUrl, sessionId, label, previousScanned = null, timeoutMs = SCAN_TIMEOUT_MS }) {
   const script = (source, args = []) => withDeadline(executeScript(baseUrl, sessionId, source, args), 'script');
+  // The scan line on screen before the click: a reading showing the same
+  // line is the one already there, not this click's scan.
+  const previousText = shapeReading(label, await script(WRONG_ROOTS_SCRIPT))?.scanText ?? null;
   const clicked = await script(CLICK_SCAN_SCRIPT);
   if (clicked !== 'clicked') return { clicked, reading: null };
   const polled = await pollKeepingLast({
     read: async () => shapeReading(label, await script(WRONG_ROOTS_SCRIPT)),
-    accept: (reading) => scanSettled(reading, previousScanned),
+    accept: (reading) => scanSettled(reading, previousScanned, previousText),
     timeoutMs,
     intervalMs: POLL_INTERVAL_MS,
   });
-  const last = polled.last !== null && (previousScanned === null || polled.last.summary?.scanned !== previousScanned) ? polled.last : null;
+  const last = polled.last !== null && polled.last.scanText !== previousText && (previousScanned === null || polled.last.summary?.scanned !== previousScanned) ? polled.last : null;
   return { clicked, reading: polled.accepted ?? last };
 }
 
@@ -488,19 +522,23 @@ async function recordLabels({ baseUrl, sessionId, ctx, label, reading = null }) 
 /**
  * Clicks one remedy on one finding row and waits for the surface to answer:
  * a receipt it did not show before, or a banner it did not show before.
- * `clicked` names why nothing was clicked.
+ * `clicked` names why nothing was clicked; a timeout is no answer at all
+ * (`timedOut`, banner and receipt `null`).
  */
-async function chooseRemedy({ baseUrl, sessionId, name, remedy, previousBanner, previousResult }) {
+export async function chooseRemedy({ baseUrl, sessionId, name, remedy, previousBanner, previousResult, timeoutMs = REMEDY_TIMEOUT_MS }) {
   const script = (source, args = []) => withDeadline(executeScript(baseUrl, sessionId, source, args), 'script');
   const clicked = await script(CLICK_REMEDY_SCRIPT, [name, remedy]);
   if (clicked !== 'clicked') return { clicked, banner: null, result: null };
   const settled = await pollKeepingLast({
     read: async () => ({ banner: await script(BANNER_TEXT_SCRIPT), result: await script(REMEDY_RESULT_SCRIPT) }),
     accept: (answer) => (answer.banner !== null && answer.banner !== previousBanner) || (answer.result !== null && answer.result !== previousResult),
-    timeoutMs: REMEDY_TIMEOUT_MS,
+    timeoutMs,
     intervalMs: POLL_INTERVAL_MS,
   });
-  return { clicked, ...(settled.accepted ?? settled.last ?? { banner: null, result: null }) };
+  // A remedy that did not answer in time has no answer: what the page still
+  // shows is the previous remedy's banner or receipt, never this one's.
+  if (settled.accepted === null) return { clicked, banner: null, result: null, timedOut: true };
+  return { clicked, ...settled.accepted };
 }
 
 /**
@@ -614,7 +652,7 @@ async function runLegs({ baseUrl, sessionId, fixturePath, workspaceDir, ctx }) {
   try {
     swapToLink(workspaceDir);
   } catch (error) {
-    return `swap-link-failed: ${error instanceof Error ? error.message : String(error)}`;
+    return blockerFor('swap-link-failed', error);
   }
   const linked = await chooseRemedy({ baseUrl, sessionId, name: SWAP_LINK_NAME, remedy: 'Publish to outbox', previousBanner: await script(BANNER_TEXT_SCRIPT), previousResult: await script(REMEDY_RESULT_SCRIPT) });
   emitObservation('remedy_swap_link', asciiJson({ clicked: linked.clicked, banner: linked.banner }));
@@ -627,7 +665,7 @@ async function runLegs({ baseUrl, sessionId, fixturePath, workspaceDir, ctx }) {
   try {
     swapBytes(workspaceDir);
   } catch (error) {
-    return `swap-bytes-failed: ${error instanceof Error ? error.message : String(error)}`;
+    return blockerFor('swap-bytes-failed', error);
   }
   const swappedDigest = createHash('sha256').update(SWAPPED_BYTES).digest('hex');
   const rewritten = await chooseRemedy({ baseUrl, sessionId, name: SWAP_BYTES_NAME, remedy: 'Publish to outbox', previousBanner: linked.banner, previousResult: await script(REMEDY_RESULT_SCRIPT) });
@@ -650,6 +688,8 @@ async function main() {
   emit('gate', 'provider-backend kind=none reason=the-publish-remedy-copies-into-the-outbox-and-uploads-nothing');
   // The baseline's own limits are facts before any run: reported first, never faked.
   for (const [leg, reason] of UNOBSERVABLE_LEGS) emitObservation('unobservable_leg', `${leg} reason=${reason}`);
+  // Caveats the record must carry, printed like the legs above.
+  for (const [topic, text] of DISCLOSURES) emitObservation('disclosure', `${topic} text=${text}`);
 
   // `ctx` collects each reading as it completes, and the `finally` below folds
   // whatever is in it on every exit path (a throw, a blocker, the normal end):
@@ -667,7 +707,7 @@ async function main() {
       try {
         blocker = await runLegs({ baseUrl, sessionId, fixturePath, workspaceDir, ctx });
       } catch (error) {
-        blocker = `unexpected-error: ${error instanceof Error ? error.message : String(error)}`;
+        blocker = blockerFor('unexpected-error', error);
         if (process.env.VP001_DEBUG) console.error(error);
       } finally {
         foldFacts({ ctx, parts });

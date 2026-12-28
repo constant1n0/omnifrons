@@ -163,15 +163,36 @@ test('an XDG_DATA_HOME other than <root>/data is a usage error', LINUX_ONLY, () 
   }
 });
 
-test('a missing git is a usage error before any gate, with nothing created', LINUX_ONLY, () => {
-  const result = run({ bash: '/bin/bash', extraEnv: { PATH: '/nonexistent-vp-s23-path' } });
-  assert.equal(result.status, 2);
-  assert.match(result.stderr, /git is required/);
-  assert.doesNotMatch(result.stdout, /gate=av-stub-pass/);
-  assert.deepEqual(result.survivors, ['data']);
+test('a root user is refused before any gate, with nothing created', LINUX_ONLY, () => {
+  const stub = mkdtempSync(join(tmpdir(), 'vp-s23-id-'));
+  try {
+    writeFileSync(join(stub, 'id'), '#!/usr/bin/env bash\necho 0\n', { mode: 0o755 });
+    const result = run({ extraEnv: { PATH: `${stub}:${process.env.PATH}` } });
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /refusing to run as root/);
+    assert.doesNotMatch(result.stdout, /gate=av-stub-pass/);
+    assert.deepEqual(result.survivors, ['data']);
+  } finally {
+    rmSync(stub, { recursive: true, force: true });
+  }
 });
 
-test('the scenario is handed the artifact, the fixture and a prepared Git workspace, then everything is cleaned up', LINUX_ONLY, NEEDS_GIT, () => {
+test('a missing git is a usage error before any gate, with nothing created', LINUX_ONLY, () => {
+  // A PATH holding only an `id` that answers an unprivileged user: no git.
+  const stub = mkdtempSync(join(tmpdir(), 'vp-s23-nogit-'));
+  try {
+    writeFileSync(join(stub, 'id'), '#!/bin/sh\necho 1000\n', { mode: 0o755 });
+    const result = run({ bash: '/bin/bash', extraEnv: { PATH: stub } });
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /git is required/);
+    assert.doesNotMatch(result.stdout, /gate=av-stub-pass/);
+    assert.deepEqual(result.survivors, ['data']);
+  } finally {
+    rmSync(stub, { recursive: true, force: true });
+  }
+});
+
+test('the scenario is handed the artifact, the fixture and a prepared Git workspace, then everything is cleaned up', { ...LINUX_ONLY, ...NEEDS_GIT }, () => {
   const result = run({});
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /gate=av-stub-pass/);
@@ -216,7 +237,7 @@ test('a product process already running refuses the run before any gate and leav
   }
 });
 
-test('a pre-existing bookmarks file is restored byte for byte', LINUX_ONLY, NEEDS_GIT, () => {
+test('a pre-existing bookmarks file is restored byte for byte', { ...LINUX_ONLY, ...NEEDS_GIT }, () => {
   const original = 'file:///home/someone/Documents Documents\n';
   const result = run({ bookmarks: original });
   assert.equal(result.status, 0, result.stderr);
@@ -231,7 +252,7 @@ test('an AV1/AV2 rejection stops before any scenario, with the rejection status 
   assert.doesNotMatch(result.stdout, /stub=scenario-ran/);
 });
 
-test('a scenario that outlives its bound becomes gate=scenario-killed, never a silent pass', LINUX_ONLY, NEEDS_GIT, () => {
+test('a scenario that outlives its bound becomes gate=scenario-killed, never a silent pass', { ...LINUX_ONLY, ...NEEDS_GIT }, () => {
   const result = run({ scenarioBody: WEDGE_SCENARIO_BODY, scenarioTimeout: '1s' });
   assert.equal(result.status, 1);
   assert.match(result.stdout, /gate=scenario-(timeout|killed)/);
@@ -245,7 +266,7 @@ test('a root that already holds ws is refused and left untouched', LINUX_ONLY, (
   assert.deepEqual(result.survivors, ['data', 'ws']);
 });
 
-test('only what the script created is removed: a path written during the run survives', LINUX_ONLY, NEEDS_GIT, () => {
+test('only what the script created is removed: a path written during the run survives', { ...LINUX_ONLY, ...NEEDS_GIT }, () => {
   const body = `
     import { mkdirSync, writeFileSync } from 'node:fs';
     import { join, dirname } from 'node:path';
@@ -309,6 +330,11 @@ test('a scenario that cannot read the fixture manifest discloses what it cannot 
         `${leg} is printed as unobservable with its reason, before any run`,
       );
     }
+    for (const topic of ['tracked-path', 'gitignore-rule']) {
+      assert.ok(lines.some((line) => line.startsWith(`observation=disclosure value=${topic} text=`) && line.length > 80), `the ${topic} caveat is printed`);
+    }
+    assert.ok(lines.some((line) => line.includes('staged in the Git index')), 'tracked means staged');
+    assert.ok(lines.some((line) => line.includes('reads no ignore file')), 'the product reads no ignore file');
     const facts = Object.fromEntries(
       lines
         .map((line) => /^observation=([a-z_]+) value=(true|false)$/u.exec(line))
@@ -371,6 +397,27 @@ test('listOutbox describes the root\'s own entries and answers null for an outbo
     assert.equal(listing[1].sha256, null, 'a link is never read through');
     writeFileSync(join(dir, 'second-name'), 'x');
     assert.deepEqual(scenario.listOutbox(dir).map((entry) => entry.name), ['11111111-a.pdf', 'link', 'run-1']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('listOutbox finds a copy under a run directory, never through a link', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vp-s23-outbox-deep-'));
+  try {
+    const outbox = join(dir, '.omnifrons', 'outbox');
+    mkdirSync(join(outbox, 'run-1', 'nested'), { recursive: true });
+    mkdirSync(join(dir, 'elsewhere'));
+    writeFileSync(join(dir, 'elsewhere', 'hidden.pdf'), 'outside');
+    writeFileSync(join(outbox, 'run-1', 'nested', 'deep.pdf'), 'deep');
+    symlinkSync(join(dir, 'elsewhere'), join(outbox, 'run-1', 'to-elsewhere'));
+    const listing = scenario.listOutbox(dir);
+    assert.deepEqual(
+      listing.map((entry) => [entry.name, entry.kind]),
+      [['run-1', 'dir'], ['run-1/nested', 'dir'], ['run-1/nested/deep.pdf', 'file'], ['run-1/to-elsewhere', 'link']],
+    );
+    assert.equal(listing[2].sha256, sha('deep'));
+    assert.ok(!listing.some((entry) => entry.name.includes('hidden')), 'a link is not followed');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -526,4 +573,104 @@ test('the label readings are planned: three of four read advisory is not the adv
   scenario.foldFacts({ ctx, parts: full });
   assert.equal(buildFacts(full).advisory_label_under_advisory, true);
   assert.equal(buildFacts(full).in_project_write_disclosed_in_every_mode, true);
+});
+
+// -- Failure text: no local path reaches the transcript. --
+
+test('a filesystem failure is printed by its code, never its message, and other text is ASCII-escaped', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vp-s23-failure-'));
+  try {
+    let failure = null;
+    try {
+      scenario.swapToLink(join(dir, 'no-such-workspace'));
+    } catch (error) {
+      failure = error;
+    }
+    assert.ok(failure !== null && failure.message.includes('no-such-workspace'), 'the raw message names the path');
+    assert.equal(scenario.blockerFor('swap-link-failed', failure), 'swap-link-failed: ENOENT');
+    assert.ok(!scenario.blockerFor('unexpected-error', failure).includes(dir));
+    assert.equal(scenario.blockerFor('unexpected-error', new Error('caf\u00e9\nline')), 'unexpected-error: "caf\\u00e9\\nline"');
+    assert.equal(scenario.describeFailure('plain'), '"plain"');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A fake WebDriver whose page answers by what the script asks: `answers` maps
+ * a substring of the script to the value (or a function of the call count).
+ */
+function startScriptedPage(answers) {
+  const calls = {};
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => (body += chunk));
+    req.on('end', () => {
+      let value = null;
+      for (const [needle, answer] of Object.entries(answers)) {
+        if (body.includes(needle)) {
+          calls[needle] = (calls[needle] ?? 0) + 1;
+          value = typeof answer === 'function' ? answer(calls[needle]) : answer;
+          break;
+        }
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ value }));
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolve({ baseUrl: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((done) => server.close(done).closeAllConnections()) });
+    });
+  });
+}
+
+test('chooseRemedy: a remedy that never answers has no answer, never the previous remedy\'s banner', async () => {
+  const stale = 'refused: that name does not hold a regular file';
+  const page = await startScriptedPage({ "textContent.trim() === arguments[1]": 'clicked', 'agent-error-banner': stale, 'Remedy result': null });
+  try {
+    const answer = await scenario.chooseRemedy({ baseUrl: page.baseUrl, sessionId: 's', name: 'docs/swap-bytes.pdf', remedy: 'Publish to outbox', previousBanner: stale, previousResult: null, timeoutMs: 400 });
+    assert.deepEqual(answer, { clicked: 'clicked', banner: null, result: null, timedOut: true });
+  } finally {
+    await page.close();
+  }
+});
+
+test('chooseRemedy: a new banner is the answer', async () => {
+  const page = await startScriptedPage({ "textContent.trim() === arguments[1]": 'clicked', 'agent-error-banner': 'refused: the file\'s content changed since it was found', 'Remedy result': null });
+  try {
+    const answer = await scenario.chooseRemedy({ baseUrl: page.baseUrl, sessionId: 's', name: 'n', remedy: 'r', previousBanner: 'refused: that name does not hold a regular file', previousResult: null, timeoutMs: 2000 });
+    assert.equal(answer.banner, "refused: the file's content changed since it was found");
+    assert.equal(answer.timedOut, undefined);
+  } finally {
+    await page.close();
+  }
+});
+
+const wrongRootsPage = (scan, status) => ({
+  scan,
+  status,
+  fault: null,
+  rows: [],
+  disclosures: null,
+});
+
+test('takeScan: the scan line already on screen is not this click\'s scan, and a fresh one is', async () => {
+  const line = 'scan: 7 scanned, 0 findings, 0 ignored, 2 excluded, 0 unreadable';
+  const status = 'output discipline: advisory (scope advisory) — x; scanned, findings 0';
+  const stalePage = await startScriptedPage({ "=== 'Scan'": 'clicked', 'Misplaced files unavailable': wrongRootsPage(line, status) });
+  try {
+    const stale = await scenario.takeScan({ baseUrl: stalePage.baseUrl, sessionId: 's', label: 'x', timeoutMs: 500 });
+    assert.equal(stale.clicked, 'clicked');
+    assert.equal(stale.reading, null, 'the same line before and after the click is not a new scan');
+  } finally {
+    await stalePage.close();
+  }
+  const freshPage = await startScriptedPage({ "=== 'Scan'": 'clicked', 'Misplaced files unavailable': (count) => (count === 1 ? wrongRootsPage(null, null) : wrongRootsPage(line, status)) });
+  try {
+    const fresh = await scenario.takeScan({ baseUrl: freshPage.baseUrl, sessionId: 's', label: 'x', timeoutMs: 2000 });
+    assert.equal(fresh.reading?.summary?.scanned, 7);
+  } finally {
+    await freshPage.close();
+  }
 });

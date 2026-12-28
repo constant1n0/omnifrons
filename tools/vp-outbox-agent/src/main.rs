@@ -326,11 +326,12 @@ fn write_files(cwd: &Path, output_dir: &Path, files: &[OutboxFile]) -> std::io::
 /// Writes `files` below `cwd` at their project-relative names, creating the
 /// directories they sit in: the harness writing into the project, outside
 /// the outbox. A name that is absolute or climbs out of `cwd` is refused
-/// before anything is written.
+/// before anything is written, whichever position it has in `files`.
 fn write_project_files(cwd: &Path, files: &[OutboxFile]) -> std::io::Result<()> {
+    // Every name is checked before the first write, so a refused name leaves
+    // nothing behind.
     for file in files {
-        let relative = Path::new(&file.name);
-        let stays_inside = relative
+        let stays_inside = Path::new(&file.name)
             .components()
             .all(|component| matches!(component, std::path::Component::Normal(_)));
         if !stays_inside {
@@ -339,7 +340,9 @@ fn write_project_files(cwd: &Path, files: &[OutboxFile]) -> std::io::Result<()> 
                 "a project file name must stay below the working directory",
             ));
         }
-        let target = cwd.join(relative);
+    }
+    for file in files {
+        let target = cwd.join(&file.name);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -833,6 +836,28 @@ mod tests {
                 .expect("parent")
                 .join("outside.pdf")
                 .exists()
+        );
+    }
+
+    #[test]
+    fn an_escaping_name_after_a_valid_one_refuses_before_the_first_write() {
+        let scratch = Scratch::new("s23-validate-first");
+        let files = vec![
+            OutboxFile {
+                name: "docs/first.pdf".to_string(),
+                content: b"%PDF-1.7\n".to_vec(),
+                link_target: None,
+            },
+            OutboxFile {
+                name: "../outside.pdf".to_string(),
+                content: b"%PDF-1.7\n".to_vec(),
+                link_target: None,
+            },
+        ];
+        assert!(write_project_files(&scratch.0, &files).is_err());
+        assert!(
+            !scratch.0.join("docs").exists(),
+            "nothing is written when any name is refused"
         );
     }
 }

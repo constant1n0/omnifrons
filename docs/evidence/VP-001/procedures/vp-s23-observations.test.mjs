@@ -25,6 +25,7 @@ import {
   findingRow,
   parseScanSummary,
   parseStatusLine,
+  scanIsComplete,
 } from './vp-s23-observations.mjs';
 
 const hex = (digit) => digit.repeat(64);
@@ -177,6 +178,32 @@ test('readings or a baseline that were not taken prove nothing', () => {
   assert.deepEqual(evaluateNeverMoved({ baseline, readings: [{ label: 'x', capture: null, expect: {} }] }), { read: false, moved: false });
   assert.deepEqual(evaluateNeverMoved({ baseline, readings: [{ label: 'x', capture: baseline, expect: {} }, { label: 'y', capture: null, expect: {} }] }), { read: false, moved: false }, 'a partial set of readings is not the planned set');
   assert.deepEqual(evaluateNeverMoved({ baseline: null, readings: [{ label: 'x', capture: baseline, expect: {} }] }), { read: false, moved: false });
+});
+
+test('a scan that stopped early or could not read an entry demonstrates no absence, but a wrong reason still counts', () => {
+  for (const incomplete of [{ truncated: true }, { unreadable: 1 }]) {
+    const partial = { rows: rowsOf(PLACED.slice(1)), summary: summary(4, incomplete) };
+    const result = evaluateCases({ placed: PLACED, tracked: TRACKED, reading: partial });
+    assert.equal(result.notRendered, false, JSON.stringify(incomplete));
+    assert.equal(result.allRendered, false);
+    const wrong = { rows: rowsOf(PLACED, { reason: 'something else' }), summary: summary(5, incomplete) };
+    assert.equal(evaluateCases({ placed: PLACED, tracked: TRACKED, reading: wrong }).notRendered, true);
+  }
+  assert.equal(scanIsComplete(summary(1)), true);
+  assert.equal(scanIsComplete(summary(1, { truncated: true })), false);
+  assert.equal(scanIsComplete(summary(1, { unreadable: 2 })), false);
+  assert.equal(scanIsComplete(null), false);
+});
+
+test('an incomplete rescan neither shows the rule changed the verdict nor that it changed nothing', () => {
+  const partial = { rows: rowsOf(PLACED.slice(1)), summary: summary(4, { truncated: true }) };
+  assert.deepEqual(evaluateIgnoreRule({ matches: true, before: reading(PLACED), after: partial }), { matches: true, unchanged: false, changed: false });
+  const sameButPartial = { rows: rowsOf(PLACED), summary: summary(5, { unreadable: 1 }) };
+  assert.equal(evaluateIgnoreRule({ matches: true, before: reading(PLACED), after: sameButPartial }).unchanged, false);
+});
+
+test('an empty baseline is not a read of the project', () => {
+  assert.deepEqual(evaluateNeverMoved({ baseline: {}, readings: [{ label: 'x', capture: captureOf(PLACED), expect: {} }] }), { read: false, moved: false });
 });
 
 // -- The ignore rule. --

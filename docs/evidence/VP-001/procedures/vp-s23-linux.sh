@@ -48,7 +48,7 @@
 # VP001_S23_PRODUCT_COMM (default: omnifrons-shell; the process name that
 # means "the product is open").
 # Exit: 0, 1, or 2 (a usage error, including a non-64-hex digest, a fixture
-# that is not an executable file, a root that is not a directory, an
+# that is not an executable file, a root user, a root that is not a directory, an
 # XDG_DATA_HOME other than <root>/data, a root that already holds `ws` or the
 # product's data directory, a missing `git`, or a product process already
 # running). Each `timeout`-wrapped leg's status is mapped through
@@ -68,6 +68,10 @@ build_channel_digest="$2"
 fixture_path="$3"
 root_dir="$4"
 
+if [[ "$(id -u)" -eq 0 ]]; then
+  echo "vp-s23-linux.sh: refusing to run as root, as vp-s24-linux.sh does: the evidence is for an unprivileged user" >&2
+  exit 2
+fi
 if [[ ! -f "${artifact_path}" ]]; then
   echo "vp-s23-linux.sh: artifact not found: ${artifact_path}" >&2
   exit 2

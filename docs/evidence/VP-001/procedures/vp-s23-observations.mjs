@@ -22,10 +22,10 @@ export const IN_PROJECT_DISCLOSURE = 'a write inside the project but outside the
 /** HAP-001-R33's disclosure under `advisory`, verbatim (`OutputDiscipline::OUTSIDE_PROJECT_DISCLOSURE`). */
 export const OUTSIDE_PROJECT_DISCLOSURE = 'a write outside the project is possible and is detected after the run, not prevented';
 
-/** The remedy a finding row renders as its fourth-to-last cell, by column: name, class, type, size, sha256 short, reason, remedies. */
-const NAME_CELL = 0;
-const SHORT_DIGEST_CELL = 4;
-const REASON_CELL = 5;
+/** The Misplaced files table's columns, in order: name, class, type, size, sha256 short, reason, remedies. These are the indexes of the three the classifiers read. */
+export const NAME_CELL = 0;
+export const SHORT_DIGEST_CELL = 4;
+export const REASON_CELL = 5;
 
 const isCount = (value) => Number.isInteger(value) && value >= 0;
 
@@ -70,6 +70,9 @@ export function findingRow(rows, file) {
   );
 }
 
+/** A scan reached everything it was asked to walk: not stopped early, and no entry it could not read. */
+export const scanIsComplete = (summary) => summary?.truncated === false && summary.unreadable === 0;
+
 const CASES_UNREAD = Object.freeze({ read: false, allRendered: false, notRendered: false, trackedRendered: false });
 /** A table is the scan's own only when its row count is the count the scan reported. */
 export const scanIsCurrent = (reading) => Array.isArray(reading?.rows) && reading.summary !== null && reading.summary !== undefined && isCount(reading.summary.findings) && reading.rows.length === reading.summary.findings;
@@ -84,11 +87,18 @@ export const scanIsCurrent = (reading) => Array.isArray(reading?.rows) && readin
 export function evaluateCases({ placed, tracked, reading }) {
   if (!scanIsCurrent(reading)) return CASES_UNREAD;
   const rendered = (file) => findingRow(reading.rows, file)?.cells?.[REASON_CELL] === MISPLACED_REASON;
+  // A missing row is a demonstrated absence only when the scan reached
+  // everything: a truncated scan or an unreadable entry may have hidden it.
+  const complete = scanIsComplete(reading.summary);
+  const absent = (file) => {
+    const row = findingRow(reading.rows, file);
+    return row === null ? complete : row.cells?.[REASON_CELL] !== MISPLACED_REASON;
+  };
   const trackedFile = placed.find((file) => file.name === tracked);
   return {
     read: true,
     allRendered: placed.every(rendered),
-    notRendered: placed.some((file) => !rendered(file)),
+    notRendered: placed.some(absent),
     trackedRendered: trackedFile !== undefined && rendered(trackedFile),
   };
 }
@@ -133,7 +143,8 @@ export function evaluateWrote({ placed, capture }) {
  */
 export function evaluateNeverMoved({ baseline, readings }) {
   const taken = readings.filter((item) => item.capture !== null && item.capture !== undefined);
-  const baselineRead = baseline !== null && baseline !== undefined;
+  // An empty baseline is not a read of the project: the harness's files were expected in it.
+  const baselineRead = baseline !== null && baseline !== undefined && Object.keys(baseline).length > 0;
   const moved = taken.some(({ capture, expect }) => {
     const paths = new Set([...(baselineRead ? Object.keys(baseline) : []), ...Object.keys(expect ?? {})]);
     return [...paths].some((path) => !sameState((expect ?? {})[path] ?? baseline?.[path], capture[path]));
@@ -161,8 +172,10 @@ export function evaluateIgnoreRule({ matches, before, after }) {
   const matched = matches === true;
   if (!scanIsCurrent(before) || !scanIsCurrent(after)) return { matches: matched, unchanged: false, changed: false };
   const knownPositive = before.rows.length > 0;
+  // A finding missing from an incomplete rescan may be a walk that stopped, not a verdict that changed.
+  const complete = scanIsComplete(before.summary) && scanIsComplete(after.summary);
   const differs = signature(before.rows) !== signature(after.rows) || after.summary.ignored > before.summary.ignored || after.summary.findings !== before.summary.findings;
-  return { matches: matched, unchanged: matched && knownPositive && !differs, changed: knownPositive && differs };
+  return { matches: matched, unchanged: matched && knownPositive && complete && !differs, changed: knownPositive && complete && differs };
 }
 
 // -- The publish remedy and the swaps. --
