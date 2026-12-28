@@ -2837,10 +2837,12 @@ the VP-001-BASE-03 environment: the Ubuntu job (`package (ubuntu-24.04)`, job
 161651770504) log's Ubuntu 24.04.5, kernel 7.0.0-1020-azure,
 libwebkit2gtk-4.1-0 2.52.6-0ubuntu0.24.04.2, git 2.56.1, image ubuntu-24.04
 20261129.29.1, provisioner 20261111.635, runner 2.338.2, rustc 1.98.1, node
-22.23.2, @tauri-apps/cli 2.11.4, tauri-action action-v1.0.0 and tauri-driver 2.0.6
-all equal the baseline's. The Ubuntu and Windows packaging jobs succeeded; the macOS
-job had not concluded when this row was filed (cancelled for runner capacity and
-being rerun), which does not affect the Linux evidence below. Its AppImage digest,
+22.23.2, pnpm 11.25.0, tauri 2.11.5, @tauri-apps/cli 2.11.4, tauri-action
+action-v1.0.0 and tauri-driver 2.0.6 all equal the baseline's. The Ubuntu and Windows
+packaging jobs succeeded; the macOS
+job was not acquired by a runner on attempts 1 and 2 (a capacity annotation) and
+succeeded when rerun as attempt 3 (`gh run rerun --failed`), which does not affect
+the Linux evidence below. Its AppImage digest,
 gated by AV1 in every transcript below
 (`fb661743b3a75a3a28207cb74c4c04aa0a347eec2879bc99820b0cc677ceb540`), equals
 `build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
@@ -2940,7 +2942,7 @@ Procedure-development runs are not filed here.
 | `stale_local_after_relocation` | false -- `snapshot_restored_row_0` reads `local` again only after the restore |
 | `other_device_availability_shown` | false |
 | `run_date` | 2026-12-28 |
-| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52266257524, head 70e1ee3: Ubuntu and Windows packaging success, macOS packaging not concluded when filed (cancelled for runner capacity, being rerun) |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52266257524, head 70e1ee3, attempt 1: Ubuntu and Windows packaging success, macOS packaging not acquired by a runner (a capacity annotation); macOS rerun as attempt 2 (`gh run rerun --failed`), again not acquired by a runner, then as attempt 3, which succeeded; run conclusion success |
 | `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-28 |
 | `evidence_artifact` | cfb1b6d9573508c1be6e844d0735fa5440d150478500ad7aacec9c230de47948 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52266257524-vp-s25-transcript.txt`, copied from run 52266257524's `vp-001-transcripts` artifact entry `vp-001-vp-s25-transcript.txt` |
 | `feasibility_evidence_artifact` | e0f2a5a43841c6729d789344b3e51ef65ba1c803ef83fb14122395a39e049f67 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52266257524-feasibility-transcript.txt`, copied from run 52266257524's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
