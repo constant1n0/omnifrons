@@ -830,6 +830,126 @@ without the tracked file, or without it `misplaced`, fails.
 A Pass here is the Linux packaged-build half of VP-S28 over the local-directory provider
 only.
 
+## VP-S25 procedure (provider unavailable, non-retryable refusal, then device relocation with a pending upload)
+
+`procedures/vp-s25-linux.sh <artifact-path> <build-channel-digest> <fixture-path> <fake-provider-path> <root-dir>`
+runs on the pinned Linux baseline as the `VP-001 VP-S25 scenario (evidence run)` step of
+`.github/workflows/tauri-build.yml` (`workflow_dispatch` with `vp001_scenario=true`),
+after the VP-S28 step and a `Build VP-S25 fake Proton Drive CLI` step. It reuses the
+AV1/AV2 gate, `with-openbox.sh`, `with-webdriver.sh`, the GTK chooser driving and the
+session lifecycle of the other procedures, and prints observations only: the transcript
+is retained as `vp-001-vp-s25-transcript.txt` in the `vp-001-transcripts` artifact. The
+catalog row it covers, quoted from `docs/desktop-stack-verification-plan.md`:
+
+> Publish with the provider unreachable; provoke a non-retryable provider refusal on a
+> second entry; change the device asset path; restore reachability. Linux runs against
+> the initial supported backend; a Windows or macOS baseline runs against the provider
+> adapter the support matrix names for it, else records `uncertain`
+>
+> Local publication and registration proceed while offline; the refused entry renders
+> `provider-failed` with the adapter's reason and is not retried silently; the artifact
+> renders `uncertain` after relocation until re-verified; the pending upload resumes; no
+> other-device availability is ever shown
+
+**The provider is a fake, and the record must say so.** The Proton Drive CLI the product
+runs is `fake-proton-drive` (`crates/omnifrons-test-fakes`), a faithful local fake of the
+CLI's contract that stands in for the real backend. The product's own adapter
+(`ProtonDriveCliBlobStore`) runs against it, chosen and approved through the product's
+provider section like any user's CLI. No real CLI, Proton credential, account or network
+is involved, and the scenario prints a `gate=provider-backend kind=local-fake` line first.
+The fake takes its failure mode from `<cache>/fake/mode` (`network-error` for the
+unreachable provider, an empty file for a reachable one) and records each call's argv in
+`<cache>/fake/calls.jsonl`, where `<cache>` is the product work area's
+`proton-drive-cache`; that log is "the adapter's confirmation observation". Only argv is
+read from it: each record also carries the environment the process saw, and the
+transcript never prints it. A Windows or macOS baseline is not run (`uncertain`).
+
+**What the caller sets up before tauri-driver starts** (the workflow step does it, and
+`vp-s25-linux.sh` refuses, exit 2, when it finds otherwise): `XDG_DATA_HOME=<root>/data`,
+so the product data directory lies under the root, beside the workspace `<root>/ws` and
+outside it; a root that does not already hold `ws`; a data directory that does not
+already hold `dev.omnifrons.app` (an earlier run's mode file and calls log would be read
+as this run's); and no `omnifrons-shell` process. The workspace carries the default
+asset policy and `vp-outbox-agent.mode` naming `s25-publish` (`first.pdf`, `second.pdf`).
+
+**What one run drives, in the row's order**, each step followed by a reload (the
+Publications list is fetched on mount) and an idle window (the fake's call count sampled,
+four seconds, sampled again, with no click in between):
+
+1. Pick the workspace, approve the fixture agent, choose and approve the fake as the
+   provider, set the fake to `network-error`, run the agent, and approve and publish both
+   entries through the typed-digest gate. Both must reach `registered`, render provider
+   state `unavailable` and availability `local`; the calls log must hold the adapter's
+   calls.
+2. The refusal on the second entry. The Proton adapter maps every CLI failure to a
+   retryable `unavailable` (`proton_drive_cli_blob_store.rs`), so a provider cannot
+   refuse an upload. The product ends a record `failed` with reason `locator-broken`
+   when an explicit retry finds the device copy gone here and the object absent at the
+   remote, on a device whose journal says it held the bytes
+   (`retry_provider_upload`). The procedure therefore removes the second entry's device
+   copy, makes the fake reachable for one explicit "Retry upload", and makes it
+   unreachable again. The row must say `failed`, the Catalog's latest `provider-state`
+   line must carry a reason, the Publication actions list must say the app's fixed
+   sentence for that reason, and no "Retry upload" button may be offered for it.
+3. The device asset path changes. **No product surface changes it** (the path is
+   `asset-roots/<id>` under the product data directory), so the procedure moves the
+   directory aside and puts an empty one in its place, prints
+   `observation=unobservable_leg value=device-asset-path-change reason=...`, and keeps
+   `device_path_changed_through_product` false: a run that can only move a directory
+   never reaches `pass`. What the product renders is still read, once unreachable and
+   once with reachability restored (step 4, bytes still absent).
+4. Reachability is restored (the mode file emptied); the first entry is read again.
+5. Re-verification: the directory is moved back, and an explicit "Retry upload" on the
+   first entry must end `synced`, with the calls log showing an upload of that
+   publication followed by a listing, and the remote object at the recorded size (the
+   adapter's own confirmation, read from the fake's remote tree).
+
+**What the product does about relocation, read from the code.** It does not notice it.
+`availability_of` (`src-tauri/src/ipc/publication.rs`) derives `local` from the device's
+own journal (`published-local` here, or a recorded hydrate) and never inspects the
+device asset path, so a moved asset root still renders `local`; the `unknown` that
+HAP-001-R27 and the `relocated-pending-upload` state that HAP-001-R29 require have no
+implementation (`grep` finds the token only in the contract). A retry after the move, with
+the remote lacking the object, would take the `locator-broken` route of step 2 and end the
+record `failed` for good. The scenario reads what the surface shows and does not assume
+it: an availability of `local` after the move is the demonstrated contradiction
+`stale_local_after_relocation` (a `fail`, `observed_state` `StaleLocalAfterRelocation`),
+and `unknown` on every reading is the proof `relocation_rendered_uncertain`.
+
+**Readings and the all-read rule.** Every `observation <field> value=<bool>` line carries
+exactly the field names of `tools/evidence-validator`'s `ProviderFailureObservations`
+(a node test pins that equality on the scenario's blocker path). Each contradiction is
+computed from its own inputs and survives a missing sibling reading: an offline entry not
+registered, an unreachable provider rendering `failed`, a `synced` before any
+confirmation, "Retry upload" on the failed entry, a call in an idle window, a relocated
+entry still `local`, an availability outside `local`, `remote-only` and `unknown` or a
+surface text naming another device. The all-read flags only gate a `pass`: the four idle
+windows and six snapshots the procedure plans must all be read (a missing one never
+proves silence or the closed vocabulary), "not retried silently" needs the calls log read
+with a known positive entry, and a table or action list that could not be read proves
+neither the presence nor the absence of a button. Rows are selected by the record's
+Catalog identity (the digest of the file the procedure wrote, then the asset root id and
+the first eight characters of the publication id), never by name, and the cell under
+test is then compared. In the `finally`, the moved directory goes back first, the facts
+read so far are folded on every exit path, and a restore that fails (the directory this
+procedure created is not empty) prints `observation=restore_failed` and moves nothing.
+
+**Disclosures, to be quoted in the filed record:**
+
+- The provider binary is a local fake standing in for the real backend; the real CLI, a
+  Proton account and the network were never used.
+- The non-retryable refusal is the one the product derives itself (`locator-broken`,
+  from a removed device copy), because the adapter cannot produce a provider refusal.
+- The device asset path was changed by a directory move on disk, not through the
+  product; the row stays `uncertain` on that leg whatever else is shown.
+- "The pending upload resumes" is an explicit "Retry upload" (HAP-001-R30: nothing
+  retries silently), made after the bytes are back at the device path.
+- "No other-device availability is ever shown" is read as the closed vocabulary of the
+  availability column plus the absence of a text naming another device on the
+  Publications surface; the product has no other-device concept to show.
+
+A Pass here would be the Linux packaged-build half of VP-S25 over the fake provider only.
+
 ## `record_id` uniqueness
 
 Every record's `record_id` MUST be unique across both files. A reused id is
