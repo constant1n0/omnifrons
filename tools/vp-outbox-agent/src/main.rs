@@ -74,6 +74,10 @@ enum Mode {
     /// publication: the entry published while the provider is unreachable
     /// and the entry the provider refusal is provoked on.
     S25Publish,
+    /// VP-S24: one PDF (`heavy.pdf`) proposed for publication, the same
+    /// bytes in every run: the entry the kills interrupt and the repeated
+    /// publish request names again.
+    S24Publish,
 }
 
 impl Mode {
@@ -85,6 +89,7 @@ impl Mode {
             Self::S26Publish => "s26-publish",
             Self::S26Escape => "s26-escape",
             Self::S25Publish => "s25-publish",
+            Self::S24Publish => "s24-publish",
         }
     }
 }
@@ -97,6 +102,7 @@ fn parse_mode(text: &str) -> Option<Mode> {
         "s26-publish" => Some(Mode::S26Publish),
         "s26-escape" => Some(Mode::S26Escape),
         "s25-publish" => Some(Mode::S25Publish),
+        "s24-publish" => Some(Mode::S24Publish),
         _ => None,
     }
 }
@@ -157,6 +163,7 @@ fn plan(mode: Mode) -> Vec<OutboxFile> {
             pdf_file("first.pdf", "s25-first"),
             pdf_file("second.pdf", "s25-second"),
         ],
+        Mode::S24Publish => vec![pdf_file("heavy.pdf", "s24-heavy")],
     }
 }
 
@@ -530,6 +537,25 @@ mod tests {
             sha256_hex(&files[0].content),
             sha256_hex(&files[1].content),
             "two entries, two digests"
+        );
+    }
+
+    #[test]
+    fn the_s24_mode_writes_one_pdf_for_the_interruption_legs() {
+        assert_eq!(parse_mode("s24-publish\n"), Some(Mode::S24Publish));
+        assert_eq!(
+            parse_mode(Mode::S24Publish.as_str()),
+            Some(Mode::S24Publish)
+        );
+        let files = plan(Mode::S24Publish);
+        assert_eq!(files.len(), 1, "one heavy entry");
+        assert_eq!(files[0].name, "heavy.pdf");
+        assert!(files[0].content.starts_with(b"%PDF-"));
+        assert!(files[0].link_target.is_none());
+        assert_eq!(
+            plan(Mode::S24Publish)[0].content,
+            files[0].content,
+            "a second run writes the same bytes: the repeated request is the same publication"
         );
     }
 

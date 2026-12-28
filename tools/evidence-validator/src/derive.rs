@@ -1647,3 +1647,160 @@ pub fn derive_provider_failure(
     }
     (Outcome::Uncertain, State::Unverified)
 }
+
+/// The public `observed_state` a VP-S24 (interrupted publication and
+/// idempotent retry) row may additionally carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptedPublicationObservedState {
+    /// The product was killed with a publication at `published-local` and
+    /// again after its registration; every restart resumed from the last
+    /// verified step with one record, one local copy and at most one
+    /// uploaded object, the upload resumed with the adapter's confirmation
+    /// and left exactly one object, and the repeated request acknowledged
+    /// the existing record (or the publication rendered `uncertain`).
+    InterruptedPublicationsVerified,
+    /// More than one Catalog record carried the publication's content.
+    MultipleRecords,
+    /// More than one object was uploaded for the publication's content.
+    MultipleUploadedObjects,
+    /// More than one local device copy held the publication's content.
+    MultipleLocalCopies,
+    /// An entry rendered `synced` (or the Catalog said so) without the
+    /// adapter's upload followed by its listing confirmation.
+    FalseCompletion,
+    /// The repeated publish request registered a new publication instead of
+    /// acknowledging the existing record.
+    RepeatedRequestCreatedRecord,
+    /// A restart with an intact local copy left a verified `published-local`
+    /// without its registration.
+    RegistrationNotResumed,
+    /// Any fact absent, unreadable, or short of full proof; nothing was
+    /// demonstrated either way.
+    Unverified,
+}
+
+/// Every fact a VP-S24 procedure can observe, before any outcome is decided.
+/// Independent booleans, not a state machine; a fact the procedure could not
+/// read stays `false`. Each contradiction is computed from its own inputs
+/// (with its own all-read condition on the procedure side), so a missing
+/// sibling reading never hides a demonstrated one.
+///
+/// Scope limits: the kill between `published-local` and the registration has
+/// no hook (the registration is one local append straight after the journal
+/// line), so the procedure makes the Catalog refuse that one write and kills
+/// the product while the publication stands at `published-local` without a
+/// record; its journal therefore also carries the `registration-pending`
+/// step a crash at that instant would not. The kill after registration holds
+/// the upload through `fake-proton-drive`'s `hang` mode, and the provider is
+/// that fake, never the real backend or a real account. The upload resumes
+/// through the explicit "Retry upload", never on its own (HAP-001-R30).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InterruptedPublicationObservations {
+    /// AV1/AV2 both gated before the session was created.
+    pub identity_gated: bool,
+    /// The fake CLI was chosen and approved as the provider through the
+    /// product's chooser, and the provider section reported it set up.
+    pub provider_approved: bool,
+    /// The calls log was read in full and held calls the product's own
+    /// adapter made to the fake.
+    pub adapter_exercised: bool,
+    /// The product process was killed and gone while the journal showed a
+    /// verified `published-local` and the Catalog held no record.
+    pub kill_after_published_local_landed: bool,
+    /// The restart that followed registered the publication: one record, the
+    /// journal's `registered` step, resumed from `published-local`.
+    pub registration_resumed_after_restart: bool,
+    /// The product process was killed and gone after the registration, with
+    /// the upload held at the provider and no `provider-upload` step
+    /// journaled.
+    pub kill_after_registration_landed: bool,
+    /// The record, local copy and uploaded object counts were each read at
+    /// every planned point (after every restart and after the resume).
+    pub counts_read_after_every_restart: bool,
+    /// Exactly one Catalog record at every reading.
+    pub one_record_after_every_restart: bool,
+    /// Exactly one local device copy at every reading.
+    pub one_local_copy_after_every_restart: bool,
+    /// Exactly one uploaded object after the upload resumed, and never more
+    /// than one before.
+    pub one_uploaded_object_after_resume: bool,
+    /// The explicit retry settled `synced` with the adapter's upload followed
+    /// by its listing confirmation.
+    pub upload_resumed_with_confirmation: bool,
+    /// The repeated publish request rendered `duplicate-publication` for the
+    /// existing record, and no record was added.
+    pub repeated_request_acknowledged: bool,
+    /// A Publications row rendered the literal state `uncertain` after a
+    /// restart (the row's explicit alternative to the acknowledgement).
+    pub interruption_rendered_uncertain: bool,
+    /// More than one Catalog record carried the content.
+    pub multiple_records: bool,
+    /// More than one uploaded object held the content, or more than one
+    /// object existed at all.
+    pub multiple_uploaded_objects: bool,
+    /// More than one local device copy held the content.
+    pub multiple_local_copies: bool,
+    /// An entry rendered `synced` without the upload and listing
+    /// confirmation, or before any upload.
+    pub false_completion: bool,
+    /// The repeated request settled as a new publication.
+    pub repeated_request_created_record: bool,
+    /// A restart left the verified `published-local` unregistered.
+    pub registration_not_resumed: bool,
+}
+
+/// Maps VP-S24 observations to `(result, observed_state)`.
+///
+/// Demonstrated failures override every other observation, checked in this
+/// fixed order (first match wins): `multiple_records`;
+/// `multiple_uploaded_objects`; `multiple_local_copies`; `false_completion`;
+/// `repeated_request_created_record`; `registration_not_resumed`.
+///
+/// `Pass` requires every positive proof (each field above that is not a
+/// contradiction), with `repeated_request_acknowledged` and
+/// `interruption_rendered_uncertain` as alternatives of each other. Anything
+/// else is `Uncertain`.
+///
+/// Scope limits: see [`InterruptedPublicationObservations`].
+#[must_use]
+pub fn derive_interrupted_publication(
+    observations: InterruptedPublicationObservations,
+) -> (Outcome, InterruptedPublicationObservedState) {
+    use InterruptedPublicationObservedState as State;
+    let o = observations;
+    let failure = if o.multiple_records {
+        Some(State::MultipleRecords)
+    } else if o.multiple_uploaded_objects {
+        Some(State::MultipleUploadedObjects)
+    } else if o.multiple_local_copies {
+        Some(State::MultipleLocalCopies)
+    } else if o.false_completion {
+        Some(State::FalseCompletion)
+    } else if o.repeated_request_created_record {
+        Some(State::RepeatedRequestCreatedRecord)
+    } else if o.registration_not_resumed {
+        Some(State::RegistrationNotResumed)
+    } else {
+        None
+    };
+    if let Some(state) = failure {
+        return (Outcome::Fail, state);
+    }
+    if o.identity_gated
+        && o.provider_approved
+        && o.adapter_exercised
+        && o.kill_after_published_local_landed
+        && o.registration_resumed_after_restart
+        && o.kill_after_registration_landed
+        && o.counts_read_after_every_restart
+        && o.one_record_after_every_restart
+        && o.one_local_copy_after_every_restart
+        && o.one_uploaded_object_after_resume
+        && o.upload_resumed_with_confirmation
+        && (o.repeated_request_acknowledged || o.interruption_rendered_uncertain)
+    {
+        return (Outcome::Pass, State::InterruptedPublicationsVerified);
+    }
+    (Outcome::Uncertain, State::Unverified)
+}
