@@ -1,0 +1,313 @@
+// `node --test` coverage for `vp-s25-linux.sh` (mirrors vp-s28-linux.test.mjs
+// in shape, with stubs for `vp-s6-linux.sh` and `vp-s25-scenario.mjs`): the
+// usage/exit contract, the environment the caller must have set up before
+// tauri-driver (the data directory under the root, free of an earlier run's),
+// the workspace and the fake provider the scenario is handed (and everything
+// cleaned up again), the closed-product check, the bookmark's restoration,
+// and the leg-status mapping of an AV rejection and a scenario wedge; then
+// the scenario script itself on its blocker path, against a fake WebDriver.
+// Linux-only (GNU timeout, /proc).
+
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const DIGEST = 'd'.repeat(64);
+const LINUX_ONLY = process.platform === 'linux' ? {} : { skip: 'vp-s25-linux.sh needs GNU timeout and /proc (Linux only)' };
+const AV_PASS = 'echo "gate=av-stub-pass"; exit 0';
+
+// Reports what the driver handed over: the argument shape, the workspace, the
+// files in it, and the seeded bookmark line.
+const REPORT_SCENARIO_BODY = `
+import { readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+const [baseUrl, applicationPath, fixturePath, providerPath, workspace] = process.argv.slice(2);
+const out = (line) => process.stdout.write(line + '\\n');
+out('stub=scenario-ran argc=' + process.argv.slice(2).length);
+out('stub=base-url value=' + baseUrl);
+out('stub=artifact-is-file value=' + statSync(applicationPath).isFile());
+out('stub=fixture-is-file value=' + statSync(fixturePath).isFile());
+out('stub=provider-is-file value=' + statSync(providerPath).isFile());
+out('stub=workspace value=' + workspace);
+out('stub=policy value=' + readFileSync(join(workspace, '.omnifrons', 'asset-policy.json'), 'utf8').trim());
+out('stub=mode value=' + readFileSync(join(workspace, 'vp-outbox-agent.mode'), 'utf8').trim());
+out('stub=xdg value=' + process.env.XDG_DATA_HOME);
+const bookmarks = readFileSync(join(process.env.HOME, '.config', 'gtk-3.0', 'bookmarks'), 'utf8');
+out('stub=bookmark-seeded-with-workspace value=' + (bookmarks === 'file://' + workspace + '\\n'));
+`;
+
+const WEDGE_SCENARIO_BODY = `
+process.on('SIGTERM', () => {});
+setTimeout(() => {}, 30_000);
+`;
+
+function run({ preexisting = null, args = null, avBody = AV_PASS, scenarioBody = REPORT_SCENARIO_BODY, scenarioTimeout = '30s', bookmarks = null, xdg = 'default', extraEnv = {}, providerMode = 0o755 }) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'vp-s25-linux-')));
+  try {
+    copyFileSync(join(HERE, 'vp-s25-linux.sh'), join(dir, 'vp-s25-linux.sh'));
+    copyFileSync(join(HERE, 'leg-status.sh'), join(dir, 'leg-status.sh'));
+    writeFileSync(join(dir, 'vp-s6-linux.sh'), `#!/usr/bin/env bash\n${avBody}\n`, { mode: 0o755 });
+    writeFileSync(join(dir, 'vp-s25-scenario.mjs'), `${scenarioBody}\n`);
+    writeFileSync(join(dir, 'artifact.AppImage'), '');
+    writeFileSync(join(dir, 'fixture-agent'), '', { mode: 0o755 });
+    writeFileSync(join(dir, 'fake-provider'), '', { mode: providerMode });
+    chmodSync(join(dir, 'fake-provider'), providerMode);
+    const root = join(dir, 'root');
+    mkdirSync(join(root, 'data'), { recursive: true });
+    if (preexisting !== null) preexisting(root);
+    const bookmarksPath = join(dir, '.config', 'gtk-3.0', 'bookmarks');
+    if (bookmarks !== null) {
+      mkdirSync(dirname(bookmarksPath), { recursive: true });
+      writeFileSync(bookmarksPath, bookmarks);
+    }
+    const argv = args ?? [join(dir, 'artifact.AppImage'), DIGEST, join(dir, 'fixture-agent'), join(dir, 'fake-provider'), root];
+    const result = spawnSync('bash', [join(dir, 'vp-s25-linux.sh'), ...argv], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        HOME: dir,
+        XDG_DATA_HOME: xdg === 'default' ? join(root, 'data') : xdg,
+        VP001_AV_TIMEOUT: '1s',
+        VP001_SCENARIO_TIMEOUT: scenarioTimeout,
+        ...extraEnv,
+      },
+      timeout: 30_000,
+    });
+    return {
+      status: result.status,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      root,
+      bookmarksAfter: existsSync(bookmarksPath) ? readFileSync(bookmarksPath, 'utf8') : null,
+      survivors: existsSync(root) ? readdirSync(root).sort() : null,
+    };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('usage errors exit 2 before any gate', LINUX_ONLY, () => {
+  const wrongCount = run({ args: ['only-one'] });
+  assert.equal(wrongCount.status, 2);
+  assert.match(wrongCount.stderr, /usage: vp-s25-linux\.sh/);
+  assert.doesNotMatch(wrongCount.stdout, /gate=av-stub-pass/);
+
+  const missingArtifact = run({ args: ['/nonexistent', DIGEST, '/nonexistent', '/nonexistent', '/nonexistent'] });
+  assert.equal(missingArtifact.status, 2);
+  assert.match(missingArtifact.stderr, /artifact not found/);
+});
+
+test('a non-hex digest, a bad fixture or fake provider, and a bad root are usage errors', LINUX_ONLY, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vp-s25-usage-'));
+  try {
+    writeFileSync(join(dir, 'artifact.AppImage'), '');
+    writeFileSync(join(dir, 'plain'), '', { mode: 0o644 });
+    writeFileSync(join(dir, 'tool'), '', { mode: 0o755 });
+    const script = join(HERE, 'vp-s25-linux.sh');
+    const artifact = join(dir, 'artifact.AppImage');
+    const tool = join(dir, 'tool');
+    const attempt = (argv) => spawnSync('bash', [script, ...argv], { encoding: 'utf8' });
+    const badDigest = attempt([artifact, 'nothex', tool, tool, dir]);
+    assert.equal(badDigest.status, 2);
+    assert.match(badDigest.stderr, /not 64 hex digits/);
+    const badFixture = attempt([artifact, DIGEST, join(dir, 'plain'), tool, dir]);
+    assert.equal(badFixture.status, 2);
+    assert.match(badFixture.stderr, /fixture not found or not executable/);
+    const badProvider = attempt([artifact, DIGEST, tool, join(dir, 'plain'), dir]);
+    assert.equal(badProvider.status, 2);
+    assert.match(badProvider.stderr, /fake provider not found or not executable/);
+    const relativeRoot = attempt([artifact, DIGEST, tool, tool, 'relative/root']);
+    assert.equal(relativeRoot.status, 2);
+    assert.match(relativeRoot.stderr, /root is not an absolute path to a directory/);
+    assert.equal(attempt([artifact, DIGEST, tool, tool, join(dir, 'no-such-root')]).status, 2);
+    const filesystemRoot = attempt([artifact, DIGEST, tool, tool, '/']);
+    assert.equal(filesystemRoot.status, 2);
+    assert.match(filesystemRoot.stderr, /must not be the filesystem root/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an XDG_DATA_HOME other than <root>/data is a usage error', LINUX_ONLY, () => {
+  for (const xdg of ['/tmp/somewhere-else', '']) {
+    const result = run({ xdg });
+    assert.equal(result.status, 2, xdg);
+    assert.match(result.stderr, /XDG_DATA_HOME must be .*\/data/);
+    assert.doesNotMatch(result.stdout, /gate=av-stub-pass/);
+  }
+});
+
+test('the scenario is handed the artifact, fixture, fake provider and a prepared workspace, then everything is cleaned up', LINUX_ONLY, () => {
+  const result = run({});
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /gate=av-stub-pass/);
+  assert.match(result.stdout, /gate=workspace-prepared/);
+  assert.match(result.stdout, /stub=scenario-ran argc=5/);
+  assert.match(result.stdout, /stub=base-url value=http:\/\/127\.0\.0\.1:4444/);
+  assert.match(result.stdout, /stub=artifact-is-file value=true/);
+  assert.match(result.stdout, /stub=fixture-is-file value=true/);
+  assert.match(result.stdout, /stub=provider-is-file value=true/);
+  assert.match(result.stdout, /stub=workspace value=\S+\/root\/ws\n/);
+  assert.match(result.stdout, /stub=policy value=\{"schema":1,"outbox":"\.omnifrons\/outbox","assetRootId":"main"\}/);
+  assert.match(result.stdout, /stub=mode value=s25-publish\n/);
+  assert.match(result.stdout, /stub=xdg value=\S+\/root\/data\n/);
+  assert.match(result.stdout, /stub=bookmark-seeded-with-workspace value=true/);
+  assert.deepEqual(result.survivors, ['data'], 'the workspace is removed; the product data belongs to the caller');
+  assert.equal(result.bookmarksAfter, null, 'a bookmark file the script created is removed again');
+});
+
+test('a data directory that already holds the product is refused and left untouched', LINUX_ONLY, () => {
+  const result = run({ preexisting: (root) => mkdirSync(join(root, 'data', 'dev.omnifrons.app', 'work-area'), { recursive: true }) });
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /the data directory already holds the product's/);
+  assert.doesNotMatch(result.stdout, /gate=av-stub-pass/);
+  assert.deepEqual(result.survivors, ['data']);
+});
+
+test('a product process already running refuses the run before any gate and leaves the root untouched', LINUX_ONLY, async () => {
+  // A sleeping process whose own name stands for the product: the check reads
+  // exact process names from /proc, never a pattern over command lines.
+  const child = spawn('sleep', ['30'], { stdio: 'ignore' });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const result = run({ extraEnv: { VP001_S25_PRODUCT_COMM: 'sleep' } });
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /a sleep process is already running/);
+    assert.doesNotMatch(result.stdout, /gate=av-stub-pass/);
+    assert.deepEqual(result.survivors, ['data']);
+  } finally {
+    child.kill('SIGKILL');
+  }
+});
+
+test('a pre-existing bookmarks file is restored byte for byte', LINUX_ONLY, () => {
+  const original = 'file:///home/someone/Documents Documents\n';
+  const result = run({ bookmarks: original });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /stub=bookmark-seeded-with-workspace value=true/);
+  assert.equal(result.bookmarksAfter, original);
+});
+
+test('an AV1/AV2 rejection stops before any scenario, with the rejection status mapped through', LINUX_ONLY, () => {
+  const result = run({ avBody: 'echo "gate=artifact-digest-mismatch"; exit 1' });
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /gate=artifact-digest-mismatch/);
+  assert.doesNotMatch(result.stdout, /stub=scenario-ran/);
+});
+
+test('a scenario that outlives its bound becomes gate=scenario-killed, never a silent pass', LINUX_ONLY, () => {
+  const result = run({ scenarioBody: WEDGE_SCENARIO_BODY, scenarioTimeout: '1s' });
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /gate=scenario-(timeout|killed)/);
+});
+
+test('a root that already holds ws is refused and left untouched', LINUX_ONLY, () => {
+  const result = run({ preexisting: (root) => mkdirSync(join(root, 'ws', 'precious'), { recursive: true }) });
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /root already holds ws/);
+  assert.doesNotMatch(result.stdout, /gate=av-stub-pass/);
+  assert.deepEqual(result.survivors, ['data', 'ws']);
+});
+
+test('only what the script created is removed: a path written during the run survives', LINUX_ONLY, () => {
+  const body = `
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    import { join, dirname } from 'node:path';
+    const rootDir = dirname(process.argv[6]);
+    mkdirSync(join(rootDir, 'data', 'app-owned'), { recursive: true });
+    writeFileSync(join(rootDir, 'caller-file'), 'x');
+  `;
+  const result = run({ scenarioBody: body });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.survivors, ['caller-file', 'data'], 'only ws and the scratch are the script\'s to remove');
+});
+
+// -- The scenario script itself, on a path that needs no product. --
+
+/** A WebDriver endpoint that creates and deletes a session and answers nothing else. */
+function startFakeWebDriver() {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => {
+      requests.push(`${req.method} ${req.url}`);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ value: req.method === 'POST' && req.url === '/session' ? { sessionId: 'sess-1', capabilities: {} } : null }));
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolve({ baseUrl: `http://127.0.0.1:${server.address().port}`, requests, close: () => new Promise((done) => server.close(done).closeAllConnections()) });
+    });
+  });
+}
+
+function runScenario(args) {
+  return new Promise((resolve) => {
+    const child = spawn('node', [join(HERE, 'vp-s25-scenario.mjs'), ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => (stdout += chunk));
+    child.stderr.on('data', (chunk) => (stderr += chunk));
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+test('the scenario refuses a missing argument', async () => {
+  const result = await runScenario(['http://127.0.0.1:1']);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /usage: vp-s25-scenario\.mjs/);
+});
+
+test('a scenario that cannot read the fixture manifest discloses the fake, blocks, and folds every fact as not proven', async () => {
+  const fake = await startFakeWebDriver();
+  try {
+    const result = await runScenario([fake.baseUrl, '/nonexistent/artifact', '/nonexistent/fixture', '/nonexistent/provider', '/nonexistent/workspace']);
+    assert.equal(result.status, 0, result.stderr);
+    const lines = result.stdout.split('\n');
+    assert.ok(lines.some((line) => /^gate=provider-backend kind=local-fake binary=fake-proton-drive /u.test(line)), 'the fake is disclosed');
+    assert.ok(lines.includes('blocker=manifest-unavailable'));
+    assert.ok(lines.some((line) => line.startsWith('observation=unobservable_leg value=device-asset-path-change reason=')));
+    const facts = Object.fromEntries(
+      lines
+        .map((line) => /^observation=([a-z_]+) value=(true|false)$/u.exec(line))
+        .filter((match) => match !== null)
+        .map((match) => [match[1], match[2] === 'true']),
+    );
+    const expected = [
+      'identity_gated',
+      'provider_approved',
+      'adapter_exercised',
+      'offline_published',
+      'offline_availability_local',
+      'offline_unavailable_rendered',
+      'refusal_rendered',
+      'refusal_not_retryable',
+      'not_retried_silently',
+      'relocation_read',
+      'relocation_rendered_uncertain',
+      'device_path_changed_through_product',
+      'upload_resumed',
+      'confirmation_observed',
+      'availability_vocabulary_read',
+      'offline_publication_blocked',
+      'offline_rendered_failed',
+      'false_completion',
+      'refused_retryable',
+      'silent_retry',
+      'stale_local_after_relocation',
+      'other_device_availability_shown',
+    ];
+    assert.deepEqual(Object.keys(facts).sort(), [...expected].sort(), 'exactly the fields of ProviderFailureObservations');
+    for (const field of expected) assert.equal(facts[field], field === 'identity_gated', field);
+    assert.equal(fake.requests.filter((request) => request.startsWith('DELETE')).length, 1, 'the session is deleted once');
+  } finally {
+    await fake.close();
+  }
+});
