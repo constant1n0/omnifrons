@@ -39,10 +39,11 @@
 //   a crash at the instant would not; the restart's recovery reads only the
 //   verified `published-local` and registers from it. The Catalog is made
 //   writable again right after the kill;
-// - kill after registration: the fake's `hang` mode holds the upload's first
-//   call, so the restart that registers the publication (the listing's
-//   replay) is stopped with the record in the Catalog and no `provider-upload`
-//   step journaled, and the product is killed there. The provider's own call
+// - kill after registration: the fake's `hang` mode holds the first provider
+//   call of the upload step (a listing), so the restart that registers the
+//   publication (the listing's replay) is stopped with the record in the
+//   Catalog and no `provider-upload` step journaled, and the product is
+//   killed there. The provider's own call
 //   is a child process of the product and outlives it (it only lists);
 //   the procedure waits for it to end, then makes the fake reachable;
 // - the repeated publish request: a second run of the fixture writes the same
@@ -318,7 +319,8 @@ async function pickWorkspace(baseUrl, sessionId, workspaceDir) {
 async function openWorkspace({ baseUrl, sessionId, workspaceDir, label }) {
   const script = (source, args = []) => withDeadline(executeScript(baseUrl, sessionId, source, args), 'script');
   const shown = await pollUntil(() => script(WORKSPACE_LINE_SCRIPT), ELEMENT_READY_TIMEOUT_MS);
-  emitObservation(`${label}_workspace_on_launch`, asciiJson(shown));
+  // Whether the product kept a workspace line on launch, never the line itself (it names a path).
+  emitObservation(`${label}_workspace_line_shown_on_launch`, shown !== null);
   if (shown === null || !shown.includes(workspaceDir)) {
     const picked = await pickWorkspace(baseUrl, sessionId, workspaceDir);
     if (!picked.ok) return picked.blocker;
@@ -534,6 +536,12 @@ function catalogStateOf(workspaceDir, publicationId) {
   return latest === null ? null : (latest[publicationId] ?? null);
 }
 
+/** Keeps the Catalog's latest provider-state line with the calls-log length at the reading (a reading taken before the upload resumed). */
+function noteCatalogState(ctx, workspaceDir) {
+  const latest = ctx.publicationId === null ? null : catalogStateOf(workspaceDir, ctx.publicationId);
+  ctx.catalogStates.push({ latest, callsLength: ctx.cacheDir === null ? null : callCount(ctx.cacheDir) });
+}
+
 /** The journal's steps of one publication, printed as the transcript's journal lines. */
 function printJournal(label, appData, publicationId) {
   const steps = journalSteps(readJournalLines(appData), publicationId);
@@ -731,7 +739,7 @@ const EXPECTED_RESTARTS = 3;
 const CATALOG_RELATIVE = ['.omnifrons', 'catalog.jsonl'];
 
 /** Everything the steps read, kept where the `finalize` can fold it whatever step ended the run. */
-function newContext(workspaceDir) {
+export function newContext(workspaceDir) {
   return {
     workspaceDir,
     blocker: null,
@@ -794,7 +802,8 @@ function unlockCatalog(workspaceDir) {
 /** One snapshot, kept in the context under its label as soon as it is read. */
 async function snapshot({ baseUrl, sessionId, ctx, label }) {
   const taken = await attempt(`${label}-snapshot`, () => takeSnapshot({ baseUrl, sessionId, label }));
-  if (taken !== null) ctx.snapshots[label] = taken;
+  // How many calls the log held once the table was read: a `synced` row is judged against the calls up to here.
+  if (taken !== null) ctx.snapshots[label] = { ...taken, callsLength: ctx.cacheDir === null ? null : callCount(ctx.cacheDir) };
   return taken;
 }
 
@@ -912,7 +921,7 @@ async function publishThenKill({ ctx, baseUrl, sessionId, fixturePath, providerP
   unlockCatalog(workspaceDir);
   const steps = printJournal('first_kill', ctx.appData, ctx.publicationId);
   const reading = takeReading({ ctx, workspaceDir, label: 'first-kill' });
-  ctx.catalogStates.push(ctx.publicationId === null ? null : catalogStateOf(workspaceDir, ctx.publicationId));
+  noteCatalogState(ctx, workspaceDir);
   ctx.legA = { killed: kill.killed, steps, records: reading.records, copies: reading.copies };
   if (!kill.killed) ctx.blocker = 'first-app-not-killed';
 }
@@ -924,13 +933,17 @@ async function publishThenKill({ ctx, baseUrl, sessionId, fixturePath, providerP
  */
 async function restartAndKillAfterRegistration({ ctx, baseUrl, sessionId, workspaceDir }) {
   const opened = await openWorkspace({ baseUrl, sessionId, workspaceDir, label: 'restart_1' });
-  if (opened !== null) return void (ctx.blocker = opened);
+  if (opened !== null) {
+    takeReading({ ctx, workspaceDir, label: 'first-restart-unopened' });
+    return void (ctx.blocker = opened);
+  }
   const sha256 = ctx.entry.sha256;
   const started = Date.now();
   let reloaded = false;
   let registered = false;
   for (;;) {
-    registered = recordCount(readCatalogLines(workspaceDir), sha256) === 1 && (callCount(ctx.cacheDir) ?? -1) > (ctx.callsBeforeRestart ?? Number.MAX_SAFE_INTEGER);
+    // A count above one is a demonstrated contradiction, not a missing registration: it ends the wait and is read below.
+    registered = (recordCount(readCatalogLines(workspaceDir), sha256) ?? 0) >= 1 && (callCount(ctx.cacheDir) ?? -1) > (ctx.callsBeforeRestart ?? Number.MAX_SAFE_INTEGER);
     if (registered || Date.now() - started >= RESUME_TIMEOUT_MS) break;
     if (!reloaded && Date.now() - started >= RELOAD_AFTER_MS) {
       // The listing's replay runs on mount; a reload runs it again.
@@ -942,6 +955,8 @@ async function restartAndKillAfterRegistration({ ctx, baseUrl, sessionId, worksp
   }
   emitObservation('restart_1_registered_and_provider_called', registered);
   if (!registered) {
+    // A count read on this path too, so a record count above one still reaches the fold.
+    takeReading({ ctx, workspaceDir, label: 'first-restart-unresumed', restart: true });
     // Demonstrated only from its own readings: the journal at `published-local`,
     // no record, and the table (reloaded once more) still `registration-pending`.
     const taken = await snapshot({ baseUrl, sessionId, ctx, label: 'restart-1-unresumed' });
@@ -950,7 +965,7 @@ async function restartAndKillAfterRegistration({ ctx, baseUrl, sessionId, worksp
     return void (ctx.blocker = 'registration-not-resumed-after-restart');
   }
   takeReading({ ctx, workspaceDir, label: 'first-restart', restart: true });
-  ctx.catalogStates.push(catalogStateOf(workspaceDir, ctx.publicationId));
+  noteCatalogState(ctx, workspaceDir);
   ctx.legB.callsBefore = ctx.callsBeforeRestart;
 
   // The second kill, with the registration done and the upload held.
@@ -976,13 +991,16 @@ async function restartAndKillAfterRegistration({ ctx, baseUrl, sessionId, worksp
  */
 async function repeatThenResume({ ctx, baseUrl, sessionId, fixturePath, workspaceDir }) {
   const opened = await openWorkspace({ baseUrl, sessionId, workspaceDir, label: 'restart_2' });
-  if (opened !== null) return void (ctx.blocker = opened);
+  if (opened !== null) {
+    takeReading({ ctx, workspaceDir, label: 'second-restart-unopened' });
+    return void (ctx.blocker = opened);
+  }
   const { entry } = ctx;
   const record = () => recordOf(readCatalogLines(workspaceDir), entry.sha256);
 
   const restarted = await snapshot({ baseUrl, sessionId, ctx, label: 'restart-2' });
   const before = takeReading({ ctx, workspaceDir, label: 'second-restart', restart: true });
-  ctx.catalogStates.push(catalogStateOf(workspaceDir, ctx.publicationId));
+  noteCatalogState(ctx, workspaceDir);
   emitObservation('restart_2_row', asciiJson(entryIn(ctx, restarted, record())));
 
   // The repeated publish request, for the same bytes. The snapshot reloaded the
@@ -996,7 +1014,7 @@ async function repeatThenResume({ ctx, baseUrl, sessionId, fixturePath, workspac
   emitObservation('repeated_request', asciiJson({ status: repeated.status, finalCell: repeated.finalCell, banner: repeated.banner, transcriptLines: lines }));
   ctx.publishCells.push(typeof repeated.finalCell === 'string' ? repeated.finalCell : null);
   const after = takeReading({ ctx, workspaceDir, label: 'after-repeat' });
-  ctx.catalogStates.push(catalogStateOf(workspaceDir, ctx.publicationId));
+  noteCatalogState(ctx, workspaceDir);
   ctx.ack = evaluateAcknowledgement({
     banner: repeated.banner,
     transcript: lines,
@@ -1027,8 +1045,12 @@ async function repeatThenResume({ ctx, baseUrl, sessionId, fixturePath, workspac
 /** Segment 4: one more restart, now with the upload settled. */
 async function restartSettled({ ctx, baseUrl, sessionId, workspaceDir }) {
   const opened = await openWorkspace({ baseUrl, sessionId, workspaceDir, label: 'restart_3' });
-  if (opened !== null) return void (ctx.blocker = opened);
-  await snapshot({ baseUrl, sessionId, ctx, label: 'restart-3' });
+  if (opened !== null) {
+    takeReading({ ctx, workspaceDir, label: 'third-restart-unopened' });
+    return void (ctx.blocker = opened);
+  }
+  const settled = await snapshot({ baseUrl, sessionId, ctx, label: 'restart-3' });
+  emitObservation('restart_3_row', asciiJson(entryIn(ctx, settled, recordOf(readCatalogLines(workspaceDir), ctx.entry.sha256))));
   takeReading({ ctx, workspaceDir, label: 'third-restart', restart: true, resumed: true });
 }
 
@@ -1038,7 +1060,7 @@ async function restartSettled({ ctx, baseUrl, sessionId, workspaceDir }) {
  * unread proof stays false and a contradiction found in a reading that was
  * taken still stands.
  */
-function foldFacts({ ctx, parts }) {
+export function foldFacts({ ctx, parts }) {
   const sha256 = ctx.entry?.sha256 ?? null;
   const catalogLines = readCatalogLines(ctx.workspaceDir);
   const record = sha256 === null ? null : recordOf(catalogLines, sha256);
@@ -1054,7 +1076,7 @@ function foldFacts({ ctx, parts }) {
   // Readings taken before the upload resumed: the offline publication, the
   // restart that left it pending and the repeated request's own table.
   const falseCompletion = evaluateFalseCompletion({
-    entries: ['published-local', 'restart-2', 'after-repeat'].map(entryAt),
+    entries: ['published-local', 'restart-2', 'after-repeat'].map((label) => ({ entry: entryAt(label), callsLength: ctx.snapshots[label]?.callsLength ?? null })),
     catalogStates: ctx.catalogStates,
     cells: ctx.publishCells,
     calls,
@@ -1107,7 +1129,7 @@ function finalize(ctx, parts) {
     emitObservation('fold_failed', asciiJson(error instanceof Error ? error.message : String(error)));
   }
   emitObservation('unobservable_leg', 'kill-at-the-instant-between-published-local-and-registration reason=registration-is-one-local-append-straight-after-the-journal-line-with-no-hook-the-state-was-reached-by-making-the-catalog-refuse-the-write-so-the-journal-also-carries-registration-pending');
-  emitObservation('leg_route', 'kill-after-registration route=the-fake-holds-the-first-provider-call-of-the-upload-so-the-kill-lands-with-the-record-registered-and-no-provider-upload-step-journaled');
+  emitObservation('leg_route', 'kill-after-registration route=the-fake-holds-the-first-provider-call-of-the-upload-step-a-listing-so-the-kill-lands-with-the-record-registered-and-no-provider-upload-step-journaled');
   for (const [key, value] of Object.entries(buildFacts(parts))) emitObservation(key, value);
   if (ctx.blocker !== null) emit('blocker', ctx.blocker);
 }

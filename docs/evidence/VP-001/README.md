@@ -1026,7 +1026,8 @@ SIGKILL ends a session without a clean delete; the next one is the restart under
    process was found and gone, the journal shows `published-local` ok and no `registered`
    step, the Catalog (read, empty) holds no record, and the device holds one copy.
 2. *Restart; the registration resumes; kill after registration.* The fake is set to
-   `hang` before the launch, so every provider call sleeps 60 seconds. The restarted
+   `hang` before the launch, so every provider call sleeps 60 seconds (the first one the
+   upload step makes is a listing). The restarted
    product's listing replays the journal: it must register the publication from the
    verified `published-local` (one record, the journal's `registered` step with the
    reason `resumed-after-restart`) and then call the provider for the upload, which the
@@ -1055,7 +1056,11 @@ reads from the filesystem: the Catalog `record` lines carrying the file's digest
 local copies (every file under `<data>/asset-roots/` whose bytes hash to the digest, so a
 second copy under another name is found; a `.<hex>.<pid>-<seq>.part` staging file is not a
 copy and is printed as `stagingFiles`); and the uploaded objects (the same hash over every
-file under the fake's `remote/`, plus the total number of files there). The lines
+file under the fake's `remote/`, plus the total number of files there). `objectsTotal`
+counts every regular file under `remote/` on purpose: a duplicate publication would land
+under another publication id, so any second file is a contradiction by design
+(`multiple_uploaded_objects`), and the cache directory is fresh for every run (the driver
+refuses a data directory that already holds the product's). The lines
 `counts_<reading>` and `journal_<kill>` are the "journal transcript plus record and object
 counts" the row names. The journal is read after each kill, with the product gone; the
 counts after the first kill, just before the second, after the second restart and the
@@ -1074,11 +1079,20 @@ repeated request that settles as a new publication (or whose record count grew),
 `registration_not_resumed`. Unread never becomes read: a count that could not be read is
 `null`, an empty table is not a read of a row that was expected, and the all-read flags
 only gate the proofs (`counts_read_after_every_restart` needs the four counts of every
-reading, at least three of them taken after a restart). A `pass` needs both kills landed,
+reading, at least three of them taken after a restart). The record proof
+(`one_record_after_every_restart`) reads only the readings taken after a restart or after
+the resume (each must hold one record); the reading after the first kill must hold none and
+is not part of it, while `multiple_records` fires from any reading, that one, the repeated
+request's and every restart's, and a wait that times out still takes a reading, so a count
+above one is never lost. A `synced` reading before the retry is judged only against the
+calls the log held when it was read, so a later legitimate upload does not clear it. A
+`pass` needs both kills landed,
 the registration resumed, one record and one local copy at every reading, one uploaded
 object once the upload settled (never more before), the resume confirmed by the adapter's
-own upload and listing, and either the repeated request's acknowledgement or a
-Publications row rendering the literal state `uncertain` (`interruption_rendered_uncertain`;
+own upload and listing, and either the repeated request's acknowledgement or the
+interrupted publication's own Publications row (found by its Catalog identity, in a
+reading taken after a restart; another row never counts) rendering the literal token
+`uncertain` in its state, provider-state or availability cell (`interruption_rendered_uncertain`;
 the product's availability vocabulary is `unknown`, which is not that token). In the
 `finally`, the Catalog is made writable and the fake reachable first, the facts read so
 far are folded on every exit path, and a SIGTERM folds and prints them too.
@@ -1095,8 +1109,9 @@ far are folded on every exit path, and a SIGTERM folds and prints them too.
   `registration-pending` from the moment of the refusal. What is proven is the restart's
   resumption from a verified `published-local` with no record, not the crash consistency of
   the two writes.
-- The kill after registration is held by the fake's `hang` mode on the upload's first
-  provider call; it lands with the record registered and no `provider-upload` step, not at
+- The kill after registration is held by the fake's `hang` mode on the first provider
+  call of the upload step, which is a listing (`ensure_root_folder`), not the transfer
+  itself; it lands with the record registered and no `provider-upload` step, not at
   a timed instant (`observation=leg_route value=kill-after-registration route=...`). The
   provider call the product left running ends on its own and only lists.
 - "Resume the upload" is the explicit "Retry upload", never an automatic upload: the

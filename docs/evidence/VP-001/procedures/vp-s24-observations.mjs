@@ -151,21 +151,27 @@ function uploadConfirmedIn(calls, publicationId) {
 }
 
 /**
- * A false completion, each hit from its own reading. A row `synced` (or state
- * `provider-synced`) or a `synced` Catalog provider-state line in a reading
- * taken before the explicit retry is a hit only when the calls log, read,
- * shows no upload of this publication followed by a listing (an upload the
- * product resumed on its own would show one); an unread log demonstrates
- * nothing. A settled `provider-synced` Candidates cell is a hit on its own (a
- * publication that has not been registered cannot have been confirmed), and so
- * is a resume that read `synced` with no upload followed by a listing
- * (`unconfirmed`, computed by `evaluateUnconfirmedCompletion`).
+ * A false completion, each hit from its own reading. `entries` are
+ * `{ entry, callsLength }` and `catalogStates` `{ latest, callsLength }`: a
+ * reading taken before the explicit retry and how many calls the log held
+ * when it was taken. A row `synced` (or state `provider-synced`) or a
+ * `synced` Catalog provider-state line is a hit only when the calls up to
+ * that reading (not the whole log: a later legitimate retry must not clear
+ * an earlier `synced`) show no upload of this publication followed by a
+ * listing; an upload the product resumed on its own before the reading would
+ * show one. An unread log, length or identity demonstrates nothing. A settled
+ * `provider-synced` Candidates cell is a hit on its own (a publication that
+ * has not been registered cannot have been confirmed), and so is a resume
+ * that read `synced` with no upload followed by a listing (`unconfirmed`,
+ * computed by `evaluateUnconfirmedCompletion`).
  */
 export function evaluateFalseCompletion({ entries, catalogStates, cells, calls, publicationId, unconfirmed }) {
-  const syncedEarly = entries.some((entry) => entry.read && (entry.provider === 'synced' || entry.state === 'provider-synced')) || catalogStates.some((latest) => latest?.state === 'synced');
-  const unconfirmedEarly = syncedEarly && Array.isArray(calls) && typeof publicationId === 'string' && !uploadConfirmedIn(calls, publicationId);
+  const unconfirmedAt = (callsLength) =>
+    Array.isArray(calls) && typeof publicationId === 'string' && isCount(callsLength) && callsLength <= calls.length && !uploadConfirmedIn(calls.slice(0, callsLength), publicationId);
+  const rowHit = entries.some(({ entry, callsLength }) => entry.read && (entry.provider === 'synced' || entry.state === 'provider-synced') && unconfirmedAt(callsLength));
+  const catalogHit = catalogStates.some(({ latest, callsLength }) => latest?.state === 'synced' && unconfirmedAt(callsLength));
   const cellHit = cells.some((cell) => typeof cell === 'string' && cell.split(' ')[0] === 'provider-synced');
-  return unconfirmedEarly || cellHit || unconfirmed === true;
+  return rowHit || catalogHit || cellHit || unconfirmed === true;
 }
 
 /** The resumed upload: the entry settled `synced` after the explicit retry, and whether the adapter's confirmation was observed. */

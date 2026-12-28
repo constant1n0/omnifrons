@@ -1718,9 +1718,14 @@ pub struct InterruptedPublicationObservations {
     /// The record, local copy and uploaded object counts were each read at
     /// every planned point (after every restart and after the resume).
     pub counts_read_after_every_restart: bool,
-    /// Exactly one Catalog record at every reading.
+    /// Exactly one Catalog record at every reading taken after a restart or
+    /// after the resume. The reading taken after the first kill, before any
+    /// registration, must hold none and is not part of this proof;
+    /// `multiple_records` still fires from any reading (that one, the
+    /// repeated request's and every restart's).
     pub one_record_after_every_restart: bool,
-    /// Exactly one local device copy at every reading.
+    /// Exactly one local device copy at every reading, the one after the
+    /// first kill included (the copy exists from `published-local`).
     pub one_local_copy_after_every_restart: bool,
     /// Exactly one uploaded object after the upload resumed, and never more
     /// than one before.
@@ -1734,7 +1739,7 @@ pub struct InterruptedPublicationObservations {
     /// A Publications row rendered the literal state `uncertain` after a
     /// restart (the row's explicit alternative to the acknowledgement).
     pub interruption_rendered_uncertain: bool,
-    /// More than one Catalog record carried the content.
+    /// More than one Catalog record carried the content, in any reading.
     pub multiple_records: bool,
     /// More than one uploaded object held the content, or more than one
     /// object existed at all.

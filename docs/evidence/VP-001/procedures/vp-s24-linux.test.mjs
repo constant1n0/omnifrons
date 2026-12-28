@@ -400,3 +400,25 @@ test('startRun does not click a Start button the page reads disabled, and says s
     await page.close();
   }
 });
+
+// -- The fold: a count above one reaches the facts whatever else was read. --
+
+const { foldFacts, newContext } = await import(new URL('./vp-s24-scenario.mjs', import.meta.url));
+const { buildFacts } = await import(new URL('./vp-s24-observations.mjs', import.meta.url));
+
+test('a fold over a two-record reading fires multiple_records with nothing else read', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vp-s24-fold-'));
+  try {
+    const ctx = newContext(dir);
+    // The reading a wait that timed out takes: nothing else of the run was read.
+    ctx.readings.push({ label: 'first-restart-unresumed', restart: true, resumed: false, records: 2, copies: 1, objects: 0, objectsTotal: 0 });
+    const parts = {};
+    foldFacts({ ctx, parts });
+    const facts = buildFacts(parts);
+    assert.equal(facts.multiple_records, true);
+    assert.equal(facts.one_record_after_every_restart, false);
+    assert.equal(facts.counts_read_after_every_restart, false, 'the planned readings were not all taken');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

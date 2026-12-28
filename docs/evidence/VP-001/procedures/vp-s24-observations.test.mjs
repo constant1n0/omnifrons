@@ -7,6 +7,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { entryRead } from './vp-s25-observations.mjs';
+
 import {
   buildFacts,
   evaluateAcknowledgement,
@@ -191,25 +193,57 @@ test('the explicit uncertain rendering is the literal token in a state, provider
 
 const upload = (id) => ({ command: 'upload', argv: ['filesystem', 'upload', `/cache/${id}`, '/my-files/Omnifrons/main'] });
 const list = { command: 'list', argv: ['filesystem', 'list', '/my-files/Omnifrons/main'] };
+// A pre-retry reading: the row (or Catalog line) and how many calls the log held when it was taken.
+const at = (callsLength, entry) => ({ entry, callsLength });
+const catalogAt = (callsLength, latest) => ({ latest, callsLength });
 
-test('a false completion is a synced reading with no confirmation in the calls log, a settled provider-synced cell or an unconfirmed resume', () => {
-  const clean = { entries: [entryOf('registered', 'pending', 'local')], catalogStates: [null, { state: 'pending' }], cells: ['registration-pending aaaaaaaa'], calls: [list], publicationId: PUB, unconfirmed: false };
+test('a false completion is a synced reading unconfirmed by the calls up to that reading, a settled provider-synced cell or an unconfirmed resume', () => {
+  const synced = entryOf('registered', 'synced', 'local');
+  const clean = { entries: [at(1, entryOf('registered', 'pending', 'local'))], catalogStates: [catalogAt(1, null), catalogAt(1, { state: 'pending' })], cells: ['registration-pending aaaaaaaa'], calls: [list], publicationId: PUB, unconfirmed: false };
   assert.equal(evaluateFalseCompletion(clean), false);
   // Synced before the explicit retry, with the calls log read and no upload of this publication: a hit.
-  assert.equal(evaluateFalseCompletion({ ...clean, entries: [entryOf('registered', 'synced', 'local')] }), true);
-  assert.equal(evaluateFalseCompletion({ ...clean, entries: [entryOf('provider-synced', 'pending', 'local')] }), true);
-  assert.equal(evaluateFalseCompletion({ ...clean, catalogStates: [{ state: 'synced' }] }), true, 'the Catalog said synced before any upload');
-  assert.equal(evaluateFalseCompletion({ ...clean, entries: [entryOf('registered', 'synced', 'local')], calls: [upload(PUB)] }), true, 'an upload with no listing after it is not a confirmation');
-  assert.equal(evaluateFalseCompletion({ ...clean, entries: [entryOf('registered', 'synced', 'local')], calls: [upload(OTHER), list] }), true, 'another publication`s upload is not this one`s');
-  // The same readings are legitimate when the log shows the adapter's upload and listing (the product resumed on its own).
-  assert.equal(evaluateFalseCompletion({ ...clean, entries: [entryOf('registered', 'synced', 'local')], calls: [list, upload(PUB), list] }), false);
-  // An unread log or identity demonstrates nothing.
-  assert.equal(evaluateFalseCompletion({ ...clean, entries: [entryOf('registered', 'synced', 'local')], calls: null }), false);
-  assert.equal(evaluateFalseCompletion({ ...clean, entries: [entryOf('registered', 'synced', 'local')], publicationId: null }), false);
-  assert.equal(evaluateFalseCompletion({ ...clean, entries: [NOT_READ], catalogStates: [null] }), false, 'nothing read is nothing demonstrated');
+  assert.equal(evaluateFalseCompletion({ ...clean, entries: [at(1, synced)] }), true);
+  assert.equal(evaluateFalseCompletion({ ...clean, entries: [at(1, entryOf('provider-synced', 'pending', 'local'))] }), true);
+  assert.equal(evaluateFalseCompletion({ ...clean, catalogStates: [catalogAt(1, { state: 'synced' })] }), true, 'the Catalog said synced before any upload');
+  assert.equal(evaluateFalseCompletion({ ...clean, entries: [at(1, synced)], calls: [upload(PUB)] }), true, 'an upload with no listing after it is not a confirmation');
+  assert.equal(evaluateFalseCompletion({ ...clean, entries: [at(2, synced)], calls: [upload(OTHER), list] }), true, 'another publication`s upload is not this one`s');
+  // The same readings are legitimate when the calls up to the reading show the adapter's upload and listing.
+  assert.equal(evaluateFalseCompletion({ ...clean, entries: [at(3, synced)], calls: [list, upload(PUB), list] }), false);
+  // A reading is judged only against the calls up to it: a later legitimate retry does not clear an earlier synced.
+  assert.equal(evaluateFalseCompletion({ ...clean, entries: [at(1, synced)], calls: [list, upload(PUB), list] }), true, 'the upload came after the reading');
+  assert.equal(evaluateFalseCompletion({ ...clean, catalogStates: [catalogAt(1, { state: 'synced' })], calls: [list, upload(PUB), list] }), true);
+  // An unread log, length or identity demonstrates nothing.
+  assert.equal(evaluateFalseCompletion({ ...clean, entries: [at(1, synced)], calls: null }), false);
+  assert.equal(evaluateFalseCompletion({ ...clean, entries: [at(null, synced)] }), false);
+  assert.equal(evaluateFalseCompletion({ ...clean, entries: [at(9, synced)] }), false, 'a length beyond the log is not a reading of it');
+  assert.equal(evaluateFalseCompletion({ ...clean, entries: [at(1, synced)], publicationId: null }), false);
+  assert.equal(evaluateFalseCompletion({ ...clean, entries: [at(1, NOT_READ)], catalogStates: [catalogAt(1, null)] }), false, 'nothing read is nothing demonstrated');
   // Hits that need no log.
   assert.equal(evaluateFalseCompletion({ ...clean, cells: ['provider-synced aaaaaaaa'] }), true);
   assert.equal(evaluateFalseCompletion({ ...clean, unconfirmed: true }), true);
+});
+
+test('which readings feed the record proof: restarts and the resume only, while a count above one in any reading is a contradiction', () => {
+  const restarts = [reading('r1'), reading('r2'), reading('r3', { restart: false, resumed: true, objects: 1, objectsTotal: 1 }), reading('r4', { resumed: true, objects: 1, objectsTotal: 1 })];
+  const firstKill = reading('first-kill', { restart: false, records: 0 });
+  const afterRepeat = reading('after-repeat', { restart: false });
+  const all = evaluateCounts({ readings: [firstKill, ...restarts, afterRepeat], expectedRestarts: 3 });
+  assert.equal(all.oneRecord, true, 'the first-kill reading (no record yet) is not part of the proof');
+  assert.equal(all.multipleRecords, false);
+  for (const extra of [reading('first-kill', { restart: false, records: 2 }), reading('after-repeat', { restart: false, records: 2 })]) {
+    const result = evaluateCounts({ readings: [extra, ...restarts], expectedRestarts: 3 });
+    assert.equal(result.multipleRecords, true, `${extra.label} above one`);
+    assert.equal(result.oneRecord, true, 'the proof reads its own readings only');
+  }
+});
+
+test('the uncertain rendering is read from the interrupted publication`s own row, never another row', () => {
+  const record = { assetRootId: 'main', publicationId: PUB };
+  const mine = ['heavy.pdf', 'registered', 'pending', 'locator', 'main/aaaaaaaa', 'local'];
+  const other = ['other.pdf', 'uncertain', 'uncertain', 'locator', 'main/bbbbbbbb', 'uncertain'];
+  assert.equal(evaluateUncertainRendering([entryRead([other, mine], record)]), false);
+  assert.equal(evaluateUncertainRendering([entryRead([other], record)]), false, 'an absent own row is not read');
+  assert.equal(evaluateUncertainRendering([entryRead([other, [...mine.slice(0, 1), 'uncertain', ...mine.slice(2)]], record)]), true);
 });
 
 test('the resume is the retry settling synced, confirmed only with the adapter`s upload and listing', () => {
