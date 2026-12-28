@@ -1247,11 +1247,22 @@ only when the scan itself says no findings), a listing absence is read against a
 entry that is known to be there, an unreadable tree or outbox is `null`, not empty, and a
 planned reading that was not taken stands as a gap (`cases_never_moved` needs all five
 captures, the label proofs all four readings), so a run that stopped early never reads
-clean. A rescan is accepted only when the count of files scanned moved (the new
-`.gitignore`), never the previous scan's table. The facts are folded on every exit path.
+clean. The scan line carries no timestamp (the run-end line and the first explicit scan's
+were identical in the first evidence run), so a scan is shown to be this click's only by the
+count of files scanned: just before the first **Scan** the procedure writes
+`docs/vp-s23-marker.txt` (a few bytes of text the default policy classifies as `git-tracked`,
+never heavy, so never a finding), and the scan is accepted only when its count is the
+run-end scan's count plus one; the rescan, after the `.gitignore`, only when it is the first
+scan's plus one. A reading with any other count, or taken with no count before the click,
+is unread. The marker is not one of the five placed files, is not a move while it holds,
+and a marker that disappears is one. The facts are folded on every exit path.
 
 **Disclosures, to be quoted in the filed record:**
 
+- A small text file (`docs/vp-s23-marker.txt`) is written before the first **Scan**, and
+  the `.gitignore` before the rescan, so that each scan is demonstrably new by its count of
+  scanned files moving by one (`observation=disclosure value=scan-marker`); neither is a
+  finding. The marker is an addition to the project the harness did not write.
 - "Tracked" is a fact of the filesystem (`git ls-files` lists the file, staged and never
   committed); the product does not consult Git for the scan. It classifies by the policy's
   rows, and a heavy file committed to Git is flagged `misplaced` (docs/spike-log.md D1), which

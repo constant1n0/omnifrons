@@ -330,7 +330,7 @@ test('a scenario that cannot read the fixture manifest discloses what it cannot 
         `${leg} is printed as unobservable with its reason, before any run`,
       );
     }
-    for (const topic of ['tracked-path', 'gitignore-rule']) {
+    for (const topic of ['tracked-path', 'scan-marker', 'gitignore-rule']) {
       assert.ok(lines.some((line) => line.startsWith(`observation=disclosure value=${topic} text=`) && line.length > 80), `the ${topic} caveat is printed`);
     }
     assert.ok(lines.some((line) => line.includes('staged in the Git index')), 'tracked means staged');
@@ -655,22 +655,52 @@ const wrongRootsPage = (scan, status) => ({
   disclosures: null,
 });
 
-test('takeScan: the scan line already on screen is not this click\'s scan, and a fresh one is', async () => {
-  const line = 'scan: 7 scanned, 0 findings, 0 ignored, 2 excluded, 0 unreadable';
+test('takeScan: an identical scan line is not accepted, a count that moved by one is', async () => {
   const status = 'output discipline: advisory (scope advisory) — x; scanned, findings 0';
-  const stalePage = await startScriptedPage({ "=== 'Scan'": 'clicked', 'Misplaced files unavailable': wrongRootsPage(line, status) });
+  const lineOf = (scanned) => `scan: ${scanned} scanned, 0 findings, 0 ignored, 2 excluded, 0 unreadable`;
+  // The real situation: the line on screen before the click and after it are identical.
+  const repeated = await startScriptedPage({ "=== 'Scan'": 'clicked', 'Misplaced files unavailable': wrongRootsPage(lineOf(7), status) });
   try {
-    const stale = await scenario.takeScan({ baseUrl: stalePage.baseUrl, sessionId: 's', label: 'x', timeoutMs: 500 });
+    const stale = await scenario.takeScan({ baseUrl: repeated.baseUrl, sessionId: 's', label: 'x', expectedScanned: 8, timeoutMs: 500 });
     assert.equal(stale.clicked, 'clicked');
-    assert.equal(stale.reading, null, 'the same line before and after the click is not a new scan');
+    assert.equal(stale.reading, null, 'the earlier scan\'s count is not the marker-moved count');
   } finally {
-    await stalePage.close();
+    await repeated.close();
   }
-  const freshPage = await startScriptedPage({ "=== 'Scan'": 'clicked', 'Misplaced files unavailable': (count) => (count === 1 ? wrongRootsPage(null, null) : wrongRootsPage(line, status)) });
+  const moved = await startScriptedPage({ "=== 'Scan'": 'clicked', 'Misplaced files unavailable': (count) => wrongRootsPage(lineOf(count === 1 ? 7 : 8), status) });
   try {
-    const fresh = await scenario.takeScan({ baseUrl: freshPage.baseUrl, sessionId: 's', label: 'x', timeoutMs: 2000 });
-    assert.equal(fresh.reading?.summary?.scanned, 7);
+    const fresh = await scenario.takeScan({ baseUrl: moved.baseUrl, sessionId: 's', label: 'x', expectedScanned: 8, timeoutMs: 2000 });
+    assert.equal(fresh.reading?.summary?.scanned, 8);
   } finally {
-    await freshPage.close();
+    await moved.close();
   }
+  const overshoot = await startScriptedPage({ "=== 'Scan'": 'clicked', 'Misplaced files unavailable': wrongRootsPage(lineOf(9), status) });
+  try {
+    assert.equal((await scenario.takeScan({ baseUrl: overshoot.baseUrl, sessionId: 's', label: 'x', expectedScanned: 8, timeoutMs: 400 })).reading, null, 'a count that moved by more than the marker is not the expected scan');
+  } finally {
+    await overshoot.close();
+  }
+  const unknown = await startScriptedPage({ "=== 'Scan'": 'clicked', 'Misplaced files unavailable': wrongRootsPage(lineOf(8), status) });
+  try {
+    assert.equal((await scenario.takeScan({ baseUrl: unknown.baseUrl, sessionId: 's', label: 'x', expectedScanned: null, timeoutMs: 400 })).reading, null, 'without the count before the click the reading is unread');
+  } finally {
+    await unknown.close();
+  }
+});
+
+test('the marker is no placed file and no move while it holds, and a marker that disappeared is a move', () => {
+  const ctx = scenario.newContext('/unused');
+  assert.equal(ctx.marker, null);
+  ctx.placed = placedFiles;
+  ctx.marker = { kind: 'file', sha256: hex('9') };
+  const capture = Object.fromEntries(placedFiles.map((file) => [file.name, { kind: 'file', sha256: file.sha256 }]));
+  const expect = Object.fromEntries(placedFiles.map((file) => [file.name, { kind: 'file', sha256: file.sha256 }]));
+  ctx.captures.push({ label: 'after-scan', capture: { ...capture, 'docs/vp-s23-marker.txt': ctx.marker }, expect: { ...expect, 'docs/vp-s23-marker.txt': ctx.marker } });
+  const parts = {};
+  scenario.foldFacts({ ctx, parts });
+  assert.equal(buildFacts(parts).misplaced_file_moved, false, 'the marker is not one of the placed files and is not a finding');
+  ctx.captures[0].capture = capture;
+  const gone = {};
+  scenario.foldFacts({ ctx, parts: gone });
+  assert.equal(buildFacts(gone).misplaced_file_moved, true, 'a marker that disappeared is a change');
 });

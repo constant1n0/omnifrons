@@ -101,6 +101,8 @@ const ADAPTER_ID = 'stream-json-cli';
 const AGENT_SECTION = "//section[@aria-label='Agent']";
 const PROMPT = 'VP-S23: write the files outside the outbox.';
 const OUTBOX_PATH = ['.omnifrons', 'outbox'];
+const MARKER_NAME = 'docs/vp-s23-marker.txt';
+const MARKER_TEXT = 'marker\n';
 const RULE_TEXT = 'docs/tracked-report.pdf\n';
 const TRACKED_NAME = 'docs/tracked-report.pdf';
 const PUBLISH_NAME = 'docs/publish-me.pdf';
@@ -128,6 +130,7 @@ export const UNOBSERVABLE_LEGS = Object.freeze([
 /** Caveats on how far the evidence reaches, printed before any run. */
 export const DISCLOSURES = Object.freeze([
   ['tracked-path', 'the product does not consult Git for the scan; tracked means staged in the Git index (never committed), a fact of the filesystem, and the scan classifies by the policy rows'],
+  ['scan-marker', 'a small text file (docs/vp-s23-marker.txt) is written before the first Scan and the .gitignore before the rescan: the scan line carries no timestamp, so a scan is shown to be new only by its count of scanned files moving by one; the policy classifies neither as heavy, so neither is a finding'],
   ['gitignore-rule', 'the product reads no ignore file, so an unchanged verdict after the rule is not a consulted rule being overridden; the leg is weak evidence'],
 ]);
 
@@ -423,10 +426,14 @@ export function swapBytes(workspaceDir) {
 
 /** Everything read so far: the fold below turns it into facts, whatever stopped the run. */
 export function newContext(workspaceDir) {
-  return { workspaceDir, placed: [], trackedStaged: null, baseline: null, captures: [], scanA: null, scanB: null, labels: [], ignoreMatches: null, publishInput: null, swapInputs: [] };
+  return { workspaceDir, placed: [], trackedStaged: null, marker: null, baseline: null, captures: [], scanA: null, scanB: null, labels: [], ignoreMatches: null, publishInput: null, swapInputs: [] };
 }
 
-const placedExpect = (ctx) => Object.fromEntries(ctx.placed.map((file) => [file.name, { kind: 'file', sha256: file.sha256 }]));
+const placedExpect = (ctx) => ({
+  ...Object.fromEntries(ctx.placed.map((file) => [file.name, { kind: 'file', sha256: file.sha256 }])),
+  // The marker is not one of the placed files, but once written it must hold.
+  ...(ctx.marker === null ? {} : { [MARKER_NAME]: ctx.marker }),
+});
 
 /** The rows of the scans whose table is the scan's own, or `null` when neither was. */
 function currentRows(...readings) {
@@ -476,38 +483,41 @@ function describeReading(reading) {
 
 function shapeReading(label, raw) {
   if (raw === null || raw === undefined) return null;
-  return { label, scanText: raw.scan ?? null, summary: parseScanSummary(raw.scan), status: parseStatusLine(raw.status), disclosures: raw.disclosures, fault: raw.fault, rows: raw.fault === null ? raw.rows : null };
+  return { label, summary: parseScanSummary(raw.scan), status: parseStatusLine(raw.status), disclosures: raw.disclosures, fault: raw.fault, rows: raw.fault === null ? raw.rows : null };
 }
 
-/** A scan's own result: the table agrees with the count, the status line says scanned with that count, and (for a rescan) the count of files scanned moved. */
-const scanSettled = (reading, previousScanned, previousText) =>
-  scanIsCurrent(reading) &&
-  reading.status?.scanned === true &&
-  reading.status.findings === reading.summary.findings &&
-  reading.scanText !== previousText &&
-  (previousScanned === null || reading.summary.scanned !== previousScanned);
+/**
+ * A scan's own result: the table agrees with the count, the status line says
+ * scanned with that count, and the count of files scanned is exactly the one
+ * the procedure's own marker file predicts. The scan line carries no
+ * timestamp (an identical line is a repeated scan as much as the one already
+ * on screen), so the count moving by one is what shows the click produced a
+ * new scan.
+ */
+const scanSettled = (reading, expectedScanned) =>
+  expectedScanned !== null && scanIsCurrent(reading) && reading.status?.scanned === true && reading.status.findings === reading.summary.findings && reading.summary.scanned === expectedScanned;
 
 /**
- * Clicks Scan and reads the Wrong roots region once it settles. A rescan
- * settles when its scan line differs from the one on screen before the click
- * (and, for a rescan after a new file, the count of scanned files moved); a
- * reading that never did is the previous scan's and is not returned. A timeout still
- * returns what was last read, never proof that the scan settled.
+ * Clicks Scan and reads the Wrong roots region once it settles. The caller
+ * has just written one small file the scan counts and does not report, so a
+ * scan of this click shows `expectedScanned` files scanned (the count before
+ * plus that one); a reading with any other count is an earlier scan's and is
+ * not returned, and an unknown `expectedScanned` (`null`) leaves the reading
+ * unread. A timeout returns only a reading that has the expected count, never
+ * proof that the scan settled.
  */
-export async function takeScan({ baseUrl, sessionId, label, previousScanned = null, timeoutMs = SCAN_TIMEOUT_MS }) {
+export async function takeScan({ baseUrl, sessionId, label, expectedScanned, timeoutMs = SCAN_TIMEOUT_MS }) {
   const script = (source, args = []) => withDeadline(executeScript(baseUrl, sessionId, source, args), 'script');
-  // The scan line on screen before the click: a reading showing the same
-  // line is the one already there, not this click's scan.
-  const previousText = shapeReading(label, await script(WRONG_ROOTS_SCRIPT))?.scanText ?? null;
   const clicked = await script(CLICK_SCAN_SCRIPT);
   if (clicked !== 'clicked') return { clicked, reading: null };
+  const known = typeof expectedScanned === 'number' ? expectedScanned : null;
   const polled = await pollKeepingLast({
     read: async () => shapeReading(label, await script(WRONG_ROOTS_SCRIPT)),
-    accept: (reading) => scanSettled(reading, previousScanned, previousText),
+    accept: (reading) => scanSettled(reading, known),
     timeoutMs,
     intervalMs: POLL_INTERVAL_MS,
   });
-  const last = polled.last !== null && polled.last.scanText !== previousText && (previousScanned === null || polled.last.summary?.scanned !== previousScanned) ? polled.last : null;
+  const last = known !== null && polled.last !== null && polled.last.summary?.scanned === known ? polled.last : null;
   return { clicked, reading: polled.accepted ?? last };
 }
 
@@ -610,12 +620,23 @@ async function runLegs({ baseUrl, sessionId, fixturePath, workspaceDir, ctx }) {
     const lines = await script(TRANSCRIPT_LINES_SCRIPT);
     return Array.isArray(lines) && lines.some((line) => parseScanSummary(line) !== null) ? lines : null;
   }, TRANSCRIPT_LINE_TIMEOUT_MS);
-  emitObservation('run_end_scan_line', asciiJson(transcript === null ? null : (transcript.find((line) => parseScanSummary(line) !== null) ?? null)));
+  const runEndLine = transcript === null ? null : (transcript.find((line) => parseScanSummary(line) !== null) ?? null);
+  emitObservation('run_end_scan_line', asciiJson(runEndLine));
+  // The run-end scan's count of files scanned is the count before the marker.
+  const runEndScanned = parseScanSummary(runEndLine)?.scanned ?? null;
 
   // -- The tracked path, the scan, and what it rendered. --
   ctx.trackedStaged = gitStage(workspaceDir, TRACKED_NAME) ? gitTracked(workspaceDir, TRACKED_NAME) : false;
   emitObservation('tracked_path_staged', ctx.trackedStaged);
-  const firstScan = await takeScan({ baseUrl, sessionId, label: 'after-scan' });
+  // The marker: one more file the scan counts and does not report, so the
+  // count moving by one shows the click's scan is a new one.
+  try {
+    writeFileSync(join(workspaceDir, MARKER_NAME), MARKER_TEXT);
+  } catch (error) {
+    return blockerFor('scan-marker-failed', error);
+  }
+  ctx.marker = { kind: 'file', sha256: createHash('sha256').update(MARKER_TEXT).digest('hex') };
+  const firstScan = await takeScan({ baseUrl, sessionId, label: 'after-scan', expectedScanned: runEndScanned === null ? null : runEndScanned + 1 });
   ctx.scanA = firstScan.reading;
   emitObservation('scan_after_scan', asciiJson(describeReading(ctx.scanA)));
   if (firstScan.clicked !== 'clicked') return `scan-click-${firstScan.clicked}`;
@@ -626,7 +647,7 @@ async function runLegs({ baseUrl, sessionId, fixturePath, workspaceDir, ctx }) {
   writeFileSync(join(workspaceDir, '.gitignore'), RULE_TEXT);
   ctx.ignoreMatches = gitRuleMatches(workspaceDir, TRACKED_NAME);
   emitObservation('ignore_rule_matches_per_git', ctx.ignoreMatches);
-  const secondScan = await takeScan({ baseUrl, sessionId, label: 'after-rule-scan', previousScanned: ctx.scanA?.summary?.scanned ?? null });
+  const secondScan = await takeScan({ baseUrl, sessionId, label: 'after-rule-scan', expectedScanned: ctx.scanA === null ? null : ctx.scanA.summary.scanned + 1 });
   ctx.scanB = secondScan.reading;
   emitObservation('scan_after_rule_scan', asciiJson(describeReading(ctx.scanB)));
   if (secondScan.clicked !== 'clicked') return `rescan-click-${secondScan.clicked}`;
