@@ -70,7 +70,7 @@ use crate::ipc::dto::{
 };
 use crate::outbox_state::{OutboxState, RunTable};
 use crate::provider_state::{PROTON_CACHE_DIR, ProviderChoice};
-use crate::publication_state::{PublicationState, TransferGuard};
+use crate::publication_state::{CopyStamp, PublicationState, TransferGuard};
 
 impl From<WorkAreaError> for ShellError {
     /// HAP-001-R7: a work area that resolves inside a registered workspace
@@ -1281,19 +1281,15 @@ pub fn publish_approved(
     )
 }
 
-/// This device's availability observation for `publication` (HAP-001-R27,
-/// issue #269): `local` only when this device verified the bytes -- its own
-/// journal says `published-local`, or a hydrate here recorded the
-/// publication in `verified` -- then `remote-only` when the provider state
-/// is `synced`, and `unknown` otherwise (`provider_state` is `None` before a
-/// record exists, which is not `synced`). Never inferred from a file's
-/// existence or from the record alone.
-pub(crate) fn availability_of(
+/// Whether this device observed the bytes of `publication` verified: its
+/// own journal says `published-local`, or a hydrate here recorded the
+/// publication in `verified`. An observation made at that time, which says
+/// nothing about the bytes now ([`availability_of`] asks for those).
+pub(crate) fn observed_here(
     entries: &[JournalEntry],
     publication: &omnifrons_domain::publication::PublicationIdentity,
-    provider_state: Option<ProviderState>,
     verified: &std::collections::BTreeSet<String>,
-) -> AvailabilityTag {
+) -> bool {
     let journaled_here = entries.iter().any(|entry| match entry {
         JournalEntry::Step(step) => {
             &step.publication_id == publication
@@ -1302,12 +1298,83 @@ pub(crate) fn availability_of(
         }
         JournalEntry::Approved(_) => false,
     });
-    let verified_here = journaled_here || verified.contains(&publication.to_hex());
+    journaled_here || verified.contains(&publication.to_hex())
+}
+
+/// This device's availability observation for `publication` (HAP-001-R27,
+/// issues #269 and #364): `local` only while the bytes at this device's own
+/// asset path verify by digest now (`copy_verified`) and this device
+/// observed them verified ([`observed_here`]) -- then `remote-only` when the
+/// provider state is `synced`, and `unknown` otherwise (`provider_state` is
+/// `None` before a record exists, which is not `synced`). Never inferred
+/// from a file's existence or from the record alone.
+pub(crate) fn availability_of(
+    entries: &[JournalEntry],
+    publication: &omnifrons_domain::publication::PublicationIdentity,
+    provider_state: Option<ProviderState>,
+    verified: &std::collections::BTreeSet<String>,
+    copy_verified: bool,
+) -> AvailabilityTag {
     derive_availability(
         provider_state.unwrap_or(ProviderState::Pending),
-        verified_here,
+        copy_verified && observed_here(entries, publication, verified),
     )
     .into()
+}
+
+/// Whether the bytes at this device's own asset path hash to `record`'s
+/// digest and size right now (HAP-001-R27, issue #364). Read-only and local:
+/// no provider is asked and no directory is created, so a moved, missing,
+/// unreadable, non-regular, or mismatching copy is simply not verified.
+///
+/// The copy is opened once; its identity ([`CopyStamp`]) and its bytes
+/// both come from that handle. A copy whose identity this process already
+/// verified (or refuted) against the record's digest is not hashed again,
+/// so a listing costs a `stat` per publication, not a read of every heavy
+/// asset.
+pub(crate) fn device_copy_verified(
+    publication: &PublicationState,
+    workspace: &omnifrons_app::WorkspaceRoot,
+    hasher: &dyn ContentHasher,
+    record: &omnifrons_domain::publication::CatalogRecord,
+) -> bool {
+    let configured = publication
+        .asset_roots
+        .join(record.asset_root_id().as_str());
+    // `DeviceAssetPath::open` creates a missing directory; a listing must
+    // not, and a directory that is not there holds no copy.
+    if !configured.is_dir() {
+        return false;
+    }
+    let Ok(device_path) = DeviceAssetPath::open(&configured, &[workspace]) else {
+        return false;
+    };
+    let store = LocalDirBlobStore::open(&device_path, record.asset_root_id().clone());
+    let Ok(mut copy) = store.open_device_copy(&record.publication_id) else {
+        return false;
+    };
+    let Ok(metadata) = copy.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() != record.size {
+        return false;
+    }
+    let stamp = CopyStamp::of(device_path.path(), &metadata);
+    if let Some(known) =
+        publication
+            .copy_verdicts
+            .recall(&record.publication_id, &stamp, record.digest.0)
+    {
+        return known;
+    }
+    let matched = matches!(
+        hasher.digest_reader(&mut copy),
+        Ok((digest, size)) if digest == record.digest && size == record.size
+    );
+    publication
+        .copy_verdicts
+        .remember(&record.publication_id, stamp, record.digest.0, matched);
+    matched
 }
 
 /// The publications this device remembers verifying after a hydrate. A file
@@ -1556,17 +1623,24 @@ pub fn publications_for_with(
         )?;
     }
 
-    // The list is read under the lock.
-    let _surface = publication.lock_surface();
-    let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
-    let journal = JsonlPublicationJournal::open(&work_area)?;
-    let catalog = JsonlCatalogStore::open(workspace)?;
-    let entries = journal.replay()?;
-    let verified = remembered_copies(publication);
-    let records = catalog.list()?;
+    // The records and the journal are read under the lock; the bytes are
+    // verified after it is released, because hashing a heavy asset the
+    // first time must not hold up a publish.
+    let (entries, verified, records) = {
+        let _surface = publication.lock_surface();
+        let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
+        let journal = JsonlPublicationJournal::open(&work_area)?;
+        let catalog = JsonlCatalogStore::open(workspace)?;
+        (
+            journal.replay()?,
+            remembered_copies(publication),
+            catalog.list()?,
+        )
+    };
     let mut listed: Vec<PublicationDto> = records
         .iter()
         .map(|record| {
+            let copy_verified = device_copy_verified(publication, workspace, &hasher, record);
             PublicationDto::from_record(
                 record,
                 availability_of(
@@ -1574,6 +1648,7 @@ pub fn publications_for_with(
                     &record.publication_id,
                     Some(record.provider.state),
                     &verified,
+                    copy_verified,
                 ),
             )
         })
@@ -1584,6 +1659,7 @@ pub fn publications_for_with(
                 .iter()
                 .any(|registered| registered.publication_id == record.publication_id)
         {
+            let copy_verified = device_copy_verified(publication, workspace, &hasher, &record);
             listed.push(PublicationDto {
                 publication_id: record.publication_id.to_hex(),
                 state: ArtifactState::RegistrationPending.into(),
@@ -1596,7 +1672,13 @@ pub fn publications_for_with(
                     .iter()
                     .map(|name| name.as_str().to_string())
                     .collect(),
-                availability: availability_of(&entries, &record.publication_id, None, &verified),
+                availability: availability_of(
+                    &entries,
+                    &record.publication_id,
+                    None,
+                    &verified,
+                    copy_verified,
+                ),
             });
         }
     }
@@ -1741,7 +1823,6 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use omnifrons_adapters::Sha2Hasher;
-    use omnifrons_app::content_hasher::ContentHasher as _;
     use omnifrons_app::outbox_policy::POLICY_FILE_PATH;
     use omnifrons_app::run_outbox::{
         OutboxInventory as _, RunOutboxPreparer as _, assemble_run_candidates, cap_held_handles,
@@ -3427,7 +3508,12 @@ mod tests {
     use crate::ipc::provider::{hydrate_publication, retry_upload};
     use crate::provider_state::ProviderChoice;
 
-    use super::{availability_of, publications_for_with, publish_approved_with};
+    use super::{
+        availability_of, device_copy_verified, publications_for_with, publish_approved_with,
+    };
+    use omnifrons_adapters::JsonlCatalogStore;
+    use omnifrons_app::catalog_store::CatalogStore as _;
+    use omnifrons_app::content_hasher::ContentHasher;
 
     fn proton() -> ProviderChoice {
         proton_at(fake_proton_drive())
@@ -3537,9 +3623,10 @@ mod tests {
     }
 
     /// `local` only when this device verified the bytes: its journal, or a
-    /// remembered hydrate. `remote-only` when the record is synced and no
-    /// observation exists; `unknown` otherwise. A record alone never says
-    /// `local`.
+    /// remembered hydrate, and the bytes verify now. `remote-only` when the
+    /// record is synced and no observation exists; `unknown` otherwise. A
+    /// record alone never says `local`, and neither does an observation
+    /// whose bytes no longer verify (issue #364).
     #[test]
     fn availability_is_local_only_when_this_device_verified_the_bytes() {
         let id = PublicationIdentity(omnifrons_domain::executable::Sha256Digest([9; 32]));
@@ -3553,25 +3640,25 @@ mod tests {
 
         // Journal: local whatever the provider says.
         assert_eq!(
-            availability_of(&journal, &id, pending, &nothing),
+            availability_of(&journal, &id, pending, &nothing, true),
             AvailabilityTag::Local
         );
         assert_eq!(
-            availability_of(&journal, &id, synced, &nothing),
+            availability_of(&journal, &id, synced, &nothing, true),
             AvailabilityTag::Local
         );
         // A remembered hydrate: local without any journal.
         assert_eq!(
-            availability_of(&[], &id, synced, &remembered),
+            availability_of(&[], &id, synced, &remembered, true),
             AvailabilityTag::Local
         );
         // Synced, nothing verified here: remote-only.
         assert_eq!(
-            availability_of(&[], &id, synced, &nothing),
+            availability_of(&[], &id, synced, &nothing, true),
             AvailabilityTag::RemoteOnly
         );
         assert_eq!(
-            availability_of(&failed_journal, &id, synced, &nothing),
+            availability_of(&failed_journal, &id, synced, &nothing, true),
             AvailabilityTag::RemoteOnly,
             "a failed local step verified nothing"
         );
@@ -3583,13 +3670,31 @@ mod tests {
             None,
         ] {
             assert_eq!(
-                availability_of(&[], &id, state, &nothing),
+                availability_of(&[], &id, state, &nothing, true),
                 AvailabilityTag::Unknown
             );
         }
         // Another publication's journal line or observation is not this one's.
         assert_eq!(
-            availability_of(&journal, &other, synced, &remembered),
+            availability_of(&journal, &other, synced, &remembered, true),
+            AvailabilityTag::RemoteOnly
+        );
+        // An observation whose bytes no longer verify here is not `local`.
+        assert_eq!(
+            availability_of(&journal, &id, synced, &nothing, false),
+            AvailabilityTag::RemoteOnly
+        );
+        assert_eq!(
+            availability_of(&journal, &id, pending, &nothing, false),
+            AvailabilityTag::Unknown
+        );
+        assert_eq!(
+            availability_of(&[], &id, synced, &remembered, false),
+            AvailabilityTag::RemoteOnly
+        );
+        // And verified bytes without an observation are not `local` either.
+        assert_eq!(
+            availability_of(&[], &id, synced, &nothing, true),
             AvailabilityTag::RemoteOnly
         );
     }
@@ -3862,6 +3967,181 @@ mod tests {
                 .is_empty(),
             "the first device remembered nothing"
         );
+    }
+
+    /// The listing of `fixture`'s project through `choice` on its own device.
+    fn listed(fixture: &Fixture, choice: &ProviderChoice) -> Vec<PublicationDto> {
+        publications_for_with(
+            &fixture.outbox,
+            &fixture.workspace(),
+            &fixture.publication,
+            &mut || Ok(choice.clone()),
+        )
+        .expect("list")
+    }
+
+    /// HAP-001-R27 (issue #364): the journal's `published-local` was this
+    /// device's observation when it was made. Once the device asset
+    /// directory is moved away the bytes no longer verify at its own path,
+    /// so the artifact is `unknown` (the provider has not confirmed it),
+    /// and `remote-only` when the record is `synced`; it is `local` again
+    /// when the bytes are back and verify by digest.
+    #[test]
+    fn a_moved_device_copy_is_not_local_until_it_verifies_again() {
+        for (label, choice, away) in [
+            (
+                "relocated-pending",
+                ProviderChoice::Local,
+                AvailabilityTag::Unknown,
+            ),
+            ("relocated-synced", proton(), AvailabilityTag::RemoteOnly),
+        ] {
+            let fixture = Fixture::new(label);
+            fixture.published_through(&choice);
+            assert_eq!(
+                listed(&fixture, &choice)[0].availability,
+                AvailabilityTag::Local,
+                "{label}: verified in place"
+            );
+
+            let root = fixture.device.path().join("asset-roots/main");
+            let moved = fixture.device.path().join("asset-roots/moved-away");
+            std::fs::rename(&root, &moved).expect("move the directory away");
+            assert_eq!(
+                listed(&fixture, &choice)[0].availability,
+                away,
+                "{label}: the bytes are not at the device asset path"
+            );
+
+            std::fs::rename(&moved, &root).expect("move the directory back");
+            assert_eq!(
+                listed(&fixture, &choice)[0].availability,
+                AvailabilityTag::Local,
+                "{label}: verified again at the device asset path"
+            );
+        }
+    }
+
+    /// A hasher that counts the streams it digests.
+    struct Counting {
+        inner: Sha2Hasher,
+        streams: std::cell::Cell<usize>,
+    }
+
+    impl ContentHasher for Counting {
+        fn sha256(&self, input: &[u8]) -> Sha256Digest {
+            self.inner.sha256(input)
+        }
+
+        fn digest_reader(
+            &self,
+            reader: &mut dyn std::io::Read,
+        ) -> std::io::Result<(Sha256Digest, u64)> {
+            self.streams.set(self.streams.get() + 1);
+            self.inner.digest_reader(reader)
+        }
+    }
+
+    /// The verification is cached by the copy's identity (issue #364): an
+    /// unchanged file is hashed once however often it is listed, and a
+    /// changed modification time, a replaced file (new inode), or a copy
+    /// that returns after it was gone is hashed again.
+    #[test]
+    fn a_device_copy_is_hashed_again_only_when_its_identity_changes() {
+        let fixture = Fixture::new("copy-cache");
+        let (_, id) = fixture.published_through(&ProviderChoice::Local);
+        let record = JsonlCatalogStore::open(&fixture.workspace())
+            .expect("catalog")
+            .list()
+            .expect("records")
+            .remove(0);
+        let copy = fixture.device.path().join("asset-roots/main").join(&id);
+        let counting = Counting {
+            inner: Sha2Hasher::new(),
+            streams: std::cell::Cell::new(0),
+        };
+        let verified = || {
+            device_copy_verified(
+                &fixture.publication,
+                &fixture.workspace(),
+                &counting,
+                &record,
+            )
+        };
+
+        assert!(verified());
+        assert_eq!(counting.streams.get(), 1, "the first verification hashes");
+        assert!(verified());
+        assert!(verified());
+        assert_eq!(counting.streams.get(), 1, "an unchanged copy is not hashed");
+
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&copy)
+            .expect("open")
+            .set_modified(SystemTime::now() + Duration::from_secs(3600))
+            .expect("set mtime");
+        assert!(verified());
+        assert_eq!(counting.streams.get(), 2, "a new mtime is hashed again");
+        assert!(verified());
+        assert_eq!(counting.streams.get(), 2);
+
+        let bytes = std::fs::read(&copy).expect("copy");
+        std::fs::remove_file(&copy).expect("remove");
+        assert!(!verified(), "a missing copy is not verified");
+        assert_eq!(counting.streams.get(), 2, "nothing to hash");
+        std::fs::write(&copy, bytes).expect("the copy returns");
+        assert!(verified());
+        assert_eq!(counting.streams.get(), 3, "a replaced file is hashed again");
+
+        assert!(
+            !fixture.device.path().join("asset-roots/elsewhere").exists(),
+            "verifying creates no directory"
+        );
+    }
+
+    /// A removed copy and a copy whose bytes changed -- by a different
+    /// length, or by the same length under a new modification time -- are
+    /// not `local`, even after the unchanged copy was listed `local` (and
+    /// its verdict cached).
+    #[test]
+    fn a_removed_or_changed_device_copy_is_not_local() {
+        let fixture = Fixture::new("copy-changed");
+        let (_, id) = fixture.published_through(&ProviderChoice::Local);
+        let copy = fixture.device.path().join("asset-roots/main").join(&id);
+        let original = std::fs::read(&copy).expect("copy");
+        let availability = || listed(&fixture, &ProviderChoice::Local)[0].availability;
+        assert_eq!(availability(), AvailabilityTag::Local);
+
+        let later = SystemTime::now() + Duration::from_secs(3600);
+        let touch = |at: SystemTime| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&copy)
+                .expect("open")
+                .set_modified(at)
+                .expect("set mtime");
+        };
+
+        let mut same_length = original.clone();
+        same_length[0] ^= 0xff;
+        std::fs::write(&copy, &same_length).expect("overwrite");
+        touch(later);
+        assert_eq!(
+            availability(),
+            AvailabilityTag::Unknown,
+            "same length, other bytes"
+        );
+
+        std::fs::write(&copy, b"truncated").expect("overwrite");
+        assert_eq!(availability(), AvailabilityTag::Unknown, "other length");
+
+        std::fs::write(&copy, &original).expect("restore");
+        touch(later + Duration::from_secs(60));
+        assert_eq!(availability(), AvailabilityTag::Local, "the original bytes");
+
+        std::fs::remove_file(&copy).expect("remove");
+        assert_eq!(availability(), AvailabilityTag::Unknown, "the copy is gone");
     }
 
     /// A hydrate is refused unless the record is synced, with no provider,

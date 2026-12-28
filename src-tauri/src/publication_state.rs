@@ -21,13 +21,111 @@
 //! HAP-001 needs; a second shell process against the same journal is not
 //! serialized by it (no single-instance guard exists, as slice 2 records).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::SystemTime;
 
 use omnifrons_domain::publication::PublicationIdentity;
 
 use crate::provider_state::VerifiedCopiesStore;
+
+/// The identity of the file a device copy was verified at: its path, and
+/// where the platform gives them its device and inode, size, and
+/// modification and change times. Any difference means the file may hold
+/// other bytes, so the next verification hashes it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyStamp {
+    path: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+    /// Device, inode, and change time (seconds, nanoseconds), on a platform
+    /// that has them.
+    unix: Option<(u64, u64, i64, i64)>,
+}
+
+impl CopyStamp {
+    /// The stamp of the file `metadata` was read from, read through its
+    /// open handle, at `path`.
+    #[must_use]
+    pub fn of(path: &Path, metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let unix = {
+            use std::os::unix::fs::MetadataExt as _;
+            Some((
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ))
+        };
+        #[cfg(not(unix))]
+        let unix = None;
+        Self {
+            path: path.to_path_buf(),
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            unix,
+        }
+    }
+}
+
+/// One cached conclusion: the copy at `stamp` was hashed against `digest`
+/// and `matched` says whether it agreed.
+#[derive(Debug)]
+struct CopyVerdict {
+    stamp: CopyStamp,
+    digest: [u8; 32],
+    matched: bool,
+}
+
+/// This process's memory of which device copies verified by digest, so a
+/// listing hashes a heavy asset only when its file's identity changed
+/// (HAP-001-R27, issue #364). Only a verdict is remembered, never a path
+/// outside the process, and nothing here is an observation that survives a
+/// restart.
+#[derive(Debug, Default)]
+pub struct CopyVerdicts {
+    verdicts: Mutex<HashMap<String, CopyVerdict>>,
+}
+
+impl CopyVerdicts {
+    /// The remembered verdict for `publication` when its copy still has
+    /// `stamp` and the verdict was reached against `digest`; `None` when the
+    /// copy must be hashed again.
+    #[must_use]
+    pub fn recall(
+        &self,
+        publication: &PublicationIdentity,
+        stamp: &CopyStamp,
+        digest: [u8; 32],
+    ) -> Option<bool> {
+        let verdicts = crate::lock_recovery::lock(&self.verdicts, "copy_verdicts");
+        verdicts
+            .get(&publication.to_hex())
+            .filter(|known| known.stamp == *stamp && known.digest == digest)
+            .map(|known| known.matched)
+    }
+
+    /// Remember that the copy at `stamp` did (`matched`) or did not agree
+    /// with `digest`.
+    pub fn remember(
+        &self,
+        publication: &PublicationIdentity,
+        stamp: CopyStamp,
+        digest: [u8; 32],
+        matched: bool,
+    ) {
+        crate::lock_recovery::lock(&self.verdicts, "copy_verdicts").insert(
+            publication.to_hex(),
+            CopyVerdict {
+                stamp,
+                digest,
+                matched,
+            },
+        );
+    }
+}
 
 /// The work area's directory name under the application-data directory.
 pub const WORK_AREA_DIR: &str = "work-area";
@@ -61,6 +159,10 @@ pub struct PublicationState {
     /// (issue #269, HAP-001-R27): device-local, publication ids only,
     /// never part of the Catalog.
     pub verified_copies: VerifiedCopiesStore,
+    /// What this process last concluded about each publication's device
+    /// copy, keyed by the copy's identity (issue #364): in memory only, so
+    /// no persisted format changes and a restart re-verifies once.
+    pub copy_verdicts: CopyVerdicts,
     /// The publication surface lock: held across a whole approve, publish,
     /// or list, so the Catalog's replay-then-append is never interleaved.
     surface: Mutex<()>,
@@ -110,6 +212,7 @@ impl PublicationState {
             asset_roots: app_local_data_dir.join(ASSET_ROOTS_DIR),
             quarantine: app_local_data_dir.join(QUARANTINE_DIR),
             verified_copies: VerifiedCopiesStore::under(app_local_data_dir),
+            copy_verdicts: CopyVerdicts::default(),
             surface: Mutex::new(()),
             transfers: Mutex::new(BTreeSet::new()),
         }

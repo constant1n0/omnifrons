@@ -43,8 +43,8 @@ use crate::ipc::dto::{
     ShellError, ShellErrorCode,
 };
 use crate::ipc::publication::{
-    RunActivity, availability_of, invalid, open_provider, provider_stale, refused,
-    remembered_copies, run_active,
+    RunActivity, availability_of, device_copy_verified, invalid, observed_here, open_provider,
+    provider_stale, refused, remembered_copies, run_active,
 };
 use crate::provider_state::{
     ApproveError, DeviceFileError, ProviderChoice, ProviderSetup, ProviderStatus,
@@ -157,22 +157,40 @@ pub fn provider_status_of(
     Ok(ProviderStatusDto::new(status))
 }
 
-/// This device's observations for the availability of one publication.
-fn availability_for(
+/// The journal and the hydrate memory this device holds, read for one
+/// publication id: whether this device ever observed its bytes verified
+/// ([`observed_here`]), not whether they verify now.
+fn observation_for(
     publication: &PublicationState,
     workspace: &WorkspaceRoot,
     id: &PublicationIdentity,
-    provider_state: ProviderState,
+) -> Result<bool, ShellError> {
+    use omnifrons_app::publication_journal::PublicationJournal as _;
+    let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
+    let journal = omnifrons_adapters::JsonlPublicationJournal::open(&work_area)?;
+    let entries = journal.replay()?;
+    Ok(observed_here(&entries, id, &remembered_copies(publication)))
+}
+
+/// This device's observations for the availability of one publication
+/// (HAP-001-R27, issue #364): the observation above, and the bytes at the
+/// device asset path verifying by digest now.
+fn availability_for(
+    publication: &PublicationState,
+    workspace: &WorkspaceRoot,
+    record: &CatalogRecord,
 ) -> Result<AvailabilityTag, ShellError> {
     use omnifrons_app::publication_journal::PublicationJournal as _;
     let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
     let journal = omnifrons_adapters::JsonlPublicationJournal::open(&work_area)?;
     let entries = journal.replay()?;
+    let copy_verified = device_copy_verified(publication, workspace, &Sha2Hasher::new(), record);
     Ok(availability_of(
         &entries,
-        id,
-        Some(provider_state),
+        &record.publication_id,
+        Some(record.provider.state),
         &remembered_copies(publication),
+        copy_verified,
     ))
 }
 
@@ -392,8 +410,7 @@ pub fn retry_upload(
         // lock with the record: a copy missing both here and at the remote
         // is a broken locator only for a device that held it (#279). An
         // unreadable journal is no observation.
-        let held_here = availability_for(publication, workspace, &id, record.provider.state)
-            .is_ok_and(|availability| availability == AvailabilityTag::Local);
+        let held_here = observation_for(publication, workspace, &id).unwrap_or(false);
         let deferred = DeferredCatalog {
             record,
             change: RefCell::new(None),
@@ -421,14 +438,13 @@ pub fn retry_upload(
     let before = settle_retry(&catalog, &id, change.clone())?;
     // The outcome is recorded; nothing below may fail the answer.
     let current = recorded_record(&catalog, &id, before, change.as_ref());
-    let availability = availability_for(publication, workspace, &id, current.provider.state)
-        .unwrap_or_else(|error| {
-            tracing::warn!(
-                code = ?error.code,
-                "the availability could not be read after the retry; reported as unknown"
-            );
-            AvailabilityTag::Unknown
-        });
+    let availability = availability_for(publication, workspace, &current).unwrap_or_else(|error| {
+        tracing::warn!(
+            code = ?error.code,
+            "the availability could not be read after the retry; reported as unknown"
+        );
+        AvailabilityTag::Unknown
+    });
     Ok(PublicationDto::from_record(&current, availability).with_provider_outcome(&outcome))
 }
 

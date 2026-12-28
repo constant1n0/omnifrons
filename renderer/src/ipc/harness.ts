@@ -1080,10 +1080,11 @@ export type ProviderState = 'pending' | 'synced' | 'failed' | 'unavailable'
 
 /**
  * This device's own availability observation for a publication
- * (HAP-001-R27, issue #269): `local` when this device verified the bytes
- * (its journal's `published-local`, or a hydrate it remembers),
+ * (HAP-001-R27, issues #269 and #364): `local` when this device verified
+ * the bytes (its journal's `published-local`, or a hydrate it remembers)
+ * and they still verify by digest at its own device asset path,
  * `remote-only` when the provider holds them (`synced`) and this device
- * has not verified a copy, `unknown` otherwise -- never inferred from a
+ * has no verified copy there, `unknown` otherwise -- never inferred from a
  * file's existence or from the record alone.
  */
 export type Availability = 'local' | 'remote-only' | 'unknown'

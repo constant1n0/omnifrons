@@ -95,6 +95,26 @@ impl LocalDirBlobStore {
         PublicationIdentity::from_hex(hex)
     }
 
+    /// Open this device's own published copy of `identity` for reading,
+    /// and nothing else: no provider is asked and nothing is fetched or
+    /// created, so a copy that is not at the device asset path is
+    /// [`BlobStoreError::NotFound`]. The caller reads the copy's identity
+    /// facts and its bytes from the one handle (HAP-001-R27).
+    ///
+    /// # Errors
+    ///
+    /// [`BlobStoreError::NotFound`] when there is no copy,
+    /// [`BlobStoreError::ReadFailed`] when it cannot be opened.
+    pub fn open_device_copy(&self, identity: &PublicationIdentity) -> Result<File, BlobStoreError> {
+        match File::open(self.final_path(identity)) {
+            Ok(file) => Ok(file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(BlobStoreError::NotFound)
+            }
+            Err(_) => Err(BlobStoreError::ReadFailed),
+        }
+    }
+
     fn final_path(&self, identity: &PublicationIdentity) -> PathBuf {
         self.root.join(identity.to_hex())
     }
