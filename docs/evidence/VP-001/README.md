@@ -936,8 +936,11 @@ exactly the field names of `tools/evidence-validator`'s `ProviderFailureObservat
 with the scenario's names on its blocker path, so a field added or renamed only in Rust
 turns it red). Each contradiction is
 computed from its own inputs and survives a missing sibling reading: an offline entry not
-registered, an unreachable provider rendering `failed`, a `synced` before any
-confirmation (for the refused entry also after the resume), "Retry upload" on the failed
+registered (in the offline table, or in its own settled Candidates cell, which is the only
+reading of a `registration-pending` entry since it has no Catalog record), an unreachable
+provider rendering `failed`, a `synced` before any confirmation (for the refused entry
+also after the resume, and for the resumed entry when the calls log, read up to the retry
+baseline, shows no upload and listing of it after the retry), "Retry upload" on the failed
 entry (disabled or not), a call in an idle window, a relocated
 entry still `local`, an availability outside `local`, `remote-only` and `unknown` or a
 surface text naming another device. The all-read flags only gate a `pass`: the five idle

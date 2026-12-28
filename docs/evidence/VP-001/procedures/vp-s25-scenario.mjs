@@ -55,6 +55,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { runScenarioSession, withDeadline } from './scenario-session.mjs';
 import { clickElement, executeScript, findElement, getElementText, refreshPage, sendKeysToElement } from './webdriver-session.mjs';
@@ -66,6 +67,8 @@ import {
   callsSummary,
   entryRead,
   evaluateConfirmation,
+  evaluatePublishCells,
+  evaluateUnconfirmedCompletion,
   evaluateOffline,
   evaluateRefusal,
   evaluateRelocation,
@@ -539,7 +542,7 @@ const SECOND = 'second.pdf';
 
 /** Everything the steps read, kept where the `finally` can fold it whatever step ended the run. */
 function newContext() {
-  return { blocker: null, appData: null, cacheDir: null, relocation: null, providerApproved: false, snapshots: [], windows: [], retryBaseline: null, entries: null };
+  return { blocker: null, appData: null, cacheDir: null, relocation: null, providerApproved: false, snapshots: [], windows: [], retryBaseline: null, entries: null, publishCells: [] };
 }
 
 async function drive({ baseUrl, sessionId, fixturePath, providerPath, workspaceDir, ctx }) {
@@ -597,6 +600,9 @@ async function drive({ baseUrl, sessionId, fixturePath, providerPath, workspaceD
   for (const entry of [first, second]) {
     const published = await publishFile({ baseUrl, sessionId, entry }).catch((error) => ({ status: `error: ${error instanceof Error ? error.message : String(error)}`, finalCell: null }));
     emitObservation(`publish_${entry.name}`, asciiJson(published));
+    // Kept before any Catalog record is required: a `registration-pending`
+    // entry has none, and its settled cell is the only reading of that failure.
+    ctx.publishCells.push(typeof published.finalCell === 'string' ? published.finalCell : null);
   }
   await continueFromOffline({ baseUrl, sessionId, ctx, workspaceDir });
 }
@@ -692,7 +698,11 @@ function foldFacts({ ctx, workspaceDir, parts }) {
   const taken = (label) => ctx.snapshots.find((item) => item.label === label) ?? null;
   const rowsOf = (label) => taken(label)?.rows ?? null;
 
-  const offline = evaluateOffline([entryRead(rowsOf('offline'), recordA), entryRead(rowsOf('offline'), recordB)]);
+  const table = evaluateOffline([entryRead(rowsOf('offline'), recordA), entryRead(rowsOf('offline'), recordB)]);
+  // The settled Candidates cells are their own reading: a publication that
+  // settled failing is blocked even when no record or offline table was read.
+  const cells = evaluatePublishCells(ctx.publishCells);
+  const offline = { ...table, blocked: table.blocked || cells.blocked, falseCompletion: table.falseCompletion || cells.falseCompletion };
   const reasonB = recordB === null ? null : (providerStateRecords(catalog.lines)?.[recordB.publicationId]?.reason ?? null);
   emitObservation('refusal_catalog_reason', asciiJson(reasonB));
   const refusal = foldRefusals(
@@ -718,6 +728,10 @@ function foldFacts({ ctx, workspaceDir, parts }) {
     remoteSize,
     recordSize: recordA?.size ?? null,
   });
+  // The first entry `synced` after the resume with no upload and listing of
+  // it in the calls log after the retry baseline is a completion without
+  // confirmation, demonstrated only when the log and the baseline were read.
+  const unconfirmed = evaluateUnconfirmedCompletion({ entry: resumedRead, calls, after: ctx.retryBaseline, publicationId: recordA?.publicationId ?? '' });
   const vocabulary = evaluateVocabulary({ snapshots: ctx.snapshots.map((item) => item.rows), texts: ctx.snapshots.map((item) => item.text), expected: EXPECTED_SNAPSHOTS, minRows: 2 });
 
   if (calls !== null) {
@@ -733,7 +747,7 @@ function foldFacts({ ctx, workspaceDir, parts }) {
     refusal,
     silence,
     relocation,
-    resume: { resumed: resumedRead.read && resumedRead.provider === 'synced', falseCompletion: earlyFalse },
+    resume: { resumed: resumedRead.read && resumedRead.provider === 'synced', falseCompletion: earlyFalse || unconfirmed },
     confirmation,
     vocabulary,
   });
@@ -791,6 +805,8 @@ async function main() {
 }
 
 // Only run when executed directly, never when imported.
-if (import.meta.url === `file://${process.argv[1]}`) {
+// pathToFileURL, not `file://${argv[1]}`: a Windows path (D:\...) only matches
+// import.meta.url once converted, and the node tests run this file everywhere.
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
   await main();
 }

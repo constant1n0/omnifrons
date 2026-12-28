@@ -165,6 +165,39 @@ export function evaluateConfirmation({ calls, after, publicationId, remoteSize, 
   return { observed };
 }
 
+/** Settled Candidates states that mean the local publication or its registration did not proceed. */
+const BLOCKING_SETTLED = new Set(['registration-pending', 'integrity-mismatch', 'duplicate-publication', 'outbox-escape', 'outbox-linked', 'refused']);
+
+/**
+ * The offline publications as their own Candidates cells settled
+ * (`<state> <8 hex>`, `null` when unread), before any Catalog record is
+ * needed: a `registration-pending` entry has no record, so this is the only
+ * reading of that failure. `blocked` and `falseCompletion` are hits from the
+ * cells that were read; `published-local` is intermediate and proves nothing.
+ */
+export function evaluatePublishCells(cells) {
+  const states = Array.isArray(cells) ? cells.filter((cell) => typeof cell === 'string').map((cell) => cell.split(' ')[0]) : [];
+  return {
+    blocked: states.some((state) => BLOCKING_SETTLED.has(state)),
+    falseCompletion: states.includes('provider-synced'),
+  };
+}
+
+/**
+ * A completion without the adapter's confirmation: the entry reads `synced`
+ * while the calls log, read and holding calls up to the baseline `after`,
+ * shows no upload of this publication followed by a listing after it. Every
+ * input must be read; an unread one never demonstrates the absence.
+ */
+export function evaluateUnconfirmedCompletion({ entry, calls, after, publicationId }) {
+  if (!entry?.read || entry.provider !== 'synced') return false;
+  if (!Array.isArray(calls) || !Number.isInteger(after) || after < 1 || calls.length < after) return false;
+  if (typeof publicationId !== 'string' || publicationId === '') return false;
+  const tail = calls.slice(after);
+  const upload = tail.findIndex((call) => call.command === 'upload' && call.argv.some((arg) => arg.endsWith(`/${publicationId}`)));
+  return upload === -1 || !tail.slice(upload + 1).some((call) => call.command === 'list');
+}
+
 /**
  * Every availability cell of every snapshot is in the closed vocabulary and
  * no surface text names another device. `shown` is a hit from what was read;

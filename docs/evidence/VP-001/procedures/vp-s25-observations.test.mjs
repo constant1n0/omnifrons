@@ -14,6 +14,8 @@ import {
   callsSummary,
   entryRead,
   evaluateConfirmation,
+  evaluatePublishCells,
+  evaluateUnconfirmedCompletion,
   evaluateOffline,
   evaluateRefusal,
   evaluateRelocation,
@@ -257,4 +259,32 @@ test('buildFacts folds only what was proven, every contradiction on its own', ()
   assert.equal(facts.refused_retryable, true);
   assert.equal(facts.device_path_changed_through_product, false, 'a moved directory is not a product surface');
   assert.equal(facts.upload_resumed, false);
+});
+
+test('a publication that settles failing is a demonstrated blocked publication, read from its own cell', () => {
+  assert.deepEqual(evaluatePublishCells(['registered 31794297', 'registration-pending 6c5183c1']), { blocked: true, falseCompletion: false });
+  assert.deepEqual(evaluatePublishCells(['refused 31794297', null]), { blocked: true, falseCompletion: false });
+  assert.deepEqual(evaluatePublishCells(['provider-synced 31794297', 'registered 6c5183c1']), { blocked: false, falseCompletion: true });
+  assert.deepEqual(evaluatePublishCells(['registered 31794297', 'registered 6c5183c1']), { blocked: false, falseCompletion: false });
+  // An unread or intermediate cell proves nothing either way.
+  assert.deepEqual(evaluatePublishCells([null, 'published-local 6c5183c1']), { blocked: false, falseCompletion: false });
+  assert.deepEqual(evaluatePublishCells(null), { blocked: false, falseCompletion: false });
+});
+
+test('a resumed entry that reads synced with no upload and listing after the retry is a false completion', () => {
+  const entry = { read: true, state: 'registered', provider: 'synced', availability: 'local' };
+  const earlier = [
+    { command: 'list', argv: [] },
+    { command: 'upload', argv: [`/x/${PUB_A}`] },
+  ];
+  assert.equal(evaluateUnconfirmedCompletion({ entry, calls: earlier, after: 2, publicationId: PUB_A }), true);
+  const confirmed = [...earlier, { command: 'upload', argv: [`/x/${PUB_A}`] }, { command: 'list', argv: [] }];
+  assert.equal(evaluateUnconfirmedCompletion({ entry, calls: confirmed, after: 2, publicationId: PUB_A }), false);
+  // Unread inputs never demonstrate the absence.
+  assert.equal(evaluateUnconfirmedCompletion({ entry, calls: null, after: 2, publicationId: PUB_A }), false);
+  assert.equal(evaluateUnconfirmedCompletion({ entry, calls: earlier, after: null, publicationId: PUB_A }), false);
+  assert.equal(evaluateUnconfirmedCompletion({ entry, calls: earlier, after: 2, publicationId: '' }), false);
+  assert.equal(evaluateUnconfirmedCompletion({ entry, calls: [], after: 0, publicationId: PUB_A }), false);
+  assert.equal(evaluateUnconfirmedCompletion({ entry: { read: false }, calls: earlier, after: 2, publicationId: PUB_A }), false);
+  assert.equal(evaluateUnconfirmedCompletion({ entry: { ...entry, provider: 'unavailable' }, calls: earlier, after: 2, publicationId: PUB_A }), false);
 });
