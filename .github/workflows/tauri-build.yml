@@ -950,6 +950,55 @@ jobs:
             "${GITHUB_WORKSPACE}/target/release/fake-proton-drive" "${vp24_root}" \
             | tee "${transcript}"
 
+      - name: VP-001 VP-S23 scenario (evidence run)
+        # desktop-stack-verification-plan.md, catalog row VP-S23 (wrong-root
+        # detection, publish remedy, and output-discipline label per scope
+        # mode). Same gating and shape as the VP-S24 step above, with the
+        # fixture agent (tools/vp-outbox-agent, mode s23-wrong-roots) built by
+        # the VP-S22 build step above and no provider: the publish remedy
+        # copies into the project's outbox and nothing is uploaded. One
+        # product launch, two scans and three remedies (vp-s23-linux.sh
+        # header), hence the shorter bound. XDG_DATA_HOME names a directory
+        # inside the scratch root, set before tauri-driver starts because the
+        # app inherits its environment from the driver, so the product data
+        # directory (work area, ignore ledger, quarantine) lies beside the
+        # workspace and outside it. derive_wrong_root
+        # (tools/evidence-validator) is the only place a result is decided; an
+        # `uncertain` or `fail` observation still exits 0.
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.vp001_scenario && hashFiles('rust-toolchain.toml') != '' && hashFiles('src-tauri/tauri.conf.json') != ''
+        timeout-minutes: 20
+        env:
+          VP001_DIGEST_PATHS: ${{ steps.digest.outputs.paths }}
+          VP001_DIGEST_FILE: ${{ runner.temp }}/vp-001-artifact-digest.txt
+        run: |
+          set -euo pipefail
+          transcript="${RUNNER_TEMP}/vp-001-vp-s23-transcript.txt"
+          artifact_path="$(printf '%s\n' "${VP001_DIGEST_PATHS}" | grep -m1 '\.AppImage$' || true)"
+          if [[ -z "${artifact_path}" ]]; then
+            echo "gate=artifact-not-found" | tee "${transcript}"
+            exit 1
+          fi
+          build_channel_digest="$(
+            awk -v name="$(basename "${artifact_path}")" '$2 == name { print $1 }' "${VP001_DIGEST_FILE}"
+          )"
+          if [[ -z "${build_channel_digest}" ]]; then
+            echo "gate=digest-lookup-failed artifact=$(basename "${artifact_path}")" | tee "${transcript}"
+            exit 1
+          fi
+          # `mktemp -d` under the runner's temp directory: the root that
+          # holds the workspace (`ws`) and the product's data directory
+          # (vp-s23-linux.sh checks both).
+          vp23_root="$(mktemp -d "${RUNNER_TEMP}/vp-s23-root.XXXXXX")"
+          # with-webdriver.sh owns tauri-driver (start, /status wait, stop);
+          # a driver that never answers or exits early fails this step.
+          xvfb-run --auto-servernum -- bash -c '
+            set -euo pipefail
+            export XDG_DATA_HOME="$4/data"
+            docs/evidence/VP-001/procedures/with-openbox.sh docs/evidence/VP-001/procedures/with-webdriver.sh docs/evidence/VP-001/procedures/vp-s23-linux.sh "$1" "$2" "$3" "$4"
+          ' vp-s23-scenario "${artifact_path}" "${build_channel_digest}" \
+            "${GITHUB_WORKSPACE}/target/release/vp-outbox-agent" "${vp23_root}" \
+            | tee "${transcript}"
+
       - name: Upload VP-001 transcripts
         # Kept even when a gate fails: a blocked run is evidence of the
         # blocker, not something to discard. The .xwd screenshot only exists
@@ -975,6 +1024,7 @@ jobs:
             ${{ runner.temp }}/vp-001-vp-s28-transcript.txt
             ${{ runner.temp }}/vp-001-vp-s25-transcript.txt
             ${{ runner.temp }}/vp-001-vp-s24-transcript.txt
+            ${{ runner.temp }}/vp-001-vp-s23-transcript.txt
             ${{ runner.temp }}/vp-001-vp-s3-static-inventory.txt
             ${{ runner.temp }}/vp-001-vp-s13-static-boundary.txt
             ${{ runner.temp }}/vp-001-vp-s14-static-identity.txt

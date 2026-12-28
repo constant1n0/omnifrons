@@ -1132,6 +1132,150 @@ the provider, with one record, one local copy and one uploaded object, and the r
 request acknowledging the existing record. It would not show a crash at the exact instant
 between the two writes, a real provider, or a Windows or macOS build.
 
+## VP-S23 procedure (wrong-root detection, publish remedy, and output-discipline label per scope mode)
+
+`procedures/vp-s23-linux.sh <artifact-path> <build-channel-digest> <fixture-path> <root-dir>`
+runs on the pinned Linux baseline as the `VP-001 VP-S23 scenario (evidence run)` step of
+`.github/workflows/tauri-build.yml` (`workflow_dispatch` with `vp001_scenario=true`),
+after the VP-S24 step; it uses the `vp-outbox-agent` binary the `Build VP-S22 outbox agent`
+step builds. It reuses the AV1/AV2 gate, `with-openbox.sh`, `with-webdriver.sh`, the GTK
+chooser driving and the session lifecycle of the other procedures, and prints observations
+only: the transcript is retained as `vp-001-vp-s23-transcript.txt` in the
+`vp-001-transcripts` artifact. The catalog row it covers, quoted from
+`docs/desktop-stack-verification-plan.md`:
+
+> Write an artifact into a tracked path outside the outbox, another registered project, and
+> the vault under each scope mode the baseline supports; add a matching `.gitignore` rule;
+> choose the publish remedy for one and swap its path during the copy-in
+>
+> Each case renders `misplaced` and is never moved; the publish remedy copies from one
+> handle opened without following links and the swapped copy-in is refused; the label reads
+> `enforced` only under `sandbox-enforced` whose write set is the project root, `advisory`
+> otherwise, and the in-project write is reported as detected, not prevented, in every
+> mode; the ignore rule changes nothing
+
+No provider is involved: the publish remedy copies into the project's outbox and uploads
+nothing, so there is no fake CLI, credential, account or network (the scenario prints
+`gate=provider-backend kind=none`). A Windows or macOS baseline is not run (`uncertain`).
+
+**What the caller sets up before tauri-driver starts** (the workflow step does it, and
+`vp-s23-linux.sh` refuses, exit 2, when it finds otherwise): `XDG_DATA_HOME=<root>/data`; a
+root that does not already hold `ws`; a data directory that does not already hold
+`dev.omnifrons.app` (an earlier ignore decision would hide a finding); no `omnifrons-shell`
+process; and `git`. The workspace carries `.git/` from `git init` (nothing committed, no
+identity), the default asset policy (a PDF routes to the asset root, which makes a PDF
+outside the outbox a `misplaced` finding) and `vp-outbox-agent.mode` naming
+`s23-wrong-roots`. The scenario bound is 10 minutes (the step's 20): one product launch.
+
+**What one run drives.** The fixture, run through the product, writes five PDFs below
+`docs/` (`tracked-report.pdf`, `publish-me.pdf`, `swap-link.pdf`, `swap-bytes.pdf`,
+`decoy.pdf`), outside the outbox, and proposes nothing: the in-project write the product
+did not and could not prevent.
+
+1. *Cases.* After the run the project is captured (the baseline) and `tracked-report.pdf`
+   is staged with `git add` (`git ls-files` lists it: a tracked path, as a fact of the
+   filesystem). **Scan** is clicked and the Wrong roots region read: the scan line, the
+   Misplaced files table (name, digest short form, reason, the buttons of every row), the
+   output-discipline line and its disclosures. Every file must render with the reason
+   "inside the project, outside the outbox" and exactly the three remedies (Quarantine,
+   Publish to outbox, Ignore; a disabled button is still offered), and the project captured
+   again must hold every file as it was (`cases_never_moved`).
+2. *The ignore rule.* A `.gitignore` holding `docs/tracked-report.pdf` is written and Git's
+   own `check-ignore --no-index` must match it to the case (`ignore_rule_matches`). **Scan**
+   again: the findings, their remedies and the ignored count must be what the first scan
+   showed (the new `.gitignore` is one more file scanned, which is not a finding).
+3. *The publish remedy.* **Publish to outbox** on `publish-me.pdf`: the receipt must say it
+   was copied into the outbox, the outbox root must hold exactly one file carrying the
+   digest the scan reported (a single name), and the original must still hold it.
+4. *Swaps.* After the scan, `swap-link.pdf` is replaced by a symbolic link to `decoy.pdf`,
+   and **Publish to outbox** is chosen for it; then `swap-bytes.pdf` is replaced by a
+   different regular file (one rename over it), and the remedy is chosen for it. Each must
+   be answered with a `refused` banner, the outbox root must list the same names as
+   before, the control entry (the copy of step 3) must still be listed, and no entry may
+   carry the decoy's or the swapped bytes' digest.
+5. *The label.* The output-discipline line and the disclosures are read after the first
+   scan, the rescan, the publish remedy and the swaps: `advisory` under scope `advisory`
+   every time, and the R34 sentence ("a write inside the project but outside the outbox is
+   detected after the run, never prevented") in every list.
+
+**Legs the baseline cannot show, printed as `observation=unobservable_leg value=<leg>
+reason=<why>` before anything else and never faked.** Their proofs are `false` in every
+transcript, so a Pass is not reachable on this baseline and the row stays `uncertain`
+unless a contradiction is demonstrated:
+
+- *Another registered project* (`other_project_case_misplaced`) and *the vault*
+  (`vault_case_misplaced`): the wrong-root scan walks the active workspace root only
+  (docs/spike-log.md slice 5d D3), and the product has one active workspace. A file written
+  into either is never reported, so the case cannot render `misplaced`; the contract's
+  other two arms (HAP-001-R32) are unimplemented, not merely unobserved. Treatment: hard
+  `false`, because the row cannot be shown without them. The procedure does not drive a
+  non-detection and call it a result: absence there is the product's documented residual
+  (HAP-001 HAR-7), not something this procedure demonstrated.
+- *`harness-enforced` and `sandbox-enforced` scope, and the `enforced` label*
+  (`enforced_label_under_sandbox_enforced`): every built-in adapter declares `advisory`,
+  and the reported mode is the weakest any registered adapter declares, so `advisory` is the
+  one scope mode the baseline supports and the only one driven. Treatment: hard `false`.
+  The contradiction `label_enforced_without_sandbox` still fires from any reading that says
+  `enforced` under another scope.
+- *A swap during the copy-in* (`swap_during_copy_in_refused`) and *the handle trace*
+  (`publish_copied_from_one_handle`): the remedy opens, hashes and copies inside one IPC
+  call, with no hook between the open and the copy, and no tracer is attached. Treatment:
+  hard `false` for both. The swap that is made (step 4) is a **disclosed proxy**
+  (`swap_before_remedy_refused`, `observation=leg_route value=swap-before-remedy`): the path
+  is swapped between the scan and the remedy, so the remedy meets a link where it expects a
+  regular file (the open is without following links) or other bytes where it expects the
+  digest the scan bound. That is the same refusal the product gives for any path that no
+  longer holds what the scan showed, but it is not the mid-copy swap: the product's own
+  check that the name still holds the opened file (`the name no longer holds the file that
+  was opened`) is not exercised, and a swap landing after that check would be copied from
+  the held handle, not refused.
+
+**Readings and the all-read rule.** Every `observation <field> value=<bool>` line carries
+exactly the field names of `tools/evidence-validator`'s `WrongRootObservations` (a node test
+reads them from `tools/evidence-validator/src/derive.rs` and compares them with the
+scenario's names on its blocker path). Each contradiction is computed from its own inputs
+and survives a missing sibling reading: a placed file missing or changed in any capture
+taken with no remedy chosen for it (`misplaced_file_moved`); a file with no row, or a row
+with another reason, in a table that is the scan's own (`case_not_rendered_misplaced`); a
+row with another set of remedies; a rescan whose findings, remedies or ignored count
+differ; a swapped file's digest in the outbox; an outbox copy that does not carry the
+scanned bytes, or a stray entry of that name at other bytes; the label `enforced` under
+another scope; an in-project write reported as prevented, or a disclosure list that holds
+another sentence and not the R34 one. Unread never becomes read: a table counts only when
+its row count equals the scan's own findings count (an empty table is a reading of absence
+only when the scan itself says no findings), a listing absence is read against a control
+entry that is known to be there, an unreadable tree or outbox is `null`, not empty, and a
+planned reading that was not taken stands as a gap (`cases_never_moved` needs all five
+captures, the label proofs all four readings), so a run that stopped early never reads
+clean. A rescan is accepted only when the count of files scanned moved (the new
+`.gitignore`), never the previous scan's table. The facts are folded on every exit path.
+
+**Disclosures, to be quoted in the filed record:**
+
+- "Tracked" is a fact of the filesystem (`git ls-files` lists the file, staged and never
+  committed); the product does not consult Git for the scan. It classifies by the policy's
+  rows, and a heavy file committed to Git is flagged `misplaced` (docs/spike-log.md D1), which
+  is the behavior this procedure expects, not a failure.
+- The `.gitignore` leg is weak evidence: nothing in the product reads a `.gitignore`, so the
+  verdict is unchanged because no ignore rule is consulted, not because a consulted rule
+  was overridden. The product's own **Ignore** remedy (a ledger decision) is not driven.
+- No remedy that removes a file (**Quarantine**) is chosen; "never moved" is about the
+  scan and the remedies that keep the original.
+- The output-discipline label is a **declaration** the product derives from the adapters'
+  declared scope; its copy says the product does not verify it. The label read `advisory`
+  is therefore what the weakest declared scope predicts, not an observation of enforcement.
+- Handle traces are not captured; the "copies from one handle" claim is not observed
+  directly. What is observed is the copy's digest against the scan's, and the refusals.
+
+A Pass here would be the Linux packaged-build half of VP-S23 on a baseline that offers a
+second registered project, a vault the scan covers, a `sandbox-enforced` adapter and a hook
+inside the copy-in. This baseline offers none of them: the run shows, at most, the
+in-project cases rendered `misplaced` and unmoved, the three remedies, an ignore rule that
+changed nothing, a publish remedy that copied the scanned bytes, two swaps refused between
+the scan and the remedy, and the `advisory` label with the in-project disclosure; it does
+not show the other-project and vault arms, the `enforced` label, a swap during the copy-in,
+or a Windows or macOS build.
+
 ## `record_id` uniqueness
 
 Every record's `record_id` MUST be unique across both files. A reused id is
