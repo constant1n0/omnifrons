@@ -1,0 +1,96 @@
+Openbox-Message: Unable to find a valid menu file "/var/lib/openbox/debian-menu.xml"
+gate=wm-ready
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=fb661743b3a75a3a28207cb74c4c04aa0a347eec2879bc99820b0cc677ceb540
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:101101): dbind-WARNING **: 10:02:31.313: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=d05ad865-739e-40b3-be23-6894ca2274fe
+gate=session-closed session_id=d05ad865-739e-40b3-be23-6894ca2274fe
+gate=workspace-prepared
+gate=provider-backend kind=local-fake binary=fake-proton-drive note=a-faithful-local-fake-stands-in-for-the-real-backend-the-products-own-adapter-ran-against-it-no-real-cli-credential-account-or-network
+
+(omnifrons-shell:101225): dbind-WARNING **: 10:03:03.344: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=66ab352d-1642-44f0-bb8e-82beb8787cf8
+observation=manifest value={"mode":"s25-publish","files":[{"name":"first.pdf","sha256":"499d2586","size":48},{"name":"second.pdf","sha256":"f1611562","size":49}]}
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+dialog_attempt=1 strategy=focus-ctrl-l
+
+(omnifrons-shell:101225): Gtk-CRITICAL **: 10:03:36.260: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+
+(omnifrons-shell:101225): Gtk-CRITICAL **: 10:03:36.267: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+dialog_closed=focus-ctrl-l
+observation=provider_probe value="Chosen file: SHA-256 starts with 564a18eb, 673088 bytes.Approving lets Omnifrons run exactly this file. If the file changes, approve it again.Approve this program"
+observation=provider_state_line value="Set up: heavy assets are uploaded to Proton Drive."
+dialog_attempt=1 strategy=focus-ctrl-l
+
+(omnifrons-shell:101225): Gtk-CRITICAL **: 10:03:39.670: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+
+(omnifrons-shell:101225): Gtk-CRITICAL **: 10:03:39.676: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+dialog_closed=focus-ctrl-l
+gate=controls-selected adapter=stream-json-cli approval_id=ebb892ecc77bd5b6
+observation=executable_approval_id_decimal value=16985487540284544438
+observation=app_data_dir_found value=true
+observation=fake_mode value="network-error"
+observation=candidate_row_0 value=["run-1798452222-978800266-0/first.pdf","48","499d2586","pdf","generated-heavy","run","candidate","Approve"]
+observation=candidate_row_1 value=["run-1798452222-978800266-0/second.pdf","49","f1611562","pdf","generated-heavy","run","candidate","Approve"]
+observation=publish_first.pdf value={"status":"settled","finalCell":"registered 0012fb35"}
+observation=publish_second.pdf value={"status":"settled","finalCell":"registered cac7fafe"}
+observation=records_found value={"first":true,"second":true}
+observation=snapshot_offline_row_0 value=["first.pdf","registered","unavailable","main/0012fb353dc2dec8ea1d9e036ca970aaede31c60831ea83570043f2356f7d972","main/0012fb35","local"]
+observation=snapshot_offline_row_1 value=["second.pdf","registered","unavailable","main/cac7fafe118618447c135bd143920f5e9b17faa49af2a312432025ea0c7d47f1","main/cac7fafe","local"]
+observation=snapshot_offline_actions value=[{"text":"first.pdf","sentence":"Not uploaded: Proton Drive could not be reached. Retry later.","alert":null,"buttons":["Retry upload"]},{"text":"second.pdf","sentence":"Not uploaded: Proton Drive could not be reached. Retry later.","alert":null,"buttons":["Retry upload"]}]
+observation=refusal_retry value={"status":"retried"}
+observation=snapshot_refused_row_0 value=["first.pdf","registered","unavailable","main/0012fb353dc2dec8ea1d9e036ca970aaede31c60831ea83570043f2356f7d972","main/0012fb35","local"]
+observation=snapshot_refused_row_1 value=["second.pdf","registered","failed","main/cac7fafe118618447c135bd143920f5e9b17faa49af2a312432025ea0c7d47f1","main/cac7fafe","unknown"]
+observation=snapshot_refused_actions value=[{"text":"first.pdf","sentence":"Not uploaded: Proton Drive could not be reached. Retry later.","alert":null,"buttons":["Retry upload"]},{"text":"second.pdf","sentence":"The file is gone from this device and from Proton Drive, so it can no longer be uploaded or downloaded.","alert":null,"buttons":[]}]
+observation=snapshot_relocated-unreachable_row_0 value=["first.pdf","registered","unavailable","main/0012fb353dc2dec8ea1d9e036ca970aaede31c60831ea83570043f2356f7d972","main/0012fb35","unknown"]
+observation=snapshot_relocated-unreachable_row_1 value=["second.pdf","registered","failed","main/cac7fafe118618447c135bd143920f5e9b17faa49af2a312432025ea0c7d47f1","main/cac7fafe","unknown"]
+observation=snapshot_relocated-unreachable_actions value=[{"text":"first.pdf","sentence":"Not uploaded: Proton Drive could not be reached. Retry later.","alert":null,"buttons":["Retry upload"]},{"text":"second.pdf","sentence":"The file is gone from this device and from Proton Drive, so it can no longer be uploaded or downloaded.","alert":null,"buttons":[]}]
+observation=snapshot_relocated-reachable_row_0 value=["first.pdf","registered","unavailable","main/0012fb353dc2dec8ea1d9e036ca970aaede31c60831ea83570043f2356f7d972","main/0012fb35","unknown"]
+observation=snapshot_relocated-reachable_row_1 value=["second.pdf","registered","failed","main/cac7fafe118618447c135bd143920f5e9b17faa49af2a312432025ea0c7d47f1","main/cac7fafe","unknown"]
+observation=snapshot_relocated-reachable_actions value=[{"text":"first.pdf","sentence":"Not uploaded: Proton Drive could not be reached. Retry later.","alert":null,"buttons":["Retry upload"]},{"text":"second.pdf","sentence":"The file is gone from this device and from Proton Drive, so it can no longer be uploaded or downloaded.","alert":null,"buttons":[]}]
+observation=snapshot_restored_row_0 value=["first.pdf","registered","unavailable","main/0012fb353dc2dec8ea1d9e036ca970aaede31c60831ea83570043f2356f7d972","main/0012fb35","local"]
+observation=snapshot_restored_row_1 value=["second.pdf","registered","failed","main/cac7fafe118618447c135bd143920f5e9b17faa49af2a312432025ea0c7d47f1","main/cac7fafe","unknown"]
+observation=snapshot_restored_actions value=[{"text":"first.pdf","sentence":"Not uploaded: Proton Drive could not be reached. Retry later.","alert":null,"buttons":["Retry upload"]},{"text":"second.pdf","sentence":"The file is gone from this device and from Proton Drive, so it can no longer be uploaded or downloaded.","alert":null,"buttons":[]}]
+observation=resume_retry value={"status":"retried"}
+observation=snapshot_resumed_row_0 value=["first.pdf","provider-synced","synced","main/0012fb353dc2dec8ea1d9e036ca970aaede31c60831ea83570043f2356f7d972","main/0012fb35","local"]
+observation=snapshot_resumed_row_1 value=["second.pdf","registered","failed","main/cac7fafe118618447c135bd143920f5e9b17faa49af2a312432025ea0c7d47f1","main/cac7fafe","unknown"]
+observation=snapshot_resumed_actions value=[{"text":"second.pdf","sentence":"The file is gone from this device and from Proton Drive, so it can no longer be uploaded or downloaded.","alert":null,"buttons":[]}]
+observation=refusal_catalog_reason value="locator-broken"
+observation=calls_summary value={"total":8,"byCommand":{"list":5,"create-folder":2,"upload":1},"windows":[{"before":2,"after":2},{"before":3,"after":3},{"before":3,"after":3},{"before":3,"after":3},{"before":8,"after":8}],"retryBaseline":3}
+observation=remote_object_size value=48
+observation=unobservable_leg value=device-asset-path-change reason=no-product-surface-changes-a-device-asset-path-the-directory-was-moved-on-disk
+observation=identity_gated value=true
+observation=provider_approved value=true
+observation=adapter_exercised value=true
+observation=offline_published value=true
+observation=offline_availability_local value=true
+observation=offline_unavailable_rendered value=true
+observation=refusal_rendered value=true
+observation=refusal_not_retryable value=true
+observation=not_retried_silently value=true
+observation=relocation_read value=true
+observation=relocation_rendered_uncertain value=true
+observation=device_path_changed_through_product value=false
+observation=upload_resumed value=true
+observation=confirmation_observed value=true
+observation=availability_vocabulary_read value=true
+observation=offline_publication_blocked value=false
+observation=offline_rendered_failed value=false
+observation=false_completion value=false
+observation=refused_retryable value=false
+observation=silent_retry value=false
+observation=stale_local_after_relocation value=false
+observation=other_device_availability_shown value=false
+gate=session-closed session_id=66ab352d-1642-44f0-bb8e-82beb8787cf8
+X connection to :99 broken (explicit kill or server shutdown).

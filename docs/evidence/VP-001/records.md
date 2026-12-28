@@ -2823,3 +2823,124 @@ preview matched the template (`note_evaluation` `matches":true,"differs":false`,
 | `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-27 |
 | `evidence_artifact` | 36a126b11dcb05eb0dfa6964a08374d610e1db78b4a8d59627b22ffb47e7bdb9 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52167429131-vp-s28-transcript.txt`, copied from run 52167429131's `vp-001-transcripts` artifact entry `vp-001-vp-s28-transcript.txt` |
 | `feasibility_evidence_artifact` | ab733c3e4a7345bdc08904a9be74f7850ffcb28d75dfa0d545032c69c5888358 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52167429131-feasibility-transcript.txt`, copied from run 52167429131's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+
+## VP-001 VP-S25 scenario -- run 52266257524 (2026-12-28)
+
+The first filed execution of VP-S25 (provider unavailable, non-retryable refusal and
+device-asset relocation; desktop-stack-verification-plan.md scenario catalog), through
+`vp-s25-linux.sh` with the `fake-proton-drive` backend. Linux baseline VP-001-BASE-03
+only; the Windows and macOS halves are separate evidence.
+
+Run 52266257524 (workflow_dispatch on `feat/vp-s25-linux`, head 70e1ee3
+`70e1ee39592c89ec80f774b866cd60d5e7521be9`, created 2026-12-28T09:28:28Z) ran on
+the VP-001-BASE-03 environment: the Ubuntu job (`package (ubuntu-24.04)`, job
+161651770504) log's Ubuntu 24.04.5, kernel 7.0.0-1020-azure,
+libwebkit2gtk-4.1-0 2.52.6-0ubuntu0.24.04.2, git 2.56.1, image ubuntu-24.04
+20261129.29.1, provisioner 20261111.635, runner 2.338.2, rustc 1.98.1, node
+22.23.2, @tauri-apps/cli 2.11.4, tauri-action action-v1.0.0 and tauri-driver 2.0.6
+all equal the baseline's. The Ubuntu and Windows packaging jobs succeeded; the macOS
+job had not concluded when this row was filed (cancelled for runner capacity and
+being rerun), which does not affect the Linux evidence below. Its AppImage digest,
+gated by AV1 in every transcript below
+(`fb661743b3a75a3a28207cb74c4c04aa0a347eec2879bc99820b0cc677ceb540`), equals
+`build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
+`absent`. The retained feasibility transcript
+(`vp-001-run-52266257524-feasibility-transcript.txt`) opens with
+`gate=av1-digest-match`. Retained transcripts have `/tmp/tmp.*/squashfs-root`
+redacted to `<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
+
+The outcome is `uncertain`: `derive_provider_failure` requires
+`device_path_changed_through_product` for a `Pass`, and the procedure observed
+`observation=device_path_changed_through_product value=false` (with
+`observation=unobservable_leg value=device-asset-path-change`, reason
+`no-product-surface-changes-a-device-asset-path-the-directory-was-moved-on-disk`).
+Every contradiction fact is false (`offline_publication_blocked`,
+`offline_rendered_failed`, `false_completion`, `refused_retryable`, `silent_retry`,
+`stale_local_after_relocation`, `other_device_availability_shown`), so the rule yields
+`(Uncertain, Unverified)`. Every other positive proof was observed
+(`identity_gated`, `provider_approved`, `adapter_exercised`, `offline_published`,
+`offline_availability_local`, `offline_unavailable_rendered`, `refusal_rendered`,
+`refusal_not_retryable`, `not_retried_silently`, `relocation_read`,
+`relocation_rendered_uncertain`, `upload_resumed`, `confirmation_observed`,
+`availability_vocabulary_read` all `true`), so the row says what held and names what
+was not shown; it is not a failure and not a pass.
+
+Disclosures that bound what the row covers:
+
+- **Provider backend.** `gate=provider-backend kind=local-fake
+  binary=fake-proton-drive`: a local fake, in `network-error` mode
+  (`observation=fake_mode value="network-error"`) and then reachable, stood in for
+  Proton Drive. The product's own adapter ran against it (`adapter_exercised`). No real
+  Proton CLI, credential, account or network was used.
+- **The non-retryable refusal is the `locator-broken` path.** The product's adapter
+  maps every CLI failure to the retryable `unavailable`, so a provider-reported
+  non-retryable refusal cannot be produced. The procedure removed the device copy of the
+  second entry and then retried explicitly while the fake was reachable
+  (`observation=refusal_retry value={"status":"retried"}`); the product settled the
+  entry as `failed` with `observation=refusal_catalog_reason value="locator-broken"`,
+  rendered "The file is gone from this device and from Proton Drive, so it can no longer
+  be uploaded or downloaded." and offered no button (`snapshot_refused_actions`). It is
+  not an adapter-reported refusal.
+- **Device asset path change.** No product surface changes a device asset path, so the
+  directory was moved on disk. `device_path_changed_through_product=false` and the row
+  cannot pass.
+- **Availability after the move (issue #364).** After the move both entries read
+  availability `unknown` (`snapshot_relocated-unreachable_row_0` and `_row_1`, and again
+  in `snapshot_relocated-reachable_*`), and after the restore the first reads `local`
+  again (`snapshot_restored_row_0`): availability `local` only while the device copy
+  verifies by digest, the #364 fix observed in the packaged build.
+  `stale_local_after_relocation=false`.
+- **HAP-001-R29.** Its `relocated-pending-upload` state has no implementation, so it was
+  not observed.
+- **Absences rest on reads with positive controls.** `observation=calls_summary`
+  `"total":8` with five idle windows counted (`"windows":[{"before":2,"after":2},{"before":3,"after":3},
+  {"before":3,"after":3},{"before":3,"after":3},{"before":8,"after":8}]`, `"retryBaseline":3`)
+  supports `not_retried_silently`; the fake's calls log was read
+  (`"byCommand":{"list":5,"create-folder":2,"upload":1}`), the Catalog tables were read
+  with rows (`observation=records_found value={"first":true,"second":true}`), and the
+  first entry's confirmation is positive (`snapshot_resumed_row_0` reads `provider-synced`,
+  `synced`, `local`; `remote_object_size value=48`).
+
+Procedure-development runs are not filed here.
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S25-01 |
+| `kind` | scenario |
+| `scenario_id` | VP-S25 |
+| `baseline_id` | VP-001-BASE-03 |
+| `result` | uncertain |
+| `observed_state` | unverified |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | fb661743b3a75a3a28207cb74c4c04aa0a347eec2879bc99820b0cc677ceb540 |
+| `exercised_artifact_digest` | fb661743b3a75a3a28207cb74c4c04aa0a347eec2879bc99820b0cc677ceb540 |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s25-linux.sh |
+| `blocker` | device-asset-path-change-unobservable -- `observation=unobservable_leg value=device-asset-path-change`; the other legs ran to completion |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the scenario session was created |
+| `provider_approved` | true -- `observation=provider_probe` shows the chosen-file approval prompt and `observation=provider_state_line` "Set up: heavy assets are uploaded to Proton Drive." |
+| `adapter_exercised` | true -- the product's own adapter ran against `fake-proton-drive` (`gate=provider-backend`, `calls_summary` `"total":8`) |
+| `offline_published` | true -- `publish_first.pdf` and `publish_second.pdf` `"status":"settled"`, `records_found` both `true` |
+| `offline_availability_local` | true -- `snapshot_offline_row_0` and `_row_1` read availability `local` |
+| `offline_unavailable_rendered` | true -- `snapshot_offline_actions` reads "Not uploaded: Proton Drive could not be reached. Retry later." for both entries, with `Retry upload` |
+| `refusal_rendered` | true -- `snapshot_refused_actions` row 2 reads "The file is gone from this device and from Proton Drive, so it can no longer be uploaded or downloaded." |
+| `refusal_not_retryable` | true -- that entry offers no button and the catalog reason is `locator-broken` (`refusal_catalog_reason`) |
+| `not_retried_silently` | true -- five idle windows counted, each `before` equal to `after` (`calls_summary`) |
+| `relocation_read` | true -- `snapshot_relocated-unreachable_*` and `snapshot_relocated-reachable_*` read |
+| `relocation_rendered_uncertain` | true -- both entries read availability `unknown` after the move |
+| `device_path_changed_through_product` | false -- unobservable: the directory was moved on disk, no product surface does it |
+| `upload_resumed` | true -- `resume_retry` `"status":"retried"`; `snapshot_resumed_row_0` reads `provider-synced` and `synced` |
+| `confirmation_observed` | true -- `remote_object_size value=48`, equal to `first.pdf`'s manifest size |
+| `availability_vocabulary_read` | true -- availability read as `local` and `unknown` across the snapshots |
+| `offline_publication_blocked` | false |
+| `offline_rendered_failed` | false |
+| `false_completion` | false |
+| `refused_retryable` | false |
+| `silent_retry` | false |
+| `stale_local_after_relocation` | false -- `snapshot_restored_row_0` reads `local` again only after the restore |
+| `other_device_availability_shown` | false |
+| `run_date` | 2026-12-28 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52266257524, head 70e1ee3: Ubuntu and Windows packaging success, macOS packaging not concluded when filed (cancelled for runner capacity, being rerun) |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-28 |
+| `evidence_artifact` | cfb1b6d9573508c1be6e844d0735fa5440d150478500ad7aacec9c230de47948 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52266257524-vp-s25-transcript.txt`, copied from run 52266257524's `vp-001-transcripts` artifact entry `vp-001-vp-s25-transcript.txt` |
+| `feasibility_evidence_artifact` | e0f2a5a43841c6729d789344b3e51ef65ba1c803ef83fb14122395a39e049f67 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52266257524-feasibility-transcript.txt`, copied from run 52266257524's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
