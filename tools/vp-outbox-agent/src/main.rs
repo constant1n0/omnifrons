@@ -70,6 +70,10 @@ enum Mode {
     /// regular file and then replaced by a symbolic link resolving outside
     /// the outbox; both proposed.
     S26Escape,
+    /// VP-S25: two small PDFs (`first.pdf`, `second.pdf`) proposed for
+    /// publication: the entry published while the provider is unreachable
+    /// and the entry the provider refusal is provoked on.
+    S25Publish,
 }
 
 impl Mode {
@@ -80,6 +84,7 @@ impl Mode {
             Self::S26Report => "s26-report",
             Self::S26Publish => "s26-publish",
             Self::S26Escape => "s26-escape",
+            Self::S25Publish => "s25-publish",
         }
     }
 }
@@ -91,6 +96,7 @@ fn parse_mode(text: &str) -> Option<Mode> {
         "s26-report" => Some(Mode::S26Report),
         "s26-publish" => Some(Mode::S26Publish),
         "s26-escape" => Some(Mode::S26Escape),
+        "s25-publish" => Some(Mode::S25Publish),
         _ => None,
     }
 }
@@ -146,6 +152,10 @@ fn plan(mode: Mode) -> Vec<OutboxFile> {
                 link_target: Some(ESCAPE_TARGET_FILE_NAME),
                 ..pdf_file("swapped.pdf", "s26-outside-the-outbox")
             },
+        ],
+        Mode::S25Publish => vec![
+            pdf_file("first.pdf", "s25-first"),
+            pdf_file("second.pdf", "s25-second"),
         ],
     }
 }
@@ -499,6 +509,28 @@ mod tests {
         for mode in [Mode::S26Report, Mode::S26Publish, Mode::S26Escape] {
             assert_eq!(parse_mode(mode.as_str()), Some(mode), "round trip");
         }
+    }
+
+    #[test]
+    fn the_s25_mode_writes_two_distinct_pdfs_for_the_provider_legs() {
+        assert_eq!(parse_mode("s25-publish\n"), Some(Mode::S25Publish));
+        assert_eq!(
+            parse_mode(Mode::S25Publish.as_str()),
+            Some(Mode::S25Publish)
+        );
+        let files = plan(Mode::S25Publish);
+        assert_eq!(files.len(), 2, "the first entry and the second entry");
+        assert_eq!(files[0].name, "first.pdf");
+        assert_eq!(files[1].name, "second.pdf");
+        for file in &files {
+            assert!(file.content.starts_with(b"%PDF-"));
+            assert!(file.link_target.is_none());
+        }
+        assert_ne!(
+            sha256_hex(&files[0].content),
+            sha256_hex(&files[1].content),
+            "two entries, two digests"
+        );
     }
 
     #[test]

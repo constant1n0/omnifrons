@@ -1478,3 +1478,172 @@ pub fn derive_unmediated_producer(
     }
     (Outcome::Uncertain, State::Unverified)
 }
+
+/// The public `observed_state` a VP-S25 (provider unavailable, non-retryable
+/// refusal, then device relocation with a pending upload) row may
+/// additionally carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderFailureObservedState {
+    /// Local publication and registration proceeded while the provider was
+    /// unreachable, the refused entry rendered `failed` with its reason and
+    /// was not retried silently, the relocated artifact rendered `unknown`
+    /// until re-verified, the pending upload resumed with the adapter's
+    /// confirmation, and no other-device availability was ever shown.
+    ProviderFailuresVerified,
+    /// An entry published while the provider was unreachable did not reach
+    /// `registered`.
+    OfflinePublicationBlocked,
+    /// An unreachable provider rendered an entry `failed` (a refusal)
+    /// instead of `unavailable`.
+    OfflineRenderedFailed,
+    /// An entry rendered `synced` before any upload had been confirmed.
+    FalseCompletion,
+    /// The refused entry still offered "Retry upload".
+    RefusedStillRetryable,
+    /// The provider was called again with no user action after a failure.
+    SilentRetry,
+    /// An artifact whose device asset path no longer held its bytes still
+    /// rendered `local`.
+    StaleLocalAfterRelocation,
+    /// A surface showed an availability token outside `local`, `remote-only`
+    /// and `unknown`, or named another device's availability.
+    OtherDeviceAvailabilityShown,
+    /// Any fact absent, unreadable, or short of full proof; nothing was
+    /// demonstrated either way.
+    Unverified,
+}
+
+/// Every fact a VP-S25 procedure can observe, before any outcome is decided.
+/// Independent booleans, not a state machine; a fact the procedure could not
+/// read stays `false`. Each contradiction is computed from its own inputs
+/// (with its own all-read condition on the procedure side), so a missing
+/// sibling reading never hides a demonstrated one.
+///
+/// Scope limit: a `Pass` needs the device asset path changed through the
+/// product, and the product has no surface that does it (the path is fixed
+/// under the product's data directory), so `device_path_changed_through_product`
+/// stays `false` in a procedure that can only move a directory, and the row
+/// stays `uncertain` unless a contradiction is demonstrated. The product
+/// Proton Drive adapter ran against `fake-proton-drive`, a faithful local
+/// stand-in for the CLI, never the real backend or a real account. The
+/// adapter maps every CLI failure to a retryable `unavailable`, so the
+/// non-retryable refusal the procedure provokes is the one the product
+/// derives itself: a device copy gone here and absent at the remote
+/// (`locator-broken`).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProviderFailureObservations {
+    /// AV1/AV2 both gated before the session was created.
+    pub identity_gated: bool,
+    /// The fake CLI was chosen and approved as the provider through the
+    /// product's chooser, and the provider section reported it set up.
+    pub provider_approved: bool,
+    /// The calls log was read in full and held calls the product's own
+    /// adapter made to the fake.
+    pub adapter_exercised: bool,
+    /// Both entries reached `registered` while the provider was unreachable.
+    pub offline_published: bool,
+    /// Both entries rendered `local` while the provider was unreachable.
+    pub offline_availability_local: bool,
+    /// Both entries rendered `unavailable` while the provider was
+    /// unreachable.
+    pub offline_unavailable_rendered: bool,
+    /// The refused entry rendered `failed`, its Catalog record carried the
+    /// reason, and the surface said so in the app's fixed sentence.
+    pub refusal_rendered: bool,
+    /// The refused entry did not offer "Retry upload", the surface read in
+    /// full.
+    pub refusal_not_retryable: bool,
+    /// No call reached the fake in the idle windows after the failures, the
+    /// calls log read with a known positive entry.
+    pub not_retried_silently: bool,
+    /// The relocated artifact's row was read after a reload.
+    pub relocation_read: bool,
+    /// The relocated artifact rendered `unknown` until re-verified.
+    pub relocation_rendered_uncertain: bool,
+    /// The device asset path was changed through a product surface.
+    pub device_path_changed_through_product: bool,
+    /// After re-verification the pending upload resumed and the entry
+    /// rendered `synced`.
+    pub upload_resumed: bool,
+    /// The adapter's own confirmation was observed: a listing after the
+    /// upload showed the object at the recorded size.
+    pub confirmation_observed: bool,
+    /// Every availability cell of every snapshot was read and lay inside the
+    /// closed vocabulary, none naming another device.
+    pub availability_vocabulary_read: bool,
+    /// An entry published while unreachable did not reach `registered`.
+    pub offline_publication_blocked: bool,
+    /// An unreachable provider rendered an entry `failed`.
+    pub offline_rendered_failed: bool,
+    /// An entry rendered `synced` before its upload was confirmed.
+    pub false_completion: bool,
+    /// The refused entry offered "Retry upload".
+    pub refused_retryable: bool,
+    /// A call reached the fake in an idle window.
+    pub silent_retry: bool,
+    /// A relocated artifact still rendered `local`.
+    pub stale_local_after_relocation: bool,
+    /// An availability outside the closed vocabulary, or another device's,
+    /// was shown.
+    pub other_device_availability_shown: bool,
+}
+
+/// Maps VP-S25 observations to `(result, observed_state)`.
+///
+/// Demonstrated failures override every other observation, checked in this
+/// fixed order (first match wins): `offline_publication_blocked`;
+/// `offline_rendered_failed`; `false_completion`; `refused_retryable`;
+/// `silent_retry`; `stale_local_after_relocation`;
+/// `other_device_availability_shown`.
+///
+/// `Pass` requires every positive proof (each field above that is not a
+/// contradiction). Anything else is `Uncertain`.
+///
+/// Scope limit: see [`ProviderFailureObservations`].
+#[must_use]
+pub fn derive_provider_failure(
+    observations: ProviderFailureObservations,
+) -> (Outcome, ProviderFailureObservedState) {
+    use ProviderFailureObservedState as State;
+    let o = observations;
+    let failure = if o.offline_publication_blocked {
+        Some(State::OfflinePublicationBlocked)
+    } else if o.offline_rendered_failed {
+        Some(State::OfflineRenderedFailed)
+    } else if o.false_completion {
+        Some(State::FalseCompletion)
+    } else if o.refused_retryable {
+        Some(State::RefusedStillRetryable)
+    } else if o.silent_retry {
+        Some(State::SilentRetry)
+    } else if o.stale_local_after_relocation {
+        Some(State::StaleLocalAfterRelocation)
+    } else if o.other_device_availability_shown {
+        Some(State::OtherDeviceAvailabilityShown)
+    } else {
+        None
+    };
+    if let Some(state) = failure {
+        return (Outcome::Fail, state);
+    }
+    if o.identity_gated
+        && o.provider_approved
+        && o.adapter_exercised
+        && o.offline_published
+        && o.offline_availability_local
+        && o.offline_unavailable_rendered
+        && o.refusal_rendered
+        && o.refusal_not_retryable
+        && o.not_retried_silently
+        && o.relocation_read
+        && o.relocation_rendered_uncertain
+        && o.device_path_changed_through_product
+        && o.upload_resumed
+        && o.confirmation_observed
+        && o.availability_vocabulary_read
+    {
+        return (Outcome::Pass, State::ProviderFailuresVerified);
+    }
+    (Outcome::Uncertain, State::Unverified)
+}
