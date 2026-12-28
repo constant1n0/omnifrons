@@ -63,6 +63,32 @@ export function evaluateResumedRegistration({ steps, records }) {
  * Publications row (read) still says `registration-pending`. A hit from its
  * own three readings; an unread row never demonstrates it.
  */
+/** The renderer's null fact (`NULL_FACT` in renderer/src/AgentPanel.tsx): a fact with no value, e.g. no record before registration. */
+export const NULL_FACT = '\u2014';
+const ROW_NOT_READ = Object.freeze({ read: false, state: null, provider: null, availability: null });
+
+/**
+ * This publication's Publications row, before or after registration. A
+ * registered row is found by its Catalog identity (`<asset root>/<8 hex>` in
+ * the Catalog cell, as VP-S25's `entryRead` finds it). Before registration
+ * the row has no record, so its locator and Catalog cells render the null
+ * fact (renderer PublicationRow) and the row is found by its file name
+ * instead, only when exactly one such row exists. An unread table, an empty
+ * name or an ambiguous match is not a reading.
+ */
+export function publicationRowRead(rows, record, name) {
+  if (!Array.isArray(rows)) return ROW_NOT_READ;
+  const pick = (cells) => ({ read: true, state: cells[1] ?? null, provider: cells[2] ?? null, availability: cells[5] ?? null });
+  if (record !== null && record !== undefined) {
+    const id = `${record.assetRootId}/${String(record.publicationId).slice(0, 8)}`;
+    const registered = rows.find((cells) => Array.isArray(cells) && cells[4] === id);
+    if (registered !== undefined) return pick(registered);
+  }
+  if (typeof name !== 'string' || name === '') return ROW_NOT_READ;
+  const pending = rows.filter((cells) => Array.isArray(cells) && cells[0] === name && cells[3] === NULL_FACT && cells[4] === NULL_FACT);
+  return pending.length === 1 ? pick(pending[0]) : ROW_NOT_READ;
+}
+
 export function evaluateNotResumed({ steps, records, entry }) {
   const notResumed = hasStep(steps, 'published-local') && !hasStep(steps, 'registered') && records === 0 && entry?.read === true && entry.state === 'registration-pending';
   return { notResumed };

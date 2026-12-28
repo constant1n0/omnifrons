@@ -22,6 +22,7 @@ import {
   evaluateUncertainRendering,
   journalSteps,
   publicationIdFor,
+  publicationRowRead,
 } from './vp-s24-observations.mjs';
 
 const PUB = 'a'.repeat(64);
@@ -309,4 +310,22 @@ test('buildFacts keeps each contradiction on its own, whatever else was read', (
   assert.equal(buildFacts({ uncertain: true }).interruption_rendered_uncertain, true);
   assert.equal(buildFacts({ resume: { resumed: true, confirmed: false } }).upload_resumed_with_confirmation, false, 'a resume without the confirmation is not the proof');
   assert.equal(buildFacts({ counts: { read: false, oneRecord: true } }).one_record_after_every_restart, true, 'each proof is its own classifier`s answer; the derive rule requires them all');
+});
+
+test('a row before registration is found by its file name, since its locator and Catalog cells render the null fact', () => {
+  const pseudo = { assetRootId: 'main', publicationId: '0218cbb9'.padEnd(64, '0') };
+  // The row exactly as run 52324997692 read it at `published-local`: no record, so provider, locator and Catalog cells are `—`.
+  const pending = [['heavy.pdf', 'registration-pending', '\u2014', '\u2014', '\u2014', 'local']];
+  const found = publicationRowRead(pending, pseudo, 'heavy.pdf');
+  assert.deepEqual(found, { read: true, state: 'registration-pending', provider: '\u2014', availability: 'local' });
+  assert.equal(evaluateNotResumed({ steps: [{ step: 'published-local', outcome: 'ok' }], records: 0, entry: found }).notResumed, true);
+  // A registered row is still found by its Catalog identity, as entryRead finds it.
+  const registered = [['heavy.pdf', 'registered', 'pending', 'main/' + pseudo.publicationId, 'main/0218cbb9', 'local']];
+  assert.deepEqual(publicationRowRead(registered, pseudo, 'heavy.pdf'), entryRead(registered, pseudo));
+  // Unread, ambiguous or unnamed lookups never become a reading.
+  assert.equal(publicationRowRead(null, pseudo, 'heavy.pdf').read, false);
+  assert.equal(publicationRowRead([...pending, ...pending], pseudo, 'heavy.pdf').read, false);
+  assert.equal(publicationRowRead(pending, pseudo, '').read, false);
+  assert.equal(publicationRowRead([['other.pdf', 'registration-pending', '\u2014', '\u2014', '\u2014', 'local']], pseudo, 'heavy.pdf').read, false);
+  assert.equal(publicationRowRead(pending, null, 'heavy.pdf').read, true, 'no pseudo-record still finds the unregistered row by name');
 });

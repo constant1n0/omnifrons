@@ -66,7 +66,7 @@ import { runScenarioSession, withDeadline } from './scenario-session.mjs';
 import { driveChooserWithPath, WORKSPACE_CHOOSER_STRATEGIES } from './vp-s6-xdotool.mjs';
 import { asciiJson } from './transcript-text.mjs';
 import { approvalIdFromWire, findCandidateRow, parseApprovalBlock, parseJsonl, pollKeepingLast } from './vp-s22-observations.mjs';
-import { callsSummary, entryRead, evaluateConfirmation, evaluateUnconfirmedCompletion, providerStateRecords } from './vp-s25-observations.mjs';
+import { callsSummary, evaluateConfirmation, evaluateUnconfirmedCompletion, providerStateRecords } from './vp-s25-observations.mjs';
 import {
   buildFacts,
   evaluateAcknowledgement,
@@ -80,6 +80,7 @@ import {
   evaluateUncertainRendering,
   journalSteps,
   publicationIdFor,
+  publicationRowRead,
 } from './vp-s24-observations.mjs';
 
 function emit(key, value) {
@@ -809,7 +810,8 @@ async function snapshot({ baseUrl, sessionId, ctx, label }) {
 
 /** The Publications row of the entry in a snapshot, read by its Catalog identity (the record, or the journal's identity before one exists). */
 function entryIn(ctx, taken, record) {
-  return entryRead(taken?.rows ?? null, record ?? ctx.pseudoRecord);
+  // Before registration the row has no Catalog cell, so it is found by its file name (publicationRowRead).
+  return publicationRowRead(taken?.rows ?? null, record ?? ctx.pseudoRecord, ctx.entry?.name ?? null);
 }
 
 const sessionOpen = { value: false };
@@ -1035,7 +1037,7 @@ async function repeatThenResume({ ctx, baseUrl, sessionId, fixturePath, workspac
         baseUrl,
         sessionId,
         entryName: ENTRY_NAME,
-        settled: (reading) => entryRead(reading.rows, current ?? ctx.pseudoRecord).provider === 'synced',
+        settled: (reading) => publicationRowRead(reading.rows, current ?? ctx.pseudoRecord, ctx.entry?.name ?? null).provider === 'synced',
       });
   emitObservation('resume_retry', asciiJson(retried));
   await snapshot({ baseUrl, sessionId, ctx, label: 'resumed' });
@@ -1065,7 +1067,7 @@ export function foldFacts({ ctx, parts }) {
   const catalogLines = readCatalogLines(ctx.workspaceDir);
   const record = sha256 === null ? null : recordOf(catalogLines, sha256);
   const publicationId = record?.publicationId ?? ctx.publicationId;
-  const entryAt = (label) => entryRead(ctx.snapshots[label]?.rows ?? null, record ?? ctx.pseudoRecord);
+  const entryAt = (label) => publicationRowRead(ctx.snapshots[label]?.rows ?? null, record ?? ctx.pseudoRecord, ctx.entry?.name ?? null);
   const calls = ctx.cacheDir === null ? null : callsSummary(readCalls(ctx.cacheDir));
   const baseline = ctx.callsAfterKillB;
 

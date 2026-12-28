@@ -1039,7 +1039,9 @@ SIGKILL ends a session without a clean delete; the next one is the restart under
    seconds (with one reload at 15) the restart did not resume the registration, and the
    scenario reads the table once more: no record, the journal at `published-local` and
    the row still `registration-pending` is the contradiction
-   `registration_not_resumed`.
+   `registration_not_resumed`. Before registration the row has no record, so its locator
+   and Catalog cells render `—`; the row is then found by its file name (only when exactly
+   one such row exists), never by a Catalog identity it cannot have yet.
 3. *Restart; the repeated publish request; the resume.* Read the table (the record is
    `pending`, "Retry upload" offered) and the counts. A second run of the fixture writes
    the same bytes; its candidate is approved and published again. The product must say
