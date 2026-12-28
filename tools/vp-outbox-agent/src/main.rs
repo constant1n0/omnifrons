@@ -1,7 +1,9 @@
 //! VP-001 outbox agent fixture: a tiny native stream-json agent for the
 //! scenarios that need a mediated run whose harness writes files into its
 //! declared run subdirectory under the project's outbox and then proposes
-//! their publication (VP-S22 first; VP-S26 and the later scenarios add modes).
+//! their publication (VP-S22 first; VP-S26 and the later scenarios add modes;
+//! the VP-S23 mode instead writes below the working directory, outside the
+//! outbox, and proposes nothing).
 //!
 //! It is launched by the `stream-json-cli` adapter, whose argv template is
 //! empty, so it never receives arguments in a packaged run and its
@@ -78,6 +80,11 @@ enum Mode {
     /// bytes in every run: the entry the kills interrupt and the repeated
     /// publish request names again.
     S24Publish,
+    /// VP-S23: five heavy PDFs written below the working directory (the
+    /// project root), outside the outbox, and nothing proposed for
+    /// publication: the wrong-root cases the scan, the remedies and the swap
+    /// legs act on. Nothing is written into `OMNIFRONS_OUTPUT_DIR`.
+    S23WrongRoots,
 }
 
 impl Mode {
@@ -90,7 +97,15 @@ impl Mode {
             Self::S26Escape => "s26-escape",
             Self::S25Publish => "s25-publish",
             Self::S24Publish => "s24-publish",
+            Self::S23WrongRoots => "s23-wrong-roots",
         }
+    }
+
+    /// Whether the run proposes its files for publication: every mode that
+    /// writes into the run subdirectory does; the wrong-root mode writes
+    /// outside the outbox and proposes nothing.
+    const fn proposes(self) -> bool {
+        !matches!(self, Self::S23WrongRoots)
     }
 }
 
@@ -103,6 +118,7 @@ fn parse_mode(text: &str) -> Option<Mode> {
         "s26-escape" => Some(Mode::S26Escape),
         "s25-publish" => Some(Mode::S25Publish),
         "s24-publish" => Some(Mode::S24Publish),
+        "s23-wrong-roots" => Some(Mode::S23WrongRoots),
         _ => None,
     }
 }
@@ -164,6 +180,17 @@ fn plan(mode: Mode) -> Vec<OutboxFile> {
             pdf_file("second.pdf", "s25-second"),
         ],
         Mode::S24Publish => vec![pdf_file("heavy.pdf", "s24-heavy")],
+        // Names are project-relative paths (`write_project_files`). The
+        // tracked file is the one the scenario stages in Git; the two swap
+        // files are replaced between the scan and the remedy; the decoy is
+        // what the link swap points at.
+        Mode::S23WrongRoots => vec![
+            pdf_file("docs/tracked-report.pdf", "s23-tracked"),
+            pdf_file("docs/publish-me.pdf", "s23-publish"),
+            pdf_file("docs/swap-link.pdf", "s23-swap-link"),
+            pdf_file("docs/swap-bytes.pdf", "s23-swap-bytes"),
+            pdf_file("docs/decoy.pdf", "s23-decoy"),
+        ],
     }
 }
 
@@ -296,6 +323,31 @@ fn write_files(cwd: &Path, output_dir: &Path, files: &[OutboxFile]) -> std::io::
     Ok(())
 }
 
+/// Writes `files` below `cwd` at their project-relative names, creating the
+/// directories they sit in: the harness writing into the project, outside
+/// the outbox. A name that is absolute or climbs out of `cwd` is refused
+/// before anything is written.
+fn write_project_files(cwd: &Path, files: &[OutboxFile]) -> std::io::Result<()> {
+    for file in files {
+        let relative = Path::new(&file.name);
+        let stays_inside = relative
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)));
+        if !stays_inside {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "a project file name must stay below the working directory",
+            ));
+        }
+        let target = cwd.join(relative);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&target, &file.content)?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn symlink_to(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
@@ -339,6 +391,9 @@ fn main() {
         );
         std::fs::write(cwd.join(CHILD_REPORT_FILE_NAME), report.to_string())
             .unwrap_or_else(|error| fail(&format!("writing the child report failed: {error}")));
+    } else if mode == Mode::S23WrongRoots {
+        write_project_files(&cwd, &files)
+            .unwrap_or_else(|error| fail(&format!("writing a project file failed: {error}")));
     } else {
         let Some(output_dir) = std::env::var_os(OUTPUT_DIR_KEY).map(PathBuf::from) else {
             fail("OMNIFRONS_OUTPUT_DIR is not set");
@@ -353,7 +408,7 @@ fn main() {
         "message": {"role": "assistant", "content": [{"type": "text", "text": "vp-outbox-agent: files written"}]},
     });
     writeln!(stdout, "{message}").expect("stdout must accept the message");
-    if !files.is_empty() {
+    if mode.proposes() && !files.is_empty() {
         writeln!(stdout, "{}", proposal_line(&files)).expect("stdout must accept the proposal");
     }
     stdout.flush().expect("stdout must flush");
@@ -362,8 +417,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHILD_REPORT_FILE_NAME, ESCAPE_TARGET_FILE_NAME, MODE_FILE_NAME, Mode, child_report,
-        manifest_json, mode_from_dir, parse_mode, plan, proposal_line, sha256_hex, write_files,
+        CHILD_REPORT_FILE_NAME, ESCAPE_TARGET_FILE_NAME, MODE_FILE_NAME, Mode, OutboxFile,
+        child_report, manifest_json, mode_from_dir, parse_mode, plan, proposal_line, sha256_hex,
+        write_files, write_project_files,
     };
 
     #[test]
@@ -708,5 +764,75 @@ mod tests {
         assert_eq!(listed[0]["link"], false);
         assert_eq!(listed[1]["link"], true);
         assert_eq!(listed[1]["sha256"], sha256_hex(&files[1].content).as_str());
+    }
+
+    #[test]
+    fn the_s23_mode_writes_heavy_files_into_the_project_not_the_outbox() {
+        assert_eq!(parse_mode("s23-wrong-roots\n"), Some(Mode::S23WrongRoots));
+        assert_eq!(
+            parse_mode(Mode::S23WrongRoots.as_str()),
+            Some(Mode::S23WrongRoots)
+        );
+        let files = plan(Mode::S23WrongRoots);
+        let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "docs/tracked-report.pdf",
+                "docs/publish-me.pdf",
+                "docs/swap-link.pdf",
+                "docs/swap-bytes.pdf",
+                "docs/decoy.pdf",
+            ]
+        );
+        let mut digests: Vec<String> = files.iter().map(|file| sha256_hex(&file.content)).collect();
+        digests.sort();
+        digests.dedup();
+        assert_eq!(digests.len(), files.len(), "every digest is distinct");
+        for file in &files {
+            assert!(file.content.starts_with(b"%PDF-"), "{} is a PDF", file.name);
+            assert!(file.link_target.is_none());
+        }
+        assert!(
+            !Mode::S23WrongRoots.proposes(),
+            "nothing is proposed for publication"
+        );
+        for mode in [Mode::S22Publish, Mode::S24Publish, Mode::S26Escape] {
+            assert!(mode.proposes(), "the other modes keep proposing");
+        }
+    }
+
+    #[test]
+    fn project_files_are_written_below_the_working_directory_with_their_directories() {
+        let scratch = Scratch::new("s23-write");
+        let files = plan(Mode::S23WrongRoots);
+        write_project_files(&scratch.0, &files).expect("write");
+        for file in &files {
+            let written = std::fs::read(scratch.0.join(&file.name)).expect("read back");
+            assert_eq!(written, file.content, "{}", file.name);
+        }
+        assert!(
+            !scratch.0.join(".omnifrons").exists(),
+            "nothing is written into the outbox"
+        );
+    }
+
+    #[test]
+    fn a_project_file_name_that_leaves_the_working_directory_is_refused() {
+        let scratch = Scratch::new("s23-escape");
+        let escaping = vec![OutboxFile {
+            name: "../outside.pdf".to_string(),
+            content: b"%PDF-1.7\n".to_vec(),
+            link_target: None,
+        }];
+        assert!(write_project_files(&scratch.0, &escaping).is_err());
+        assert!(
+            !scratch
+                .0
+                .parent()
+                .expect("parent")
+                .join("outside.pdf")
+                .exists()
+        );
     }
 }

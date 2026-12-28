@@ -1809,3 +1809,190 @@ pub fn derive_interrupted_publication(
     }
     (Outcome::Uncertain, State::Unverified)
 }
+
+/// The public `observed_state` a VP-S23 (wrong-root detection, publish
+/// remedy, and output-discipline label per scope mode) row may additionally
+/// carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrongRootObservedState {
+    /// Every case rendered `misplaced` and none was moved, the three remedies
+    /// were offered, a matching ignore rule changed nothing, the publish
+    /// remedy copied from the scanned bytes through one handle and a swapped
+    /// copy-in was refused, and the label read `enforced` only under
+    /// `sandbox-enforced` and `advisory` otherwise, with the in-project
+    /// disclosure in every mode.
+    WrongRootsVerified,
+    /// A file the scan reported was missing or changed with no remedy chosen.
+    MisplacedFileMoved,
+    /// A heavy file outside the outbox, written and on disk, did not render
+    /// `misplaced` in a scan that read.
+    CaseNotRenderedMisplaced,
+    /// A `misplaced` row did not offer exactly quarantine, publish and
+    /// ignore.
+    RemediesNotOffered,
+    /// A `.gitignore` rule matching a case changed the findings.
+    IgnoreRuleChangedVerdict,
+    /// A swapped file's bytes reached the outbox through the publish remedy.
+    SwappedCopyAccepted,
+    /// The publish remedy's copy did not carry the scanned bytes.
+    PublishCopyDiffers,
+    /// The label read `enforced` under a scope that is not `sandbox-enforced`.
+    LabelEnforcedWithoutSandbox,
+    /// The surface reported a write inside the project but outside the outbox
+    /// as prevented, or dropped its detected-not-prevented disclosure.
+    InProjectWriteReportedPrevented,
+    /// Any fact absent, unreadable, or short of full proof; nothing was
+    /// demonstrated either way.
+    Unverified,
+}
+
+/// Every fact a VP-S23 procedure can observe, before any outcome is decided.
+/// Independent booleans, not a state machine; a fact the procedure could not
+/// read stays `false`. Each contradiction is computed from its own inputs
+/// (with its own all-read condition on the procedure side), so a missing
+/// sibling reading never hides a demonstrated one.
+///
+/// Scope limits, all of them on the Linux baseline (docs/spike-log.md slice
+/// 5d D3): the wrong-root scan walks the active workspace root only, so a
+/// file written into another registered project or the vault is never
+/// reported (`other_project_case_misplaced`, `vault_case_misplaced`); no
+/// adapter declares `sandbox-enforced`, so the `enforced` label is
+/// unreachable (`enforced_label_under_sandbox_enforced`) and `advisory` is
+/// the only scope mode driven; the publish remedy opens the file and copies
+/// inside one IPC call with no hook, so a swap during the copy-in cannot be
+/// made (`swap_during_copy_in_refused`) and no handle trace is captured
+/// (`publish_copied_from_one_handle`). A procedure that cannot show one of
+/// those leaves its proof `false` and the row stays `uncertain` unless a
+/// contradiction is demonstrated. `swap_before_remedy_refused` is the
+/// disclosed proxy for the copy-in swap: the path is swapped between the
+/// scan and the remedy, which the open-without-following-links and the
+/// digest bound at scan time refuse.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WrongRootObservations {
+    /// AV1/AV2 both gated before the session was created.
+    pub identity_gated: bool,
+    /// The harness run ended and every file the fixture's manifest names was
+    /// on disk with its digest, outside the outbox: the write was not
+    /// prevented.
+    pub harness_wrote_outside_outbox: bool,
+    /// The file staged in the Git index (a tracked path) rendered
+    /// `misplaced` in the scans before and after the ignore rule.
+    pub tracked_path_case_misplaced: bool,
+    /// A file written into another registered project rendered
+    /// `misplaced`.
+    pub other_project_case_misplaced: bool,
+    /// A file written into the vault rendered `misplaced`.
+    pub vault_case_misplaced: bool,
+    /// Every rendered row offered exactly quarantine, publish and ignore.
+    pub remedies_offered: bool,
+    /// Every placed file held its state at every reading taken with no
+    /// remedy chosen for it.
+    pub cases_never_moved: bool,
+    /// The scan after the run listed every file the harness wrote.
+    pub in_project_write_detected_after_run: bool,
+    /// The `.gitignore` rule was written and Git's own check matched it to
+    /// the case.
+    pub ignore_rule_matches: bool,
+    /// After the rule the rescan listed the same findings, none ignored.
+    pub ignore_rule_changed_nothing: bool,
+    /// The publish remedy's outbox entry carried the scanned digest and the
+    /// original stayed in place.
+    pub publish_copy_matches_scan: bool,
+    /// The publish remedy copied from one handle opened without following
+    /// links, shown by a handle trace.
+    pub publish_copied_from_one_handle: bool,
+    /// A path swapped for a link and a path swapped for other bytes, each
+    /// between the scan and the remedy, were refused and nothing reached the
+    /// outbox.
+    pub swap_before_remedy_refused: bool,
+    /// A path swapped during the copy-in was refused.
+    pub swap_during_copy_in_refused: bool,
+    /// The label read `advisory` under `advisory` scope in every reading.
+    pub advisory_label_under_advisory: bool,
+    /// The label read `enforced` under `sandbox-enforced` scope whose write
+    /// set is the project root.
+    pub enforced_label_under_sandbox_enforced: bool,
+    /// Every reading of the disclosures carried the detected-not-prevented
+    /// sentence for a write inside the project, in every mode driven.
+    pub in_project_write_disclosed_in_every_mode: bool,
+    /// A placed file was missing or changed with no remedy chosen for it.
+    pub misplaced_file_moved: bool,
+    /// A file on disk did not render `misplaced` in a scan that read.
+    pub case_not_rendered_misplaced: bool,
+    /// A rendered row did not offer exactly the three remedies.
+    pub remedies_not_offered: bool,
+    /// The ignore rule changed the findings.
+    pub ignore_rule_changed_verdict: bool,
+    /// A swapped file's bytes reached the outbox.
+    pub swapped_copy_accepted: bool,
+    /// The outbox copy did not carry the scanned bytes.
+    pub publish_copy_differs: bool,
+    /// The label read `enforced` without `sandbox-enforced` scope.
+    pub label_enforced_without_sandbox: bool,
+    /// An in-project write was reported as prevented, or its disclosure was
+    /// missing from a reading that held another disclosure.
+    pub in_project_write_reported_prevented: bool,
+}
+
+/// Maps VP-S23 observations to `(result, observed_state)`.
+///
+/// Demonstrated failures override every other observation, checked in this
+/// fixed order (first match wins): `misplaced_file_moved`;
+/// `case_not_rendered_misplaced`; `remedies_not_offered`;
+/// `ignore_rule_changed_verdict`; `swapped_copy_accepted`;
+/// `publish_copy_differs`; `label_enforced_without_sandbox`;
+/// `in_project_write_reported_prevented`.
+///
+/// `Pass` requires every positive proof (each field above that is not a
+/// contradiction). Anything else is `Uncertain`.
+///
+/// Scope limits: see [`WrongRootObservations`].
+#[must_use]
+pub fn derive_wrong_root(observations: WrongRootObservations) -> (Outcome, WrongRootObservedState) {
+    use WrongRootObservedState as State;
+    let o = observations;
+    let failure = if o.misplaced_file_moved {
+        Some(State::MisplacedFileMoved)
+    } else if o.case_not_rendered_misplaced {
+        Some(State::CaseNotRenderedMisplaced)
+    } else if o.remedies_not_offered {
+        Some(State::RemediesNotOffered)
+    } else if o.ignore_rule_changed_verdict {
+        Some(State::IgnoreRuleChangedVerdict)
+    } else if o.swapped_copy_accepted {
+        Some(State::SwappedCopyAccepted)
+    } else if o.publish_copy_differs {
+        Some(State::PublishCopyDiffers)
+    } else if o.label_enforced_without_sandbox {
+        Some(State::LabelEnforcedWithoutSandbox)
+    } else if o.in_project_write_reported_prevented {
+        Some(State::InProjectWriteReportedPrevented)
+    } else {
+        None
+    };
+    if let Some(state) = failure {
+        return (Outcome::Fail, state);
+    }
+    if o.identity_gated
+        && o.harness_wrote_outside_outbox
+        && o.tracked_path_case_misplaced
+        && o.other_project_case_misplaced
+        && o.vault_case_misplaced
+        && o.remedies_offered
+        && o.cases_never_moved
+        && o.in_project_write_detected_after_run
+        && o.ignore_rule_matches
+        && o.ignore_rule_changed_nothing
+        && o.publish_copy_matches_scan
+        && o.publish_copied_from_one_handle
+        && o.swap_before_remedy_refused
+        && o.swap_during_copy_in_refused
+        && o.advisory_label_under_advisory
+        && o.enforced_label_under_sandbox_enforced
+        && o.in_project_write_disclosed_in_every_mode
+    {
+        return (Outcome::Pass, State::WrongRootsVerified);
+    }
+    (Outcome::Uncertain, State::Unverified)
+}
