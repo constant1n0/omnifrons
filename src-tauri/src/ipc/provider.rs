@@ -43,7 +43,7 @@ use crate::ipc::dto::{
     ShellError, ShellErrorCode,
 };
 use crate::ipc::publication::{
-    RunActivity, availability_of, device_copy_verified, invalid, observed_here, open_provider,
+    RunActivity, availability_from, device_copy_verified, invalid, observed_here, open_provider,
     provider_stale, refused, remembered_copies, run_active,
 };
 use crate::provider_state::{
@@ -170,28 +170,6 @@ fn observation_for(
     let journal = omnifrons_adapters::JsonlPublicationJournal::open(&work_area)?;
     let entries = journal.replay()?;
     Ok(observed_here(&entries, id, &remembered_copies(publication)))
-}
-
-/// This device's observations for the availability of one publication
-/// (HAP-001-R27, issue #364): the observation above, and the bytes at the
-/// device asset path verifying by digest now.
-fn availability_for(
-    publication: &PublicationState,
-    workspace: &WorkspaceRoot,
-    record: &CatalogRecord,
-) -> Result<AvailabilityTag, ShellError> {
-    use omnifrons_app::publication_journal::PublicationJournal as _;
-    let work_area = WorkAreaRoot::open(&publication.work_area, &[workspace])?;
-    let journal = omnifrons_adapters::JsonlPublicationJournal::open(&work_area)?;
-    let entries = journal.replay()?;
-    let copy_verified = device_copy_verified(publication, workspace, &Sha2Hasher::new(), record);
-    Ok(availability_of(
-        &entries,
-        &record.publication_id,
-        Some(record.provider.state),
-        &remembered_copies(publication),
-        copy_verified,
-    ))
 }
 
 /// The refusal for a second transfer of a publication that is already
@@ -431,20 +409,39 @@ pub fn retry_upload(
     )
     .map_err(|error| retry_failure(&error))?;
 
-    // Phase 3: settle, under the lock.
-    let _surface = publication.lock_surface();
-    let catalog = JsonlCatalogStore::open(workspace).map_err(|_| outcome_not_recorded())?;
-    let change = deferred.change.take();
-    let before = settle_retry(&catalog, &id, change.clone())?;
-    // The outcome is recorded; nothing below may fail the answer.
-    let current = recorded_record(&catalog, &id, before, change.as_ref());
-    let availability = availability_for(publication, workspace, &current).unwrap_or_else(|error| {
-        tracing::warn!(
-            code = ?error.code,
-            "the availability could not be read after the retry; reported as unknown"
-        );
-        AvailabilityTag::Unknown
-    });
+    // Phase 3: settle, under the lock. The observation is read here; the
+    // bytes are verified after the lock is released, since a first
+    // verification of a heavy asset reads all of it.
+    let (current, observed) = {
+        let _surface = publication.lock_surface();
+        let catalog = JsonlCatalogStore::open(workspace).map_err(|_| outcome_not_recorded())?;
+        let change = deferred.change.take();
+        let before = settle_retry(&catalog, &id, change.clone())?;
+        // The outcome is recorded; nothing below may fail the answer.
+        let current = recorded_record(&catalog, &id, before, change.as_ref());
+        let observed = observation_for(publication, workspace, &id);
+        (current, observed)
+    };
+    let availability = match observed {
+        Ok(observed) => availability_from(
+            Some(current.provider.state),
+            observed
+                && device_copy_verified(
+                    publication,
+                    workspace,
+                    &Sha2Hasher::new(),
+                    &current,
+                    &mut { u64::MAX },
+                ),
+        ),
+        Err(error) => {
+            tracing::warn!(
+                code = ?error.code,
+                "the availability could not be read after the retry; reported as unknown"
+            );
+            AvailabilityTag::Unknown
+        }
+    };
     Ok(PublicationDto::from_record(&current, availability).with_provider_outcome(&outcome))
 }
 

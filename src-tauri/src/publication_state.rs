@@ -21,9 +21,9 @@
 //! HAP-001 needs; a second shell process against the same journal is not
 //! serialized by it (no single-instance guard exists, as slice 2 records).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use omnifrons_domain::publication::PublicationIdentity;
@@ -83,10 +83,14 @@ struct CopyVerdict {
 /// listing hashes a heavy asset only when its file's identity changed
 /// (HAP-001-R27, issue #364). Only a verdict is remembered, never a path
 /// outside the process, and nothing here is an observation that survives a
-/// restart.
-#[derive(Debug, Default)]
+/// restart. Clones share one memory: a background verification records its
+/// verdict through its own clone.
+#[derive(Debug, Clone, Default)]
 pub struct CopyVerdicts {
-    verdicts: Mutex<HashMap<String, CopyVerdict>>,
+    verdicts: Arc<Mutex<HashMap<String, CopyVerdict>>>,
+    /// The publications a background verification is running for, so a
+    /// second listing does not start a second hash of the same copy.
+    in_flight: Arc<Mutex<HashSet<String>>>,
 }
 
 impl CopyVerdicts {
@@ -108,7 +112,8 @@ impl CopyVerdicts {
     }
 
     /// Remember that the copy at `stamp` did (`matched`) or did not agree
-    /// with `digest`.
+    /// with `digest`. Only a completed digest is a verdict: a read error
+    /// is never remembered.
     pub fn remember(
         &self,
         publication: &PublicationIdentity,
@@ -124,6 +129,27 @@ impl CopyVerdicts {
                 matched,
             },
         );
+    }
+
+    /// Claim the background verification of `publication`: `false` when one
+    /// is already running for it.
+    #[must_use]
+    pub fn begin_background(&self, publication: &PublicationIdentity) -> bool {
+        crate::lock_recovery::lock(&self.in_flight, "copy_verdicts_in_flight")
+            .insert(publication.to_hex())
+    }
+
+    /// Release the claim [`Self::begin_background`] made.
+    pub fn end_background(&self, publication: &PublicationIdentity) {
+        crate::lock_recovery::lock(&self.in_flight, "copy_verdicts_in_flight")
+            .remove(&publication.to_hex());
+    }
+
+    /// Whether no verdict is remembered: for tests that assert nothing was
+    /// hashed.
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        crate::lock_recovery::lock(&self.verdicts, "copy_verdicts").is_empty()
     }
 }
 

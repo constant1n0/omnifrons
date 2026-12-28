@@ -51,7 +51,7 @@ use omnifrons_app::run_outbox::{
     CandidateProbe, CandidateProber as _, DirectoryHandle, OutboxInventory as _, PrepareError,
     RunOutboxPreparer as _,
 };
-use omnifrons_app::work_area::{WorkAreaError, WorkAreaRoot};
+use omnifrons_app::work_area::{WorkAreaError, WorkAreaRoot, canonical_outside_workspaces};
 use omnifrons_domain::executable::{DeviceLocalUser, Sha256Digest};
 use omnifrons_domain::outbox::{ArtifactClass, Attribution, CandidateState, OutboxPath, RunId};
 use omnifrons_domain::publication::{
@@ -1315,51 +1315,98 @@ pub(crate) fn availability_of(
     verified: &std::collections::BTreeSet<String>,
     copy_verified: bool,
 ) -> AvailabilityTag {
+    availability_from(
+        provider_state,
+        copy_verified && observed_here(entries, publication, verified),
+    )
+}
+
+/// The R27 derivation over what this device concluded: `held_and_verified`
+/// is the observation and the current bytes together.
+pub(crate) fn availability_from(
+    provider_state: Option<ProviderState>,
+    held_and_verified: bool,
+) -> AvailabilityTag {
     derive_availability(
         provider_state.unwrap_or(ProviderState::Pending),
-        copy_verified && observed_here(entries, publication, verified),
+        held_and_verified,
     )
     .into()
 }
 
+/// How many bytes one listing hashes on the request path before it answers
+/// "not verified yet" for the rest and verifies them in the background.
+/// Hashing is bounded this way because the verdict cache is memory-only:
+/// the first listing after a start would otherwise read every published
+/// asset before returning a row.
+pub(crate) const SYNC_VERIFY_BUDGET: u64 = 128 * 1024 * 1024;
+
 /// Whether the bytes at this device's own asset path hash to `record`'s
-/// digest and size right now (HAP-001-R27, issue #364). Read-only and local:
-/// no provider is asked and no directory is created, so a moved, missing,
-/// unreadable, non-regular, or mismatching copy is simply not verified.
+/// digest and size (HAP-001-R27, issue #364). Read-only and local: no
+/// provider is asked and nothing is created or re-permissioned, so a
+/// moved, missing, unreadable, non-regular, or mismatching copy is simply
+/// not verified.
 ///
 /// The copy is opened once; its identity ([`CopyStamp`]) and its bytes
 /// both come from that handle. A copy whose identity this process already
 /// verified (or refuted) against the record's digest is not hashed again,
-/// so a listing costs a `stat` per publication, not a read of every heavy
-/// asset.
+/// so a listing costs a `stat` per publication. Only a completed digest is
+/// remembered: a read error is "not verified" for this call and is
+/// retried by the next.
+///
+/// A copy that is not remembered is hashed here only while `budget` (bytes)
+/// covers it, and the budget is spent; otherwise this answers `false` and a
+/// background thread hashes it and remembers the verdict for a later call.
 pub(crate) fn device_copy_verified(
     publication: &PublicationState,
     workspace: &omnifrons_app::WorkspaceRoot,
     hasher: &dyn ContentHasher,
     record: &omnifrons_domain::publication::CatalogRecord,
+    budget: &mut u64,
 ) -> bool {
     let configured = publication
         .asset_roots
         .join(record.asset_root_id().as_str());
-    // `DeviceAssetPath::open` creates a missing directory; a listing must
-    // not, and a directory that is not there holds no copy.
-    if !configured.is_dir() {
+    // Canonicalizing neither creates nor re-permissions the directory, as
+    // `DeviceAssetPath::open` does; a directory that is not there holds no
+    // copy, and one that resolves inside the workspace is refused (R14).
+    let root = match canonical_outside_workspaces(&configured, &[workspace]) {
+        Ok(root) => root,
+        Err(error) => {
+            if configured.exists() {
+                tracing::warn!(
+                    ?error,
+                    "the device asset path was refused; the copy is not verified"
+                );
+            }
+            return false;
+        }
+    };
+    let mut copy = match LocalDirBlobStore::open_device_copy(&root, &record.publication_id) {
+        Ok(copy) => copy,
+        Err(BlobStoreError::NotFound) => return false,
+        Err(error) => {
+            tracing::warn!(
+                ?error,
+                "the device copy could not be opened; it is not verified"
+            );
+            return false;
+        }
+    };
+    let metadata = match copy.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            tracing::warn!(
+                kind = ?error.kind(),
+                "the device copy could not be inspected; it is not verified"
+            );
+            return false;
+        }
+    };
+    if metadata.len() != record.size {
         return false;
     }
-    let Ok(device_path) = DeviceAssetPath::open(&configured, &[workspace]) else {
-        return false;
-    };
-    let store = LocalDirBlobStore::open(&device_path, record.asset_root_id().clone());
-    let Ok(mut copy) = store.open_device_copy(&record.publication_id) else {
-        return false;
-    };
-    let Ok(metadata) = copy.metadata() else {
-        return false;
-    };
-    if !metadata.is_file() || metadata.len() != record.size {
-        return false;
-    }
-    let stamp = CopyStamp::of(device_path.path(), &metadata);
+    let stamp = CopyStamp::of(&root, &metadata);
     if let Some(known) =
         publication
             .copy_verdicts
@@ -1367,14 +1414,69 @@ pub(crate) fn device_copy_verified(
     {
         return known;
     }
-    let matched = matches!(
-        hasher.digest_reader(&mut copy),
-        Ok((digest, size)) if digest == record.digest && size == record.size
-    );
-    publication
-        .copy_verdicts
-        .remember(&record.publication_id, stamp, record.digest.0, matched);
-    matched
+    if record.size > *budget {
+        verify_in_background(publication, record, stamp, copy);
+        return false;
+    }
+    *budget -= record.size;
+    match hasher.digest_reader(&mut copy) {
+        Ok((digest, size)) => {
+            let matched = digest == record.digest && size == record.size;
+            publication.copy_verdicts.remember(
+                &record.publication_id,
+                stamp,
+                record.digest.0,
+                matched,
+            );
+            matched
+        }
+        Err(error) => {
+            tracing::warn!(
+                kind = ?error.kind(),
+                "the device copy could not be read; it is not verified"
+            );
+            false
+        }
+    }
+}
+
+/// Hash `copy` on its own thread and remember the verdict under `stamp`,
+/// unless a verification of this publication is already running. A failure
+/// to start the thread or to read the copy leaves nothing remembered, so a
+/// later listing tries again.
+fn verify_in_background(
+    publication: &PublicationState,
+    record: &omnifrons_domain::publication::CatalogRecord,
+    stamp: CopyStamp,
+    mut copy: std::fs::File,
+) {
+    let verdicts = publication.copy_verdicts.clone();
+    if !verdicts.begin_background(&record.publication_id) {
+        return;
+    }
+    let id = record.publication_id;
+    let (digest, size) = (record.digest, record.size);
+    let started = std::thread::Builder::new()
+        .name("copy-verification".to_string())
+        .spawn({
+            let verdicts = verdicts.clone();
+            move || {
+                match Sha2Hasher::new().digest_reader(&mut copy) {
+                    Ok((found, length)) => {
+                        verdicts.remember(&id, stamp, digest.0, found == digest && length == size);
+                    }
+                    Err(error) => tracing::warn!(
+                        kind = ?error.kind(),
+                        "the device copy could not be read in the background"
+                    ),
+                }
+                verdicts.end_background(&id);
+            }
+        });
+    if started.is_err() {
+        tracing::warn!("the background verification could not start");
+        verdicts.end_background(&record.publication_id);
+    }
 }
 
 /// The publications this device remembers verifying after a hydrate. A file
@@ -1637,10 +1739,16 @@ pub fn publications_for_with(
             catalog.list()?,
         )
     };
+    // One budget for the whole listing; what it does not cover is verified
+    // in the background and read from the cache by a later listing.
+    let mut budget = SYNC_VERIFY_BUDGET;
     let mut listed: Vec<PublicationDto> = records
         .iter()
         .map(|record| {
-            let copy_verified = device_copy_verified(publication, workspace, &hasher, record);
+            // Bytes this device never observed verified cannot make it
+            // `local`, so they are not read.
+            let copy_verified = observed_here(&entries, &record.publication_id, &verified)
+                && device_copy_verified(publication, workspace, &hasher, record, &mut budget);
             PublicationDto::from_record(
                 record,
                 availability_of(
@@ -1659,7 +1767,8 @@ pub fn publications_for_with(
                 .iter()
                 .any(|registered| registered.publication_id == record.publication_id)
         {
-            let copy_verified = device_copy_verified(publication, workspace, &hasher, &record);
+            let copy_verified = observed_here(&entries, &record.publication_id, &verified)
+                && device_copy_verified(publication, workspace, &hasher, &record, &mut budget);
             listed.push(PublicationDto {
                 publication_id: record.publication_id.to_hex(),
                 state: ArtifactState::RegistrationPending.into(),
@@ -3855,6 +3964,11 @@ mod tests {
             broken.provider_reason,
             Some(ProviderReasonTag::LocatorBroken)
         );
+        assert_eq!(
+            broken.availability,
+            AvailabilityTag::Unknown,
+            "the copy this device held is gone: the retry's answer is not local"
+        );
         let error = gone_fixture.retry(&proton(), &id).expect_err("refused");
         assert_eq!(error.code, ShellErrorCode::Refused, "no longer retryable");
 
@@ -4012,6 +4126,7 @@ mod tests {
                 away,
                 "{label}: the bytes are not at the device asset path"
             );
+            assert!(!root.exists(), "{label}: listing recreated the asset root");
 
             std::fs::rename(&moved, &root).expect("move the directory back");
             assert_eq!(
@@ -4066,6 +4181,7 @@ mod tests {
                 &fixture.workspace(),
                 &counting,
                 &record,
+                &mut { u64::MAX },
             )
         };
 
@@ -4094,10 +4210,147 @@ mod tests {
         assert!(verified());
         assert_eq!(counting.streams.get(), 3, "a replaced file is hashed again");
 
-        assert!(
-            !fixture.device.path().join("asset-roots/elsewhere").exists(),
-            "verifying creates no directory"
-        );
+        // The record's own asset root: verifying never creates it.
+        let root = fixture.device.path().join("asset-roots/main");
+        std::fs::remove_dir_all(&root).expect("the asset root goes");
+        assert!(!verified(), "no asset root, no copy");
+        assert!(!root.exists(), "verifying creates no directory");
+    }
+
+    /// A hasher whose next stream can be made to fail, as a briefly
+    /// unreadable volume would.
+    struct Flaky {
+        inner: Sha2Hasher,
+        fail_next: std::cell::Cell<bool>,
+        streams: std::cell::Cell<usize>,
+    }
+
+    impl ContentHasher for Flaky {
+        fn sha256(&self, input: &[u8]) -> Sha256Digest {
+            self.inner.sha256(input)
+        }
+
+        fn digest_reader(
+            &self,
+            reader: &mut dyn std::io::Read,
+        ) -> std::io::Result<(Sha256Digest, u64)> {
+            self.streams.set(self.streams.get() + 1);
+            if self.fail_next.replace(false) {
+                return Err(std::io::Error::other("the volume went away"));
+            }
+            self.inner.digest_reader(reader)
+        }
+    }
+
+    /// Only a completed digest is remembered: a read error while hashing an
+    /// intact copy is "not verified for this listing", and the next listing
+    /// reads the copy again instead of replaying a refutation. A real
+    /// mismatch is still remembered.
+    #[test]
+    fn a_read_error_is_not_remembered_as_a_refuted_copy() {
+        let fixture = Fixture::new("copy-flaky");
+        let (_, id) = fixture.published_through(&ProviderChoice::Local);
+        let record = JsonlCatalogStore::open(&fixture.workspace())
+            .expect("catalog")
+            .list()
+            .expect("records")
+            .remove(0);
+        let hasher = Flaky {
+            inner: Sha2Hasher::new(),
+            fail_next: std::cell::Cell::new(true),
+            streams: std::cell::Cell::new(0),
+        };
+        let verified = || {
+            device_copy_verified(
+                &fixture.publication,
+                &fixture.workspace(),
+                &hasher,
+                &record,
+                &mut { u64::MAX },
+            )
+        };
+        assert!(!verified(), "the read failed");
+        assert!(verified(), "the next listing reads the intact copy again");
+        assert_eq!(hasher.streams.get(), 2);
+        assert!(verified());
+        assert_eq!(hasher.streams.get(), 2, "the verdict is remembered");
+
+        let copy = fixture.device.path().join("asset-roots/main").join(&id);
+        let mut other = std::fs::read(&copy).expect("copy");
+        other[0] ^= 0xff;
+        std::fs::write(&copy, other).expect("overwrite");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&copy)
+            .expect("open")
+            .set_modified(SystemTime::now() + Duration::from_secs(3600))
+            .expect("set mtime");
+        assert!(!verified(), "a mismatch");
+        assert!(!verified());
+        assert_eq!(hasher.streams.get(), 3, "a mismatch is remembered");
+    }
+
+    /// A copy larger than the synchronous budget is not hashed on the
+    /// listing: it answers "not verified" at once and is verified in the
+    /// background, and a later listing reads the cached verdict.
+    #[test]
+    fn a_copy_over_the_budget_is_verified_off_the_listing() {
+        let fixture = Fixture::new("copy-background");
+        fixture.published_through(&ProviderChoice::Local);
+        let record = JsonlCatalogStore::open(&fixture.workspace())
+            .expect("catalog")
+            .list()
+            .expect("records")
+            .remove(0);
+        let counting = Counting {
+            inner: Sha2Hasher::new(),
+            streams: std::cell::Cell::new(0),
+        };
+        let verified = |budget: u64| {
+            device_copy_verified(
+                &fixture.publication,
+                &fixture.workspace(),
+                &counting,
+                &record,
+                &mut { budget },
+            )
+        };
+
+        assert!(!verified(0), "not verified yet");
+        assert_eq!(counting.streams.get(), 0, "the listing did not hash");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !verified(0) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the background verification finished"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(counting.streams.get(), 0, "the listing never hashed");
+    }
+
+    /// A device with the bytes but no observation of them verified is not
+    /// `local` whatever they hash to, so the listing does not read them.
+    #[test]
+    fn a_copy_without_an_observation_is_not_hashed() {
+        let fixture = Fixture::new("copy-unobserved");
+        let (_, id) = fixture.published_through(&proton());
+        let second = TempDir::new("copy-unobserved-second");
+        let other = PublicationState::under(second.path());
+        std::fs::create_dir_all(second.path().join("asset-roots/main")).expect("root");
+        std::fs::copy(
+            fixture.device.path().join("asset-roots/main").join(&id),
+            second.path().join("asset-roots/main").join(&id),
+        )
+        .expect("the bytes arrive without a hydrate");
+        copy_dir(&fake_dir(fixture.device.path()), &fake_dir(second.path()));
+        let listed =
+            publications_for_with(&fixture.outbox, &fixture.workspace(), &other, &mut || {
+                Ok(proton())
+            })
+            .expect("list");
+        assert_eq!(listed[0].availability, AvailabilityTag::RemoteOnly);
+        assert!(other.copy_verdicts.is_empty(), "nothing was hashed");
     }
 
     /// A removed copy and a copy whose bytes changed -- by a different

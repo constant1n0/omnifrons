@@ -29,7 +29,7 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use omnifrons_app::blob_store::{
@@ -95,23 +95,47 @@ impl LocalDirBlobStore {
         PublicationIdentity::from_hex(hex)
     }
 
-    /// Open this device's own published copy of `identity` for reading,
-    /// and nothing else: no provider is asked and nothing is fetched or
-    /// created, so a copy that is not at the device asset path is
-    /// [`BlobStoreError::NotFound`]. The caller reads the copy's identity
-    /// facts and its bytes from the one handle (HAP-001-R27).
+    /// Open this device's own published copy of `identity` under the device
+    /// asset path `root` for reading, and nothing else: no provider is
+    /// asked and nothing is fetched or created, so a copy that is not at
+    /// the path is [`BlobStoreError::NotFound`]. The caller reads the
+    /// copy's identity facts and its bytes from the one handle
+    /// (HAP-001-R27).
+    ///
+    /// Only a regular file is a copy. On Unix the open is non-blocking and
+    /// refuses a symbolic link, so a FIFO or a link placed at the path
+    /// cannot stall the caller; a non-regular file is
+    /// [`BlobStoreError::ReadFailed`].
     ///
     /// # Errors
     ///
     /// [`BlobStoreError::NotFound`] when there is no copy,
-    /// [`BlobStoreError::ReadFailed`] when it cannot be opened.
-    pub fn open_device_copy(&self, identity: &PublicationIdentity) -> Result<File, BlobStoreError> {
-        match File::open(self.final_path(identity)) {
-            Ok(file) => Ok(file),
+    /// [`BlobStoreError::ReadFailed`] when it cannot be opened or is not a
+    /// regular file.
+    pub fn open_device_copy(
+        root: &Path,
+        identity: &PublicationIdentity,
+    ) -> Result<File, BlobStoreError> {
+        let path = root.join(identity.to_hex());
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(
+                (nix::fcntl::OFlag::O_NONBLOCK | nix::fcntl::OFlag::O_NOFOLLOW).bits(),
+            );
+        }
+        let file = match options.open(path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Err(BlobStoreError::NotFound)
+                return Err(BlobStoreError::NotFound);
             }
-            Err(_) => Err(BlobStoreError::ReadFailed),
+            Err(_) => return Err(BlobStoreError::ReadFailed),
+        };
+        match file.metadata() {
+            Ok(metadata) if metadata.is_file() => Ok(file),
+            _ => Err(BlobStoreError::ReadFailed),
         }
     }
 
