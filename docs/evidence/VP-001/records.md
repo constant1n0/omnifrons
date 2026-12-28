@@ -3112,10 +3112,9 @@ of attempt 1) log's Ubuntu 24.04.5, kernel 7.0.0-1020-azure, libwebkit2gtk-4.1-0
 baseline's. On attempt 1 the Ubuntu and Windows packaging jobs succeeded; the macOS job
 (job 161988628842) was not acquired by a runner (a capacity annotation, "The job was not
 acquired by Runner of type hosted even after multiple attempts"; the job concluded
-`cancelled`) and was rerun as attempt 2 (`gh run rerun --failed`). When this row was
-written attempt 2's macOS job (job 162015364259) was still `in_progress` and the run had
-no conclusion, so no macOS packaging outcome is recorded here; it does not affect the
-Linux evidence below. The AppImage digest, gated by AV1 in every transcript below
+`cancelled`) and was rerun as attempt 2 (`gh run rerun --failed`), whose macOS job
+(job 162015364259) succeeded; the run's conclusion is `success`. The macOS packaging
+does not affect the Linux evidence below. The AppImage digest, gated by AV1 in every transcript below
 (`960f2ab5e73d38f85b844816666f794e87ad2085f7f172c22dd1cef831b5c431`), equals
 `build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
 `absent`. The retained feasibility transcript
@@ -3261,7 +3260,7 @@ Disclosures that bound what the row covers:
 | `label_enforced_without_sandbox` | false |
 | `in_project_write_reported_prevented` | false |
 | `run_date` | 2026-12-28 |
-| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52371497960, head 08fbe07, attempt 1: Ubuntu and Windows packaging success, macOS packaging not acquired by a runner (a capacity annotation); macOS rerun as attempt 2 (`gh run rerun --failed`), still in progress when this row was written (no macOS outcome recorded, run conclusion not yet known) |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52371497960, head 08fbe07, attempt 1: Ubuntu and Windows packaging success, macOS packaging not acquired by a runner (a capacity annotation); macOS rerun as attempt 2 (`gh run rerun --failed`), which succeeded; run conclusion success |
 | `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-28 |
 | `evidence_artifact` | e3945e82fcd08b122ec0fc356503c887931f37915b92f694b2ec3a51ed638210 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52371497960-vp-s23-transcript.txt`, copied from run 52371497960's `vp-001-transcripts` artifact entry `vp-001-vp-s23-transcript.txt` |
 | `feasibility_evidence_artifact` | 1b6c8745c0c8c13879dd03f6a73ab63c5465e95447925158e89cd0ed3da7af85 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52371497960-feasibility-transcript.txt`, copied from run 52371497960's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
