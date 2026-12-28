@@ -2964,10 +2964,11 @@ libwebkit2gtk-4.1-0 2.52.6-0ubuntu0.24.04.2, git 2.56.1, image ubuntu-24.04
 action-v1.0.0 and tauri-driver 2.0.6 all equal the baseline's. The Ubuntu and Windows
 packaging jobs succeeded on attempt 1; the macOS job was not acquired by a runner (a
 capacity annotation, "The job was not acquired by Runner of type hosted even after
-multiple attempts"; the job concluded `cancelled`) and was rerun as attempt 2
-(`gh run rerun --failed`), which had not concluded (status `queued`) when this row
-was written, so the macOS outcome is not recorded here; it does not affect the Linux
-evidence below. The AppImage digest, gated by AV1 in every transcript below
+multiple attempts"; the job concluded `cancelled`) and was rerun as attempts 2 and 3
+(`gh run rerun --failed`), each again not acquired by a runner for the same capacity
+reason and `cancelled`; it was not rerun further, so the run's conclusion is `failure`
+and no macOS packaging outcome is recorded here. It does not affect the Linux evidence
+below. The AppImage digest, gated by AV1 in every transcript below
 (`d8a212bff8d88078fc4062a8f3091478eac618b8f26f1102876cd530af7eefe0`), equals
 `build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
 `absent`. The retained feasibility transcript
@@ -3088,7 +3089,7 @@ carries these disclosures, which a pass without them would overclaim:
 | `repeated_request_created_record` | false |
 | `registration_not_resumed` | false |
 | `run_date` | 2026-12-28 |
-| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52324997692, head c169e29, attempt 1: Ubuntu and Windows packaging success, macOS packaging not acquired by a runner (a capacity annotation); macOS rerun as attempt 2 (`gh run rerun --failed`), still queued when this row was written (outcome not recorded here) |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52324997692, head c169e29, attempt 1: Ubuntu and Windows packaging success, macOS packaging not acquired by a runner (a capacity annotation); macOS rerun as attempts 2 and 3 (`gh run rerun --failed`), each again not acquired by a runner (capacity) and cancelled; not rerun further; run conclusion failure (macOS only) |
 | `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-28 |
 | `evidence_artifact` | 16b02f2f50b2b5f9c640544f5fd8d43cc82f63c0159fcb3fb592d54f77f5d961 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52324997692-vp-s24-transcript.txt`, copied from run 52324997692's `vp-001-transcripts` artifact entry `vp-001-vp-s24-transcript.txt` |
 | `feasibility_evidence_artifact` | 309f71a5b7767a2ee29c1eefffc51bad9355f4a43ccd6483e7f27883440894a0 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52324997692-feasibility-transcript.txt`, copied from run 52324997692's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
