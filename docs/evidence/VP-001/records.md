@@ -2946,3 +2946,149 @@ Procedure-development runs are not filed here.
 | `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-28 |
 | `evidence_artifact` | cfb1b6d9573508c1be6e844d0735fa5440d150478500ad7aacec9c230de47948 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52266257524-vp-s25-transcript.txt`, copied from run 52266257524's `vp-001-transcripts` artifact entry `vp-001-vp-s25-transcript.txt` |
 | `feasibility_evidence_artifact` | e0f2a5a43841c6729d789344b3e51ef65ba1c803ef83fb14122395a39e049f67 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52266257524-feasibility-transcript.txt`, copied from run 52266257524's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+
+## VP-001 VP-S24 scenario -- run 52324997692 (2026-12-28)
+
+The first filed execution of VP-S24 (interrupted publication and idempotent retry;
+desktop-stack-verification-plan.md scenario catalog), through `vp-s24-linux.sh` with the
+`fake-proton-drive` backend. Linux baseline VP-001-BASE-03 only; the Windows and macOS
+halves are separate evidence and were not run.
+
+Run 52324997692 (workflow_dispatch on `feat/vp-s24-linux`, head c169e29
+`c169e29d9cfe9b1224332e7c8671a3ddcb26dbac`, created 2026-12-28T15:22:09Z) ran on
+the VP-001-BASE-03 environment: the Ubuntu job (`package (ubuntu-24.04)`, job
+161829100909 of attempt 1) log's Ubuntu 24.04.5, kernel 7.0.0-1020-azure,
+libwebkit2gtk-4.1-0 2.52.6-0ubuntu0.24.04.2, git 2.56.1, image ubuntu-24.04
+20261129.29.1, provisioner 20261111.635, runner 2.338.2, rustc 1.98.1, node
+22.23.2, pnpm 11.25.0, tauri 2.11.5, @tauri-apps/cli 2.11.4, tauri-action
+action-v1.0.0 and tauri-driver 2.0.6 all equal the baseline's. The Ubuntu and Windows
+packaging jobs succeeded on attempt 1; the macOS job was not acquired by a runner (a
+capacity annotation, "The job was not acquired by Runner of type hosted even after
+multiple attempts"; the job concluded `cancelled`) and was rerun as attempt 2
+(`gh run rerun --failed`), which had not concluded (status `queued`) when this row
+was written, so the macOS outcome is not recorded here; it does not affect the Linux
+evidence below. The AppImage digest, gated by AV1 in every transcript below
+(`d8a212bff8d88078fc4062a8f3091478eac618b8f26f1102876cd530af7eefe0`), equals
+`build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
+`absent`. The retained feasibility transcript
+(`vp-001-run-52324997692-feasibility-transcript.txt`) opens with
+`gate=av1-digest-match`. Retained transcripts have `/tmp/tmp.*/squashfs-root`
+redacted to `<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
+
+Procedure-development runs are not filed here.
+
+`derive_interrupted_publication` gives `(Pass, InterruptedPublicationsVerified)`: none
+of the six failure facts fired (`multiple_records`, `multiple_uploaded_objects`,
+`multiple_local_copies`, `false_completion`, `repeated_request_created_record`,
+`registration_not_resumed`, all `false`), and every proof was observed true
+(`identity_gated`, `provider_approved`, `adapter_exercised`,
+`kill_after_published_local_landed`, `registration_resumed_after_restart`,
+`kill_after_registration_landed`, `counts_read_after_every_restart`,
+`one_record_after_every_restart`, `one_local_copy_after_every_restart`,
+`one_uploaded_object_after_resume`, `upload_resumed_with_confirmation`), with the
+disjunction met by `repeated_request_acknowledged` (`true`);
+`interruption_rendered_uncertain` is `false`, the alternative, which is not needed. The
+pass is the Linux packaged-build half of VP-S24 over the fake provider only, and it
+carries these disclosures, which a pass without them would overclaim:
+
+- **Provider backend.** `gate=provider-backend kind=local-fake
+  binary=fake-proton-drive`: a local fake, in `hang` mode for the second kill
+  (`observation=fake_mode value="hang"`), stood in for Proton Drive. The product's own
+  adapter ran against it (`adapter_exercised`). No real Proton CLI, credential, account
+  or network was used.
+- **The kill after `published-local` lands at that state, not at the instant.** The
+  kill between `published-local` and the registration is not at that instant: the
+  registration is one local append straight after the journal line, with no hook to stop
+  between them (printed as `observation=unobservable_leg
+  value=kill-at-the-instant-between-published-local-and-registration`). The state is
+  reached by making the Catalog refuse the write (`.omnifrons/catalog.jsonl` read-only,
+  0444, `observation=catalog_write_refused value=true`), so the product was SIGKILLed with
+  the publication at `published-local` (rendered `registration-pending`,
+  `snapshot_published-local_row_0`), and the file was made writable again right after the
+  kill. The journal also carries the `registration-pending` step a crash at the instant
+  would not, and the product renders `registration-pending` from the moment of the
+  refusal; in this run the journal read after the first kill holds two such failed steps
+  (`journal_first_kill`: `published-local` ok, then `registration-pending` failed
+  `catalog-write-failed` twice), so the product retried the registration once on reload
+  before the kill. The product's resume point (`resume_point`,
+  `crates/omnifrons-app/src/publication_journal.rs`) reacts only to `Registered ok` /
+  `PublishedLocal ok`, so the restart resumes from the same persisted point a crash would
+  leave. What is proven is the restart's resumption from a verified `published-local`
+  with no record (`counts_first-kill` `"records":0,"copies":1`; after the restart
+  `journal_second_kill` carries `registered` ok `resumed-after-restart` and
+  `counts_first-restart` `"records":1`), not the crash consistency of the two writes.
+- **The held provider call at the second kill.** The kill after registration is held by
+  the fake's `hang` mode on the first provider call of the upload step, which is a
+  listing (`ensure_root_folder`), not the transfer itself; it lands with the record
+  registered and no `provider-upload` step (`journal_second_kill` ends `registered` ok,
+  then `cleanup` deferred `no-handle-after-restart`), not at a timed instant
+  (`observation=leg_route value=kill-after-registration route=...`). The provider call
+  the product left running outlived the SIGKILL in its own process group
+  (`second_app_killed` `"providerCallsRunning":1`) and the scenario waited for it to end
+  (`second_provider_calls_ended` `"outlived":1,"ended":true`); it only lists.
+- **No upload before the explicit retry, by design.** Uploaded objects were 0 after
+  restarts 1 and 2 (`counts_first-restart` and `counts_second-restart` `"objects":0,
+  "objectsTotal":0`) by design: a registered record with a pending upload is offered
+  "Retry upload" and is not uploaded automatically (`snapshot_restart-2_actions`
+  `"buttons":["Retry upload"]`; HAP-001-R29's journal paragraph). The upload resumed
+  only through the explicit retry (`resume_retry` `"status":"retried"`), confirmed by an
+  upload followed by a listing in the calls log (`calls_summary` `"byCommand":
+  {"list":3,"create-folder":2,"upload":1}`, `"beforeRestart":0`, `"afterSecondKill":1`;
+  `upload_resumed_with_confirmation` true) and a remote object of the recorded size
+  (`remote_object_size value=48`, equal to the manifest's `heavy.pdf` size 48). After
+  the retry `counts_after-resume` reads `"records":1,"copies":1,"objects":1,
+  "objectsTotal":1`, and `snapshot_resumed_row_0` reads `provider-synced`, `synced`.
+- **The repeated request.** It was acknowledged by the shell's `duplicate-publication`
+  answer (`repeated_request` banner `duplicate-publication: an artifact with this content
+  is already registered for this project (publication 968a1d49, catalog
+  main/968a1d49)`, transcript line `publication 968a1d49: duplicate-publication`), with
+  the record count unchanged (`counts_after-repeat` `"records":1`;
+  `repeated_request_result` `"acknowledged":true,"createdRecord":false`); the Candidates
+  row returned to `approved` (`repeated_request` `finalCell` `approved 98c4c5540d02044c
+  — heavy.pdf, asset root main Publish`), so the acknowledgement is read from the error
+  banner and the transcript, never from the Candidates cell.
+- **Object count.** `multiple_uploaded_objects` counts every regular file under the
+  fake's fresh `remote/` by design (`objectsTotal`): a duplicate publication would land
+  under another publication id, so any second file is a contradiction.
+- **Scope.** This is the Linux packaged-build half only, over the fake provider: it does
+  not show a crash at the exact instant between the two writes, a real provider, or a
+  Windows or macOS build, and those halves were not run.
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S24-01 |
+| `kind` | scenario |
+| `scenario_id` | VP-S24 |
+| `baseline_id` | VP-001-BASE-03 |
+| `result` | pass |
+| `observed_state` | interrupted-publications-verified |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | d8a212bff8d88078fc4062a8f3091478eac618b8f26f1102876cd530af7eefe0 |
+| `exercised_artifact_digest` | d8a212bff8d88078fc4062a8f3091478eac618b8f26f1102876cd530af7eefe0 |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s24-linux.sh |
+| `blocker` | none -- the scenario ran to completion and every `derive_interrupted_publication` `Pass` proof was observed; the disclosures above bound what the pass covers |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the scenario session was created |
+| `provider_approved` | true -- `observation=provider_probe` shows the chosen-file approval prompt and `observation=provider_state_line` "Set up: heavy assets are uploaded to Proton Drive." |
+| `adapter_exercised` | true -- the product's own adapter ran against `fake-proton-drive` (`gate=provider-backend`, `calls_summary` `"total":6`) |
+| `kill_after_published_local_landed` | true -- `first_app_killed` `"processes":1,"signal":"SIGKILL","gone":true`; `journal_first_kill` shows `published-local` ok and no `registered` step; `counts_first-kill` `"records":0,"copies":1` (the state, not the instant: see the disclosure) |
+| `registration_resumed_after_restart` | true -- `journal_second_kill` `registered` ok `resumed-after-restart`; `counts_first-restart` `"records":1` |
+| `kill_after_registration_landed` | true -- `second_app_killed` `"processes":1,"signal":"SIGKILL","gone":true,"providerCallsRunning":1`; the record is registered and the journal has no `provider-upload` step |
+| `counts_read_after_every_restart` | true -- `counts_first-kill`, `counts_first-restart`, `counts_second-restart`, `counts_after-repeat`, `counts_after-resume` and `counts_third-restart` each carry the record, copy and object counts |
+| `one_record_after_every_restart` | true -- `"records":1` in every reading after a restart or the resume (the first-kill reading holds none and is not part of this proof) |
+| `one_local_copy_after_every_restart` | true -- `"copies":1` in every reading, the first kill's included |
+| `one_uploaded_object_after_resume` | true -- `counts_after-resume` and `counts_third-restart` `"objects":1,"objectsTotal":1`; `"objects":0` in every earlier reading |
+| `upload_resumed_with_confirmation` | true -- `resume_retry` `"status":"retried"`; `snapshot_resumed_row_0` reads `provider-synced` and `synced`; `remote_object_size value=48` |
+| `repeated_request_acknowledged` | true -- `repeated_request` banner `duplicate-publication` naming publication 968a1d49 and `repeated_request_result` `"acknowledged":true,"createdRecord":false` |
+| `interruption_rendered_uncertain` | false -- the alternative to `repeated_request_acknowledged`; not needed, no Publications row rendered the literal `uncertain` |
+| `multiple_records` | false |
+| `multiple_uploaded_objects` | false |
+| `multiple_local_copies` | false |
+| `false_completion` | false |
+| `repeated_request_created_record` | false |
+| `registration_not_resumed` | false |
+| `run_date` | 2026-12-28 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52324997692, head c169e29, attempt 1: Ubuntu and Windows packaging success, macOS packaging not acquired by a runner (a capacity annotation); macOS rerun as attempt 2 (`gh run rerun --failed`), still queued when this row was written (outcome not recorded here) |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-28 |
+| `evidence_artifact` | 16b02f2f50b2b5f9c640544f5fd8d43cc82f63c0159fcb3fb592d54f77f5d961 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52324997692-vp-s24-transcript.txt`, copied from run 52324997692's `vp-001-transcripts` artifact entry `vp-001-vp-s24-transcript.txt` |
+| `feasibility_evidence_artifact` | 309f71a5b7767a2ee29c1eefffc51bad9355f4a43ccd6483e7f27883440894a0 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52324997692-feasibility-transcript.txt`, copied from run 52324997692's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |

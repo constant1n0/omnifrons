@@ -1,0 +1,131 @@
+Openbox-Message: Unable to find a valid menu file "/var/lib/openbox/debian-menu.xml"
+gate=wm-ready
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=d8a212bff8d88078fc4062a8f3091478eac618b8f26f1102876cd530af7eefe0
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:102102): dbind-WARNING **: 15:59:22.518: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=ba7139e6-5554-47b0-bfd4-fa6dc4347eb2
+gate=session-closed session_id=ba7139e6-5554-47b0-bfd4-fa6dc4347eb2
+gate=workspace-prepared
+gate=provider-backend kind=local-fake binary=fake-proton-drive note=a-faithful-local-fake-stands-in-for-the-real-backend-the-products-own-adapter-ran-against-it-no-real-cli-credential-account-or-network
+gate=segment-start name=publish-catalog-refused
+
+(omnifrons-shell:102225): dbind-WARNING **: 15:59:48.771: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=d24e7624-0cd9-4cf1-8ba4-ada2cc188e31
+observation=manifest value={"mode":"s24-publish","files":[{"name":"heavy.pdf","sha256":"44c53eef","size":48}]}
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+dialog_attempt=1 strategy=focus-ctrl-l
+
+(omnifrons-shell:102225): Gtk-CRITICAL **: 16:00:21.566: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+dialog_closed=focus-ctrl-l
+observation=provider_probe value="Chosen file: SHA-256 starts with 564a18eb, 673088 bytes.Approving lets Omnifrons run exactly this file. If the file changes, approve it again.Approve this program"
+observation=provider_state_line value="Set up: heavy assets are uploaded to Proton Drive."
+dialog_attempt=1 strategy=focus-ctrl-l
+
+(omnifrons-shell:102225): Gtk-CRITICAL **: 16:00:24.702: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+dialog_closed=focus-ctrl-l
+gate=controls-selected adapter=stream-json-cli approval_id=f12929d99cd81a9d
+observation=executable_approval_id_decimal value=17377466651801819805
+observation=app_data_dir_found value=true
+observation=catalog_write_refused value=true
+observation=candidate_row_0 value=["run-1798473628-207186230-0/heavy.pdf","48","44c53eef","pdf","generated-heavy","run","candidate","Approve"]
+observation=publish_heavy.pdf value={"status":"settled","finalCell":"registration-pending 968a1d49"}
+observation=publication_id_short value="968a1d49"
+observation=snapshot_published-local_row_0 value=["heavy.pdf","registration-pending","\u2014","\u2014","\u2014","local"]
+observation=snapshot_published-local_actions value=[]
+observation=first_app_killed value={"processes":1,"signal":"SIGKILL","gone":true,"providerCallsRunning":0}
+observation=journal_first_kill value=[{"step":"published-local","outcome":"ok","reason":null},{"step":"registration-pending","outcome":"failed","reason":"catalog-write-failed"},{"step":"registration-pending","outcome":"failed","reason":"catalog-write-failed"}]
+observation=counts_first-kill value={"records":0,"copies":1,"objects":0,"objectsTotal":0,"stagingFiles":0,"afterRestart":false,"afterResume":false}
+gate=session-closed session_id=d24e7624-0cd9-4cf1-8ba4-ada2cc188e31
+gate=segment-end name=publish-catalog-refused status=0
+gate=segment-start name=restart-1-upload-held
+observation=fake_mode value="hang"
+
+(omnifrons-shell:102535): dbind-WARNING **: 16:00:30.183: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=c1cab476-00ff-46e9-bd0a-aa00f78e6798
+observation=restart_1_workspace_line_shown_on_launch value=false
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=restart_1_registered_and_provider_called value=true
+observation=counts_first-restart value={"records":1,"copies":1,"objects":0,"objectsTotal":0,"stagingFiles":0,"afterRestart":true,"afterResume":false}
+observation=second_app_killed value={"processes":1,"signal":"SIGKILL","gone":true,"providerCallsRunning":1}
+observation=journal_second_kill value=[{"step":"published-local","outcome":"ok","reason":null},{"step":"registration-pending","outcome":"failed","reason":"catalog-write-failed"},{"step":"registration-pending","outcome":"failed","reason":"catalog-write-failed"},{"step":"registered","outcome":"ok","reason":"resumed-after-restart"},{"step":"cleanup","outcome":"deferred","reason":"no-handle-after-restart"}]
+observation=second_provider_calls_ended value={"outlived":1,"ended":true}
+gate=session-closed session_id=c1cab476-00ff-46e9-bd0a-aa00f78e6798
+gate=segment-end name=restart-1-upload-held status=0
+gate=segment-start name=restart-2-repeat-and-resume
+
+(omnifrons-shell:102712): dbind-WARNING **: 16:02:13.025: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=65f87cda-000f-4774-811b-da2b5c8ec9c4
+observation=restart_2_workspace_line_shown_on_launch value=false
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=snapshot_restart-2_row_0 value=["heavy.pdf","registered","pending","main/968a1d49eedf5e2303a6d5aa4d15bda935d83d516d5be957ef32020bab25084d","main/968a1d49","local"]
+observation=snapshot_restart-2_actions value=[{"buttons":["Retry upload"],"text":"heavy.pdf"}]
+observation=counts_second-restart value={"records":1,"copies":1,"objects":0,"objectsTotal":0,"stagingFiles":0,"afterRestart":true,"afterResume":false}
+observation=restart_2_row value={"read":true,"state":"registered","provider":"pending","availability":"local"}
+gate=controls-selected adapter=stream-json-cli approval_id=f12929d99cd81a9d
+observation=candidate_row_0 value=["run-1798473775-340985692-0/heavy.pdf","48","44c53eef","pdf","generated-heavy","run","candidate","Approve"]
+observation=repeated_request value={"status":"settled","finalCell":"approved 98c4c5540d02044c \u2014 heavy.pdf, asset root main Publish","banner":"duplicate-publication: an artifact with this content is already registered for this project (publication 968a1d49, catalog main/968a1d49)","transcriptLines":["publication 968a1d49: duplicate-publication"]}
+observation=counts_after-repeat value={"records":1,"copies":1,"objects":0,"objectsTotal":0,"stagingFiles":0,"afterRestart":false,"afterResume":false}
+observation=repeated_request_result value={"acknowledged":true,"createdRecord":false}
+observation=snapshot_after-repeat_row_0 value=["heavy.pdf","registered","pending","main/968a1d49eedf5e2303a6d5aa4d15bda935d83d516d5be957ef32020bab25084d","main/968a1d49","local"]
+observation=snapshot_after-repeat_actions value=[{"buttons":["Retry upload"],"text":"heavy.pdf"}]
+observation=resume_retry value={"status":"retried"}
+observation=snapshot_resumed_row_0 value=["heavy.pdf","provider-synced","synced","main/968a1d49eedf5e2303a6d5aa4d15bda935d83d516d5be957ef32020bab25084d","main/968a1d49","local"]
+observation=snapshot_resumed_actions value=[]
+observation=counts_after-resume value={"records":1,"copies":1,"objects":1,"objectsTotal":1,"stagingFiles":0,"afterRestart":false,"afterResume":true}
+gate=session-closed session_id=65f87cda-000f-4774-811b-da2b5c8ec9c4
+gate=segment-end name=restart-2-repeat-and-resume status=0
+gate=segment-start name=restart-3-settled
+
+(omnifrons-shell:102925): dbind-WARNING **: 16:02:58.131: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=13e28807-550e-4d1d-ab16-cdddefb7924d
+observation=restart_3_workspace_line_shown_on_launch value=false
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=snapshot_restart-3_row_0 value=["heavy.pdf","provider-synced","synced","main/968a1d49eedf5e2303a6d5aa4d15bda935d83d516d5be957ef32020bab25084d","main/968a1d49","local"]
+observation=snapshot_restart-3_actions value=[]
+observation=restart_3_row value={"read":true,"state":"provider-synced","provider":"synced","availability":"local"}
+observation=counts_third-restart value={"records":1,"copies":1,"objects":1,"objectsTotal":1,"stagingFiles":0,"afterRestart":true,"afterResume":true}
+gate=session-closed session_id=13e28807-550e-4d1d-ab16-cdddefb7924d
+gate=segment-end name=restart-3-settled status=0
+observation=calls_summary value={"total":6,"byCommand":{"list":3,"create-folder":2,"upload":1},"beforeRestart":0,"afterSecondKill":1}
+observation=remote_object_size value=48
+observation=unobservable_leg value=kill-at-the-instant-between-published-local-and-registration reason=registration-is-one-local-append-straight-after-the-journal-line-with-no-hook-the-state-was-reached-by-making-the-catalog-refuse-the-write-so-the-journal-also-carries-registration-pending
+observation=leg_route value=kill-after-registration route=the-fake-holds-the-first-provider-call-of-the-upload-step-a-listing-so-the-kill-lands-with-the-record-registered-and-no-provider-upload-step-journaled
+observation=identity_gated value=true
+observation=provider_approved value=true
+observation=adapter_exercised value=true
+observation=kill_after_published_local_landed value=true
+observation=registration_resumed_after_restart value=true
+observation=kill_after_registration_landed value=true
+observation=counts_read_after_every_restart value=true
+observation=one_record_after_every_restart value=true
+observation=one_local_copy_after_every_restart value=true
+observation=one_uploaded_object_after_resume value=true
+observation=upload_resumed_with_confirmation value=true
+observation=repeated_request_acknowledged value=true
+observation=interruption_rendered_uncertain value=false
+observation=multiple_records value=false
+observation=multiple_uploaded_objects value=false
+observation=multiple_local_copies value=false
+observation=false_completion value=false
+observation=repeated_request_created_record value=false
+observation=registration_not_resumed value=false
