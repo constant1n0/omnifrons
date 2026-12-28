@@ -975,6 +975,146 @@ procedure created is not empty) prints `observation=restore_failed` and moves no
 
 A Pass here would be the Linux packaged-build half of VP-S25 over the fake provider only.
 
+## VP-S24 procedure (interrupted publication and idempotent retry)
+
+`procedures/vp-s24-linux.sh <artifact-path> <build-channel-digest> <fixture-path> <fake-provider-path> <root-dir>`
+runs on the pinned Linux baseline as the `VP-001 VP-S24 scenario (evidence run)` step of
+`.github/workflows/tauri-build.yml` (`workflow_dispatch` with `vp001_scenario=true`),
+after the VP-S25 step; it uses the `fake-proton-drive` binary the `Build VP-S25 fake
+Proton Drive CLI` step builds. It reuses the AV1/AV2 gate, `with-openbox.sh`,
+`with-webdriver.sh`, the GTK chooser driving and the session lifecycle of the other
+procedures, and prints observations only: the transcript is retained as
+`vp-001-vp-s24-transcript.txt` in the `vp-001-transcripts` artifact. The catalog row it
+covers, quoted from `docs/desktop-stack-verification-plan.md`:
+
+> Kill the product after `published-local` and again after registration; restart; repeat
+> the same publish request
+>
+> One record, one uploaded object, one local copy after every restart, and the repeated
+> request acknowledges the existing record — or the publication renders explicitly
+> `uncertain`; never a false completion
+
+**The provider is a fake, and the record must say so.** The Proton Drive CLI the product
+runs is `fake-proton-drive` (`crates/omnifrons-test-fakes`), as for VP-S25: the product's
+own adapter runs against it, approved through the product's provider section, with no
+real CLI, Proton credential, account or network, and the scenario prints a
+`gate=provider-backend kind=local-fake` line first. The calls log
+(`<cache>/fake/calls.jsonl`, argv only, never the environment each record carries) is the
+adapter's confirmation observation, and the files under `<cache>/fake/remote/` are the
+uploaded objects. A Windows or macOS baseline is not run (`uncertain`).
+
+**What the caller sets up before tauri-driver starts** (the workflow step does it, and
+`vp-s24-linux.sh` refuses, exit 2, when it finds otherwise): `XDG_DATA_HOME=<root>/data`;
+a root that does not already hold `ws`; a data directory that does not already hold
+`dev.omnifrons.app`; no `omnifrons-shell` process; and **a user other than root**, because
+the first leg makes a file read-only and root's write would not be refused. The workspace
+carries the default asset policy and `vp-outbox-agent.mode` naming `s24-publish`
+(`heavy.pdf`, the same bytes in every run, so the repeated request names the same
+publication). The scenario bound is 25 minutes (the step's 35): four product launches
+through new WebDriver sessions and a held provider call that sleeps 60 seconds.
+
+**What one run drives, in the row's order**, each leg a WebDriver session of its own (a
+SIGKILL ends a session without a clean delete; the next one is the restart under test):
+
+1. *Publish, kill at `published-local`.* Pick the workspace, approve the fixture agent,
+   choose and approve the fake as the provider (reachable), then make the Catalog file
+   (`<ws>/.omnifrons/catalog.jsonl`, created empty) read-only. Run the agent and approve
+   and publish `heavy.pdf` through the typed-digest gate: the product's own registration
+   write fails, the publication stands at `published-local` with no record (the settled
+   cell reads `registration-pending`, HAP-001-R29), and the product is killed in that
+   state. The file is made writable again right after the kill. Landed only when the
+   process was found and gone, the journal shows `published-local` ok and no `registered`
+   step, the Catalog (read, empty) holds no record, and the device holds one copy.
+2. *Restart; the registration resumes; kill after registration.* The fake is set to
+   `hang` before the launch, so every provider call sleeps 60 seconds. The restarted
+   product's listing replays the journal: it must register the publication from the
+   verified `published-local` (one record, the journal's `registered` step with the
+   reason `resumed-after-restart`) and then call the provider for the upload, which the
+   fake holds. The product is killed there. Landed only when the process was found and
+   gone, the record is in the Catalog, the journal has no `provider-upload` step, and the
+   calls log grew since before the launch. The provider call is a child process of the
+   product and outlives the kill (it only lists); the procedure waits for it to end
+   without signalling it, then makes the fake reachable. If no record appears within 100
+   seconds (with one reload at 15) the restart did not resume the registration, and the
+   scenario reads the table once more: no record, the journal at `published-local` and
+   the row still `registration-pending` is the contradiction
+   `registration_not_resumed`.
+3. *Restart; the repeated publish request; the resume.* Read the table (the record is
+   `pending`, "Retry upload" offered) and the counts. A second run of the fixture writes
+   the same bytes; its candidate is approved and published again. The product must say
+   `duplicate-publication`: the error banner reads `duplicate-publication: ... (publication
+   <8 hex>, catalog <root>/<8 hex>)` and the transcript carries `publication <8 hex>:
+   duplicate-publication`, naming this publication, and the Catalog still holds one record.
+   Then the explicit "Retry upload" (HAP-001-R30: nothing retries silently) must settle
+   the row `synced`, with an upload of the publication followed by a listing in the calls
+   log after the second kill and the remote object at the recorded size.
+4. *One more restart.* Read the table and the counts again with the upload settled.
+
+**What is counted.** After every restart, and once more after the resume, the procedure
+reads from the filesystem: the Catalog `record` lines carrying the file's digest; the
+local copies (every file under `<data>/asset-roots/` whose bytes hash to the digest, so a
+second copy under another name is found; a `.<hex>.<pid>-<seq>.part` staging file is not a
+copy and is printed as `stagingFiles`); and the uploaded objects (the same hash over every
+file under the fake's `remote/`, plus the total number of files there). The lines
+`counts_<reading>` and `journal_<kill>` are the "journal transcript plus record and object
+counts" the row names. The journal is read after each kill, with the product gone; the
+counts after the first kill, just before the second, after the second restart and the
+repeated request, after the resume and after the last restart.
+
+**Readings and the all-read rule.** Every `observation <field> value=<bool>` line carries
+exactly the field names of `tools/evidence-validator`'s `InterruptedPublicationObservations`
+(a node test reads them from `tools/evidence-validator/src/derive.rs` and compares them
+with the scenario's names on its blocker path). Each contradiction is computed from its
+own inputs and survives a missing sibling reading: more than one record, more than one
+uploaded object (of the content, or of any content), more than one local copy, a false
+completion (a `synced` row or Catalog line before the retry, with the calls log read and
+holding no upload of the publication followed by a listing; a settled `provider-synced`
+cell; the resumed entry `synced` with no upload and listing after the second kill), a
+repeated request that settles as a new publication (or whose record count grew), and
+`registration_not_resumed`. Unread never becomes read: a count that could not be read is
+`null`, an empty table is not a read of a row that was expected, and the all-read flags
+only gate the proofs (`counts_read_after_every_restart` needs the four counts of every
+reading, at least three of them taken after a restart). A `pass` needs both kills landed,
+the registration resumed, one record and one local copy at every reading, one uploaded
+object once the upload settled (never more before), the resume confirmed by the adapter's
+own upload and listing, and either the repeated request's acknowledgement or a
+Publications row rendering the literal state `uncertain` (`interruption_rendered_uncertain`;
+the product's availability vocabulary is `unknown`, which is not that token). In the
+`finally`, the Catalog is made writable and the fake reachable first, the facts read so
+far are folded on every exit path, and a SIGTERM folds and prints them too.
+
+**Disclosures, to be quoted in the filed record:**
+
+- The provider binary is a local fake standing in for the real backend; the real CLI, a
+  Proton account and the network were never used.
+- The kill between `published-local` and the registration is not at that instant: the
+  registration is one local append straight after the journal line, with no hook to stop
+  between them (printed as `observation=unobservable_leg value=kill-at-the-instant-between-published-local-and-registration`).
+  The state is reached by making the Catalog refuse the write, so the journal also carries
+  the `registration-pending` step a crash at the instant would not, and the product renders
+  `registration-pending` from the moment of the refusal. What is proven is the restart's
+  resumption from a verified `published-local` with no record, not the crash consistency of
+  the two writes.
+- The kill after registration is held by the fake's `hang` mode on the upload's first
+  provider call; it lands with the record registered and no `provider-upload` step, not at
+  a timed instant (`observation=leg_route value=kill-after-registration route=...`). The
+  provider call the product left running ends on its own and only lists.
+- "Resume the upload" is the explicit "Retry upload", never an automatic upload: the
+  Catalog's `pending` record is offered its retry on restart (HAP-001-R29's journal
+  paragraph). An upload the product made on its own is accepted when the calls log shows
+  the adapter's upload and listing, and is a false completion when it does not.
+- The repeated publish request is a second run of the fixture producing byte-identical
+  output ("a second run producing byte-identical output", HAP-001-R23), approved and
+  published through the product's own gate; the row returns to `approved` (the shell
+  refuses the request with the acknowledgement), so the acknowledgement is read from the
+  error banner and the transcript, never from the Candidates cell.
+
+A Pass here would be the Linux packaged-build half of VP-S24 over the fake provider only:
+it would show the restart resuming from a verified `published-local` and an upload held at
+the provider, with one record, one local copy and one uploaded object, and the repeated
+request acknowledging the existing record. It would not show a crash at the exact instant
+between the two writes, a real provider, or a Windows or macOS build.
+
 ## `record_id` uniqueness
 
 Every record's `record_id` MUST be unique across both files. A reused id is
