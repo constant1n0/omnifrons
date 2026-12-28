@@ -4326,7 +4326,8 @@ mod tests {
     /// three observed copies against a budget that covers the first two
     /// hash those on the request path and defer the third; a second listing
     /// hashes nothing more, and the deferred copy is `local` once its
-    /// background verification lands.
+    /// background verification lands. Later listings get no synchronous
+    /// budget, so only the worker can verify the third, however slow it is.
     #[test]
     fn the_listing_shares_one_budget_across_its_copies() {
         let fixture = Fixture::new("copy-budget");
@@ -4352,14 +4353,14 @@ mod tests {
             inner: Sha2Hasher::new(),
             streams: std::cell::Cell::new(0),
         };
-        let list = || {
+        let list = |budget: u64| {
             publications_listing(
                 &fixture.outbox,
                 &fixture.workspace(),
                 &fixture.publication,
                 &mut || Ok(ProviderChoice::Local),
                 &counting,
-                (PDF.len() + PNG.len()) as u64,
+                budget,
             )
             .expect("list")
         };
@@ -4370,19 +4371,22 @@ mod tests {
                 .count()
         };
 
-        let first = list();
+        let gate = fixture.publication.copy_verdicts.worker_gate();
+        let held = gate.lock().expect("gate");
+        let first = list((PDF.len() + PNG.len()) as u64);
         assert_eq!(
             counting.streams.get(),
             2,
             "two copies fit the budget, the third is deferred"
         );
         assert_eq!(locals(&first), 2);
-        let second = list();
+        let second = list(0);
         assert_eq!(counting.streams.get(), 2, "the verdicts are cached");
-        assert!(locals(&second) >= 2);
+        assert_eq!(locals(&second), 2);
+        drop(held);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while locals(&list()) < 3 {
+        while locals(&list(0)) < 3 {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the deferred copy was verified in the background"
