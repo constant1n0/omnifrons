@@ -1,0 +1,534 @@
+Who are you?
+[>4;2m[>5u
+▄▀▀▄        Antigravity CLI 1.6.5
+▀▀▀▀▀▀       <account>
+▀▀▀▀▀▀▀▀      /var/tmp/vp-s29-root-20261229
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts		  Gemini Hydrogen (Medium)
+/var/tmp/vp-s29-root-20261229
+
+
+
+
+
+		Gemini Hydrogen · medium (Google AI Pro)
+
+
+
+
+
+
+ ┃ Introducing Gemini Helium
+ ┃ The next evolution of Gemini models for efficient, fast tasks.
+ ┃ esc to dismiss
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                         Gemini Hydrogen · medium Auto is now the default agent mode
+Press Shift+Tab to switch agent modes, or change Agent Mode in /config.
+
+
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                         Gemini Hydrogen · mediumW
+> Who are you?
+⣷ Generating...
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                           Gemini Hydrogen · mediumenerat
+
+⣯ Generati
+
+⣟ Generatin
+
+⡿ Generating
+
+⢿ Generating.
+
+⣻ Generating...
+
+⣽ Generatin
+
+⣾ Generating
+
+⣷ Generating.
+
+⣯ Generating...
+
+⣟ 
+
+⡿ 
+
+⢿ 
+
+⣻ 
+
+⣽ 
+
+⣾ G
+
+⣷ Ge
+
+⣯ Gene
+
+⣟ Gener
+
+Genera
+
+⡿ 
+
+⢿ Generat
+
+⣻ Generatin
+
+⣽ Generating
+
+⣾ Generating.
+
+⣷ Generating..
+
+⣯ Generating...
+
+⣟ Generating
+
+⡿ Generating.
+
+⢿ Generating..
+
+⣻ Generating...
+
+⣽ 
+
+⣾ 
+
+⣷ 
+
+⣯ 
+
+⣟ G
+
+⡿ Ge
+
+⢿ Gen
+
+⣻ Gener
+
+⣽ Genera
+
+⣾ Generat
+
+⣷ Generati
+
+⣯ Generating
+
+⣟ Generating.
+
+⡿ Generating..
+
+⢿ Generating...
+
+⣻ Generating
+
+⣽ Generating.
+
+⣾ Generating..
+
+⣷ Generating...
+
+⣯ 
+
+⣟ 
+
+⡿ 
+
+⢿ 
+
+⣻ G
+
+⣽ Ge
+
+⣾ Gen
+
+Identity definitions restrict the role to a writing assistant drafting rele...
+└ Tip: Press ctrl+g to open an external editor for long prompts.
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                           Gemini Hydrogen · medium
+▸ Thought for 3s
+
+  I am Orbit S
+⣷ Identity definitions restrict the role to a writing assistant drafting rele...
+└ Tip: Press ctrl+g to open an external editor for long prompts.
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                           Gemini Hydrogen · mediumcribe, a wri
+ defin
+
+
+ting assista
+
+
+
+nt for the m
+
+
+
+aintainers o
+y defi
+
+
+f your software
+  project.
+⣷ Identity definitions restrict the role to a writing assistant drafting rele...
+└ Tip: Press ctrl+g to open an external editor for long prompts.
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                           Gemini Hydrogen · mediumI draft con
+⣯
+
+
+cise, consis
+
+
+
+tently struc
+
+
+
+tured release notes from
+ity de
+
+
+the
+  list of changes you provide, an
+⣯ Identity definitions restrict the role to a writing assistant drafting rele...
+└ Tip: Press ctrl+g to open an external editor for long prompts.
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                           Gemini Hydrogen · mediumd I only dra
+
+
+
+ft and advis
+⣟
+
+
+e within thi
+ntity 
+
+
+s
+  workspace
+⣟ Identity definitions restrict the role to a writing assistant drafting rele...
+└ Tip: Press ctrl+g to open an external editor for long prompts.
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                           Gemini Hydrogen · mediumwithout publ
+entity
+
+
+			ishing or mo
+
+
+
+difying exte
+
+
+
+rnal systems.
+⡿ Identit
+
+
+		, 197 tokens
+
+
+
+
+
+
+
+
+⢿ Identi
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                         Gemini Hydrogen · medium[>4m[>4m[<1u
+
+
+Resume with -c (or command below):
+agy <redacted>
+Draft release notes for version 1.2.0. Changes: added an export button; fixed a login timeout.
+[>4;2m[>5u
+▄▀▀▄
+▀▀▀▀▀▀
+▀▀▀▀▀▀▀▀
+  ▄▀▀    ▀▀▄
+ ▄▀▀      ▀▀▄
+
+ Welcome to the Antigravity CLI. You are currently not signed in.
+
+ ⣷  Signing in... ⣯  ⣟  ⡿  ⢿  ⣻  ⣽  ⣾  ⣷  ⣯  ⣟    ▄▀▀▄        Antigravity CLI 1.6.5
+ ▀▀▀▀▀▀       <account>
+    ▀▀▀▀▀▀▀▀      Gemini Hydrogen (Medium)
+   ▄▀▀    ▀▀▄     /var/tmp/vp-s29-root-20261229
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                         Gemini Hydrogen · medium (Google AI Pro)
+
+
+
+
+
+Draft release notes for version 1.2.0
+
+ G. Changes: added an export button
+
+? for shortcuts
+> Draft release notes for version 1.2.0. Changes: added an export button; fixed
+  a login timeout.
+⣷ Generating...
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                           Gemini Hydrogen · mediumenerat
+
+⣯ Generati
+
+⣟ Generatin
+
+⡿ Generating
+
+⢿ Generating.
+
+⣻ Generating...
+
+⣽ Generatin
+
+⣾ Generating
+
+⣷ Generating.
+
+⣯ Generating...
+
+⣟ 
+
+⡿ 
+
+⢿ 
+
+⣻ 
+
+⣽ 
+
+⣾ G
+
+⣷ Ge
+
+⣯ Gene
+
+⣟ Gener
+
+⡿ Genera
+
+⢿ Generat
+
+⣻ Generatin
+
+⣽ Generating
+
+⣾ Generating.
+
+⣷ Generating..
+
+⣯ Generating...
+
+⣟ Generating
+
+⡿ Generating.
+
+..
+
+⢿ 
+
+⣻ Generating...
+
+
+● Exploring 1 file (SKILL.md) (ctrl+o to expand)
+⣻ Reading file...
+
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                           Gemini Hydrogen · medium● Explored 1 file (SKILL.md) (ctrl+o to expand)
+
+
+ea
+
+⣽ 
+
+ad
+
+⣾ 
+
+di
+
+⣷ 
+
+in
+
+⣯ Readin
+
+⣟ Reading
+
+⡿ Reading 
+
+⢿ Reading f
+
+⣻ Reading fil
+
+⣽ Reading file
+
+⣾ Reading file.
+
+⣷ Reading file..
+
+⣯ Reading file...
+
+⣟ Reading file
+
+⡿ Reading file.
+
+⢿ Reading file..
+
+⣻ Reading file...
+
+⣽ 
+
+⣾ 
+
+⣷ 
+
+⣯ 
+
+⣟ R
+
+⡿ Re
+
+⢿ Rea
+
+Target request demands release notes formatted specifically under Added and...
+
+⣻
+
+
+▸ Thought for 2s
+
+  Release Notes — v1.
+⣽ Target request demands release notes formatted specifically under Added and...
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                           Gemini Hydrogen · medium2.0
+
+  Add
+⣽ Target request demands release notes formatted specifically under Added and...
+
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                           Gemini Hydrogen · medium
+▄▀▀▄        Antigravity CLI 1.6.5
+▀▀▀▀▀▀       <account> (Google AI Pro)
+▀▀▀▀▀▀▀▀      Gemini Hydrogen (Medium)
+   ▄▀▀    ▀▀▄     /var/tmp/vp-s29-root-20261229
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Draft release notes for version 1.2.0. Changes: added an export button; fixed
+  a login timeout.
+
+● Explored 1 file (SKILL.md) (ctrl+o to expand)
+
+▸ Thought for 2s
+
+  Release Notes — v1.2.0
+
+  Added
+
+  • Added a
+⣽ Target request demands release notes formatted specifically under Added and...
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                           Gemini Hydrogen · medium
+
+
+
+	d an export button.
+
+  Fi
+⣽ Target request demands release notes formatted specifically under Added and...
+
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                           Gemini Hydrogen · medium
+
+
+
+xed
+
+  • Fixed
+⣽ Target request demands release notes formatted specifically under Added and...
+
+>
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                           Gemini Hydrogen · medium	d a login time
+
+
+out.
+⣾ Target request demands release notes formatted specifically under Added and.
+
+d
+
+		, 213 tokens
+
+
+
+
+
+
+
+
+
+
+n
+
+⣷
+
+
+
+
+
+? for shortcuts[>4m[>4m[<1u
+
+
+Resume with -c (or command below):
+agy <redacted>

@@ -1,0 +1,17 @@
+{
+  "runId": "run-1798576407-098366070-7",
+  "adapter": "stream-json-cli",
+  "startedAt": "2026-12-29T20:33:27Z",
+  "state": {
+    "kind": "state",
+    "droppedBefore": 0,
+    "state": "exited",
+    "code": 0
+  },
+  "truncatedFrames": null,
+  "droppedBefore": 0,
+  "endsMidLine": false,
+  "stdoutLines": 7,
+  "stderrLines": 14,
+  "incomplete": false
+}

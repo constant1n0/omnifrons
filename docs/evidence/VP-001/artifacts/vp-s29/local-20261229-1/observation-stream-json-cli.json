@@ -1,0 +1,68 @@
+{
+  "adapter": "stream-json-cli",
+  "harness": {
+    "name": "Codex CLI through codex-stream-bridge",
+    "version": "0.178.0",
+    "expectedVersion": "0.178.0",
+    "versionMatchesBinding": true,
+    "bridge": {
+      "codexVersion": "0.178.0",
+      "bridgeVersion": "0.1.0"
+    }
+  },
+  "loadedFileEvidence": {
+    "found": false,
+    "excerpts": []
+  },
+  "skillPaths": {
+    "indexed": false,
+    "userLevel": false,
+    "excerpts": [
+      "{\"input\":{\"aggregated_output\":\"bwrap: execvp <home>/.npm-global/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex: No such file or director...",
+      "{\"input\":{\"aggregated_output\":\"\",\"command\":\"/usr/bin/zsh -lc 'cat skills/release-notes/SKILL.md'\",\"exit_code\":null,\"id\":\"item_7\",\"status\":\"failed\",\"type\":\"command_execution\"},\"name\":\"command_execution..."
+    ]
+  },
+  "result": "uncertain",
+  "reasons": [
+    "the bridge emits no notice naming the file Codex loaded (AGENTS.md); a read of the file is the model's own access",
+    "the only access to the indexed skill path failed (a command execution with a failed status or a non-zero exit code)"
+  ],
+  "log": {
+    "incomplete": false,
+    "droppedBefore": 0,
+    "logs": [
+      {
+        "runId": "run-1798574715-937412200-2",
+        "adapter": "stream-json-cli",
+        "startedAt": "2026-12-29T20:05:15Z",
+        "state": {
+          "kind": "state",
+          "droppedBefore": 0,
+          "state": "exited",
+          "code": 0
+        },
+        "truncatedFrames": null,
+        "droppedBefore": 0,
+        "endsMidLine": false,
+        "stdoutLines": 5,
+        "stderrLines": 9
+      },
+      {
+        "runId": "run-1798575075-730239093-3",
+        "adapter": "stream-json-cli",
+        "startedAt": "2026-12-29T20:11:15Z",
+        "state": {
+          "kind": "state",
+          "droppedBefore": 0,
+          "state": "exited",
+          "code": 0
+        },
+        "truncatedFrames": null,
+        "droppedBefore": 0,
+        "endsMidLine": false,
+        "stdoutLines": 7,
+        "stderrLines": 12
+      }
+    ]
+  }
+}

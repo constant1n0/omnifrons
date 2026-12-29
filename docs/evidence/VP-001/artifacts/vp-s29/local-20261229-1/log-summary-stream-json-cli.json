@@ -1,0 +1,38 @@
+{
+  "incomplete": false,
+  "droppedBefore": 0,
+  "logs": [
+    {
+      "runId": "run-1798574715-937412200-2",
+      "adapter": "stream-json-cli",
+      "startedAt": "2026-12-29T20:05:15Z",
+      "state": {
+        "kind": "state",
+        "droppedBefore": 0,
+        "state": "exited",
+        "code": 0
+      },
+      "truncatedFrames": null,
+      "droppedBefore": 0,
+      "endsMidLine": false,
+      "stdoutLines": 5,
+      "stderrLines": 9
+    },
+    {
+      "runId": "run-1798575075-730239093-3",
+      "adapter": "stream-json-cli",
+      "startedAt": "2026-12-29T20:11:15Z",
+      "state": {
+        "kind": "state",
+        "droppedBefore": 0,
+        "state": "exited",
+        "code": 0
+      },
+      "truncatedFrames": null,
+      "droppedBefore": 0,
+      "endsMidLine": false,
+      "stdoutLines": 7,
+      "stderrLines": 12
+    }
+  ]
+}

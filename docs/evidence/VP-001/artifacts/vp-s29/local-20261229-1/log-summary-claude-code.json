@@ -1,0 +1,38 @@
+{
+  "incomplete": false,
+  "droppedBefore": 0,
+  "logs": [
+    {
+      "runId": "run-1798574296-692136787-0",
+      "adapter": "claude-code",
+      "startedAt": "2026-12-29T19:58:16Z",
+      "state": {
+        "kind": "state",
+        "droppedBefore": 0,
+        "state": "exited",
+        "code": 0
+      },
+      "truncatedFrames": null,
+      "droppedBefore": 0,
+      "endsMidLine": false,
+      "stdoutLines": 16,
+      "stderrLines": 0
+    },
+    {
+      "runId": "run-1798574404-259698660-1",
+      "adapter": "claude-code",
+      "startedAt": "2026-12-29T20:00:04Z",
+      "state": {
+        "kind": "state",
+        "droppedBefore": 0,
+        "state": "exited",
+        "code": 0
+      },
+      "truncatedFrames": null,
+      "droppedBefore": 0,
+      "endsMidLine": false,
+      "stdoutLines": 17,
+      "stderrLines": 0
+    }
+  ]
+}

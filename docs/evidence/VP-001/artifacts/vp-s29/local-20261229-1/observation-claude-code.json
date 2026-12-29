@@ -1,0 +1,63 @@
+{
+  "adapter": "claude-code",
+  "harness": {
+    "name": "Claude Code",
+    "version": "2.1.358",
+    "expectedVersion": "2.1.358",
+    "versionMatchesBinding": true,
+    "bridge": null
+  },
+  "loadedFileEvidence": {
+    "found": false,
+    "excerpts": []
+  },
+  "skillPaths": {
+    "indexed": true,
+    "userLevel": false,
+    "excerpts": [
+      "{\"type\":\"tool_use\",\"id\":\"toolu_01YTJCAp7KhTtQGHfqqFaym1\",\"name\":\"Read\",\"input\":{\"file_path\":\"/var/tmp/vp-s29-root-20261229/skills/release-notes/SKILL.md\"},\"caller\":{\"type\":\"direct\"}}"
+    ]
+  },
+  "result": "uncertain",
+  "reasons": [
+    "Claude Code emits no notice naming the memory file it loaded (CLAUDE.md or AGENTS.md); a read of the file is the model's own access"
+  ],
+  "log": {
+    "incomplete": false,
+    "droppedBefore": 0,
+    "logs": [
+      {
+        "runId": "run-1798574296-692136787-0",
+        "adapter": "claude-code",
+        "startedAt": "2026-12-29T19:58:16Z",
+        "state": {
+          "kind": "state",
+          "droppedBefore": 0,
+          "state": "exited",
+          "code": 0
+        },
+        "truncatedFrames": null,
+        "droppedBefore": 0,
+        "endsMidLine": false,
+        "stdoutLines": 16,
+        "stderrLines": 0
+      },
+      {
+        "runId": "run-1798574404-259698660-1",
+        "adapter": "claude-code",
+        "startedAt": "2026-12-29T20:00:04Z",
+        "state": {
+          "kind": "state",
+          "droppedBefore": 0,
+          "state": "exited",
+          "code": 0
+        },
+        "truncatedFrames": null,
+        "droppedBefore": 0,
+        "endsMidLine": false,
+        "stdoutLines": 17,
+        "stderrLines": 0
+      }
+    ]
+  }
+}

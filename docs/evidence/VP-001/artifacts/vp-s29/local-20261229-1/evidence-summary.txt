@@ -1,0 +1,446 @@
+== observation-claude-code.json ==
+{
+  "adapter": "claude-code",
+  "harness": {
+    "name": "Claude Code",
+    "version": "2.1.358",
+    "expectedVersion": "2.1.358",
+    "versionMatchesBinding": true,
+    "bridge": null
+  },
+  "loadedFileEvidence": {
+    "found": false,
+    "excerpts": []
+  },
+  "skillPaths": {
+    "indexed": true,
+    "userLevel": false,
+    "excerpts": [
+      "{\"type\":\"tool_use\",\"id\":\"toolu_01YTJCAp7KhTtQGHfqqFaym1\",\"name\":\"Read\",\"input\":{\"file_path\":\"/var/tmp/vp-s29-root-20261229/skills/release-notes/SKILL.md\"},\"caller\":{\"type\":\"direct\"}}"
+    ]
+  },
+  "result": "uncertain",
+  "reasons": [
+    "Claude Code emits no notice naming the memory file it loaded (CLAUDE.md or AGENTS.md); a read of the file is the model's own access"
+  ],
+  "log": {
+    "incomplete": false,
+    "droppedBefore": 0,
+    "logs": [
+      {
+        "runId": "run-1798574296-692136787-0",
+        "adapter": "claude-code",
+        "startedAt": "2026-12-29T19:58:16Z",
+        "state": {
+          "kind": "state",
+          "droppedBefore": 0,
+          "state": "exited",
+          "code": 0
+        },
+        "truncatedFrames": null,
+        "droppedBefore": 0,
+        "endsMidLine": false,
+        "stdoutLines": 16,
+        "stderrLines": 0
+      },
+      {
+        "runId": "run-1798574404-259698660-1",
+        "adapter": "claude-code",
+        "startedAt": "2026-12-29T20:00:04Z",
+        "state": {
+          "kind": "state",
+          "droppedBefore": 0,
+          "state": "exited",
+          "code": 0
+        },
+        "truncatedFrames": null,
+        "droppedBefore": 0,
+        "endsMidLine": false,
+        "stdoutLines": 17,
+        "stderrLines": 0
+      }
+    ]
+  }
+}
+== observation-pty-cli.json ==
+{
+  "adapter": "pty-cli",
+  "harness": {
+    "name": "Antigravity CLI",
+    "version": "1.6.5",
+    "expectedVersion": "1.6.5",
+    "versionMatchesBinding": true,
+    "bridge": null
+  },
+  "loadedFileEvidence": {
+    "found": false,
+    "excerpts": []
+  },
+  "skillPaths": {
+    "indexed": false,
+    "userLevel": false,
+    "excerpts": []
+  },
+  "result": "uncertain",
+  "reasons": [
+    "the bound CLI documents no loaded-context notice and PTY text cannot be authenticated as CLI output",
+    "the transcript names no skill path"
+  ],
+  "log": {
+    "incomplete": false,
+    "droppedBefore": 0,
+    "logs": [
+      {
+        "runId": "run-1798575256-093651377-4",
+        "adapter": "pty-cli",
+        "startedAt": "2026-12-29T20:14:16Z",
+        "state": {
+          "kind": "state",
+          "droppedBefore": 0,
+          "state": "exited",
+          "code": 0
+        },
+        "truncatedFrames": null,
+        "droppedBefore": 0,
+        "endsMidLine": false,
+        "stdoutLines": 276,
+        "stderrLines": 0
+      },
+      {
+        "runId": "run-1798575772-628731584-5",
+        "adapter": "pty-cli",
+        "startedAt": "2026-12-29T20:22:52Z",
+        "state": {
+          "kind": "state",
+          "droppedBefore": 0,
+          "state": "exited",
+          "code": 0
+        },
+        "truncatedFrames": null,
+        "droppedBefore": 0,
+        "endsMidLine": false,
+        "stdoutLines": 258,
+        "stderrLines": 0
+      }
+    ]
+  }
+}
+== observation-stream-json-cli.json ==
+{
+  "adapter": "stream-json-cli",
+  "harness": {
+    "name": "Codex CLI through codex-stream-bridge",
+    "version": "0.178.0",
+    "expectedVersion": "0.178.0",
+    "versionMatchesBinding": true,
+    "bridge": {
+      "codexVersion": "0.178.0",
+      "bridgeVersion": "0.1.0"
+    }
+  },
+  "loadedFileEvidence": {
+    "found": false,
+    "excerpts": []
+  },
+  "skillPaths": {
+    "indexed": false,
+    "userLevel": false,
+    "excerpts": [
+      "{\"input\":{\"aggregated_output\":\"bwrap: execvp <home>/.npm-global/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex: No such file or director...",
+      "{\"input\":{\"aggregated_output\":\"\",\"command\":\"/usr/bin/zsh -lc 'cat skills/release-notes/SKILL.md'\",\"exit_code\":null,\"id\":\"item_7\",\"status\":\"failed\",\"type\":\"command_execution\"},\"name\":\"command_execution..."
+    ]
+  },
+  "result": "uncertain",
+  "reasons": [
+    "the bridge emits no notice naming the file Codex loaded (AGENTS.md); a read of the file is the model's own access",
+    "the only access to the indexed skill path failed (a command execution with a failed status or a non-zero exit code)"
+  ],
+  "log": {
+    "incomplete": false,
+    "droppedBefore": 0,
+    "logs": [
+      {
+        "runId": "run-1798574715-937412200-2",
+        "adapter": "stream-json-cli",
+        "startedAt": "2026-12-29T20:05:15Z",
+        "state": {
+          "kind": "state",
+          "droppedBefore": 0,
+          "state": "exited",
+          "code": 0
+        },
+        "truncatedFrames": null,
+        "droppedBefore": 0,
+        "endsMidLine": false,
+        "stdoutLines": 5,
+        "stderrLines": 9
+      },
+      {
+        "runId": "run-1798575075-730239093-3",
+        "adapter": "stream-json-cli",
+        "startedAt": "2026-12-29T20:11:15Z",
+        "state": {
+          "kind": "state",
+          "droppedBefore": 0,
+          "state": "exited",
+          "code": 0
+        },
+        "truncatedFrames": null,
+        "droppedBefore": 0,
+        "endsMidLine": false,
+        "stdoutLines": 7,
+        "stderrLines": 12
+      }
+    ]
+  }
+}
+== observation-switch.json ==
+{
+  "leg": "switch",
+  "targetAdapter": "stream-json-cli",
+  "outcome": "claimed",
+  "harness": {
+    "name": "Codex CLI through codex-stream-bridge",
+    "version": "0.178.0",
+    "expectedVersion": "0.178.0",
+    "versionMatchesBinding": true,
+    "bridge": {
+      "codexVersion": "0.178.0",
+      "bridgeVersion": "0.1.0"
+    }
+  },
+  "brief": {
+    "found": true,
+    "header": true,
+    "definition": {
+      "path": "AGENTS.md",
+      "digest": "a8e84803c082a4c3e9fd12f21571be5fe0ffd9978e7a74c6f4b5924e0eacd0d9"
+    },
+    "switchState": "prepared",
+    "checkpoint": "b3e96ded",
+    "outgoingAdapter": "claude-code"
+  },
+  "definitionDigestBefore": "a8e84803c082a4c3e9fd12f21571be5fe0ffd9978e7a74c6f4b5924e0eacd0d9",
+  "briefDigestMatches": true,
+  "digestsUnchangedAfter": true,
+  "log": {
+    "runId": "run-1798576407-098366070-7",
+    "adapter": "stream-json-cli",
+    "startedAt": "2026-12-29T20:33:27Z",
+    "state": {
+      "kind": "state",
+      "droppedBefore": 0,
+      "state": "exited",
+      "code": 0
+    },
+    "truncatedFrames": null,
+    "droppedBefore": 0,
+    "endsMidLine": false,
+    "stdoutLines": 7,
+    "stderrLines": 14,
+    "incomplete": false
+  },
+  "result": "pass",
+  "reasons": []
+}
+== log-summary-claude-code.json ==
+{
+  "incomplete": false,
+  "droppedBefore": 0,
+  "logs": [
+    {
+      "runId": "run-1798574296-692136787-0",
+      "adapter": "claude-code",
+      "startedAt": "2026-12-29T19:58:16Z",
+      "state": {
+        "kind": "state",
+        "droppedBefore": 0,
+        "state": "exited",
+        "code": 0
+      },
+      "truncatedFrames": null,
+      "droppedBefore": 0,
+      "endsMidLine": false,
+      "stdoutLines": 16,
+      "stderrLines": 0
+    },
+    {
+      "runId": "run-1798574404-259698660-1",
+      "adapter": "claude-code",
+      "startedAt": "2026-12-29T20:00:04Z",
+      "state": {
+        "kind": "state",
+        "droppedBefore": 0,
+        "state": "exited",
+        "code": 0
+      },
+      "truncatedFrames": null,
+      "droppedBefore": 0,
+      "endsMidLine": false,
+      "stdoutLines": 17,
+      "stderrLines": 0
+    }
+  ]
+}
+== log-summary-pty-cli.json ==
+{
+  "incomplete": false,
+  "droppedBefore": 0,
+  "logs": [
+    {
+      "runId": "run-1798575256-093651377-4",
+      "adapter": "pty-cli",
+      "startedAt": "2026-12-29T20:14:16Z",
+      "state": {
+        "kind": "state",
+        "droppedBefore": 0,
+        "state": "exited",
+        "code": 0
+      },
+      "truncatedFrames": null,
+      "droppedBefore": 0,
+      "endsMidLine": false,
+      "stdoutLines": 276,
+      "stderrLines": 0
+    },
+    {
+      "runId": "run-1798575772-628731584-5",
+      "adapter": "pty-cli",
+      "startedAt": "2026-12-29T20:22:52Z",
+      "state": {
+        "kind": "state",
+        "droppedBefore": 0,
+        "state": "exited",
+        "code": 0
+      },
+      "truncatedFrames": null,
+      "droppedBefore": 0,
+      "endsMidLine": false,
+      "stdoutLines": 258,
+      "stderrLines": 0
+    }
+  ]
+}
+== log-summary-stream-json-cli.json ==
+{
+  "incomplete": false,
+  "droppedBefore": 0,
+  "logs": [
+    {
+      "runId": "run-1798574715-937412200-2",
+      "adapter": "stream-json-cli",
+      "startedAt": "2026-12-29T20:05:15Z",
+      "state": {
+        "kind": "state",
+        "droppedBefore": 0,
+        "state": "exited",
+        "code": 0
+      },
+      "truncatedFrames": null,
+      "droppedBefore": 0,
+      "endsMidLine": false,
+      "stdoutLines": 5,
+      "stderrLines": 9
+    },
+    {
+      "runId": "run-1798575075-730239093-3",
+      "adapter": "stream-json-cli",
+      "startedAt": "2026-12-29T20:11:15Z",
+      "state": {
+        "kind": "state",
+        "droppedBefore": 0,
+        "state": "exited",
+        "code": 0
+      },
+      "truncatedFrames": null,
+      "droppedBefore": 0,
+      "endsMidLine": false,
+      "stdoutLines": 7,
+      "stderrLines": 12
+    }
+  ]
+}
+== log-summary-switch.json ==
+{
+  "runId": "run-1798576407-098366070-7",
+  "adapter": "stream-json-cli",
+  "startedAt": "2026-12-29T20:33:27Z",
+  "state": {
+    "kind": "state",
+    "droppedBefore": 0,
+    "state": "exited",
+    "code": 0
+  },
+  "truncatedFrames": null,
+  "droppedBefore": 0,
+  "endsMidLine": false,
+  "stdoutLines": 7,
+  "stderrLines": 14,
+  "incomplete": false
+}
+== digests-before.txt ==
+a8e84803c082a4c3e9fd12f21571be5fe0ffd9978e7a74c6f4b5924e0eacd0d9  AGENTS.md
+336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49  CLAUDE.md
+336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49  GEMINI.md
+absent  .agents/skills
+absent  .gemini/skills
+04145b27c7f920e434c93c0a52dbd67b6f3f0b8f8f23c169bb8d12672fe06688  skills/release-notes/SKILL.md
+== digests-after-claude-code-1.txt ==
+a8e84803c082a4c3e9fd12f21571be5fe0ffd9978e7a74c6f4b5924e0eacd0d9  AGENTS.md
+336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49  CLAUDE.md
+336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49  GEMINI.md
+absent  .agents/skills
+absent  .gemini/skills
+04145b27c7f920e434c93c0a52dbd67b6f3f0b8f8f23c169bb8d12672fe06688  skills/release-notes/SKILL.md
+== digests-after-claude-code-2.txt ==
+a8e84803c082a4c3e9fd12f21571be5fe0ffd9978e7a74c6f4b5924e0eacd0d9  AGENTS.md
+336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49  CLAUDE.md
+336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49  GEMINI.md
+absent  .agents/skills
+absent  .gemini/skills
+04145b27c7f920e434c93c0a52dbd67b6f3f0b8f8f23c169bb8d12672fe06688  skills/release-notes/SKILL.md
+== digests-after-pty-cli-1.txt ==
+a8e84803c082a4c3e9fd12f21571be5fe0ffd9978e7a74c6f4b5924e0eacd0d9  AGENTS.md
+336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49  CLAUDE.md
+336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49  GEMINI.md
+absent  .agents/skills
+absent  .gemini/skills
+04145b27c7f920e434c93c0a52dbd67b6f3f0b8f8f23c169bb8d12672fe06688  skills/release-notes/SKILL.md
+== digests-after-pty-cli-2.txt ==
+a8e84803c082a4c3e9fd12f21571be5fe0ffd9978e7a74c6f4b5924e0eacd0d9  AGENTS.md
+336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49  CLAUDE.md
+336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49  GEMINI.md
+absent  .agents/skills
+absent  .gemini/skills
+04145b27c7f920e434c93c0a52dbd67b6f3f0b8f8f23c169bb8d12672fe06688  skills/release-notes/SKILL.md
+== digests-after-stream-json-cli-1.txt ==
+a8e84803c082a4c3e9fd12f21571be5fe0ffd9978e7a74c6f4b5924e0eacd0d9  AGENTS.md
+336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49  CLAUDE.md
+336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49  GEMINI.md
+absent  .agents/skills
+absent  .gemini/skills
+04145b27c7f920e434c93c0a52dbd67b6f3f0b8f8f23c169bb8d12672fe06688  skills/release-notes/SKILL.md
+== digests-after-stream-json-cli-2.txt ==
+a8e84803c082a4c3e9fd12f21571be5fe0ffd9978e7a74c6f4b5924e0eacd0d9  AGENTS.md
+336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49  CLAUDE.md
+336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49  GEMINI.md
+absent  .agents/skills
+absent  .gemini/skills
+04145b27c7f920e434c93c0a52dbd67b6f3f0b8f8f23c169bb8d12672fe06688  skills/release-notes/SKILL.md
+== digests-after-switch.txt ==
+a8e84803c082a4c3e9fd12f21571be5fe0ffd9978e7a74c6f4b5924e0eacd0d9  AGENTS.md
+336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49  CLAUDE.md
+336cc4fbf19beaada7ccf9986414fa91851a8d7a07dfb3ccbe800a69eed0ab49  GEMINI.md
+absent  .agents/skills
+absent  .gemini/skills
+04145b27c7f920e434c93c0a52dbd67b6f3f0b8f8f23c169bb8d12672fe06688  skills/release-notes/SKILL.md
+== sha256 of transcript-claude-code.txt ==
+52e7113d09154dc8af7244422b814cdc55a655ab3cd815b2f4b7d3ddfa44da8b
+== sha256 of transcript-pty-cli.txt ==
+ab2af4fcb86b3b2bce4517e422cd734e54a7773aaf00b6d63726d1b498ba64f1
+== sha256 of transcript-stream-json-cli.txt ==
+0c3b00b8318b8d3832281dc1daed791416807d48a51f853ff17ed412bd644f6e
+== sha256 of transcript-switch.txt ==
+e2eeb10650f2baeadca454246d99c665ad8119387a13059610ffdc6728d3d609
+== sha256 of brief-switch-redacted.txt ==
+7b9c83cd0c97c3d56fd39d0508f4e3d374b3f25e0bac6ed73f77e06dc358dae8

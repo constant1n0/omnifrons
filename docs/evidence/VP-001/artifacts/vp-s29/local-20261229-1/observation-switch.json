@@ -1,0 +1,48 @@
+{
+  "leg": "switch",
+  "targetAdapter": "stream-json-cli",
+  "outcome": "claimed",
+  "harness": {
+    "name": "Codex CLI through codex-stream-bridge",
+    "version": "0.178.0",
+    "expectedVersion": "0.178.0",
+    "versionMatchesBinding": true,
+    "bridge": {
+      "codexVersion": "0.178.0",
+      "bridgeVersion": "0.1.0"
+    }
+  },
+  "brief": {
+    "found": true,
+    "header": true,
+    "definition": {
+      "path": "AGENTS.md",
+      "digest": "a8e84803c082a4c3e9fd12f21571be5fe0ffd9978e7a74c6f4b5924e0eacd0d9"
+    },
+    "switchState": "prepared",
+    "checkpoint": "b3e96ded",
+    "outgoingAdapter": "claude-code"
+  },
+  "definitionDigestBefore": "a8e84803c082a4c3e9fd12f21571be5fe0ffd9978e7a74c6f4b5924e0eacd0d9",
+  "briefDigestMatches": true,
+  "digestsUnchangedAfter": true,
+  "log": {
+    "runId": "run-1798576407-098366070-7",
+    "adapter": "stream-json-cli",
+    "startedAt": "2026-12-29T20:33:27Z",
+    "state": {
+      "kind": "state",
+      "droppedBefore": 0,
+      "state": "exited",
+      "code": 0
+    },
+    "truncatedFrames": null,
+    "droppedBefore": 0,
+    "endsMidLine": false,
+    "stdoutLines": 7,
+    "stderrLines": 14,
+    "incomplete": false
+  },
+  "result": "pass",
+  "reasons": []
+}

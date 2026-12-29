@@ -1,0 +1,62 @@
+{
+  "adapter": "pty-cli",
+  "harness": {
+    "name": "Antigravity CLI",
+    "version": "1.6.5",
+    "expectedVersion": "1.6.5",
+    "versionMatchesBinding": true,
+    "bridge": null
+  },
+  "loadedFileEvidence": {
+    "found": false,
+    "excerpts": []
+  },
+  "skillPaths": {
+    "indexed": false,
+    "userLevel": false,
+    "excerpts": []
+  },
+  "result": "uncertain",
+  "reasons": [
+    "the bound CLI documents no loaded-context notice and PTY text cannot be authenticated as CLI output",
+    "the transcript names no skill path"
+  ],
+  "log": {
+    "incomplete": false,
+    "droppedBefore": 0,
+    "logs": [
+      {
+        "runId": "run-1798575256-093651377-4",
+        "adapter": "pty-cli",
+        "startedAt": "2026-12-29T20:14:16Z",
+        "state": {
+          "kind": "state",
+          "droppedBefore": 0,
+          "state": "exited",
+          "code": 0
+        },
+        "truncatedFrames": null,
+        "droppedBefore": 0,
+        "endsMidLine": false,
+        "stdoutLines": 276,
+        "stderrLines": 0
+      },
+      {
+        "runId": "run-1798575772-628731584-5",
+        "adapter": "pty-cli",
+        "startedAt": "2026-12-29T20:22:52Z",
+        "state": {
+          "kind": "state",
+          "droppedBefore": 0,
+          "state": "exited",
+          "code": 0
+        },
+        "truncatedFrames": null,
+        "droppedBefore": 0,
+        "endsMidLine": false,
+        "stdoutLines": 258,
+        "stderrLines": 0
+      }
+    ]
+  }
+}
