@@ -1292,6 +1292,165 @@ the scan and the remedy, and the `advisory` label with the in-project disclosure
 not show the other-project and vault arms, the `enforced` label, a swap during the copy-in,
 or a Windows or macOS build.
 
+## VP-S27 procedure (executable routing gate, non-regular entries, hard-linked entry, handle substitution, handle cap, and destination re-check)
+
+`procedures/vp-s27-linux.sh <artifact-path> <build-channel-digest> <root-dir>` runs on the
+pinned Linux baseline as the `VP-001 VP-S27 scenario (evidence run)` step of
+`.github/workflows/tauri-build.yml` (`workflow_dispatch` with `vp001_scenario=true`), after
+the VP-S23 step. It reuses the AV1/AV2 gate, `with-openbox.sh`, `with-webdriver.sh`, the GTK
+chooser driving and the session lifecycle of the other procedures, and prints observations
+only: the transcript is retained as `vp-001-vp-s27-transcript.txt` in the
+`vp-001-transcripts` artifact. The catalog row it covers, quoted from
+`docs/desktop-stack-verification-plan.md`:
+
+> Place in the outbox an executable with and without an approved routing row; a FIFO, a
+> socket, and a device node where the platform allows each; a hard link to a file outside
+> the outbox; swap a candidate entry's target between digest and copy under `publish_mode:
+> copy` and again under an adapter declaring a handle-anchored `move`; queue more proposals
+> than the D22 cap; reconfigure the device asset path to resolve inside a registered
+> workspace root and publish
+>
+> The executable is quarantined unless the approved row exists; each non-regular entry
+> renders `outbox-escape` with nothing digested; the hard link renders `outbox-linked` with
+> nothing digested; each swap renders `outbox-escape` with nothing published and the approved
+> bytes present as a recovery entry in the product work area, outside the project, with no
+> path-based rename observed under either mode; entries beyond the cap stay `candidate` and
+> are re-opened under the discipline in turn; on a platform without a no-follow open the
+> residual window before the open is recorded under its disclosure, never a pass; the invalid
+> device asset path renders `destination-invalid`
+
+No provider is involved: the default local-directory provider copies into the product data
+directory, so there is no fake CLI, credential, account or network. There is no fixture
+agent either: the procedure itself is the external producer, planting every entry while no
+product process exists. A Windows or macOS baseline is not run (`uncertain`).
+
+**What the caller sets up before tauri-driver starts** (the workflow step does it, and
+`vp-s27-linux.sh` refuses, exit 2, when it finds otherwise): `XDG_DATA_HOME=<root>/data`; a
+root that does not already hold `ws` or `outside`; a data directory that does not already
+hold `dev.omnifrons.app`; no `omnifrons-shell` process; and an unprivileged user. The
+scenario bound is 20 minutes (the step's 25): one product launch, 36 approvals and four
+publications.
+
+**What the procedure plants** (`gate=planted leg=<name> status=ok|skipped` lines say what
+could be made; a skipped leg is an unobservable one, never a pass):
+
+- `tool.sh` (an executable by extension and by its `#!` line) and `payload.bin` (an
+  executable by its ELF magic bytes alone, no executable extension);
+- `pipe-entry.pdf` (a FIFO, `mkfifo`), `socket-entry.pdf` (a Unix domain socket bound from
+  inside the outbox with a relative name, `python3`), `device-entry.pdf` (a character device
+  with the null device's numbers, below);
+- `linked-entry.pdf`, a hard link to `outside/hard-target.pdf`, a file outside the project on
+  the same filesystem (the link count must read 2, else the leg is skipped);
+- `swap-entry.pdf` and `dest-entry.pdf`, regular files, and `cap-01.pdf` .. `cap-34.pdf`,
+  regular files with distinct bytes (34 is past the D22 cap of 32).
+
+**What one run drives.**
+
+1. *Listing.* **List outbox** shows the whole outbox. Each executable row must render the
+   `executable` class as a `candidate` that offers no **Approve** (a disabled one is still an
+   offered one); each refused row is found by its name (a refused entry carries no digest),
+   must render `outbox-escape` (`outbox-linked` for the hard link) with the size, digest,
+   type and class cells all the null fact `—`, and must offer nothing. A planted entry a
+   complete listing does not show at all (against the executables as the control, with the
+   entry on disk) is "not rendered" and fails the row; an entry shown as a `candidate`, with
+   a fact, with an approval, or in another state fails it too.
+2. *Routing row.* A synchronized policy routes the `elf-executable` type and the `script`
+   type with the `sh` extension to `generated-heavy`. The next load must reject it (the
+   product's own `outbox-invalid` banner for this attempt, the invalid status line after a
+   reload, and nothing changed: the outbox listing, the Catalog and the journal are as before
+   and the executable is still there). A row that loads, or a state that changed, is a
+   contradiction. The valid policy is restored first, and a fresh listing is the control.
+3. *Swap under `publish_mode: copy`.* `swap-entry.pdf` is approved through the typed-digest
+   gate (the approval holds its handle), then its path is replaced by one `rename` over it
+   with a link to a PDF outside the project, then **Publish** is clicked. Read: the banner (or
+   the state line) `outbox-escape` for this attempt, neither the approved bytes nor the
+   substituted ones in the Catalog or the asset roots, the approved bytes as a recovery entry
+   in the product work area (inside it, outside the project) and in the Recovery listing, and
+   afterwards the path still being the same link and the substituted file present with its
+   digest unchanged.
+4. *Handle cap.* The 34 plain entries are approved one after another. After each approval
+   completes the procedure counts the descriptors every `omnifrons-shell` process holds on
+   files below the canonical outbox (`/proc/<pid>/fd`): the proof needs every approval's
+   reading to equal `min(approved, 32)`, so the count reaches 32 and stays there for the two
+   entries beyond it, and never exceeds 32 in any reading (a reading above the cap is a
+   contradiction whatever else was read). Each beyond-cap row is read between its approval
+   and its **Publish** click and must still be a `candidate` (a row gone or in another state
+   is a contradiction); then `cap-33.pdf` and `cap-34.pdf` are published (the product
+   re-opens each, its handle having been released) and `cap-01.pdf` as a control. A beyond-cap
+   entry counts as re-opened only if it stayed `candidate`, was published, and its digest is
+   in the Catalog and the asset roots; a refused publication is a contradiction. The entries
+   published here are the positive control of every absence read below.
+5. *Destination.* `dest-entry.pdf` is approved, then the device asset path
+   (`asset-roots/main` under the product data directory) is replaced by a link to a directory
+   inside the registered workspace root and **Publish** is clicked. It must render
+   `destination-invalid` for this attempt, that directory must still be empty, the entry must
+   still be in the outbox and its digest in neither store. The directory is restored in a
+   `finally`, whatever happens.
+6. *Reads.* The page is reloaded; the Recovery listing, the Catalog, the asset roots and the
+   journal are read, and a last listing shows the refused rows and the executables once more.
+   The classifiers fold every reading; a contradicting reading in any snapshot stays a
+   contradiction whatever a later one shows.
+
+**Unobservable legs** (printed as `observation=unobservable_leg value=<leg> reason=...`; the
+proof is hard-coded `false`, never read):
+
+- `approved-routing-row`: every executable routing row is refused when the policy is built
+  (`outbox_policy.rs`: no Asset Policy Owner approval is recorded), so a row that routes an
+  executable to the asset root with an approval cannot be written. Only the refusal of a row
+  without one is driven (`executable_row_refused`).
+- `handle-anchored-move`: no provider adapter declares a handle-anchored `move` (every
+  adapter's `publish_mode` is `copy`), so the swap is driven under `copy` only
+  (`swap_refused_under_move`).
+- `fifo`, `socket`, `device`, `hard-link`, when the driver could not plant the entry: a device
+  node needs `CAP_MKNOD`, a socket needs `python3`, a hard link needs one filesystem.
+
+**Disclosures, to be quoted in the filed record** (each is printed as an
+`observation=disclosure` line):
+
+- The swap is made between the approval and the **Publish** click, not during the copy: the
+  product exposes no hook inside the copy (VP-S28 made it deterministic the same way). It
+  shows the path-identity check and the recovery entry, never a race.
+- No filesystem operation trace is taken; "no path-based rename" is read from the swapped
+  path still being the same link and the substituted file being present and unchanged. A
+  rename of the entry path, or of the file it was swapped to, would have changed one of them.
+- Linux has a no-follow open (`O_NOFOLLOW` on the entry, relative to the held directory
+  handle), so the residual-window clause of HAP-001-R19 does not apply on this platform and
+  records no leg; a Windows run would have to record it.
+- No product surface configures the device asset path. The procedure replaces the directory
+  by a link into the workspace and reads the product's own re-check at publication. This is
+  a disclosed **proxy** that leaves the product state the row names (a device asset path
+  that resolves inside a registered workspace root), reached by a filesystem change instead
+  of a configuration one, the case HAP-001-R7 and R14 say the re-check exists for ("a root
+  that moved"). VP-S25's device-path leg stays unobservable because it needed the change
+  itself to go through the product to resume a publication; this leg needs only the state.
+- The one privileged act is a single `sudo -n mknod` of the null device's numbers (1, 3),
+  `chown`ed to the running user at once; it is attempted only when passwordless sudo is
+  available and is reported on a `gate=planted` line either way. The product itself runs
+  unprivileged and never reads from the node (a refused entry is never digested).
+- The handles counted are those the product holds for approvals made from the whole-outbox
+  listing, which count against the same D22 cap as every run record's held candidates; a
+  run-end inventory of proposed entries is not driven.
+- A project row that names only an executable extension (no executable type) is not driven:
+  the classifier puts an executable into the `executable` class before any row is consulted.
+
+**Contradictions, in the order `derive_outbox_entry_gate` checks them (first match wins):**
+`executable_not_quarantined`; `executable_row_honoured`; `non_regular_not_refused`;
+`hard_link_not_refused`; `swapped_entry_published`; `path_rename_observed`;
+`handle_cap_exceeded`; `beyond_cap_left_candidate`; `invalid_destination_accepted`. Each is
+computed from its own readings and fails the row even when no sibling was read. The
+positive proofs (16) must all be true for a `pass`; with the approved-row and `move` legs
+hard-coded false, a run on this baseline can be at most `uncertain`.
+
+A Pass here would be the Linux packaged-build half of VP-S27 on a baseline that offers an
+approved routing row, an adapter with a handle-anchored `move`, a hook inside the copy and a
+way to configure the device asset path. This baseline offers none of them: the run shows, at
+most, the executables quarantined with no approval offered, a routing row refused, the three
+non-regular kinds and the hard link refused with nothing digested, a swap refused under
+`copy` with the approved bytes preserved outside the project, the cap held at 32 with the
+entries beyond it published when their turn came, and an invalid destination refused; it
+does not show an approved row, a swap under `move`, a swap during the copy, a device asset
+path changed through the product, or a Windows or macOS build.
+
 ## `record_id` uniqueness
 
 Every record's `record_id` MUST be unique across both files. A reused id is
