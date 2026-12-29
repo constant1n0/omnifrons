@@ -108,9 +108,9 @@ impl PolicyRow {
 pub enum PolicyViolation {
     /// A row routes Markdown to `generated-heavy` (HAP-001-R2).
     MarkdownRoutedHeavy,
-    /// A row routes an executable type to any class other than
-    /// `executable` (HAP-001-R4: only a row recording the Asset Policy
-    /// Owner's approval may, and this slice records none).
+    /// A row routes an executable type, or an executable extension, to any
+    /// class other than `executable` (HAP-001-R4: only a row recording the
+    /// Asset Policy Owner's approval may, and this slice records none).
     ExecutableRoutedAway,
 }
 
@@ -182,7 +182,10 @@ impl OutboxPolicy {
                 return Err(PolicyViolation::MarkdownRoutedHeavy);
             }
             if row.class != ArtifactClass::Executable
-                && row.types.iter().any(DetectedType::is_executable)
+                && (row.types.iter().any(DetectedType::is_executable)
+                    || row.extensions.iter().any(|extension| {
+                        EXECUTABLE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+                    }))
             {
                 return Err(PolicyViolation::ExecutableRoutedAway);
             }

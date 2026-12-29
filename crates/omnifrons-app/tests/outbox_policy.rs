@@ -87,6 +87,35 @@ fn a_row_routing_an_executable_type_elsewhere_is_rejected_at_build() {
 }
 
 #[test]
+fn a_row_routing_an_executable_extension_elsewhere_is_rejected_at_build() {
+    for extension in ["sh", "EXE", "ps1"] {
+        let row = PolicyRow {
+            types: vec![],
+            extensions: vec!["csv".to_string(), extension.to_string()],
+            max_size: None,
+            class: ArtifactClass::GeneratedHeavy,
+        };
+        let error = OutboxPolicy::new(OutboxPath::default_path(), vec![row]).unwrap_err();
+        assert_eq!(error, PolicyViolation::ExecutableRoutedAway, "{extension}");
+    }
+}
+
+#[test]
+fn a_row_quarantining_an_executable_extension_is_accepted_at_build() {
+    let row = PolicyRow {
+        types: vec![],
+        extensions: vec!["sh".to_string()],
+        max_size: None,
+        class: ArtifactClass::Executable,
+    };
+    let policy = OutboxPolicy::new(OutboxPath::default_path(), vec![row]).expect("accepted");
+    assert_eq!(
+        policy.classify("run.sh", DetectedType::PlainText, 10),
+        ArtifactClass::Executable
+    );
+}
+
+#[test]
 fn the_default_rows_route_documents_media_and_archives_to_generated_heavy() {
     let policy = default_policy();
     for detected in [

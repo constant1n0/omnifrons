@@ -209,6 +209,14 @@ fn a_row_violating_a_fixed_rule_is_rejected_at_load() {
         load(&project).unwrap_err(),
         PolicyError::Invalid(PolicyViolation::ExecutableRoutedAway)
     );
+    project.write_policy(
+        r#"{"schema": 1, "rows": [{"extensions": ["SH"], "class": "generated-heavy"}]}"#,
+    );
+    assert_eq!(
+        load(&project).unwrap_err(),
+        PolicyError::Invalid(PolicyViolation::ExecutableRoutedAway),
+        "an executable extension alone, in any case, is routed away too"
+    );
 }
 
 #[test]
