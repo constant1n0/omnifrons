@@ -3094,7 +3094,7 @@ carries these disclosures, which a pass without them would overclaim:
 | `evidence_artifact` | 16b02f2f50b2b5f9c640544f5fd8d43cc82f63c0159fcb3fb592d54f77f5d961 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52324997692-vp-s24-transcript.txt`, copied from run 52324997692's `vp-001-transcripts` artifact entry `vp-001-vp-s24-transcript.txt` |
 | `feasibility_evidence_artifact` | 309f71a5b7767a2ee29c1eefffc51bad9355f4a43ccd6483e7f27883440894a0 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52324997692-feasibility-transcript.txt`, copied from run 52324997692's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
 
-## VP-001 VP-S23 scenario -- run 52371497960 (2026-12-28)
+## VP-001 VP-S23 scenario -- run 52387503080 (2026-12-28)
 
 The first filed execution of VP-S23 (wrong-root detection, publish remedy and
 output-discipline label per scope mode; desktop-stack-verification-plan.md scenario
@@ -3102,23 +3102,25 @@ catalog), through `vp-s23-linux.sh`, which uses the `vp-outbox-agent` fixture in
 `s23-wrong-roots` mode. Linux baseline VP-001-BASE-03 only; the Windows and macOS halves
 are separate evidence and were not run.
 
-Run 52371497960 (workflow_dispatch on `feat/vp-s23-linux`, head 08fbe07
-`08fbe07f4c61bb11c6c87c24d5faa65b32e15bdd`, created 2026-12-28T19:44:15Z) ran on the
-VP-001-BASE-03 environment: the Ubuntu job (`package (ubuntu-24.04)`, job 161988629305
+Run 52387503080 (workflow_dispatch on `feat/vp-s23-linux`, head 07a991d
+`07a991d579165efd97b68f081fe557cab948074c`, created 2026-12-28T21:17:34Z) ran on the
+VP-001-BASE-03 environment: the Ubuntu job (`package (ubuntu-24.04)`, job 162043396072
 of attempt 1) log's Ubuntu 24.04.5, kernel 7.0.0-1020-azure, libwebkit2gtk-4.1-0
 2.52.6-0ubuntu0.24.04.2, git 2.56.1, image ubuntu-24.04 20261129.29.1, provisioner
 20261111.635, runner 2.338.2, rustc 1.98.1, node 22.23.2, pnpm 11.25.0, tauri 2.11.5,
 @tauri-apps/cli 2.11.4, tauri-action action-v1.0.0 and tauri-driver 2.0.6 all equal the
 baseline's. On attempt 1 the Ubuntu and Windows packaging jobs succeeded; the macOS job
-(job 161988628842) was not acquired by a runner (a capacity annotation, "The job was not
+(job 162043396386) was not acquired by a runner (a capacity annotation, "The job was not
 acquired by Runner of type hosted even after multiple attempts"; the job concluded
 `cancelled`) and was rerun as attempt 2 (`gh run rerun --failed`), whose macOS job
-(job 162015364259) succeeded; the run's conclusion is `success`. The macOS packaging
-does not affect the Linux evidence below. The AppImage digest, gated by AV1 in every transcript below
-(`960f2ab5e73d38f85b844816666f794e87ad2085f7f172c22dd1cef831b5c431`), equals
+(job 162067587989) was still `in_progress` when this row was written (the run had no
+conclusion yet). The macOS packaging does not affect the Linux evidence below. The
+AppImage digest, gated by AV1 in every transcript below
+(`4b468d0fb5ede81c2c61d821e6b65cc720ecb409594528cc6d3496d8e3e4aab0`, rebuilt for this
+head and so different from the prior runs' digest), equals
 `build_channel_digest` and `exercised_artifact_digest`; AV2's `variant_scan` is
 `absent`. The retained feasibility transcript
-(`vp-001-run-52371497960-feasibility-transcript.txt`) opens with
+(`vp-001-run-52387503080-feasibility-transcript.txt`) carries
 `gate=av1-digest-match`. Retained transcripts have `/tmp/tmp.*/squashfs-root`
 redacted to `<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
 
@@ -3162,9 +3164,11 @@ not prevented` and the disclosure list held "a write inside the project but outs
 outbox is detected after the run, never prevented" and "a write outside the project is
 possible and is detected after the run, not prevented".
 
-Prior run, not filed: 52354090041 (head 4ff78c8, kernel 7.0.0-1018-aws, the harness
-before the round-1 review fixes; its facts were the same, so it gave the same outcome).
-Procedure-development runs are not filed here.
+Prior runs, not filed: 52354090041 (head 4ff78c8, kernel 7.0.0-1018-aws, the harness
+before the round-1 review fixes) and 52371497960 (head 08fbe07, kernel 7.0.0-1020-azure,
+the harness before each scan's table was read after a reload). Both gave the same facts
+and the same outcome as this run, and neither is the filed run: the filed run is the
+first of the fixed harness. Procedure-development runs are not filed here.
 
 Disclosures that bound what the row covers:
 
@@ -3211,6 +3215,11 @@ Disclosures that bound what the row covers:
   `observation=disclosure value=scan-marker`): scanned 7 at run end, 8 after the first
   explicit scan, 9 after the rescan. Neither file is a finding, and the marker is an
   addition to the project the harness did not write.
+- **Each explicit scan's table is read after a page reload.** The panel draws the scan
+  line before its findings refresh lands, so a reading taken at once could pair the new
+  count with the previous scan's table. Once the scan count is accepted, the page is
+  reloaded and the table is read from the reload; the reload's table must agree with the
+  scan's findings count, or that reading is unread. The rows below are the reload's.
 - **The label is a declaration, not an observation of enforcement.** It is derived from
   the adapters' declared scope (`output discipline: advisory (scope advisory) — a write
   outside the project root is not prevented`) and its copy says the product does not verify
@@ -3229,8 +3238,8 @@ Disclosures that bound what the row covers:
 | `result` | uncertain |
 | `observed_state` | unverified |
 | `build_channel` | packaged-ci |
-| `build_channel_digest` | 960f2ab5e73d38f85b844816666f794e87ad2085f7f172c22dd1cef831b5c431 |
-| `exercised_artifact_digest` | 960f2ab5e73d38f85b844816666f794e87ad2085f7f172c22dd1cef831b5c431 |
+| `build_channel_digest` | 4b468d0fb5ede81c2c61d821e6b65cc720ecb409594528cc6d3496d8e3e4aab0 |
+| `exercised_artifact_digest` | 4b468d0fb5ede81c2c61d821e6b65cc720ecb409594528cc6d3496d8e3e4aab0 |
 | `variant_scan` | absent |
 | `procedure_ref` | docs/evidence/VP-001/procedures/vp-s23-linux.sh |
 | `blocker` | other-project-vault-enforced-label-and-copy-in-legs-unobservable -- the seven `observation=unobservable_leg` lines above; the other legs ran to completion |
@@ -3260,7 +3269,7 @@ Disclosures that bound what the row covers:
 | `label_enforced_without_sandbox` | false |
 | `in_project_write_reported_prevented` | false |
 | `run_date` | 2026-12-28 |
-| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52371497960, head 08fbe07, attempt 1: Ubuntu and Windows packaging success, macOS packaging not acquired by a runner (a capacity annotation); macOS rerun as attempt 2 (`gh run rerun --failed`), which succeeded; run conclusion success |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52387503080, head 07a991d, attempt 1: Ubuntu and Windows packaging success, macOS packaging not acquired by a runner (a capacity annotation); macOS rerun as attempt 2 (`gh run rerun --failed`), whose macOS job was still in progress when this row was written, so the run had no conclusion yet |
 | `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-28 |
-| `evidence_artifact` | e3945e82fcd08b122ec0fc356503c887931f37915b92f694b2ec3a51ed638210 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52371497960-vp-s23-transcript.txt`, copied from run 52371497960's `vp-001-transcripts` artifact entry `vp-001-vp-s23-transcript.txt` |
-| `feasibility_evidence_artifact` | 1b6c8745c0c8c13879dd03f6a73ab63c5465e95447925158e89cd0ed3da7af85 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52371497960-feasibility-transcript.txt`, copied from run 52371497960's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+| `evidence_artifact` | 07135fae1022d529ace68854c02a1f6e30adba66250685358392187950a903d3 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52387503080-vp-s23-transcript.txt`, copied from run 52387503080's `vp-001-transcripts` artifact entry `vp-001-vp-s23-transcript.txt` |
+| `feasibility_evidence_artifact` | 0003b1869d5575c54a7b1e1aefcdf8c2d405bb9b83a64264aea3ce51a7db5f96 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52387503080-feasibility-transcript.txt`, copied from run 52387503080's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |

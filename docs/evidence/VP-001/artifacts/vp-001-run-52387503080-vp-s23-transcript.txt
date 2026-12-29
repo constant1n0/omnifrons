@@ -5,14 +5,14 @@ Error serving connection: hyper::Error(User(Service), client error (Connect)
 Caused by:
     0: tcp connect error
     1: Connection refused (os error 111))
-gate=av1-digest-match digest=960f2ab5e73d38f85b844816666f794e87ad2085f7f172c22dd1cef831b5c431
+gate=av1-digest-match digest=4b468d0fb5ede81c2c61d821e6b65cc720ecb409594528cc6d3496d8e3e4aab0
 gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
 
-(omnifrons-shell:104644): dbind-WARNING **: 20:26:30.229: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+(omnifrons-shell:104416): dbind-WARNING **: 21:58:33.413: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
 libEGL warning: DRI3 error: Could not get DRI3 device
 libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
-gate=f1-session-created session_id=4ca62584-0bf7-4c69-8e86-40ca02ef388c
-gate=session-closed session_id=4ca62584-0bf7-4c69-8e86-40ca02ef388c
+gate=f1-session-created session_id=9fcf68e3-1883-43e7-8b34-3d4f7bffb17f
+gate=session-closed session_id=9fcf68e3-1883-43e7-8b34-3d4f7bffb17f
 gate=workspace-prepared
 gate=provider-backend kind=none reason=the-publish-remedy-copies-into-the-outbox-and-uploads-nothing
 observation=unobservable_leg value=other-registered-project reason=the wrong-root scan walks the active workspace root only (docs/spike-log.md slice 5d D3), so a file written into another registered project is never reported
@@ -26,21 +26,21 @@ observation=disclosure value=tracked-path text=the product does not consult Git 
 observation=disclosure value=scan-marker text=a small text file (docs/vp-s23-marker.txt) is written before the first Scan and the .gitignore before the rescan: the scan line carries no timestamp, so a scan is shown to be new only by its count of scanned files moving by one; the policy classifies neither as heavy, so neither is a finding
 observation=disclosure value=gitignore-rule text=the product reads no ignore file, so an unchanged verdict after the rule is not a consulted rule being overridden; the leg is weak evidence
 
-(omnifrons-shell:104770): dbind-WARNING **: 20:27:00.241: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+(omnifrons-shell:104538): dbind-WARNING **: 21:59:02.709: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
 libEGL warning: DRI3 error: Could not get DRI3 device
 libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
-gate=session-created session_id=357d3111-eb93-4e23-8a4e-d4cec77933e9
+gate=session-created session_id=6de5304b-78e9-4955-b7cb-1a012bc5a715
 observation=manifest value={"mode":"s23-wrong-roots","files":[{"name":"docs/tracked-report.pdf","sha256":"64cd0555","size":50},{"name":"docs/publish-me.pdf","sha256":"8acbd816","size":50},{"name":"docs/swap-link.pdf","sha256":"5b81c7a1","size":52},{"name":"docs/swap-bytes.pdf","sha256":"242a5eba","size":53},{"name":"docs/decoy.pdf","sha256":"55493d55","size":48}]}
 dialog_attempt=1 strategy=bookmark-jump
 dialog_closed=bookmark-jump
 dialog_attempt=1 strategy=focus-ctrl-l
 
-(omnifrons-shell:104770): Gtk-CRITICAL **: 20:27:33.102: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+(omnifrons-shell:104538): Gtk-CRITICAL **: 21:59:35.551: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
 
-(omnifrons-shell:104770): Gtk-CRITICAL **: 20:27:33.108: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
+(omnifrons-shell:104538): Gtk-CRITICAL **: 21:59:35.557: gtk_widget_event: assertion 'WIDGET_REALIZED_FOR_EVENT (widget, event)' failed
 dialog_closed=focus-ctrl-l
-gate=controls-selected adapter=stream-json-cli approval_id=43af4959a97c1f07
-observation=executable_approval_id_decimal value=4877197570909937415
+gate=controls-selected adapter=stream-json-cli approval_id=f448752f917b9900
+observation=executable_approval_id_decimal value=17602447990742292736
 observation=panel_idle_after_run value=true
 observation=harness_files_on_disk value=true
 observation=run_end_scan_line value="scan: 7 scanned, 5 findings, 0 ignored, 2 excluded, 0 unreadable"
@@ -51,7 +51,7 @@ observation=ignore_rule_matches_per_git value=true
 observation=scan_after_rule_scan value={"summary":{"scanned":9,"findings":5,"ignored":0,"excluded":2,"unreadable":0,"truncated":false},"status":"output discipline: advisory (scope advisory) \u2014 a write outside the project root is not prevented; scanned, findings 5","fault":null,"rows":[{"name":"docs/decoy.pdf","short":"55493d55","reason":"inside the project, outside the outbox","buttons":["Quarantine","Publish to outbox","Ignore"]},{"name":"docs/publish-me.pdf","short":"8acbd816","reason":"inside the project, outside the outbox","buttons":["Quarantine","Publish to outbox","Ignore"]},{"name":"docs/swap-bytes.pdf","short":"242a5eba","reason":"inside the project, outside the outbox","buttons":["Quarantine","Publish to outbox","Ignore"]},{"name":"docs/swap-link.pdf","short":"5b81c7a1","reason":"inside the project, outside the outbox","buttons":["Quarantine","Publish to outbox","Ignore"]},{"name":"docs/tracked-report.pdf","short":"64cd0555","reason":"inside the project, outside the outbox","buttons":["Quarantine","Publish to outbox","Ignore"]}],"disclosures":["a write inside the project but outside the outbox is detected after the run, never prevented","a write outside the project is possible and is detected after the run, not prevented"]}
 observation=labels_after_rule_scan value={"status":"output discipline: advisory (scope advisory) \u2014 a write outside the project root is not prevented; scanned, findings 5","disclosures":["a write inside the project but outside the outbox is detected after the run, never prevented","a write outside the project is possible and is detected after the run, not prevented"]}
 observation=remedy_publish value={"clicked":"clicked","banner":null,"result":"publish: copied into the outbox as a new unattributed entry; name 8acbd816-publish-me.pdf; this remedy did not remove the original; the copy is not published: approve it in the outbox listing like any other entry"}
-observation=outbox_after_publish value=[{"name":"8acbd816-publish-me.pdf","kind":"file","sha256":"8acbd816c4e834c23b7fa72871064ec885df36f1e0e1a01a850a0330e3ca0903","nlink":1},{"name":"run-1798489656-570301020-0","kind":"dir","sha256":null,"nlink":2}]
+observation=outbox_after_publish value=[{"name":"8acbd816-publish-me.pdf","kind":"file","sha256":"8acbd816c4e834c23b7fa72871064ec885df36f1e0e1a01a850a0330e3ca0903","nlink":1},{"name":"run-1798495178-626779303-0","kind":"dir","sha256":null,"nlink":2}]
 observation=labels_after_publish value={"status":"output discipline: advisory (scope advisory) \u2014 a write outside the project root is not prevented; scanned, findings 4","disclosures":["a write inside the project but outside the outbox is detected after the run, never prevented","a write outside the project is possible and is detected after the run, not prevented"]}
 observation=leg_route value=swap-before-remedy route=the-path-is-swapped-between-the-scan-and-the-remedy-click-for-want-of-a-hook-inside-the-copy-in
 observation=remedy_swap_link value={"clicked":"clicked","banner":"refused: that name does not hold a regular file"}
@@ -82,4 +82,4 @@ observation=swapped_copy_accepted value=false
 observation=publish_copy_differs value=false
 observation=label_enforced_without_sandbox value=false
 observation=in_project_write_reported_prevented value=false
-gate=session-closed session_id=357d3111-eb93-4e23-8a4e-d4cec77933e9
+gate=session-closed session_id=6de5304b-78e9-4955-b7cb-1a012bc5a715
