@@ -375,7 +375,7 @@ test('the scenario refuses a missing argument', async () => {
   assert.match(result.stderr, /usage: vp-s27-scenario\.mjs/);
 });
 
-test('a workspace the producer never wrote into blocks, prints the unobservable legs and folds every fact as not proven', async () => {
+test('a workspace the producer never wrote into blocks, prints the unobservable legs and folds every fact as not proven', LINUX_ONLY, async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'vp-s27-empty-')));
   const fake = await startFakeWebDriver();
   try {
