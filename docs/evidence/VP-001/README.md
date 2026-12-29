@@ -1445,8 +1445,11 @@ proof is hard-coded `false`, never read):
   outbox, whether the lines name the workspace, whether the link names the substituted file
   and lies outside the project), so no transcript line needs a redaction beyond the
   `squashfs-root` path the AV gate prints.
-- On `SIGTERM` or `SIGINT` the scenario restores the policy and the asset root first, prints
-  the folded facts once, and the session library then closes the session (exit 143).
+- On `SIGTERM` or `SIGINT` the scenario restores the policy and the asset root that are
+  pending at that moment, then prints the folded facts once. On `SIGTERM` the session library
+  then closes the session (exit 143); on `SIGINT` the scenario exits 130 at once, without
+  closing the WebDriver session. A step the body takes after the signal is not restored by
+  the handler (tracked as a follow-up).
 
 **Contradictions, in the order `derive_outbox_entry_gate` checks them (first match wins):**
 `executable_not_quarantined`; `executable_row_honoured`; `non_regular_not_refused`;
