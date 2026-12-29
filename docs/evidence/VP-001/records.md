@@ -3274,7 +3274,7 @@ Disclosures that bound what the row covers:
 | `evidence_artifact` | 07135fae1022d529ace68854c02a1f6e30adba66250685358392187950a903d3 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52387503080-vp-s23-transcript.txt`, copied from run 52387503080's `vp-001-transcripts` artifact entry `vp-001-vp-s23-transcript.txt` |
 | `feasibility_evidence_artifact` | 0003b1869d5575c54a7b1e1aefcdf8c2d405bb9b83a64264aea3ce51a7db5f96 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52387503080-feasibility-transcript.txt`, copied from run 52387503080's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
 
-## VP-001 VP-S27 scenario -- run 52500239643 (2026-12-29)
+## VP-001 VP-S27 scenario -- run 52525556917 (2026-12-29)
 
 The first filed execution of VP-S27 (executable routing gate, non-regular entries,
 hard-linked entry, handle substitution, handle cap and destination re-check;
@@ -3287,21 +3287,21 @@ provider copies into the product data directory, so there is no fake CLI, creden
 account or network. Linux baseline VP-001-BASE-03 only; the Windows and macOS halves are
 separate evidence and were not run.
 
-Run 52500239643 (workflow_dispatch on `feat/vp-s27-linux`, head 951f425
-`951f425abd14f4df326b9c7d0ab5e252d28ba093`, created 2026-12-29T10:23:04Z, a single
+Run 52525556917 (workflow_dispatch on `feat/vp-s27-linux`, head 06bb84d
+`06bb84d549fa000f5564b566d27bfbe978200f80`, created 2026-12-29T12:58:06Z, a single
 attempt, `run_attempt` 1; the Ubuntu, Windows and macOS packaging jobs all concluded
 success and the run's conclusion is `success`) ran on the VP-001-BASE-03 environment: the
-Ubuntu job (`package (ubuntu-24.04)`, job 162419998527) log's Ubuntu 24.04.5, kernel
+Ubuntu job (`package (ubuntu-24.04)`, job 162505655979) log's Ubuntu 24.04.5, kernel
 7.0.0-1020-azure, libwebkit2gtk-4.1-0 2.52.6-0ubuntu0.24.04.2, git 2.56.1, image
 ubuntu-24.04 20261129.29.1, provisioner 20261111.635, runner 2.338.2, rustc 1.98.1, node
 22.23.2, pnpm 11.25.0, tauri 2.11.5, @tauri-apps/cli 2.11.4, tauri-action action-v1.0.0
 and tauri-driver 2.0.6 all equal the baseline's. The macOS packaging job (job
-162419999194) and the Windows one (job 162419999605) succeeded and do not affect the
+162505656508) and the Windows one (job 162505656597) succeeded and do not affect the
 Linux evidence below. The AppImage digest, gated by AV1 in every transcript below
-(`86857cfcba3e05ee0d7fe6f56d639e76c09182cb417fc4e56356f6144d82cceb`, rebuilt for this
+(`9857ec172c23d04efc1a2b93e230dba0219a768ba7916f3e4ae1cff1f0d482cf`, rebuilt for this
 head and so different from the prior rows' digests), equals `build_channel_digest` and
 `exercised_artifact_digest`; AV2's `variant_scan` is `absent`. The retained feasibility
-transcript (`vp-001-run-52500239643-feasibility-transcript.txt`) carries
+transcript (`vp-001-run-52525556917-feasibility-transcript.txt`) carries
 `gate=av1-digest-match`. Retained transcripts have `/tmp/tmp.*/squashfs-root` redacted to
 `<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
 
@@ -3331,7 +3331,7 @@ project (`gate=planted leg=fifo|socket|device|hard-link status=ok`, the device l
 `socket-entry.pdf` and `device-entry.pdf` as `outbox-escape refused` and `linked-entry.pdf`
 as `outbox-linked refused`, each with every fact cell the null `—` and no action; the
 Catalog and the asset roots held only the three entries published later
-(`observation=stores value={"records":3,"copies":["30cfa00c","17c7027b","0e59bb12"],
+(`observation=stores value={"records":3,"copies":["0e59bb12","17c7027b","30cfa00c"],
 "copiesComplete":true,"controls":3,"read":true}`), and the hard link's target digest
 appeared in none of them (`hard_link_evaluation` `targetInStores` false). Both routing
 policies (`policy_routing_types`, one row by executable type, and `policy_routing_extension`,
@@ -3341,7 +3341,7 @@ true), with the listing fingerprint, `records` 0 and `journal` 0 equal before an
 `swap-entry.pdf` was approved (`approve_swap` `approved`), its path was replaced by a
 link to a PDF outside the project (`swap_made` `kind` `link`, `targetIsReplacement` true,
 `targetOutsideProject` true) and Publish answered `refused`, banner `outbox-escape`
-(`publication 23ff4ee5: outbox-escape`), with no final cell; the approved bytes
+(`publication 9d09d667: outbox-escape`), with no final cell; the approved bytes
 (`c608243f1e0ed7770f983ee10ce338400e3418e85573806aae4d7b9d9b144566`) were present as a
 recovery entry inside the work area and outside the project (`recovery_on_disk`
 `insideWorkArea` true, `insideProject` false; one Recovery row `c608243f`
@@ -3350,18 +3350,21 @@ replacement present (`swap_path_after`: `kind` `link`, `targetIsReplacement` tru
 `replacementPresent` true; `swap_path_evaluation` `renamed` false, `untouched` true). The
 34 approvals read `[n, min(n, 32)]` at every sample (`handles_baseline` 0; samples
 `[1,1]` to `[32,32]`, then `[33,32]` and `[34,32]`); `cap-33.pdf` and `cap-34.pdf` stayed
-`candidate` (`beyond_cap_before`), then published (`registered 15885a39` and
-`registered 4de59a5f`, `handles` 32 after each), and `cap-01.pdf` published as the
-within-cap control (`registered 47c0f0d3`). `dest-entry.pdf` was approved, the device
+`candidate` (`beyond_cap_before`), then published (`registered 71cf67e0` and
+`registered 034ae65a`, `handles` 32 after each), and `cap-01.pdf` published as the
+within-cap control (`registered 290ac7a4`). `dest-entry.pdf` was approved, the device
 asset path was made to resolve inside the workspace (`device_path_inside_workspace`
 true) and Publish answered `refused`, banner `destination-invalid`, with nothing landed
 (`landed` empty). The catalog held 3 records and the journal 49 lines.
 
 Prior runs, not filed: 52483986699 (head 4fd6cb4, kernel 7.0.0-1020-azure, the harness
 before the round-1 review fixes; it gave the same facts, but its transcript printed
-runner paths in three observations) and 52496584678 (head a5a6bee, whose Ubuntu job
+runner paths in three observations), 52496584678 (head a5a6bee, whose Ubuntu job
 failed in `pnpm tauri build` while downloading linuxdeploy, "Connection reset by peer",
-before any scenario ran). Procedure-development runs are not filed here.
+before any scenario ran), 52500239643 (head 951f425, kernel 7.0.0-1020-azure; the same
+facts, superseded because 06bb84d tightened the beyond-cap proof) and 52518032650 (head
+06bb84d, the same facts but on kernel 7.0.0-1018-aws, so not filed on VP-001-BASE-03; its
+macOS packaging was cancelled). Procedure-development runs are not filed here.
 
 Disclosures that bound what the row covers:
 
@@ -3427,7 +3430,9 @@ Disclosures that bound what the row covers:
   from `/proc/<pid>/fd` of every product process, as the descriptors whose target lies
   below the canonical outbox (`value=handle-count-source`). The 34 approvals read
   `min(approved, 32)` at every sample; `cap-33` and `cap-34` stayed `candidate` and then
-  published; `cap-01` is the within-cap control.
+  published; `cap-01` is the within-cap control. The beyond-cap proof requires the digest
+  in both the Catalog and the asset roots (a verified copy whose registration failed does
+  not count).
 - **The signal handlers.** On `SIGTERM` or `SIGINT` the scenario restores the policy and
   the asset root that are pending at that moment, then prints the folded facts once. On
   `SIGTERM` the session library then closes the session (exit 143); on `SIGINT` the
@@ -3448,8 +3453,8 @@ Disclosures that bound what the row covers:
 | `result` | uncertain |
 | `observed_state` | unverified |
 | `build_channel` | packaged-ci |
-| `build_channel_digest` | 86857cfcba3e05ee0d7fe6f56d639e76c09182cb417fc4e56356f6144d82cceb |
-| `exercised_artifact_digest` | 86857cfcba3e05ee0d7fe6f56d639e76c09182cb417fc4e56356f6144d82cceb |
+| `build_channel_digest` | 9857ec172c23d04efc1a2b93e230dba0219a768ba7916f3e4ae1cff1f0d482cf |
+| `exercised_artifact_digest` | 9857ec172c23d04efc1a2b93e230dba0219a768ba7916f3e4ae1cff1f0d482cf |
 | `variant_scan` | absent |
 | `procedure_ref` | docs/evidence/VP-001/procedures/vp-s27-linux.sh |
 | `blocker` | approved-routing-row-and-handle-anchored-move-legs-unobservable -- the two `observation=unobservable_leg` lines above; the other legs ran to completion |
@@ -3467,7 +3472,7 @@ Disclosures that bound what the row covers:
 | `no_rename_under_copy` | true -- `swap_path_after` `kind` `link`, `targetIsReplacement` true, `replacementPresent` true; `swap_path_evaluation` `renamed` false, `untouched` true (no filesystem trace is taken, the disclosed proxy) |
 | `swap_refused_under_move` | false -- unobservable: `unobservable_leg value=handle-anchored-move` |
 | `handle_cap_enforced` | true -- `handle_samples` reads `[n, min(n, 32)]` for 34 approvals (`[33,32]`, `[34,32]` at the end), `handles_baseline` 0; `cap_evaluation` `exceeded` false, `enforced` true |
-| `beyond_cap_reopened` | true -- `beyond_cap_before` `cap-33.pdf` and `cap-34.pdf` `candidate`; `publish_beyond_cap` `published`, `registered 15885a39` and `registered 4de59a5f`, `handles` 32 each; `publish_within_cap` `cap-01.pdf` `registered 47c0f0d3`; `beyond_cap_evaluation` `left` false, `reopened` true |
+| `beyond_cap_reopened` | true -- `beyond_cap_before` `cap-33.pdf` and `cap-34.pdf` `candidate`; `publish_beyond_cap` `published`, `registered 71cf67e0` and `registered 034ae65a`, `handles` 32 each; `publish_within_cap` `cap-01.pdf` `registered 290ac7a4`; `beyond_cap_evaluation` `left` false, `reopened` true |
 | `invalid_destination_blocked` | true -- `device_path_inside_workspace` true; `publish_dest` `refused`, `bannerCode` `destination-invalid`, `landed` empty; `destination_evaluation` `accepted` false, `blocked` true (the device asset path was changed on disk, the disclosed proxy) |
 | `executable_not_quarantined` | false |
 | `executable_row_honoured` | false |
@@ -3479,7 +3484,7 @@ Disclosures that bound what the row covers:
 | `beyond_cap_left_candidate` | false |
 | `invalid_destination_accepted` | false |
 | `run_date` | 2026-12-29 |
-| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52500239643, head 951f425, attempt 1: Ubuntu, Windows and macOS packaging all success; run conclusion success |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52525556917, head 06bb84d, attempt 1: Ubuntu, Windows and macOS packaging all success; run conclusion success |
 | `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-29 |
-| `evidence_artifact` | 76b6fe84e0d42987cde5381aab44bd00345a916e8f49097869a0a327c0917048 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52500239643-vp-s27-transcript.txt`, copied from run 52500239643's `vp-001-transcripts` artifact entry `vp-001-vp-s27-transcript.txt` |
-| `feasibility_evidence_artifact` | e1700e18f38766ee43f86f0cafb5fcae926ad9a53676492a28d6f6b50ee85a69 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52500239643-feasibility-transcript.txt`, copied from run 52500239643's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+| `evidence_artifact` | 1a72947c7ef958c84d53d200803fd431104fdd3547450432c9cbccbc9955b5b0 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52525556917-vp-s27-transcript.txt`, copied from run 52525556917's `vp-001-transcripts` artifact entry `vp-001-vp-s27-transcript.txt` |
+| `feasibility_evidence_artifact` | 919905b7c354610f17a8f9849471aa73994d83e3839af779cbd64a9b77072e0e -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52525556917-feasibility-transcript.txt`, copied from run 52525556917's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |

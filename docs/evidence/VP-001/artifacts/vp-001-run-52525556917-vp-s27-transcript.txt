@@ -5,14 +5,14 @@ Error serving connection: hyper::Error(User(Service), client error (Connect)
 Caused by:
     0: tcp connect error
     1: Connection refused (os error 111))
-gate=av1-digest-match digest=86857cfcba3e05ee0d7fe6f56d639e76c09182cb417fc4e56356f6144d82cceb
+gate=av1-digest-match digest=9857ec172c23d04efc1a2b93e230dba0219a768ba7916f3e4ae1cff1f0d482cf
 gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
 
-(omnifrons-shell:104197): dbind-WARNING **: 11:05:36.468: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+(omnifrons-shell:104277): dbind-WARNING **: 13:41:08.144: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
 libEGL warning: DRI3 error: Could not get DRI3 device
 libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
-gate=f1-session-created session_id=312a2cb2-3aea-4e02-a4c4-16fa9520c141
-gate=session-closed session_id=312a2cb2-3aea-4e02-a4c4-16fa9520c141
+gate=f1-session-created session_id=546e3af9-c59e-47d1-9801-9801b11023d3
+gate=session-closed session_id=546e3af9-c59e-47d1-9801-9801b11023d3
 gate=planted leg=fifo status=ok
 gate=planted leg=socket status=ok
 gate=planted leg=device status=ok privileged=mknod-and-chown-only
@@ -32,10 +32,10 @@ observation=disclosure value=handle-cap-path text=the handles counted are those 
 observation=disclosure value=handle-count-source text=open handles are counted from /proc/<pid>/fd of every omnifrons-shell process, as the descriptors whose target lies below the canonical outbox
 observation=disclosure value=routing-rows text=two policies are tried, each as its own reading: rows that name the elf-executable and script types, and a row that names only the sh extension (refused since #372); the product answers outbox-invalid for every policy error, so the rejection is pinned to the routing rule only by the policy texts being the store's own shape (a node test mirrors it), not by the banner
 
-(omnifrons-shell:104693): dbind-WARNING **: 11:06:08.785: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+(omnifrons-shell:104775): dbind-WARNING **: 13:41:40.477: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
 libEGL warning: DRI3 error: Could not get DRI3 device
 libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
-gate=session-created session_id=7a6daed1-533b-49c8-a880-83667486f219
+gate=session-created session_id=2f4ec2db-f962-49cf-8c82-b526075dfe64
 dialog_attempt=1 strategy=bookmark-jump
 dialog_closed=bookmark-jump
 observation=status_lines_after_pick value={"declared":".omnifrons/outbox","outboxInsideWorkspace":true,"workspaceMatches":true}
@@ -86,20 +86,20 @@ observation=policy_routing_types value={"bannerCode":"outbox-invalid","appearanc
 observation=policy_routing_extension value={"bannerCode":"outbox-invalid","appearances":1,"idle":true,"statusLine":"outbox invalid: the classification policy is invalid","before":{"fingerprint":"dir:cap-01.pdf,cap-02.pdf,cap-03.pdf,cap-04.pdf,cap-05.pdf,cap-06.pdf,cap-07.pdf,cap-08.pdf,cap-09.pdf,cap-10.pdf,cap-11.pdf,cap-12.pdf,cap-13.pdf,cap-14.pdf,cap-15.pdf,cap-16.pdf,cap-17.pdf,cap-18.pdf,cap-19.pdf,cap-20.pdf,cap-21.pdf,cap-22.pdf,cap-23.pdf,cap-24.pdf,cap-25.pdf,cap-26.pdf,cap-27.pdf,cap-28.pdf,cap-29.pdf,cap-30.pdf,cap-31.pdf,cap-32.pdf,cap-33.pdf,cap-34.pdf,dest-entry.pdf,device-entry.pdf,linked-entry.pdf,payload.bin,pipe-entry.pdf,socket-entry.pdf,swap-entry.pdf,tool.sh","records":0,"journal":0,"present":true},"after":{"fingerprint":"dir:cap-01.pdf,cap-02.pdf,cap-03.pdf,cap-04.pdf,cap-05.pdf,cap-06.pdf,cap-07.pdf,cap-08.pdf,cap-09.pdf,cap-10.pdf,cap-11.pdf,cap-12.pdf,cap-13.pdf,cap-14.pdf,cap-15.pdf,cap-16.pdf,cap-17.pdf,cap-18.pdf,cap-19.pdf,cap-20.pdf,cap-21.pdf,cap-22.pdf,cap-23.pdf,cap-24.pdf,cap-25.pdf,cap-26.pdf,cap-27.pdf,cap-28.pdf,cap-29.pdf,cap-30.pdf,cap-31.pdf,cap-32.pdf,cap-33.pdf,cap-34.pdf,dest-entry.pdf,device-entry.pdf,linked-entry.pdf,payload.bin,pipe-entry.pdf,socket-entry.pdf,swap-entry.pdf,tool.sh","records":0,"journal":0,"present":true}}
 observation=approve_swap value={"status":"approved"}
 observation=swap_made value={"kind":"link","targetIsReplacement":true,"targetOutsideProject":true}
-observation=publish_swap value={"status":"refused","finalCell":null,"bannerCode":"outbox-escape","transcript":["publication 23ff4ee5: outbox-escape"]}
+observation=publish_swap value={"status":"refused","finalCell":null,"bannerCode":"outbox-escape","transcript":["publication 9d09d667: outbox-escape"]}
 observation=handles_baseline value=0
 observation=handle_samples value=[[1,1],[2,2],[3,3],[4,4],[5,5],[6,6],[7,7],[8,8],[9,9],[10,10],[11,11],[12,12],[13,13],[14,14],[15,15],[16,16],[17,17],[18,18],[19,19],[20,20],[21,21],[22,22],[23,23],[24,24],[25,25],[26,26],[27,27],[28,28],[29,29],[30,30],[31,31],[32,32],[33,32],[34,32]]
 observation=beyond_cap_before value=[{"name":"cap-33.pdf","state":"candidate"},{"name":"cap-34.pdf","state":"candidate"}]
-observation=publish_beyond_cap value={"name":"cap-33.pdf","status":"published","finalCell":"registered 15885a39","bannerCode":null,"handles":32}
-observation=publish_beyond_cap value={"name":"cap-34.pdf","status":"published","finalCell":"registered 4de59a5f","bannerCode":null,"handles":32}
-observation=publish_within_cap value={"name":"cap-01.pdf","status":"published","finalCell":"registered 47c0f0d3","bannerCode":null}
+observation=publish_beyond_cap value={"name":"cap-33.pdf","status":"published","finalCell":"registered 71cf67e0","bannerCode":null,"handles":32}
+observation=publish_beyond_cap value={"name":"cap-34.pdf","status":"published","finalCell":"registered 034ae65a","bannerCode":null,"handles":32}
+observation=publish_within_cap value={"name":"cap-01.pdf","status":"published","finalCell":"registered 290ac7a4","bannerCode":null}
 observation=approve_dest value={"status":"approved"}
 observation=device_path_inside_workspace value=true
 observation=publish_dest value={"status":"refused","finalCell":null,"bannerCode":"destination-invalid","landed":[]}
-observation=recovery_rows value=[{"cells":["c608243f","swap-entry.pdf","43","2026-12-29T11:06:48.925Z","23ff4ee5","generated-heavy","yes","Approve"]}]
+observation=recovery_rows value=[{"cells":["c608243f","swap-entry.pdf","43","2026-12-29T13:42:20.316Z","9d09d667","generated-heavy","yes","Approve"]}]
 observation=catalog_records value=3
 observation=journal_lines value=49
-observation=stores value={"records":3,"copies":["30cfa00c","17c7027b","0e59bb12"],"copiesComplete":true,"controls":3,"read":true}
+observation=stores value={"records":3,"copies":["0e59bb12","17c7027b","30cfa00c"],"copiesComplete":true,"controls":3,"read":true}
 observation=executables_evaluation value={"rendered":true,"notQuarantined":false,"quarantined":true}
 observation=routing_row_evaluation value={"refused":true,"honoured":false}
 observation=fifo_evaluation value={"rendered":true,"notRefused":false,"refused":true}
@@ -138,5 +138,4 @@ observation=path_rename_observed value=false
 observation=handle_cap_exceeded value=false
 observation=beyond_cap_left_candidate value=false
 observation=invalid_destination_accepted value=false
-gate=session-closed session_id=7a6daed1-533b-49c8-a880-83667486f219
-X connection to :99 broken (explicit kill or server shutdown).
+gate=session-closed session_id=2f4ec2db-f962-49cf-8c82-b526075dfe64
