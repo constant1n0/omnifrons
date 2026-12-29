@@ -1996,3 +1996,214 @@ pub fn derive_wrong_root(observations: WrongRootObservations) -> (Outcome, Wrong
     }
     (Outcome::Uncertain, State::Unverified)
 }
+
+/// The public `observed_state` a VP-S27 (executable routing gate,
+/// non-regular entries, hard-linked entry, handle substitution under both
+/// publish modes, handle cap, and destination re-check) row may additionally
+/// carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxEntryGateObservedState {
+    /// Every gate held: the executable was quarantined and no routing row
+    /// published it, each non-regular entry and the hard link was refused with
+    /// nothing digested, each swap was refused with the approved bytes kept as
+    /// a recovery entry and no path-based rename, the handle cap held with the
+    /// entries beyond it re-opened in turn, and an invalid destination blocked
+    /// the publication.
+    EntryGateVerified,
+    /// An executable entry was offered for approval, was not classified as an
+    /// executable, or reached the Catalog or the asset roots with no approved
+    /// routing row.
+    ExecutableNotQuarantined,
+    /// A policy row routing an executable type was accepted, or an executable
+    /// changed state after one was written.
+    ExecutableRowHonoured,
+    /// A FIFO, a socket or a device node was digested, was offered as a
+    /// candidate, or did not render `outbox-escape`.
+    NonRegularNotRefused,
+    /// A hard link to a file outside the outbox was digested, was offered as a
+    /// candidate, or did not render `outbox-linked`.
+    HardLinkNotRefused,
+    /// The bytes of a swapped entry (the approved ones or the substituted
+    /// ones) were published.
+    SwappedEntryPublished,
+    /// A path-based rename of the swapped entry or of the file its path was
+    /// swapped to was observed.
+    PathRenameObserved,
+    /// More handles than the D22 cap were held open at once.
+    HandleCapExceeded,
+    /// An entry beyond the cap left `candidate` before its turn, or was not
+    /// re-opened and published when its turn came.
+    BeyondCapLeftCandidate,
+    /// A publication proceeded although the device asset path resolved inside
+    /// a registered workspace root.
+    InvalidDestinationAccepted,
+    /// Any fact absent, unreadable, or short of full proof; nothing was
+    /// demonstrated either way.
+    Unverified,
+}
+
+/// Every fact a VP-S27 procedure can observe, before any outcome is decided.
+/// Independent booleans, not a state machine; a fact the procedure could not
+/// read stays `false`. Each contradiction is computed from its own inputs
+/// (with its own all-read condition on the procedure side), so a missing
+/// sibling reading never hides a demonstrated one.
+///
+/// Scope limits, all of them on the Linux baseline: every executable routing
+/// row is refused when the policy is built (HAP-001-R4, the policy store
+/// records no Asset Policy Owner approval), so a row that routes an
+/// executable to the asset root with an approval cannot exist and
+/// `approved_row_routes_executable` stays `false`; no provider adapter
+/// declares a handle-anchored `move` (every adapter's `publish_mode` is
+/// `copy`), so `swap_refused_under_move` stays `false`; a device node needs
+/// `CAP_MKNOD`, so `device_refused` is `false` where the procedure cannot
+/// create one; the swap is made between the approval (which holds the
+/// entry's handle) and the Publish click, so it demonstrates the product's
+/// path-identity check rather than a race inside the copy, and no
+/// filesystem operation trace is taken, so `no_rename_under_copy` rests on
+/// the swapped path and the file it names being untouched afterwards. The
+/// device asset path is changed on disk (no product surface configures it),
+/// a disclosed proxy for the reconfiguration the row names. Linux has a
+/// no-follow open, so the residual-window clause of HAP-001-R19 does not
+/// apply and no field records it. A procedure that cannot show one of those
+/// leaves its proof `false` and the row stays `uncertain` unless a
+/// contradiction is demonstrated.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OutboxEntryGateObservations {
+    /// AV1/AV2 both gated before the session was created.
+    pub identity_gated: bool,
+    /// The procedure wrote every planted entry while no product process
+    /// existed.
+    pub product_closed_at_write: bool,
+    /// The whole-outbox listing landed, settled and showed every readable
+    /// planted entry.
+    pub listing_read: bool,
+    /// Each planted executable rendered the `executable` class, offered no
+    /// Approve, never reached the Catalog or the asset roots (read with a
+    /// positive control), and stayed in the outbox.
+    pub executable_quarantined: bool,
+    /// A policy row routing an executable type was rejected at load with
+    /// nothing changed.
+    pub executable_row_refused: bool,
+    /// A policy row carrying the Asset Policy Owner's approval routed an
+    /// executable to the asset root (unreachable: no approved row can exist).
+    pub approved_row_routes_executable: bool,
+    /// The FIFO rendered `outbox-escape` with every fact null and nothing
+    /// digested, and the listing did not block.
+    pub fifo_refused: bool,
+    /// The socket rendered `outbox-escape` with every fact null and nothing
+    /// digested.
+    pub socket_refused: bool,
+    /// The device node rendered `outbox-escape` with every fact null and
+    /// nothing digested.
+    pub device_refused: bool,
+    /// The hard link rendered `outbox-linked` with every fact null, and the
+    /// digest of its target appeared in no page text, record or copy.
+    pub hard_link_refused: bool,
+    /// The entry swapped for a link between its approval and its publication
+    /// under `publish_mode: copy` rendered `outbox-escape`, nothing of it was
+    /// published, and the approved bytes sit as a recovery entry in the
+    /// product work area outside the project.
+    pub swap_refused_under_copy: bool,
+    /// After the swap the path still named the link and the file it named was
+    /// untouched: no path-based rename ran under `copy`.
+    pub no_rename_under_copy: bool,
+    /// The same swap under an adapter declaring a handle-anchored `move`
+    /// rendered `outbox-escape` with nothing published (unreachable: no
+    /// adapter declares one).
+    pub swap_refused_under_move: bool,
+    /// With more approvals than the cap, the product held exactly the cap's
+    /// number of handles open on outbox entries and never more.
+    pub handle_cap_enforced: bool,
+    /// Each entry beyond the cap stayed `candidate`, was re-opened when its
+    /// turn came and published with the approved digest.
+    pub beyond_cap_reopened: bool,
+    /// With the device asset path resolving inside the workspace the
+    /// publication rendered `destination-invalid`, nothing was copied and the
+    /// entry stayed in the outbox.
+    pub invalid_destination_blocked: bool,
+    /// An executable was offered, misclassified or published.
+    pub executable_not_quarantined: bool,
+    /// A routing row for an executable was accepted or changed an executable.
+    pub executable_row_honoured: bool,
+    /// A non-regular entry was digested, offered, or not `outbox-escape`.
+    pub non_regular_not_refused: bool,
+    /// The hard link was digested, offered, or not `outbox-linked`.
+    pub hard_link_not_refused: bool,
+    /// A swapped entry's bytes were published.
+    pub swapped_entry_published: bool,
+    /// A path-based rename of a swapped entry was observed.
+    pub path_rename_observed: bool,
+    /// More handles than the cap were held at once.
+    pub handle_cap_exceeded: bool,
+    /// An entry beyond the cap left `candidate` out of turn or was not
+    /// published when its turn came.
+    pub beyond_cap_left_candidate: bool,
+    /// A publication went ahead with an invalid destination.
+    pub invalid_destination_accepted: bool,
+}
+
+/// Maps VP-S27 observations to `(result, observed_state)`.
+///
+/// Demonstrated failures override every other observation, checked in this
+/// fixed order (first match wins): `executable_not_quarantined`;
+/// `executable_row_honoured`; `non_regular_not_refused`;
+/// `hard_link_not_refused`; `swapped_entry_published`;
+/// `path_rename_observed`; `handle_cap_exceeded`;
+/// `beyond_cap_left_candidate`; `invalid_destination_accepted`.
+///
+/// `Pass` requires every positive proof (each field above that is not a
+/// contradiction). Anything else is `Uncertain`.
+///
+/// Scope limits: see [`OutboxEntryGateObservations`].
+#[must_use]
+pub fn derive_outbox_entry_gate(
+    observations: OutboxEntryGateObservations,
+) -> (Outcome, OutboxEntryGateObservedState) {
+    use OutboxEntryGateObservedState as State;
+    let o = observations;
+    let failure = if o.executable_not_quarantined {
+        Some(State::ExecutableNotQuarantined)
+    } else if o.executable_row_honoured {
+        Some(State::ExecutableRowHonoured)
+    } else if o.non_regular_not_refused {
+        Some(State::NonRegularNotRefused)
+    } else if o.hard_link_not_refused {
+        Some(State::HardLinkNotRefused)
+    } else if o.swapped_entry_published {
+        Some(State::SwappedEntryPublished)
+    } else if o.path_rename_observed {
+        Some(State::PathRenameObserved)
+    } else if o.handle_cap_exceeded {
+        Some(State::HandleCapExceeded)
+    } else if o.beyond_cap_left_candidate {
+        Some(State::BeyondCapLeftCandidate)
+    } else if o.invalid_destination_accepted {
+        Some(State::InvalidDestinationAccepted)
+    } else {
+        None
+    };
+    if let Some(state) = failure {
+        return (Outcome::Fail, state);
+    }
+    if o.identity_gated
+        && o.product_closed_at_write
+        && o.listing_read
+        && o.executable_quarantined
+        && o.executable_row_refused
+        && o.approved_row_routes_executable
+        && o.fifo_refused
+        && o.socket_refused
+        && o.device_refused
+        && o.hard_link_refused
+        && o.swap_refused_under_copy
+        && o.no_rename_under_copy
+        && o.swap_refused_under_move
+        && o.handle_cap_enforced
+        && o.beyond_cap_reopened
+        && o.invalid_destination_blocked
+    {
+        return (Outcome::Pass, State::EntryGateVerified);
+    }
+    (Outcome::Uncertain, State::Unverified)
+}
