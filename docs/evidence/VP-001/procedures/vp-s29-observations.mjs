@@ -56,9 +56,9 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const EXPECTED_VERSIONS = {
-  'claude-code': '2.1.332',
-  'stream-json-cli': '0.169.0',
-  'pty-cli': '1.5.18',
+  'claude-code': '2.1.358',
+  'stream-json-cli': '0.178.0',
+  'pty-cli': '1.6.5',
 };
 
 const HARNESS_NAMES = {

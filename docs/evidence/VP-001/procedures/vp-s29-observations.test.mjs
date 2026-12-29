@@ -20,7 +20,7 @@ const OPTIONS = { definitionName: 'Orbit Scribe', skillName: 'release-notes', ho
 const json = (value) => JSON.stringify(value);
 const lines = (...parts) => `${parts.join('\n')}\n`;
 const init = json({ type: 'system', subtype: 'init', cwd: '/work/definition', model: 'm', session_id: 's' });
-const bridge = json({ type: 'system', subtype: 'bridge', codex_version: 'codex-cli 0.169.0', bridge_version: '0.1.0' });
+const bridge = json({ type: 'system', subtype: 'bridge', codex_version: 'codex-cli 0.178.0', bridge_version: '0.1.0' });
 // A loaded-file notice of a shape a harness might emit. No bound harness emits
 // one (#188, #213), so the tests that need a `pass` recognise it through the
 // `loadedFileNotice` option.
@@ -28,9 +28,9 @@ const notice = json({ type: 'system', subtype: 'loaded_file', path: 'AGENTS.md' 
 const NOTICE = { loadedFileNotice: (line) => line.subtype === 'loaded_file' && line.path === 'AGENTS.md' };
 const say = (text) => json({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
 const tool = (name, input) => json({ type: 'assistant', message: { content: [{ type: 'tool_use', name, input }] } });
-const CLAUDE_VERSION = '2.1.332 (Claude Code)\n';
-const CODEX_VERSION = 'codex-cli 0.169.0\n';
-const AGY_VERSION = '1.5.18\n';
+const CLAUDE_VERSION = '2.1.358 (Claude Code)\n';
+const CODEX_VERSION = 'codex-cli 0.178.0\n';
+const AGY_VERSION = '1.6.5\n';
 
 const claudeBase = (extra) => lines(
   init,
@@ -51,7 +51,7 @@ test('claude-code stays uncertain with reads of CLAUDE.md and AGENTS.md and the 
   });
   assert.equal(result.result, 'uncertain');
   assert.equal(result.harness.name, 'Claude Code');
-  assert.equal(result.harness.version, '2.1.332');
+  assert.equal(result.harness.version, '2.1.358');
   assert.equal(result.harness.versionMatchesBinding, true);
   assert.equal(result.loadedFileEvidence.found, false);
   assert.deepEqual(result.loadedFileEvidence.excerpts, []);
@@ -179,7 +179,7 @@ test('stream-json-cli through the bridge passes with a loaded-file notice the ca
   assert.equal(result.loadedFileEvidence.found, true);
   assert.match(result.loadedFileEvidence.excerpts[0], /"subtype":"loaded_file"/);
   assert.equal(result.harness.name, 'Codex CLI through codex-stream-bridge');
-  assert.equal(result.harness.bridge.codexVersion, '0.169.0');
+  assert.equal(result.harness.bridge.codexVersion, '0.178.0');
   assert.equal(result.harness.bridge.bridgeVersion, '0.1.0');
 });
 
@@ -254,7 +254,7 @@ test('pty-cli stays uncertain on a line naming GEMINI.md with a count: PTY text 
   });
   assert.equal(result.result, 'uncertain');
   assert.equal(result.harness.name, 'Antigravity CLI');
-  assert.equal(result.harness.version, '1.5.18');
+  assert.equal(result.harness.version, '1.6.5');
 });
 
 test('pty-cli does not accept the model saying who it is as loaded-file evidence', () => {
@@ -321,8 +321,8 @@ const switchLeg = (result) => ({
   briefDigestMatches: result !== 'fail',
   digestsUnchangedAfter: result !== 'fail',
   harness: {
-    name: 'Codex CLI through codex-stream-bridge', version: '0.169.0', expectedVersion: '0.169.0', versionMatchesBinding: true,
-    bridge: { codexVersion: '0.169.0', bridgeVersion: '0.1.0' },
+    name: 'Codex CLI through codex-stream-bridge', version: '0.178.0', expectedVersion: '0.178.0', versionMatchesBinding: true,
+    bridge: { codexVersion: '0.178.0', bridgeVersion: '0.1.0' },
   },
   log: { adapter: 'stream-json-cli', incomplete: false },
   result,
@@ -340,7 +340,7 @@ test('the overall result is pass only when every load leg, the switch leg and th
     evidencePath: 'docs/evidence/VP-001/artifacts/vp-s29/run-3/evidence-summary.txt', evidenceDigest: 'c'.repeat(64),
   });
   assert.match(text, /\| `result` \| pass \|/);
-  assert.match(text, /\| `switch_leg` \| pass -- claude-code to stream-json-cli; resumed run Codex CLI through codex-stream-bridge 0\.169\.0; outcome claimed; /);
+  assert.match(text, /\| `switch_leg` \| pass -- claude-code to stream-json-cli; resumed run Codex CLI through codex-stream-bridge 0\.178\.0; outcome claimed; /);
   assert.match(text, /\| `observed_state` \| claimed \|/);
 });
 
@@ -396,10 +396,10 @@ test('the switch leg passes with the bound --version and bridge line, and record
   assert.equal(result.result, 'pass', result.reasons.join('; '));
   assert.deepEqual(result.harness, {
     name: 'Codex CLI through codex-stream-bridge',
-    version: '0.169.0',
+    version: '0.178.0',
     expectedVersion: EXPECTED_VERSIONS['stream-json-cli'],
     versionMatchesBinding: true,
-    bridge: { codexVersion: '0.169.0', bridgeVersion: '0.1.0' },
+    bridge: { codexVersion: '0.178.0', bridgeVersion: '0.1.0' },
   });
 });
 
@@ -965,7 +965,7 @@ test('pty-cli never takes transcript text as loaded-file evidence: a counting no
     ...OPTIONS,
   });
   assert.equal(result.harness.name, 'Antigravity CLI');
-  assert.equal(result.harness.expectedVersion, '1.5.18');
+  assert.equal(result.harness.expectedVersion, '1.6.5');
   assert.equal(result.loadedFileEvidence.found, false);
   assert.equal(result.loadedFileEvidence.excerpts.length, 0);
   assert.equal(result.result, 'uncertain');

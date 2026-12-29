@@ -48,9 +48,9 @@ the run loaded or read. A user-level skill path in a transcript, or a changed di
 
 | Adapter | Harness | Version | Reads |
 | --- | --- | --- | --- |
-| `claude-code` | Claude Code (`claude`) | 2.1.332 | `CLAUDE.md`, falling back to `AGENTS.md` |
-| `stream-json-cli` | Codex CLI (`codex`) through `tools/codex-stream-bridge` | 0.169.0 | `AGENTS.md` |
-| `pty-cli` | Antigravity CLI (`agy`) | 1.5.18 | `AGENTS.md` directly (and the `GEMINI.md` wrapper) |
+| `claude-code` | Claude Code (`claude`) | 2.1.358 | `CLAUDE.md`, falling back to `AGENTS.md` |
+| `stream-json-cli` | Codex CLI (`codex`) through `tools/codex-stream-bridge` | 0.178.0 | `AGENTS.md` |
+| `pty-cli` | Antigravity CLI (`agy`) | 1.6.5 | `AGENTS.md` directly (and the `GEMINI.md` wrapper) |
 
 A harness whose `--version` reports a version other than the one in this table
 records `uncertain` for that leg (step 1.2).
@@ -61,6 +61,12 @@ launcher cannot run from the app's sealed memfd, so the binding moved to
 Antigravity CLI, which still reads `AGENTS.md` and `GEMINI.md`. Since
 #186 the app refuses such a Node launcher when it is picked, naming the
 reason, instead of failing at Start.
+
+The bindings were last moved on 2026-12-29, for the second operator run, from
+Claude Code 2.1.332, Codex CLI 0.169.0 and Antigravity CLI 1.5.18 to the
+versions in the table above, which are the ones installed on the operator's
+host. The bridge's Codex event shapes beyond the documented sample remain
+inferred until a recorded real Codex stream validates them.
 
 ## 1. Prepare
 
