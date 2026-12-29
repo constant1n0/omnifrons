@@ -3113,8 +3113,8 @@ baseline's. On attempt 1 the Ubuntu and Windows packaging jobs succeeded; the ma
 (job 162043396386) was not acquired by a runner (a capacity annotation, "The job was not
 acquired by Runner of type hosted even after multiple attempts"; the job concluded
 `cancelled`) and was rerun as attempt 2 (`gh run rerun --failed`), whose macOS job
-(job 162067587989) was still `in_progress` when this row was written (the run had no
-conclusion yet). The macOS packaging does not affect the Linux evidence below. The
+(job 162067587989) succeeded; the run's conclusion is `success`. The macOS packaging
+does not affect the Linux evidence below. The
 AppImage digest, gated by AV1 in every transcript below
 (`4b468d0fb5ede81c2c61d821e6b65cc720ecb409594528cc6d3496d8e3e4aab0`, rebuilt for this
 head and so different from the prior runs' digest), equals
@@ -3269,7 +3269,7 @@ Disclosures that bound what the row covers:
 | `label_enforced_without_sandbox` | false |
 | `in_project_write_reported_prevented` | false |
 | `run_date` | 2026-12-28 |
-| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52387503080, head 07a991d, attempt 1: Ubuntu and Windows packaging success, macOS packaging not acquired by a runner (a capacity annotation); macOS rerun as attempt 2 (`gh run rerun --failed`), whose macOS job was still in progress when this row was written, so the run had no conclusion yet |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true), run 52387503080, head 07a991d, attempt 1: Ubuntu and Windows packaging success, macOS packaging not acquired by a runner (a capacity annotation); macOS rerun as attempt 2 (`gh run rerun --failed`), which succeeded; run conclusion success |
 | `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-28 |
 | `evidence_artifact` | 07135fae1022d529ace68854c02a1f6e30adba66250685358392187950a903d3 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52387503080-vp-s23-transcript.txt`, copied from run 52387503080's `vp-001-transcripts` artifact entry `vp-001-vp-s23-transcript.txt` |
 | `feasibility_evidence_artifact` | 0003b1869d5575c54a7b1e1aefcdf8c2d405bb9b83a64264aea3ce51a7db5f96 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52387503080-feasibility-transcript.txt`, copied from run 52387503080's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
