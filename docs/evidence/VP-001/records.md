@@ -3287,6 +3287,12 @@ provider copies into the product data directory, so there is no fake CLI, creden
 account or network. Linux baseline VP-001-BASE-03 only; the Windows and macOS halves are
 separate evidence and were not run.
 
+Provenance of the head: after this run, the branch was rebased onto main bc25929 (the
+VP-S29 rebinding, which touches only the VP-S29 plan row and procedure files), so 06bb84d
+became 3327707 on the merged branch. `git diff 06bb84d 3327707` is limited to those VP-S29
+files: the VP-S27 driver, scenario and observations, the evidence validator, the workflow
+and every product source (`src-tauri`, `crates`, `renderer`) are byte-identical.
+
 Run 52525556917 (workflow_dispatch on `feat/vp-s27-linux`, head 06bb84d
 `06bb84d549fa000f5564b566d27bfbe978200f80`, created 2026-12-29T12:58:06Z, a single
 attempt, `run_attempt` 1; the Ubuntu, Windows and macOS packaging jobs all concluded
