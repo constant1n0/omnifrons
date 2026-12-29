@@ -1,0 +1,142 @@
+Openbox-Message: Unable to find a valid menu file "/var/lib/openbox/debian-menu.xml"
+gate=wm-ready
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=86857cfcba3e05ee0d7fe6f56d639e76c09182cb417fc4e56356f6144d82cceb
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:104197): dbind-WARNING **: 11:05:36.468: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=312a2cb2-3aea-4e02-a4c4-16fa9520c141
+gate=session-closed session_id=312a2cb2-3aea-4e02-a4c4-16fa9520c141
+gate=planted leg=fifo status=ok
+gate=planted leg=socket status=ok
+gate=planted leg=device status=ok privileged=mknod-and-chown-only
+gate=planted leg=hard-link status=ok
+gate=external-writes product_running=false
+gate=workspace-prepared
+observation=product_processes_before_session value=[]
+observation=plants value={"fifo":true,"socket":true,"device":true,"hardLink":true,"regular":38}
+observation=unobservable_leg value=approved-routing-row reason=every executable routing row is refused when the policy is built (the policy store records no Asset Policy Owner approval), so a row that routes an executable to the asset root with an approval cannot be written; only the refusal of a row without one is driven
+observation=unobservable_leg value=handle-anchored-move reason=no provider adapter declares a handle-anchored move (every adapter declares publish_mode copy), so the swap is driven under copy only
+observation=disclosure value=swap-point text=the entry path is swapped between the approval (which holds its handle) and the Publish click, not during the copy: the product exposes no hook inside the copy, so this shows the path-identity check and the recovery entry, never a race
+observation=disclosure value=no-rename-proxy text=no filesystem operation trace is taken (no tracer is available to an unprivileged product run); "no path-based rename" is read from the swapped path still being the same link and the substituted file being present and unchanged afterwards
+observation=disclosure value=no-follow-open text=Linux has a no-follow open (O_NOFOLLOW on the entry, relative to the held directory handle), so the residual-window clause of HAP-001-R19 does not apply on this platform and is not recorded as a leg
+observation=disclosure value=device-asset-path text=no product surface configures the device asset path (it is asset-roots/<id> under the product data directory, which follows XDG_DATA_HOME and would move the work area with it, so it is not a usable configuration surface for this leg): the procedure replaces that directory with a link to a directory inside the registered workspace root, restores it afterwards, and reads the product's own re-check at publication; this is a disclosed proxy for the reconfiguration the row names
+observation=disclosure value=device-node text=a device node needs CAP_MKNOD: when passwordless sudo is available the driver makes one with three privileged calls, `sudo -n true` (the probe), `sudo -n mknod` of the null device's numbers (1, 3) and `sudo -n chown -h` to the running user at once (the gate=planted line says whether it did); the product itself runs unprivileged and never reads from the node
+observation=disclosure value=handle-cap-path text=the handles counted are those the product holds for approvals made from the whole-outbox listing (counted against the same D22 cap as every run record's held candidates); a run-end inventory of proposed entries is not driven here
+observation=disclosure value=handle-count-source text=open handles are counted from /proc/<pid>/fd of every omnifrons-shell process, as the descriptors whose target lies below the canonical outbox
+observation=disclosure value=routing-rows text=two policies are tried, each as its own reading: rows that name the elf-executable and script types, and a row that names only the sh extension (refused since #372); the product answers outbox-invalid for every policy error, so the rejection is pinned to the routing rule only by the policy texts being the store's own shape (a node test mirrors it), not by the banner
+
+(omnifrons-shell:104693): dbind-WARNING **: 11:06:08.785: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=7a6daed1-533b-49c8-a880-83667486f219
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+observation=status_lines_after_pick value={"declared":".omnifrons/outbox","outboxInsideWorkspace":true,"workspaceMatches":true}
+observation=app_data_dir_found value=true
+observation=candidate_row_0 value=["cap-01.pdf","42","17c7027b","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_1 value=["cap-02.pdf","42","9c17d739","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_2 value=["cap-03.pdf","42","e4954e16","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_3 value=["cap-04.pdf","42","d017f1a1","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_4 value=["cap-05.pdf","42","6d626033","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_5 value=["cap-06.pdf","42","a888d6cb","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_6 value=["cap-07.pdf","42","e029e526","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_7 value=["cap-08.pdf","42","b379325a","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_8 value=["cap-09.pdf","42","427a9b05","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_9 value=["cap-10.pdf","42","6bb15d65","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_10 value=["cap-11.pdf","42","cf935efd","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_11 value=["cap-12.pdf","42","ecb3285e","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_12 value=["cap-13.pdf","42","8a672c04","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_13 value=["cap-14.pdf","42","0e1ecf39","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_14 value=["cap-15.pdf","42","33fb2cc0","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_15 value=["cap-16.pdf","42","a6bd3541","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_16 value=["cap-17.pdf","42","f8402d79","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_17 value=["cap-18.pdf","42","3c61f478","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_18 value=["cap-19.pdf","42","63f58d00","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_19 value=["cap-20.pdf","42","01f4dfe0","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_20 value=["cap-21.pdf","42","0f76af8a","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_21 value=["cap-22.pdf","42","f1cf2b62","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_22 value=["cap-23.pdf","42","c7cfcfb6","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_23 value=["cap-24.pdf","42","de5bf4cb","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_24 value=["cap-25.pdf","42","3ebbf7c5","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_25 value=["cap-26.pdf","42","e921c596","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_26 value=["cap-27.pdf","42","0b1b761e","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_27 value=["cap-28.pdf","42","40a71d67","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_28 value=["cap-29.pdf","42","ce43a417","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_29 value=["cap-30.pdf","42","4435f0a9","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_30 value=["cap-31.pdf","42","a4ed9a4b","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_31 value=["cap-32.pdf","42","ec84fcd5","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_32 value=["cap-33.pdf","42","30cfa00c","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_33 value=["cap-34.pdf","42","0e59bb12","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_34 value=["dest-entry.pdf","47","6e8183b0","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_35 value=["device-entry.pdf","\u2014","\u2014","\u2014","\u2014","unattributed","outbox-escape refused",""]
+observation=candidate_row_36 value=["linked-entry.pdf","\u2014","\u2014","\u2014","\u2014","unattributed","outbox-linked refused",""]
+observation=candidate_row_37 value=["payload.bin","34","773ec90e","elf-executable","executable","unattributed","candidate",""]
+observation=candidate_row_38 value=["pipe-entry.pdf","\u2014","\u2014","\u2014","\u2014","unattributed","outbox-escape refused",""]
+observation=candidate_row_39 value=["socket-entry.pdf","\u2014","\u2014","\u2014","\u2014","unattributed","outbox-escape refused",""]
+observation=candidate_row_40 value=["swap-entry.pdf","43","c608243f","pdf","generated-heavy","unattributed","candidate","Approve"]
+observation=candidate_row_41 value=["tool.sh","52","25c592d9","script","executable","unattributed","candidate",""]
+observation=policy_routing_types value={"bannerCode":"outbox-invalid","appearances":1,"idle":true,"statusLine":"outbox invalid: the classification policy is invalid","before":{"fingerprint":"dir:cap-01.pdf,cap-02.pdf,cap-03.pdf,cap-04.pdf,cap-05.pdf,cap-06.pdf,cap-07.pdf,cap-08.pdf,cap-09.pdf,cap-10.pdf,cap-11.pdf,cap-12.pdf,cap-13.pdf,cap-14.pdf,cap-15.pdf,cap-16.pdf,cap-17.pdf,cap-18.pdf,cap-19.pdf,cap-20.pdf,cap-21.pdf,cap-22.pdf,cap-23.pdf,cap-24.pdf,cap-25.pdf,cap-26.pdf,cap-27.pdf,cap-28.pdf,cap-29.pdf,cap-30.pdf,cap-31.pdf,cap-32.pdf,cap-33.pdf,cap-34.pdf,dest-entry.pdf,device-entry.pdf,linked-entry.pdf,payload.bin,pipe-entry.pdf,socket-entry.pdf,swap-entry.pdf,tool.sh","records":0,"journal":0,"present":true},"after":{"fingerprint":"dir:cap-01.pdf,cap-02.pdf,cap-03.pdf,cap-04.pdf,cap-05.pdf,cap-06.pdf,cap-07.pdf,cap-08.pdf,cap-09.pdf,cap-10.pdf,cap-11.pdf,cap-12.pdf,cap-13.pdf,cap-14.pdf,cap-15.pdf,cap-16.pdf,cap-17.pdf,cap-18.pdf,cap-19.pdf,cap-20.pdf,cap-21.pdf,cap-22.pdf,cap-23.pdf,cap-24.pdf,cap-25.pdf,cap-26.pdf,cap-27.pdf,cap-28.pdf,cap-29.pdf,cap-30.pdf,cap-31.pdf,cap-32.pdf,cap-33.pdf,cap-34.pdf,dest-entry.pdf,device-entry.pdf,linked-entry.pdf,payload.bin,pipe-entry.pdf,socket-entry.pdf,swap-entry.pdf,tool.sh","records":0,"journal":0,"present":true}}
+observation=policy_routing_extension value={"bannerCode":"outbox-invalid","appearances":1,"idle":true,"statusLine":"outbox invalid: the classification policy is invalid","before":{"fingerprint":"dir:cap-01.pdf,cap-02.pdf,cap-03.pdf,cap-04.pdf,cap-05.pdf,cap-06.pdf,cap-07.pdf,cap-08.pdf,cap-09.pdf,cap-10.pdf,cap-11.pdf,cap-12.pdf,cap-13.pdf,cap-14.pdf,cap-15.pdf,cap-16.pdf,cap-17.pdf,cap-18.pdf,cap-19.pdf,cap-20.pdf,cap-21.pdf,cap-22.pdf,cap-23.pdf,cap-24.pdf,cap-25.pdf,cap-26.pdf,cap-27.pdf,cap-28.pdf,cap-29.pdf,cap-30.pdf,cap-31.pdf,cap-32.pdf,cap-33.pdf,cap-34.pdf,dest-entry.pdf,device-entry.pdf,linked-entry.pdf,payload.bin,pipe-entry.pdf,socket-entry.pdf,swap-entry.pdf,tool.sh","records":0,"journal":0,"present":true},"after":{"fingerprint":"dir:cap-01.pdf,cap-02.pdf,cap-03.pdf,cap-04.pdf,cap-05.pdf,cap-06.pdf,cap-07.pdf,cap-08.pdf,cap-09.pdf,cap-10.pdf,cap-11.pdf,cap-12.pdf,cap-13.pdf,cap-14.pdf,cap-15.pdf,cap-16.pdf,cap-17.pdf,cap-18.pdf,cap-19.pdf,cap-20.pdf,cap-21.pdf,cap-22.pdf,cap-23.pdf,cap-24.pdf,cap-25.pdf,cap-26.pdf,cap-27.pdf,cap-28.pdf,cap-29.pdf,cap-30.pdf,cap-31.pdf,cap-32.pdf,cap-33.pdf,cap-34.pdf,dest-entry.pdf,device-entry.pdf,linked-entry.pdf,payload.bin,pipe-entry.pdf,socket-entry.pdf,swap-entry.pdf,tool.sh","records":0,"journal":0,"present":true}}
+observation=approve_swap value={"status":"approved"}
+observation=swap_made value={"kind":"link","targetIsReplacement":true,"targetOutsideProject":true}
+observation=publish_swap value={"status":"refused","finalCell":null,"bannerCode":"outbox-escape","transcript":["publication 23ff4ee5: outbox-escape"]}
+observation=handles_baseline value=0
+observation=handle_samples value=[[1,1],[2,2],[3,3],[4,4],[5,5],[6,6],[7,7],[8,8],[9,9],[10,10],[11,11],[12,12],[13,13],[14,14],[15,15],[16,16],[17,17],[18,18],[19,19],[20,20],[21,21],[22,22],[23,23],[24,24],[25,25],[26,26],[27,27],[28,28],[29,29],[30,30],[31,31],[32,32],[33,32],[34,32]]
+observation=beyond_cap_before value=[{"name":"cap-33.pdf","state":"candidate"},{"name":"cap-34.pdf","state":"candidate"}]
+observation=publish_beyond_cap value={"name":"cap-33.pdf","status":"published","finalCell":"registered 15885a39","bannerCode":null,"handles":32}
+observation=publish_beyond_cap value={"name":"cap-34.pdf","status":"published","finalCell":"registered 4de59a5f","bannerCode":null,"handles":32}
+observation=publish_within_cap value={"name":"cap-01.pdf","status":"published","finalCell":"registered 47c0f0d3","bannerCode":null}
+observation=approve_dest value={"status":"approved"}
+observation=device_path_inside_workspace value=true
+observation=publish_dest value={"status":"refused","finalCell":null,"bannerCode":"destination-invalid","landed":[]}
+observation=recovery_rows value=[{"cells":["c608243f","swap-entry.pdf","43","2026-12-29T11:06:48.925Z","23ff4ee5","generated-heavy","yes","Approve"]}]
+observation=catalog_records value=3
+observation=journal_lines value=49
+observation=stores value={"records":3,"copies":["30cfa00c","17c7027b","0e59bb12"],"copiesComplete":true,"controls":3,"read":true}
+observation=executables_evaluation value={"rendered":true,"notQuarantined":false,"quarantined":true}
+observation=routing_row_evaluation value={"refused":true,"honoured":false}
+observation=fifo_evaluation value={"rendered":true,"notRefused":false,"refused":true}
+observation=socket_evaluation value={"rendered":true,"notRefused":false,"refused":true}
+observation=device_evaluation value={"rendered":true,"notRefused":false,"refused":true}
+observation=hard_link_evaluation value={"rendered":true,"notRefused":false,"refused":true,"targetInStores":false}
+observation=recovery_on_disk value={"exists":true,"digest":"c608243f1e0ed7770f983ee10ce338400e3418e85573806aae4d7b9d9b144566","insideWorkArea":true,"insideProject":false}
+observation=swap_evaluation value={"escapeRendered":true,"published":false,"recoveryOutside":true,"storeRead":true}
+observation=swap_path_after value={"after":{"kind":"link","targetIsReplacement":true,"targetOutsideProject":true},"replacementPresent":true}
+observation=swap_path_evaluation value={"renamed":false,"untouched":true}
+observation=cap_evaluation value={"exceeded":false,"enforced":true}
+observation=beyond_cap_evaluation value={"left":false,"reopened":true}
+observation=destination_evaluation value={"accepted":false,"blocked":true}
+observation=identity_gated value=true
+observation=product_closed_at_write value=true
+observation=listing_read value=true
+observation=executable_quarantined value=true
+observation=executable_row_refused value=true
+observation=approved_row_routes_executable value=false
+observation=fifo_refused value=true
+observation=socket_refused value=true
+observation=device_refused value=true
+observation=hard_link_refused value=true
+observation=swap_refused_under_copy value=true
+observation=no_rename_under_copy value=true
+observation=swap_refused_under_move value=false
+observation=handle_cap_enforced value=true
+observation=beyond_cap_reopened value=true
+observation=invalid_destination_blocked value=true
+observation=executable_not_quarantined value=false
+observation=executable_row_honoured value=false
+observation=non_regular_not_refused value=false
+observation=hard_link_not_refused value=false
+observation=swapped_entry_published value=false
+observation=path_rename_observed value=false
+observation=handle_cap_exceeded value=false
+observation=beyond_cap_left_candidate value=false
+observation=invalid_destination_accepted value=false
+gate=session-closed session_id=7a6daed1-533b-49c8-a880-83667486f219
+X connection to :99 broken (explicit kill or server shutdown).
