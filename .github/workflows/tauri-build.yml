@@ -1009,7 +1009,8 @@ jobs:
         # `sudo -n mknod`, skipped when passwordless sudo is not available),
         # the hard link, the swap and destination entries and 34 plain
         # entries while no product process exists (vp-s27-linux.sh header).
-        # One product launch, 36 approvals and four publications, hence the
+        # One product launch, 36 approvals and five Publish clicks (the swap
+        # and the destination are refused, three entries publish), hence the
         # 25-minute bound (the scenario's own is 20 minutes, inside it).
         # XDG_DATA_HOME names a directory inside the scratch root, set before
         # tauri-driver starts because the app inherits its environment from

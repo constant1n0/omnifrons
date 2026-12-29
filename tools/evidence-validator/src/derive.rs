@@ -2082,8 +2082,8 @@ pub struct OutboxEntryGateObservations {
     /// Approve, never reached the Catalog or the asset roots (read with a
     /// positive control), and stayed in the outbox.
     pub executable_quarantined: bool,
-    /// A policy row routing an executable type was rejected at load with
-    /// nothing changed.
+    /// Each policy row routing an executable, one by type and one by
+    /// extension, was rejected at load with nothing changed.
     pub executable_row_refused: bool,
     /// A policy row carrying the Asset Policy Owner's approval routed an
     /// executable to the asset root (unreachable: no approved row can exist).
@@ -2124,7 +2124,8 @@ pub struct OutboxEntryGateObservations {
     pub invalid_destination_blocked: bool,
     /// An executable was offered, misclassified or published.
     pub executable_not_quarantined: bool,
-    /// A routing row for an executable was accepted or changed an executable.
+    /// A routing row for an executable (by type or by extension) was accepted
+    /// or changed an executable.
     pub executable_row_honoured: bool,
     /// A non-regular entry was digested, offered, or not `outbox-escape`.
     pub non_regular_not_refused: bool,

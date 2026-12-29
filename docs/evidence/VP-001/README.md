@@ -1328,8 +1328,8 @@ product process exists. A Windows or macOS baseline is not run (`uncertain`).
 `vp-s27-linux.sh` refuses, exit 2, when it finds otherwise): `XDG_DATA_HOME=<root>/data`; a
 root that does not already hold `ws` or `outside`; a data directory that does not already
 hold `dev.omnifrons.app`; no `omnifrons-shell` process; and an unprivileged user. The
-scenario bound is 20 minutes (the step's 25): one product launch, 36 approvals and four
-publications.
+scenario bound is 20 minutes (the step's 25): one product launch, 36 approvals and five
+Publish clicks (the swap and the destination are refused, three entries publish).
 
 **What the procedure plants** (`gate=planted leg=<name> status=ok|skipped` lines say what
 could be made; a skipped leg is an unobservable one, never a pass):
@@ -1347,19 +1347,27 @@ could be made; a skipped leg is an unobservable one, never a pass):
 **What one run drives.**
 
 1. *Listing.* **List outbox** shows the whole outbox. Each executable row must render the
-   `executable` class as a `candidate` that offers no **Approve** (a disabled one is still an
-   offered one); each refused row is found by its name (a refused entry carries no digest),
+   `executable` class as a `candidate` with an empty action cell (a disabled **Approve** is
+   still an offered one); each refused row is found by its name (a refused entry carries no digest),
    must render `outbox-escape` (`outbox-linked` for the hard link) with the size, digest,
-   type and class cells all the null fact `—`, and must offer nothing. A planted entry a
+   type and class cells all the null fact `—`, and must offer nothing (an empty action cell:
+   an `Approve`, a disabled one included, or any other action is an offer). A planted entry a
    complete listing does not show at all (against the executables as the control, with the
    entry on disk) is "not rendered" and fails the row; an entry shown as a `candidate`, with
    a fact, with an approval, or in another state fails it too.
-2. *Routing row.* A synchronized policy routes the `elf-executable` type and the `script`
-   type with the `sh` extension to `generated-heavy`. The next load must reject it (the
-   product's own `outbox-invalid` banner for this attempt, the invalid status line after a
-   reload, and nothing changed: the outbox listing, the Catalog and the journal are as before
-   and the executable is still there). A row that loads, or a state that changed, is a
-   contradiction. The valid policy is restored first, and a fresh listing is the control.
+2. *Routing rows.* Two synchronized policies are tried, each as its own reading
+   (`policy_routing_types`, `policy_routing_extension`): rows that route the `elf-executable`
+   and `script` types to `generated-heavy`, and a row that names only the `sh` extension
+   (refused since #372). Each next load must reject it (the product's own `outbox-invalid`
+   banner for this attempt, the invalid status line after a reload, and nothing changed: the
+   outbox listing, the Catalog and the journal are as before and the executable is still
+   there). Both refused is `executable_row_refused`; either one loading, or a state that
+   changed, is `executable_row_honoured`. The product answers `outbox-invalid` for every
+   policy error, a corrupt file included, so the banner does not name the cause: the two
+   policy texts are pinned by a node test to the policy store's own shape (known fields,
+   types and classes), and the same text with the `executable` class is a valid policy, so
+   only the routing rule can be what rejected them. The valid policy is restored first after
+   each, and a fresh listing is the control.
 3. *Swap under `publish_mode: copy`.* `swap-entry.pdf` is approved through the typed-digest
    gate (the approval holds its handle), then its path is replaced by one `rename` over it
    with a link to a PDF outside the project, then **Publish** is clicked. Read: the banner (or
@@ -1373,12 +1381,14 @@ could be made; a skipped leg is an unobservable one, never a pass):
    files below the canonical outbox (`/proc/<pid>/fd`): the proof needs every approval's
    reading to equal `min(approved, 32)`, so the count reaches 32 and stays there for the two
    entries beyond it, and never exceeds 32 in any reading (a reading above the cap is a
-   contradiction whatever else was read). Each beyond-cap row is read between its approval
+   contradiction whatever else was read, and so is a count taken after a beyond-cap
+   publication). Each beyond-cap row is read between its approval
    and its **Publish** click and must still be a `candidate` (a row gone or in another state
    is a contradiction); then `cap-33.pdf` and `cap-34.pdf` are published (the product
    re-opens each, its handle having been released) and `cap-01.pdf` as a control. A beyond-cap
-   entry counts as re-opened only if it stayed `candidate`, was published, and its digest is
-   in the Catalog and the asset roots; a refused publication is a contradiction. The entries
+   entry counts as re-opened only if both expected entries (`cap-33` and `cap-34`) were read,
+   each stayed `candidate`, was published, and its digest is in the Catalog and the asset
+   roots; a refused publication is a contradiction. The entries
    published here are the positive control of every absence read below.
 5. *Destination.* `dest-entry.pdf` is approved, then the device asset path
    (`asset-roots/main` under the product data directory) is replaced by a link to a directory
@@ -1421,17 +1431,22 @@ proof is hard-coded `false`, never read):
   a disclosed **proxy** that leaves the product state the row names (a device asset path
   that resolves inside a registered workspace root), reached by a filesystem change instead
   of a configuration one, the case HAP-001-R7 and R14 say the re-check exists for ("a root
-  that moved"). VP-S25's device-path leg stays unobservable because it needed the change
+  that moved"). The data directory follows `XDG_DATA_HOME`, which would also move the work
+  area, so it is not a usable configuration surface for this leg. VP-S25's device-path leg stays unobservable because it needed the change
   itself to go through the product to resume a publication; this leg needs only the state.
-- The one privileged act is a single `sudo -n mknod` of the null device's numbers (1, 3),
-  `chown`ed to the running user at once; it is attempted only when passwordless sudo is
-  available and is reported on a `gate=planted` line either way. The product itself runs
+- The privileged calls are `sudo -n true` (the probe), `sudo -n mknod` of the null device's
+  numbers (1, 3) and `sudo -n chown -h` to the running user at once; they are attempted only
+  when passwordless sudo is available and reported on a `gate=planted` line either way. The product itself runs
   unprivileged and never reads from the node (a refused entry is never digested).
 - The handles counted are those the product holds for approvals made from the whole-outbox
   listing, which count against the same D22 cap as every run record's held candidates; a
   run-end inventory of proposed entries is not driven.
-- A project row that names only an executable extension (no executable type) is not driven:
-  the classifier puts an executable into the `executable` class before any row is consulted.
+- The status lines and the swapped link are printed as facts, never as paths (the declared
+  outbox, whether the lines name the workspace, whether the link names the substituted file
+  and lies outside the project), so no transcript line needs a redaction beyond the
+  `squashfs-root` path the AV gate prints.
+- On `SIGTERM` or `SIGINT` the scenario restores the policy and the asset root first, prints
+  the folded facts once, and the session library then closes the session (exit 143).
 
 **Contradictions, in the order `derive_outbox_entry_gate` checks them (first match wins):**
 `executable_not_quarantined`; `executable_row_honoured`; `non_regular_not_refused`;
