@@ -77,6 +77,7 @@ import {
   capEntryName,
   countEntryHandles,
   evaluateBeyondCap,
+  targetInBothStores,
   evaluateDestination,
   evaluateExecutables,
   evaluateHandleCap,
@@ -683,6 +684,7 @@ function judgeAll({ parts, raw, sha, planted, hardLinkPlanted, hardTargetSha, en
   const stores = evaluateStores({ records, copies, controls, copiesComplete: copyStore.complete });
   emitObservation('stores', asciiJson({ records: records === null ? null : records.length, copies: copies === null ? null : copies.map((digest) => digest.slice(0, 8)), copiesComplete: copyStore.complete, controls: controls.length, read: stores.read }));
   const inStores = (digest) => targetInStores({ records, copies, target: digest, storesRead: stores.read });
+  const inBothStores = (digest) => targetInBothStores({ records, copies, copiesComplete: copyStore.complete, target: digest });
 
   const execNames = [EXEC_SCRIPT, EXEC_ELF];
   parts.executables = evaluateExecutables({
@@ -746,7 +748,7 @@ function judgeAll({ parts, raw, sha, planted, hardLinkPlanted, hardTargetSha, en
 
   parts.cap = evaluateHandleCap({ samples: raw.samples, expectedApprovals: CAP_ENTRY_COUNT, afterReadings: raw.afterReadings });
   emitObservation('cap_evaluation', asciiJson(parts.cap));
-  parts.beyondCap = evaluateBeyondCap({ entries: raw.beyondEntries, targetsInStores: Object.fromEntries(raw.beyondEntries.map((entry) => [entry.name, inStores(sha[entry.name])])), expected: [capEntryName(HANDLE_CAP + 1), capEntryName(CAP_ENTRY_COUNT)] });
+  parts.beyondCap = evaluateBeyondCap({ entries: raw.beyondEntries, targetsInBothStores: Object.fromEntries(raw.beyondEntries.map((entry) => [entry.name, inBothStores(sha[entry.name])])), expected: [capEntryName(HANDLE_CAP + 1), capEntryName(CAP_ENTRY_COUNT)] });
   emitObservation('beyond_cap_evaluation', asciiJson(parts.beyondCap));
   parts.destination = evaluateDestination({ published: raw.destPublished, landed: raw.destLanded, entryPresent: presence(entryPath(DEST_ENTRY)), targetInStores: inStores(sha[DEST_ENTRY]) });
   emitObservation('destination_evaluation', asciiJson(parts.destination));

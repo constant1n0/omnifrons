@@ -23,6 +23,7 @@ import {
   capEntryName,
   countEntryHandles,
   evaluateBeyondCap,
+  targetInBothStores,
   evaluateDestination,
   evaluateExecutables,
   evaluateHandleCap,
@@ -265,31 +266,46 @@ const bothStored = { [capEntryName(33)]: true, [capEntryName(34)]: true };
 
 const EXPECTED_BEYOND = [capEntryName(33), capEntryName(34)];
 
-test('entries beyond the cap are re-opened only when each expected one stayed candidate, was published and is in the stores', () => {
+test('entries beyond the cap are re-opened only when each expected one stayed candidate, was published and is in both stores', () => {
   const entries = [beyond(capEntryName(33)), beyond(capEntryName(34))];
-  assert.deepEqual(evaluateBeyondCap({ entries, targetsInStores: bothStored, expected: EXPECTED_BEYOND }), { left: false, reopened: true });
+  assert.deepEqual(evaluateBeyondCap({ entries, targetsInBothStores: bothStored, expected: EXPECTED_BEYOND }), { left: false, reopened: true });
   // One entry of two is not the queue the row names.
-  assert.deepEqual(evaluateBeyondCap({ entries: [entries[0]], targetsInStores: bothStored, expected: EXPECTED_BEYOND }), { left: false, reopened: false });
-  assert.equal(evaluateBeyondCap({ entries: [entries[1], entries[1]], targetsInStores: bothStored, expected: EXPECTED_BEYOND }).reopened, false);
-  assert.equal(evaluateBeyondCap({ entries, targetsInStores: { ...bothStored, [capEntryName(34)]: null }, expected: EXPECTED_BEYOND }).reopened, false);
-  assert.equal(evaluateBeyondCap({ entries: [], targetsInStores: bothStored, expected: EXPECTED_BEYOND }).reopened, false);
-  assert.equal(evaluateBeyondCap({ entries: null, targetsInStores: bothStored, expected: EXPECTED_BEYOND }).reopened, false);
+  assert.deepEqual(evaluateBeyondCap({ entries: [entries[0]], targetsInBothStores: bothStored, expected: EXPECTED_BEYOND }), { left: false, reopened: false });
+  assert.equal(evaluateBeyondCap({ entries: [entries[1], entries[1]], targetsInBothStores: bothStored, expected: EXPECTED_BEYOND }).reopened, false);
+  assert.equal(evaluateBeyondCap({ entries, targetsInBothStores: { ...bothStored, [capEntryName(34)]: null }, expected: EXPECTED_BEYOND }).reopened, false);
+  assert.equal(evaluateBeyondCap({ entries: [], targetsInBothStores: bothStored, expected: EXPECTED_BEYOND }).reopened, false);
+  assert.equal(evaluateBeyondCap({ entries: null, targetsInBothStores: bothStored, expected: EXPECTED_BEYOND }).reopened, false);
 });
 
 test('a beyond-cap row that left candidate, or whose publication was refused, is a contradiction', () => {
   const gone = [beyond(capEntryName(33), { before: { read: true, row: null } }), beyond(capEntryName(34))];
-  assert.deepEqual(evaluateBeyondCap({ entries: gone, targetsInStores: bothStored, expected: EXPECTED_BEYOND }), { left: true, reopened: false });
+  assert.deepEqual(evaluateBeyondCap({ entries: gone, targetsInBothStores: bothStored, expected: EXPECTED_BEYOND }), { left: true, reopened: false });
   const refused = [beyond(capEntryName(33), { published: { status: 'refused', finalCell: null, bannerCode: 'refused' } })];
-  assert.equal(evaluateBeyondCap({ entries: refused, targetsInStores: null, expected: EXPECTED_BEYOND }).left, true);
+  assert.equal(evaluateBeyondCap({ entries: refused, targetsInBothStores: null, expected: EXPECTED_BEYOND }).left, true);
   const other = [beyond(capEntryName(33), { before: { read: true, row: row(0, [capEntryName(33), NULL_FACT, NULL_FACT, NULL_FACT, NULL_FACT, 'unattributed', 'outbox-escape refused', '']) } })];
-  assert.equal(evaluateBeyondCap({ entries: other, targetsInStores: null, expected: EXPECTED_BEYOND }).left, true);
+  assert.equal(evaluateBeyondCap({ entries: other, targetsInBothStores: null, expected: EXPECTED_BEYOND }).left, true);
 });
 
 test('a beyond-cap entry that was not read, or whose publication timed out, is neither proven nor contradicted', () => {
   const unread = [beyond(capEntryName(33), { before: { read: false, row: null } })];
-  assert.deepEqual(evaluateBeyondCap({ entries: unread, targetsInStores: bothStored, expected: EXPECTED_BEYOND }), { left: false, reopened: false });
+  assert.deepEqual(evaluateBeyondCap({ entries: unread, targetsInBothStores: bothStored, expected: EXPECTED_BEYOND }), { left: false, reopened: false });
   const timedOut = [beyond(capEntryName(33), { published: { status: 'publish-timeout', finalCell: null, bannerCode: null } })];
-  assert.deepEqual(evaluateBeyondCap({ entries: timedOut, targetsInStores: bothStored, expected: EXPECTED_BEYOND }), { left: false, reopened: false });
+  assert.deepEqual(evaluateBeyondCap({ entries: timedOut, targetsInBothStores: bothStored, expected: EXPECTED_BEYOND }), { left: false, reopened: false });
+});
+
+test('targetInBothStores proves a digest only when the Catalog and the asset roots both hold it', () => {
+  const target = 'a'.repeat(64);
+  const record = { digest: { hex: target } };
+  assert.equal(targetInBothStores({ records: [record], copies: [target], target }), true);
+  // A verified copy whose registration failed is not a re-opened publication.
+  assert.equal(targetInBothStores({ records: [], copies: [target], target }), false);
+  assert.equal(targetInBothStores({ records: [record], copies: [], target }), false);
+  // An unread store, or an incomplete copy listing that misses it, proves nothing.
+  assert.equal(targetInBothStores({ records: null, copies: [target], target }), null);
+  assert.equal(targetInBothStores({ records: [record], copies: null, target }), null);
+  assert.equal(targetInBothStores({ records: [record], copies: [], copiesComplete: false, target }), null);
+  assert.equal(targetInBothStores({ records: [record], copies: [target], copiesComplete: false, target }), true);
+  assert.equal(targetInBothStores({ records: [record], copies: [target], target: null }), null);
 });
 
 // -- The swapped entry's path. --

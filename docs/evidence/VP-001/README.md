@@ -1387,8 +1387,9 @@ could be made; a skipped leg is an unobservable one, never a pass):
    is a contradiction); then `cap-33.pdf` and `cap-34.pdf` are published (the product
    re-opens each, its handle having been released) and `cap-01.pdf` as a control. A beyond-cap
    entry counts as re-opened only if both expected entries (`cap-33` and `cap-34`) were read,
-   each stayed `candidate`, was published, and its digest is in the Catalog and the asset
-   roots; a refused publication is a contradiction. The entries
+   each stayed `candidate`, was published, and its digest is in both the Catalog and the
+   asset roots (a verified copy whose registration failed does not count); a refused
+   publication is a contradiction. The entries
    published here are the positive control of every absence read below.
 5. *Destination.* `dest-entry.pdf` is approved, then the device asset path
    (`asset-roots/main` under the product data directory) is replaced by a link to a directory

@@ -273,6 +273,24 @@ export function evaluateHandleCap({ samples, expectedApprovals, afterReadings = 
 }
 
 /**
+ * Whether `target` is in both stores, for a positive proof that needs the
+ * publication registered and copied: `true` when the Catalog records and the
+ * asset-root copies both hold it, `false` when both were read and either
+ * lacks it (a verified copy whose registration failed is not a publication),
+ * `null` when a store is unread or an incomplete copy listing misses it.
+ * Contradictions keep using `targetInStores`, where a hit in either store is
+ * enough.
+ */
+export function targetInBothStores({ records, copies, copiesComplete = true, target }) {
+  if (!isString(target) || !Array.isArray(records) || !Array.isArray(copies)) return null;
+  const inRecords = records.some((record) => record?.digest?.hex === target);
+  const inCopies = copies.includes(target);
+  if (inRecords && inCopies) return true;
+  if (!inCopies && copiesComplete === false) return null;
+  return false;
+}
+
+/**
  * The entries beyond the cap, each read between its approval and its
  * Publish click (`before`: `{ row }` as the table showed it then) and after
  * (`published`: `{ status, finalCell, bannerCode }` as `publishRow` returns
@@ -282,7 +300,7 @@ export function evaluateHandleCap({ samples, expectedApprovals, afterReadings = 
  * needs every entry to have stayed `candidate`, been published, and its
  * digest to be in the Catalog and the asset roots read.
  */
-export function evaluateBeyondCap({ entries, targetsInStores, expected }) {
+export function evaluateBeyondCap({ entries, targetsInBothStores, expected }) {
   if (!Array.isArray(entries) || entries.length === 0) return { left: false, reopened: false };
   let left = false;
   let allReopened = true;
@@ -293,7 +311,7 @@ export function evaluateBeyondCap({ entries, targetsInStores, expected }) {
     const status = entry?.published?.status ?? null;
     if (status === 'refused') left = true;
     const stayed = readBefore && row !== null && stateToken(row) === 'candidate';
-    const published = status === 'published' && targetsInStores?.[entry.name] === true;
+    const published = status === 'published' && targetsInBothStores?.[entry.name] === true;
     if (!stayed || !published) allReopened = false;
   }
   // The row names the queue past the cap: every expected entry must have been

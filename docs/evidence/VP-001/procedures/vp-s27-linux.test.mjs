@@ -436,7 +436,7 @@ test('a scenario that never gets past picking the workspace blocks, judges the f
 
 // -- Reads that fail are unread, never "absent"; restores run when no `finally` can. --
 
-test('only ENOENT is absent: any other error reading an entry is unread', async () => {
+test('only ENOENT is absent: any other error reading an entry is unread', { skip: process.platform === 'win32' ? 'Windows reports ENOENT, not ENOTDIR, for a path through a file' : false }, async () => {
   const { entryKind, lieUnder, presence } = await import('./vp-s27-scenario.mjs');
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'vp-s27-kind-')));
   try {
