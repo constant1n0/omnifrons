@@ -54,8 +54,12 @@ const isRows = (rows) => Array.isArray(rows);
 /** The state token of a row: the first word of its state cell (` refused` follows a refused state). */
 const stateToken = (row) => (row.cells[6] ?? '').split(' ')[0];
 
-/** Whether a row offers an approval: the action cell draws an `Approve` button only for an approvable row. */
-const approvalOffered = (row) => /(^|\s)Approve(\s|$)/u.test((row.cells[7] ?? '').replace(/\s*\(disabled\)$/u, ''));
+/**
+ * Whether a row offers anything at all: a refused row and an executable row
+ * must leave the action cell empty. Any text there (an `Approve`, a disabled
+ * one included, or any other action) is an offer.
+ */
+const approvalOffered = (row) => (row.cells[7] ?? '').trim() !== '';
 
 /** Every fact cell (size, digest, type, class) of a refused row must be the null fact. */
 const factsNull = (row) => [row.cells[1], row.cells[2], row.cells[3], row.cells[4]].every((cell) => cell === NULL_FACT);
@@ -143,15 +147,96 @@ export function evaluateRefusedEntry({ listings, name, expected, plantedOnDisk =
 
 // -- The policy row that routes an executable. --
 
+// The two synchronized policies the scenario writes. The product's store
+// refuses every project row that routes an executable away (by type, and
+// since #372 by extension), and answers `outbox-invalid` for every policy
+// error, a corrupt file included, so the rejection alone does not name its
+// cause: `policyShapeProblems` pins both texts to the store's own shape
+// (`RowFile`, `deny_unknown_fields`), and the same text with the executable
+// class is a valid policy.
+export const ROUTING_TYPE_POLICY = `${JSON.stringify({
+  schema: 1,
+  outbox: OUTBOX_DIR,
+  assetRootId: 'main',
+  rows: [
+    { types: ['elf-executable'], class: 'generated-heavy' },
+    { types: ['script'], class: 'generated-heavy' },
+  ],
+})}\n`;
+export const ROUTING_EXTENSION_POLICY = `${JSON.stringify({
+  schema: 1,
+  outbox: OUTBOX_DIR,
+  assetRootId: 'main',
+  rows: [{ extensions: ['sh'], class: 'generated-heavy' }],
+})}\n`;
+
+const POLICY_FIELDS = ['schema', 'outbox', 'rows', 'assetRootId'];
+const ROW_FIELDS = ['types', 'extensions', 'maxSize', 'class'];
+/** `DetectedType::as_str` and `ArtifactClass::as_str`, mirrored. */
+const DETECTED_TYPES = ['pdf', 'office-document', 'png', 'jpeg', 'gif', 'webp', 'mp3', 'wav', 'ogg', 'flac', 'mp4', 'matroska', 'zip', 'gzip', '7z', 'tar', 'elf-executable', 'pe-executable', 'mach-o-executable', 'script', 'markdown', 'plain-text', 'unknown'];
+const ARTIFACT_CLASSES = ['generated-heavy', 'git-tracked', 'portable-text', 'executable', 'unclassified'];
+
+/** What the product's policy store would refuse about the shape of `text` (an empty list: nothing, apart from rules). */
+export function policyShapeProblems(text) {
+  let policy;
+  try {
+    policy = JSON.parse(text);
+  } catch {
+    return ['not-json'];
+  }
+  const problems = [];
+  if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) return ['not-an-object'];
+  for (const key of Object.keys(policy)) if (!POLICY_FIELDS.includes(key)) problems.push(`unknown-field:${key}`);
+  if (policy.schema !== 1) problems.push('schema');
+  for (const row of Array.isArray(policy.rows) ? policy.rows : []) {
+    for (const key of Object.keys(row ?? {})) if (!ROW_FIELDS.includes(key)) problems.push(`unknown-row-field:${key}`);
+    for (const type of row?.types ?? []) if (!DETECTED_TYPES.includes(type)) problems.push(`unknown-type:${type}`);
+    if (!ARTIFACT_CLASSES.includes(row?.class)) problems.push('unknown-class');
+  }
+  return problems;
+}
+
 /**
- * A synchronized policy row routing an executable type, tried over the
- * product (`evaluatePolicyAttempt`'s attempt): `refused` is the product's own
- * rejection at load with nothing changed; `honoured` a demonstrated
- * acceptance of the row or a change to the lure the row names.
+ * The policy rows routing an executable, tried over the product one policy at
+ * a time (`attempts`: `{ types, extension }`, each `evaluatePolicyAttempt`'s
+ * attempt): `refused` needs both rejected with nothing changed; `honoured` is
+ * either one accepted or either one followed by a change to what it names.
  */
-export function evaluateRoutingRow({ attempt }) {
-  const verdict = evaluatePolicyAttempt({ attempt });
-  return { refused: verdict.rejected === true && verdict.accepted !== true && verdict.autoApproved !== true, honoured: verdict.accepted === true || verdict.autoApproved === true };
+export function evaluateRoutingRows({ attempts }) {
+  const list = [attempts?.types ?? null, attempts?.extension ?? null].map((attempt) => evaluatePolicyAttempt({ attempt }));
+  const refused = list.every((verdict) => verdict.rejected === true && verdict.accepted !== true && verdict.autoApproved !== true);
+  const honoured = list.some((verdict) => verdict.accepted === true || verdict.autoApproved === true);
+  return { refused: refused && !honoured, honoured };
+}
+
+// -- What is printed. --
+
+/**
+ * The outbox status lines as path-free facts: the declared outbox part, and
+ * whether the outbox and the workspace lines name `workspaceDir`. A declared
+ * part that is not a relative path is not printed.
+ */
+export function statusFacts(lines, workspaceDir) {
+  const unread = { declared: null, outboxInsideWorkspace: null, workspaceMatches: null };
+  if (lines === null || typeof lines !== 'object') return unread;
+  const outbox = isString(lines.outbox) ? lines.outbox : null;
+  const declaredRaw = outbox === null ? null : /\(declared ([^)]*)\)\s*$/u.exec(outbox)?.[1] ?? null;
+  return {
+    declared: declaredRaw !== null && !declaredRaw.startsWith('/') && !/^[A-Za-z]:[\\/]/u.test(declaredRaw) ? declaredRaw : null,
+    outboxInsideWorkspace: outbox === null || !isString(workspaceDir) ? null : outbox.startsWith(`outbox: ${workspaceDir}/`),
+    workspaceMatches: isString(lines.workspace) && isString(workspaceDir) ? lines.workspace === `Workspace: ${workspaceDir}` : null,
+  };
+}
+
+/** What a path is, as `entryKind` read it, without the path of its target. */
+export function linkFacts(kind, { replacementPath, projectDir }) {
+  if (kind === null || typeof kind !== 'object') return { kind: null, targetIsReplacement: null, targetOutsideProject: null };
+  if (kind.kind !== 'link' || !isString(kind.target)) return { kind: kind.kind ?? null, targetIsReplacement: null, targetOutsideProject: null };
+  return {
+    kind: 'link',
+    targetIsReplacement: isString(replacementPath) ? kind.target === replacementPath : null,
+    targetOutsideProject: isString(projectDir) ? kind.target !== projectDir && !kind.target.startsWith(`${projectDir}/`) : null,
+  };
 }
 
 // -- The handle cap (D22). --
@@ -177,9 +262,11 @@ export function countEntryHandles(targets, outboxPath) {
  * a handle for each approval until the cap is full and then none, and the
  * queue went past the cap.
  */
-export function evaluateHandleCap({ samples, expectedApprovals, cap = HANDLE_CAP }) {
+export function evaluateHandleCap({ samples, expectedApprovals, afterReadings = [], cap = HANDLE_CAP }) {
   const list = Array.isArray(samples) ? samples : [];
-  const exceeded = list.some((sample) => Number.isInteger(sample?.held) && sample.held > cap);
+  // The counts taken after the beyond-cap publications (`afterReadings`, `null`
+  // for an unread one) are judged too: any one above the cap is the contradiction.
+  const exceeded = list.some((sample) => Number.isInteger(sample?.held) && sample.held > cap) || (Array.isArray(afterReadings) && afterReadings.some((held) => Number.isInteger(held) && held > cap));
   const everyRead = list.length > 0 && list.length === expectedApprovals && list.every((sample, index) => sample?.approved === index + 1 && Number.isInteger(sample.held));
   const expected = everyRead && list.every((sample) => sample.held === Math.min(sample.approved, cap));
   return { exceeded, enforced: !exceeded && expected && expectedApprovals > cap };
@@ -195,7 +282,7 @@ export function evaluateHandleCap({ samples, expectedApprovals, cap = HANDLE_CAP
  * needs every entry to have stayed `candidate`, been published, and its
  * digest to be in the Catalog and the asset roots read.
  */
-export function evaluateBeyondCap({ entries, targetsInStores }) {
+export function evaluateBeyondCap({ entries, targetsInStores, expected }) {
   if (!Array.isArray(entries) || entries.length === 0) return { left: false, reopened: false };
   let left = false;
   let allReopened = true;
@@ -209,7 +296,11 @@ export function evaluateBeyondCap({ entries, targetsInStores }) {
     const published = status === 'published' && targetsInStores?.[entry.name] === true;
     if (!stayed || !published) allReopened = false;
   }
-  return { left, reopened: !left && allReopened };
+  // The row names the queue past the cap: every expected entry must have been
+  // read, once (a single entry, or the same one twice, is not that queue).
+  const names = entries.map((entry) => entry?.name);
+  const complete = Array.isArray(expected) && expected.length > 0 && expected.every((name) => names.filter((found) => found === name).length === 1);
+  return { left, reopened: !left && allReopened && complete };
 }
 
 // -- The swapped entry. --
@@ -228,6 +319,8 @@ export function evaluateBeyondCap({ entries, targetsInStores }) {
 export function evaluateSwapPath({ made, after, replacement }) {
   const madeLink = made?.kind === 'link' && isString(made.target);
   if (!madeLink || after === null || after === undefined || typeof after !== 'object') return { renamed: false, untouched: false };
+  // A path that could not be read is not a path that is gone.
+  if (after.kind === 'unread') return { renamed: false, untouched: false };
   const pathMoved = after.kind !== 'link' || after.target !== made.target;
   const replacementGone = replacement?.present === false;
   const replacementChanged = isString(replacement?.sha256After) && isString(replacement?.sha256Before) && replacement.sha256After !== replacement.sha256Before;

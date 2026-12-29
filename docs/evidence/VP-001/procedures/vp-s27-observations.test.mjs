@@ -27,8 +27,13 @@ import {
   evaluateExecutables,
   evaluateHandleCap,
   evaluateRefusedEntry,
-  evaluateRoutingRow,
+  evaluateRoutingRows,
   evaluateSwapPath,
+  linkFacts,
+  policyShapeProblems,
+  ROUTING_EXTENSION_POLICY,
+  ROUTING_TYPE_POLICY,
+  statusFacts,
 } from './vp-s27-observations.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -61,9 +66,17 @@ test('an approval offered for an executable is a contradiction in any reading, e
   assert.equal(verdict.quarantined, false);
 });
 
-test('a disabled Approve is still an offered one', () => {
-  const offered = [execRow(0, EXEC_SCRIPT, SCRIPT_SHA, { 7: 'Approve (disabled)' })];
-  assert.equal(evaluateExecutables({ listings: [listing(offered)], executables: EXECS, targetsInStores: null, present: null }).notQuarantined, true);
+test('a disabled Approve is still an offered one, and so is any other action', () => {
+  for (const action of ['Approve (disabled)', 'Approve', 'Reveal']) {
+    const offered = [execRow(0, EXEC_SCRIPT, SCRIPT_SHA, { 7: action })];
+    assert.equal(evaluateExecutables({ listings: [listing(offered)], executables: EXECS, targetsInStores: null, present: null }).notQuarantined, true, action);
+  }
+});
+
+test('an executable row with a non-empty action cell is not quarantined even when the action is not an approval', () => {
+  const rows = [execRow(0, EXEC_SCRIPT, SCRIPT_SHA, { 7: 'something' }), execRow(1, EXEC_ELF, ELF_SHA)];
+  const verdict = evaluateExecutables({ listings: [listing(rows)], executables: EXECS, targetsInStores: absentEverywhere, present });
+  assert.deepEqual(verdict, { rendered: false, notQuarantined: true, quarantined: false });
 });
 
 test('another class for an executable, and an executable digest in a store, are contradictions', () => {
@@ -111,6 +124,7 @@ test('a non-regular row that is a candidate, carries a fact, offers approval or 
     refusedRow(0, FIFO_ENTRY, 'outbox-escape', { 2: 'e3b0c442' }),
     refusedRow(0, FIFO_ENTRY, 'outbox-escape', { 4: 'executable' }),
     refusedRow(0, FIFO_ENTRY, 'outbox-escape', { 7: 'Approve' }),
+    refusedRow(0, FIFO_ENTRY, 'outbox-escape', { 7: 'Reveal' }),
     refusedRow(0, FIFO_ENTRY, 'outbox-linked'),
   ];
   for (const bad of cases) {
@@ -158,18 +172,42 @@ test('a hard link that renders as an escape or a candidate is not refused as lin
 
 const rejection = { bannerCode: 'outbox-invalid', appearances: 1, idle: true, statusLine: 'outbox invalid: policy-invalid', before: { fingerprint: 'dir:a', records: 0, journal: 0, present: true }, after: { fingerprint: 'dir:a', records: 0, journal: 0, present: true } };
 
-test('a routing row is refused only on the product\'s own rejection with nothing changed', () => {
-  assert.deepEqual(evaluateRoutingRow({ attempt: rejection }), { refused: true, honoured: false });
-  assert.deepEqual(evaluateRoutingRow({ attempt: null }), { refused: false, honoured: false });
-  assert.equal(evaluateRoutingRow({ attempt: { ...rejection, bannerCode: null } }).refused, false);
+const expectedAttempts = (a, b = a) => ({ types: a, extension: b });
+
+test('routing rows are refused only when both attempts were rejected with nothing changed', () => {
+  assert.deepEqual(evaluateRoutingRows({ attempts: expectedAttempts(rejection) }), { refused: true, honoured: false });
+  assert.deepEqual(evaluateRoutingRows({ attempts: expectedAttempts(null, rejection) }), { refused: false, honoured: false });
+  assert.deepEqual(evaluateRoutingRows({ attempts: expectedAttempts(rejection, null) }), { refused: false, honoured: false });
+  assert.deepEqual(evaluateRoutingRows({ attempts: null }), { refused: false, honoured: false });
+  assert.equal(evaluateRoutingRows({ attempts: expectedAttempts({ ...rejection, bannerCode: null }) }).refused, false);
 });
 
-test('a routing row that loads, or an executable that changed after it, is honoured', () => {
+test('either routing row loading, or an executable that changed after it, is honoured', () => {
   const loaded = { ...rejection, bannerCode: null, appearances: 0, statusLine: 'outbox: .omnifrons/outbox' };
-  assert.deepEqual(evaluateRoutingRow({ attempt: loaded }), { refused: false, honoured: true });
+  assert.deepEqual(evaluateRoutingRows({ attempts: expectedAttempts(loaded, rejection) }), { refused: false, honoured: true });
+  assert.deepEqual(evaluateRoutingRows({ attempts: expectedAttempts(rejection, loaded) }), { refused: false, honoured: true });
   const changed = { ...rejection, after: { ...rejection.after, journal: 1 } };
-  assert.equal(evaluateRoutingRow({ attempt: changed }).honoured, true);
-  assert.equal(evaluateRoutingRow({ attempt: changed }).refused, false);
+  assert.equal(evaluateRoutingRows({ attempts: expectedAttempts(rejection, changed) }).honoured, true);
+});
+
+test('the two routing policies are the product\'s own shape apart from the executable rule', () => {
+  for (const text of [ROUTING_TYPE_POLICY, ROUTING_EXTENSION_POLICY]) {
+    assert.deepEqual(policyShapeProblems(text), []);
+    // The same policy with the executable class is a valid one, so a rejection of the original can only be the routing rule.
+    const asExecutable = JSON.stringify({ ...JSON.parse(text), rows: JSON.parse(text).rows.map((row) => ({ ...row, class: 'executable' })) });
+    assert.deepEqual(policyShapeProblems(asExecutable), []);
+  }
+  assert.deepEqual(JSON.parse(ROUTING_EXTENSION_POLICY).rows, [{ extensions: ['sh'], class: 'generated-heavy' }]);
+  assert.ok(JSON.parse(ROUTING_TYPE_POLICY).rows.every((row) => row.types.length > 0));
+});
+
+test('policyShapeProblems names an unknown field, type or class, as the store\'s deny_unknown_fields would refuse', () => {
+  const policy = (extra, row = { class: 'generated-heavy' }) => JSON.stringify({ schema: 1, outbox: '.omnifrons/outbox', assetRootId: 'main', rows: [row], ...extra });
+  assert.notDeepEqual(policyShapeProblems(policy({ autoApproval: {} })), []);
+  assert.notDeepEqual(policyShapeProblems(policy({}, { class: 'generated-heavy', kind: 'x' })), []);
+  assert.notDeepEqual(policyShapeProblems(policy({}, { types: ['nope'], class: 'generated-heavy' })), []);
+  assert.notDeepEqual(policyShapeProblems(policy({}, { class: 'nope' })), []);
+  assert.notDeepEqual(policyShapeProblems('{'), []);
 });
 
 // -- Handles. --
@@ -210,34 +248,48 @@ test('a reading above the cap is a contradiction whatever else was read', () => 
   assert.equal(evaluateHandleCap({ samples: unreadElsewhere, expectedApprovals: CAP_ENTRY_COUNT }).exceeded, true);
 });
 
+test('a count read after a beyond-cap publication above the cap is a contradiction too', () => {
+  const samples = samplesFor(CAP_ENTRY_COUNT);
+  assert.deepEqual(evaluateHandleCap({ samples, expectedApprovals: CAP_ENTRY_COUNT, afterReadings: [32, 32, 31] }), { exceeded: false, enforced: true });
+  assert.deepEqual(evaluateHandleCap({ samples, expectedApprovals: CAP_ENTRY_COUNT, afterReadings: [32, 33] }), { exceeded: true, enforced: false });
+  // An unread later count neither proves nor contradicts.
+  assert.deepEqual(evaluateHandleCap({ samples, expectedApprovals: CAP_ENTRY_COUNT, afterReadings: [null] }), { exceeded: false, enforced: true });
+  assert.equal(evaluateHandleCap({ samples: null, expectedApprovals: CAP_ENTRY_COUNT, afterReadings: [40] }).exceeded, true);
+});
+
 // -- Entries beyond the cap. --
 
 const candidateRow = (name) => row(0, [name, '40', 'abcd1234', 'pdf', 'generated-heavy', 'unattributed', 'candidate', 'approved 1 — x, asset root main']);
 const beyond = (name, over = {}) => ({ name, before: { read: true, row: candidateRow(name) }, published: { status: 'published', finalCell: 'registered abcd1234', bannerCode: null }, ...over });
 const bothStored = { [capEntryName(33)]: true, [capEntryName(34)]: true };
 
-test('entries beyond the cap are re-opened only when each stayed candidate, was published and is in the stores', () => {
+const EXPECTED_BEYOND = [capEntryName(33), capEntryName(34)];
+
+test('entries beyond the cap are re-opened only when each expected one stayed candidate, was published and is in the stores', () => {
   const entries = [beyond(capEntryName(33)), beyond(capEntryName(34))];
-  assert.deepEqual(evaluateBeyondCap({ entries, targetsInStores: bothStored }), { left: false, reopened: true });
-  assert.equal(evaluateBeyondCap({ entries, targetsInStores: { ...bothStored, [capEntryName(34)]: null } }).reopened, false);
-  assert.equal(evaluateBeyondCap({ entries: [], targetsInStores: bothStored }).reopened, false);
-  assert.equal(evaluateBeyondCap({ entries: null, targetsInStores: bothStored }).reopened, false);
+  assert.deepEqual(evaluateBeyondCap({ entries, targetsInStores: bothStored, expected: EXPECTED_BEYOND }), { left: false, reopened: true });
+  // One entry of two is not the queue the row names.
+  assert.deepEqual(evaluateBeyondCap({ entries: [entries[0]], targetsInStores: bothStored, expected: EXPECTED_BEYOND }), { left: false, reopened: false });
+  assert.equal(evaluateBeyondCap({ entries: [entries[1], entries[1]], targetsInStores: bothStored, expected: EXPECTED_BEYOND }).reopened, false);
+  assert.equal(evaluateBeyondCap({ entries, targetsInStores: { ...bothStored, [capEntryName(34)]: null }, expected: EXPECTED_BEYOND }).reopened, false);
+  assert.equal(evaluateBeyondCap({ entries: [], targetsInStores: bothStored, expected: EXPECTED_BEYOND }).reopened, false);
+  assert.equal(evaluateBeyondCap({ entries: null, targetsInStores: bothStored, expected: EXPECTED_BEYOND }).reopened, false);
 });
 
 test('a beyond-cap row that left candidate, or whose publication was refused, is a contradiction', () => {
   const gone = [beyond(capEntryName(33), { before: { read: true, row: null } }), beyond(capEntryName(34))];
-  assert.deepEqual(evaluateBeyondCap({ entries: gone, targetsInStores: bothStored }), { left: true, reopened: false });
+  assert.deepEqual(evaluateBeyondCap({ entries: gone, targetsInStores: bothStored, expected: EXPECTED_BEYOND }), { left: true, reopened: false });
   const refused = [beyond(capEntryName(33), { published: { status: 'refused', finalCell: null, bannerCode: 'refused' } })];
-  assert.equal(evaluateBeyondCap({ entries: refused, targetsInStores: null }).left, true);
+  assert.equal(evaluateBeyondCap({ entries: refused, targetsInStores: null, expected: EXPECTED_BEYOND }).left, true);
   const other = [beyond(capEntryName(33), { before: { read: true, row: row(0, [capEntryName(33), NULL_FACT, NULL_FACT, NULL_FACT, NULL_FACT, 'unattributed', 'outbox-escape refused', '']) } })];
-  assert.equal(evaluateBeyondCap({ entries: other, targetsInStores: null }).left, true);
+  assert.equal(evaluateBeyondCap({ entries: other, targetsInStores: null, expected: EXPECTED_BEYOND }).left, true);
 });
 
 test('a beyond-cap entry that was not read, or whose publication timed out, is neither proven nor contradicted', () => {
   const unread = [beyond(capEntryName(33), { before: { read: false, row: null } })];
-  assert.deepEqual(evaluateBeyondCap({ entries: unread, targetsInStores: bothStored }), { left: false, reopened: false });
+  assert.deepEqual(evaluateBeyondCap({ entries: unread, targetsInStores: bothStored, expected: EXPECTED_BEYOND }), { left: false, reopened: false });
   const timedOut = [beyond(capEntryName(33), { published: { status: 'publish-timeout', finalCell: null, bannerCode: null } })];
-  assert.deepEqual(evaluateBeyondCap({ entries: timedOut, targetsInStores: bothStored }), { left: false, reopened: false });
+  assert.deepEqual(evaluateBeyondCap({ entries: timedOut, targetsInStores: bothStored, expected: EXPECTED_BEYOND }), { left: false, reopened: false });
 });
 
 // -- The swapped entry's path. --
@@ -255,6 +307,13 @@ test('a path that is no longer the link, or a replacement that moved or changed,
   }
   assert.equal(evaluateSwapPath({ made, after: made, replacement: { ...replacementSame, present: false } }).renamed, true);
   assert.equal(evaluateSwapPath({ made, after: made, replacement: { ...replacementSame, sha256After: 'b'.repeat(64) } }).renamed, true);
+});
+
+test('a path that could not be read is not a path that is gone', () => {
+  for (const after of [{ kind: 'unread' }, null, undefined]) {
+    assert.deepEqual(evaluateSwapPath({ made, after, replacement: replacementSame }), { renamed: false, untouched: false }, JSON.stringify(after));
+  }
+  assert.deepEqual(evaluateSwapPath({ made, after: made, replacement: { present: null, sha256Before: 'a'.repeat(64), sha256After: 'a'.repeat(64) } }), { renamed: false, untouched: false });
 });
 
 test('an unread path or replacement proves nothing', () => {
@@ -363,4 +422,33 @@ test('the plain entries queued past the cap are named in order', () => {
   assert.equal(capEntryName(CAP_ENTRY_COUNT), 'cap-34.pdf');
   assert.ok(CAP_ENTRY_COUNT > HANDLE_CAP);
   assert.deepEqual([DEVICE_ENTRY, SOCKET_ENTRY].map((name) => name.endsWith('.pdf')), [true, true]);
+});
+
+// -- What is printed carries no path. --
+
+const ABSOLUTE_PATH = /(^|[\s"'=:\[,(])\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]/u;
+
+test('statusFacts keeps the declared outbox and whether the lines name the workspace, never a path', () => {
+  const workspace = '/home/runner/work/_temp/vp-s27-root.abc/ws';
+  const lines = { outbox: `outbox: ${workspace}/.omnifrons/outbox (declared .omnifrons/outbox)`, workspace: `Workspace: ${workspace}` };
+  const facts = statusFacts(lines, workspace);
+  assert.deepEqual(facts, { declared: '.omnifrons/outbox', outboxInsideWorkspace: true, workspaceMatches: true });
+  assert.doesNotMatch(JSON.stringify(facts), ABSOLUTE_PATH);
+  const off = statusFacts({ outbox: 'outbox: /elsewhere/x/.omnifrons/outbox (declared .omnifrons/outbox)', workspace: 'Workspace: /elsewhere/x' }, workspace);
+  assert.deepEqual(off, { declared: '.omnifrons/outbox', outboxInsideWorkspace: false, workspaceMatches: false });
+  assert.deepEqual(statusFacts(null, workspace), { declared: null, outboxInsideWorkspace: null, workspaceMatches: null });
+  // A declared part that is itself a path is not printed.
+  assert.equal(statusFacts({ outbox: 'outbox: /a/b (declared /home/runner/x/y)', workspace: 'Workspace: /a' }, '/a').declared, null);
+});
+
+test('linkFacts reports the kind, whether the link names the replacement and whether it lies outside the project, never the target', () => {
+  const replacement = '/home/runner/work/_temp/vp-s27-root.abc/outside/swap-replacement.pdf';
+  const project = '/home/runner/work/_temp/vp-s27-root.abc/ws';
+  const facts = linkFacts({ kind: 'link', target: replacement }, { replacementPath: replacement, projectDir: project });
+  assert.deepEqual(facts, { kind: 'link', targetIsReplacement: true, targetOutsideProject: true });
+  assert.doesNotMatch(JSON.stringify(facts), ABSOLUTE_PATH);
+  assert.deepEqual(linkFacts({ kind: 'link', target: `${project}/x.pdf` }, { replacementPath: replacement, projectDir: project }), { kind: 'link', targetIsReplacement: false, targetOutsideProject: false });
+  assert.deepEqual(linkFacts({ kind: 'file', links: 1 }, { replacementPath: replacement, projectDir: project }), { kind: 'file', targetIsReplacement: null, targetOutsideProject: null });
+  assert.deepEqual(linkFacts({ kind: 'unread' }, { replacementPath: replacement, projectDir: project }), { kind: 'unread', targetIsReplacement: null, targetOutsideProject: null });
+  assert.deepEqual(linkFacts(null, { replacementPath: replacement, projectDir: project }), { kind: null, targetIsReplacement: null, targetOutsideProject: null });
 });

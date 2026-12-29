@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -428,6 +428,125 @@ test('a scenario that never gets past picking the workspace blocks, judges the f
     const facts = factsOf(result.stdout);
     for (const [field, value] of Object.entries(facts)) assert.equal(value, field === 'identity_gated' || field === 'product_closed_at_write', field);
     assert.equal(fake.requests.filter((request) => request.startsWith('DELETE')).length, 1, 'the session is deleted once');
+  } finally {
+    await fake.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// -- Reads that fail are unread, never "absent"; restores run when no `finally` can. --
+
+test('only ENOENT is absent: any other error reading an entry is unread', async () => {
+  const { entryKind, lieUnder, presence } = await import('./vp-s27-scenario.mjs');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'vp-s27-kind-')));
+  try {
+    writeFileSync(join(dir, 'file'), 'x');
+    symlinkSync('target-nowhere', join(dir, 'link'));
+    assert.deepEqual(entryKind(join(dir, 'file')), { kind: 'file', links: 1 });
+    assert.deepEqual(entryKind(join(dir, 'link')), { kind: 'link', target: 'target-nowhere' });
+    assert.deepEqual(entryKind(join(dir, 'missing')), { kind: 'absent' });
+    // A file in the path is ENOTDIR, which is not "nothing there".
+    assert.deepEqual(entryKind(join(dir, 'file', 'below')), { kind: 'unread' });
+    assert.equal(presence(join(dir, 'missing')), false);
+    assert.equal(presence(join(dir, 'file')), true);
+    assert.equal(presence(join(dir, 'file', 'below')), null);
+    assert.equal(lieUnder(join(dir, 'file'), dir), true);
+    assert.equal(lieUnder(join(dir, 'file'), join(dir, 'missing')), null);
+    assert.equal(lieUnder(join(dir, 'file', 'below'), dir), null);
+    if (process.platform === 'linux' && process.getuid?.() !== 0) {
+      mkdirSync(join(dir, 'sealed'));
+      writeFileSync(join(dir, 'sealed', 'inner'), 'x');
+      chmodSync(join(dir, 'sealed'), 0o000);
+      try {
+        assert.deepEqual(entryKind(join(dir, 'sealed', 'inner')), { kind: 'unread' }, 'EACCES is not absence');
+        assert.equal(presence(join(dir, 'sealed', 'inner')), null);
+      } finally {
+        chmodSync(join(dir, 'sealed'), 0o755);
+      }
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pending restores run once, state first, and a failing one does not stop the rest', async () => {
+  const { registerRestore, runRestores } = await import('./vp-s27-scenario.mjs');
+  const calls = [];
+  const forget = registerRestore(() => calls.push('first'));
+  registerRestore(() => {
+    calls.push('second');
+    throw Object.assign(new Error('boom'), { code: 'EIO' });
+  });
+  registerRestore(() => calls.push('third'));
+  forget();
+  runRestores();
+  assert.deepEqual(calls, ['second', 'third']);
+  runRestores();
+  assert.deepEqual(calls, ['second', 'third', 'second'], 'the one that failed stays pending, the ones that ran do not run again');
+});
+
+/** A workspace with every regular entry and a FIFO planted, as the driver leaves it. */
+function plantWorkspace(dir) {
+  const workspace = join(dir, 'ws');
+  const outbox = join(workspace, '.omnifrons', 'outbox');
+  const outside = join(dir, 'outside');
+  mkdirSync(outbox, { recursive: true });
+  mkdirSync(outside);
+  mkdirSync(join(dir, 'data'));
+  writeFileSync(join(outbox, EXEC_SCRIPT), '#!/bin/sh\n');
+  writeFileSync(join(outbox, EXEC_ELF), '\x7fELF');
+  writeFileSync(join(outbox, SWAP_ENTRY), '%PDF-1.7\nswap\n');
+  writeFileSync(join(outbox, DEST_ENTRY), '%PDF-1.7\ndest\n');
+  for (let number = 1; number <= CAP_ENTRY_COUNT; number += 1) writeFileSync(join(outbox, capEntryName(number)), `%PDF-1.7\ncap ${number}\n`);
+  assert.equal(spawnSync('mkfifo', [join(outbox, FIFO_ENTRY)]).status, 0);
+  return { workspace, outside };
+}
+
+/** A WebDriver that creates and deletes a session and never answers anything else. */
+function startHangingWebDriver() {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => {
+      requests.push(`${req.method} ${req.url}`);
+      if ((req.method === 'POST' && req.url === '/session') || req.method === 'DELETE') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ value: req.method === 'POST' ? { sessionId: 'sess-1', capabilities: {} } : null }));
+      }
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolve({ baseUrl: `http://127.0.0.1:${server.address().port}`, requests, close: () => new Promise((done) => server.close(done).closeAllConnections()) });
+    });
+  });
+}
+
+test('a SIGTERM during the session restores the state, prints the folded facts once and exits 143', { ...LINUX_ONLY, timeout: 60_000 }, async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'vp-s27-term-')));
+  const fake = await startHangingWebDriver();
+  try {
+    const { workspace, outside } = plantWorkspace(dir);
+    const child = spawn('node', [join(HERE, 'vp-s27-scenario.mjs'), fake.baseUrl, '/nonexistent/artifact', workspace], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, VP001_S27_OUTSIDE_DIR: outside, VP001_S27_PRODUCT_CLOSED: '1', XDG_DATA_HOME: join(dir, 'data') },
+    });
+    let stdout = '';
+    child.stdout.on('data', (chunk) => (stdout += chunk));
+    const closed = new Promise((resolve) => child.on('close', (status, signal) => resolve({ status, signal })));
+    // The body is running (the session exists) and is stuck on a call nobody answers.
+    for (let waited = 0; !stdout.includes('gate=session-created') && waited < 30_000; waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.ok(stdout.includes('gate=session-created'), stdout);
+    child.kill('SIGTERM');
+    const end = await closed;
+    assert.equal(end.status, 143, JSON.stringify(end));
+    const lines = stdout.split('\n');
+    assert.ok(lines.includes('blocker=terminated: SIGTERM'));
+    const expected = rustFieldNames(readFileSync(DERIVE_SOURCE, 'utf8'), 'OutboxEntryGateObservations');
+    for (const field of expected) assert.equal(lines.filter((line) => line.startsWith(`observation=${field} value=`)).length, 1, `${field} is printed once`);
+    const facts = factsOf(stdout);
+    assert.equal(facts.identity_gated, true);
+    assert.equal(facts.executable_quarantined, false);
   } finally {
     await fake.close();
     rmSync(dir, { recursive: true, force: true });

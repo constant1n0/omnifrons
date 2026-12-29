@@ -36,8 +36,9 @@
 #
 # A device node needs CAP_MKNOD. The product never runs privileged, and this
 # script refuses to run as root; the one privileged act is a single
-# `sudo -n mknod` of the null device's numbers, immediately `chown`ed to the
-# running user so the unprivileged cleanup can remove it. It is attempted only
+# `sudo -n mknod` of the null device's numbers, immediately `chown -h`ed to the
+# running user so the unprivileged cleanup can remove it (the privileged calls
+# are `sudo -n true` as the probe, `sudo -n mknod` and `sudo -n chown -h`). It is attempted only
 # when passwordless sudo is available (a hosted runner has it) and disclosed
 # on a `gate=planted` line either way; with `VP001_S27_DEVICE_NODE=skip` it is
 # never attempted. A leg the script cannot plant (no python3, no sudo, a hard
@@ -254,7 +255,7 @@ plant_device() {
   # The null device's numbers: harmless to open, and never read by the product
   # (a refused entry is never digested). Owned by the running user at once.
   if sudo -n mknod "${outbox_dir}/device-entry.pdf" c 1 3 2>/dev/null \
-    && sudo -n chown "$(id -u):$(id -g)" "${outbox_dir}/device-entry.pdf" 2>/dev/null \
+    && sudo -n chown -h "$(id -u):$(id -g)" "${outbox_dir}/device-entry.pdf" 2>/dev/null \
     && [[ -c "${outbox_dir}/device-entry.pdf" ]]; then
     echo "gate=planted leg=device status=ok privileged=mknod-and-chown-only"
   else

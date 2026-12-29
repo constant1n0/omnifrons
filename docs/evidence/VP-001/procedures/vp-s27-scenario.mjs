@@ -81,12 +81,17 @@ import {
   evaluateExecutables,
   evaluateHandleCap,
   evaluateRefusedEntry,
-  evaluateRoutingRow,
+  evaluateRoutingRows,
   evaluateStores,
   evaluateSwap,
   evaluateSwapPath,
+  linkFacts,
+  policyShapeProblems,
+  ROUTING_EXTENSION_POLICY,
+  ROUTING_TYPE_POLICY,
   rowByDigest,
   sha256Hex,
+  statusFacts,
   targetInStores,
 } from './vp-s27-observations.mjs';
 
@@ -118,19 +123,35 @@ const AGENT_SECTION = "//section[@aria-label='Agent']";
 const APP_IDENTIFIER = 'dev.omnifrons.app';
 const POLICY_PATH = ['.omnifrons', 'asset-policy.json'];
 const VALID_POLICY = '{"schema":1,"outbox":".omnifrons/outbox","assetRootId":"main"}\n';
-/** A routing row for each executable type the classifier recognizes by content, `generated-heavy` for both. */
-const ROUTING_POLICY = `${JSON.stringify({
-  schema: 1,
-  outbox: OUTBOX_DIR,
-  assetRootId: 'main',
-  rows: [
-    { types: ['elf-executable'], class: 'generated-heavy' },
-    { types: ['script'], extensions: ['sh'], class: 'generated-heavy' },
-  ],
-})}\n`;
 const PUBLISHED_CELL = /^(registered|published-local|registration-pending|provider-synced) [0-9a-f]{8}$/u;
 /** The directory inside the workspace the device asset path is pointed at. */
 const DESTINATION_TARGET_DIR = 'vp27-destination-target';
+
+/** The one source of truth for "the product": the driver reads the same variable with the same default. */
+const PRODUCT_COMM = process.env.VP001_S27_PRODUCT_COMM || 'omnifrons-shell';
+
+// State this scenario changes on disk and must put back whatever happens,
+// including a SIGTERM from `timeout` that never lets an async `finally` run:
+// each restore is synchronous and idempotent, registered before the change.
+const pendingRestores = new Set();
+
+/** Registers `restore`; the returned function forgets it once it has run. */
+export function registerRestore(restore) {
+  pendingRestores.add(restore);
+  return () => pendingRestores.delete(restore);
+}
+
+/** Runs every pending restore, state first; a failure is reported and the rest still run. */
+export function runRestores() {
+  for (const restore of [...pendingRestores]) {
+    try {
+      restore();
+      pendingRestores.delete(restore);
+    } catch (error) {
+      emitObservation('restore_failed', `pending reason=${describeFailure(error)}`);
+    }
+  }
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -347,14 +368,14 @@ function namesOrNull(path) {
   }
 }
 
-/** Every process whose `comm` is `omnifrons-shell`, from `/proc`; `null` when `/proc` cannot be listed. */
+/** Every process whose `comm` is the product's (the driver's `VP001_S27_PRODUCT_COMM`, same default), from `/proc`; `null` when `/proc` cannot be listed. */
 function productPids() {
   try {
     return readdirSync('/proc')
       .filter((entry) => /^\d+$/u.test(entry))
       .filter((entry) => {
         try {
-          return readFileSync(`/proc/${entry}/comm`, 'utf8').trim() === 'omnifrons-shell';
+          return readFileSync(`/proc/${entry}/comm`, 'utf8').trim() === PRODUCT_COMM;
         } catch {
           return false;
         }
@@ -393,8 +414,25 @@ function productEntryHandles(outboxPath) {
   return countEntryHandles(targets, outboxPath);
 }
 
-/** What `path` is, without following a link: the kind of file, a link and where it points, or absent. */
-function entryKind(path) {
+/**
+ * Whether `path` exists, without following a link: `true`, `false` only for
+ * ENOENT, and `null` (unread) for any other error.
+ */
+export function presence(path) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (error) {
+    return error?.code === 'ENOENT' ? false : null;
+  }
+}
+
+/**
+ * What `path` is, without following a link: the kind of file, a link and where
+ * it points, `absent` for ENOENT alone, and `unread` for any other error (a
+ * permission or I/O error is no fact about the entry).
+ */
+export function entryKind(path) {
   try {
     const stat = lstatSync(path);
     if (stat.isSymbolicLink()) return { kind: 'link', target: readlinkSync(path) };
@@ -402,8 +440,8 @@ function entryKind(path) {
     if (stat.isSocket()) return { kind: 'socket' };
     if (stat.isCharacterDevice()) return { kind: 'char' };
     return { kind: stat.isFile() ? 'file' : 'other', links: stat.isFile() ? stat.nlink : null };
-  } catch {
-    return { kind: 'absent' };
+  } catch (error) {
+    return { kind: error?.code === 'ENOENT' ? 'absent' : 'unread' };
   }
 }
 
@@ -416,7 +454,7 @@ function bannerFromWatch(watch) {
 }
 
 /** Whether `path` (resolved) lies under `directory` (resolved), by path components; `null` when either cannot be resolved. */
-function lieUnder(path, directory) {
+export function lieUnder(path, directory) {
   try {
     const resolved = realpathSync(path);
     const base = realpathSync(directory);
@@ -430,12 +468,12 @@ function lieUnder(path, directory) {
 function recoveryFacts(appData, workspaceDir, sha256) {
   if (appData === null || typeof sha256 !== 'string') return null;
   const path = join(appData, 'work-area', 'recovery', sha256);
-  const exists = existsSync(path);
+  const exists = presence(path);
   return {
     exists,
-    digest: exists ? sha256OfFileOrNull(path) : null,
-    insideWorkArea: exists ? lieUnder(path, join(appData, 'work-area')) : null,
-    insideProject: exists ? lieUnder(path, workspaceDir) : null,
+    digest: exists === true ? sha256OfFileOrNull(path) : null,
+    insideWorkArea: exists === true ? lieUnder(path, join(appData, 'work-area')) : null,
+    insideProject: exists === true ? lieUnder(path, workspaceDir) : null,
   };
 }
 
@@ -584,9 +622,11 @@ async function attemptPolicy(ctx, { policyText, snapshot }) {
   // after the click keeps these (the reading is never discarded with the
   // step that failed after it), so a change already seen still counts.
   const result = { bannerCode: null, appearances: null, idle: null, statusLine: null, before: null, after: null };
+  let forgetRestore = () => {};
   try {
     if ((await waitListIdle(ctx)) === null) return null;
     result.before = snapshot();
+    forgetRestore = registerRestore(() => writeFileSync(policyPath, VALID_POLICY));
     writeFileSync(policyPath, policyText);
     await ctx.script(INSTALL_BANNER_WATCH_SCRIPT);
     const clicked = await ctx.script(CLICK_BUTTON_SCRIPT, ['List outbox', 'section[aria-label="Agent"]']);
@@ -609,6 +649,7 @@ async function attemptPolicy(ctx, { policyText, snapshot }) {
     // leaves `after` unread while the partial result is kept.
     try {
       writeFileSync(policyPath, VALID_POLICY);
+      forgetRestore();
     } catch (error) {
       emitObservation('restore_failed', `policy reason=${describeFailure(error)}`);
     }
@@ -648,10 +689,10 @@ function judgeAll({ parts, raw, sha, planted, hardLinkPlanted, hardTargetSha, en
     listings: raw.listings,
     executables: execNames.map((name) => ({ name, sha256: sha[name] })),
     targetsInStores: Object.fromEntries(execNames.map((name) => [name, inStores(sha[name])])),
-    present: Object.fromEntries(execNames.map((name) => [name, existsSync(entryPath(name))])),
+    present: Object.fromEntries(execNames.map((name) => [name, presence(entryPath(name))])),
   });
   emitObservation('executables_evaluation', asciiJson(parts.executables));
-  parts.routingRow = evaluateRoutingRow({ attempt: raw.routingAttempt });
+  parts.routingRow = evaluateRoutingRows({ attempts: raw.routingAttempts });
   emitObservation('routing_row_evaluation', asciiJson(parts.routingRow));
 
   for (const leg of NON_REGULAR_LEGS) {
@@ -696,18 +737,18 @@ function judgeAll({ parts, raw, sha, planted, hardLinkPlanted, hardTargetSha, en
   emitObservation('swap_evaluation', asciiJson(parts.swap));
   if (raw.swapMade?.kind === 'link') {
     const after = entryKind(entryPath(SWAP_ENTRY));
-    raw.replacement.present = existsSync(replacementPath);
+    raw.replacement.present = presence(replacementPath);
     raw.replacement.sha256After = sha256OfFileOrNull(replacementPath);
-    emitObservation('swap_path_after', asciiJson({ after, replacementPresent: raw.replacement.present }));
+    emitObservation('swap_path_after', asciiJson({ after: linkFacts(after, { replacementPath, projectDir: workspaceDir }), replacementPresent: raw.replacement.present }));
     parts.swapPath = evaluateSwapPath({ made: raw.swapMade, after, replacement: raw.replacement });
     emitObservation('swap_path_evaluation', asciiJson(parts.swapPath));
   }
 
-  parts.cap = evaluateHandleCap({ samples: raw.samples, expectedApprovals: CAP_ENTRY_COUNT });
+  parts.cap = evaluateHandleCap({ samples: raw.samples, expectedApprovals: CAP_ENTRY_COUNT, afterReadings: raw.afterReadings });
   emitObservation('cap_evaluation', asciiJson(parts.cap));
-  parts.beyondCap = evaluateBeyondCap({ entries: raw.beyondEntries, targetsInStores: Object.fromEntries(raw.beyondEntries.map((entry) => [entry.name, inStores(sha[entry.name])])) });
+  parts.beyondCap = evaluateBeyondCap({ entries: raw.beyondEntries, targetsInStores: Object.fromEntries(raw.beyondEntries.map((entry) => [entry.name, inStores(sha[entry.name])])), expected: [capEntryName(HANDLE_CAP + 1), capEntryName(CAP_ENTRY_COUNT)] });
   emitObservation('beyond_cap_evaluation', asciiJson(parts.beyondCap));
-  parts.destination = evaluateDestination({ published: raw.destPublished, landed: raw.destLanded, entryPresent: existsSync(entryPath(DEST_ENTRY)), targetInStores: inStores(sha[DEST_ENTRY]) });
+  parts.destination = evaluateDestination({ published: raw.destPublished, landed: raw.destLanded, entryPresent: presence(entryPath(DEST_ENTRY)), targetInStores: inStores(sha[DEST_ENTRY]) });
   emitObservation('destination_evaluation', asciiJson(parts.destination));
 }
 
@@ -717,11 +758,11 @@ const DISCLOSURES = [
   ['swap-point', 'the entry path is swapped between the approval (which holds its handle) and the Publish click, not during the copy: the product exposes no hook inside the copy, so this shows the path-identity check and the recovery entry, never a race'],
   ['no-rename-proxy', 'no filesystem operation trace is taken (no tracer is available to an unprivileged product run); "no path-based rename" is read from the swapped path still being the same link and the substituted file being present and unchanged afterwards'],
   ['no-follow-open', 'Linux has a no-follow open (O_NOFOLLOW on the entry, relative to the held directory handle), so the residual-window clause of HAP-001-R19 does not apply on this platform and is not recorded as a leg'],
-  ['device-asset-path', 'no product surface configures the device asset path (it is asset-roots/<id> under the product data directory): the procedure replaces that directory with a link to a directory inside the registered workspace root, restores it afterwards, and reads the product\'s own re-check at publication; this is a disclosed proxy for the reconfiguration the row names'],
-  ['device-node', 'a device node needs CAP_MKNOD: when passwordless sudo is available the driver makes one with a single `sudo -n mknod` of the null device\'s numbers (1, 3), chowned to the running user at once (the gate=planted line says whether it did); the product itself runs unprivileged and never reads from the node'],
+  ['device-asset-path', 'no product surface configures the device asset path (it is asset-roots/<id> under the product data directory, which follows XDG_DATA_HOME and would move the work area with it, so it is not a usable configuration surface for this leg): the procedure replaces that directory with a link to a directory inside the registered workspace root, restores it afterwards, and reads the product\'s own re-check at publication; this is a disclosed proxy for the reconfiguration the row names'],
+  ['device-node', 'a device node needs CAP_MKNOD: when passwordless sudo is available the driver makes one with three privileged calls, `sudo -n true` (the probe), `sudo -n mknod` of the null device\'s numbers (1, 3) and `sudo -n chown -h` to the running user at once (the gate=planted line says whether it did); the product itself runs unprivileged and never reads from the node'],
   ['handle-cap-path', 'the handles counted are those the product holds for approvals made from the whole-outbox listing (counted against the same D22 cap as every run record\'s held candidates); a run-end inventory of proposed entries is not driven here'],
   ['handle-count-source', 'open handles are counted from /proc/<pid>/fd of every omnifrons-shell process, as the descriptors whose target lies below the canonical outbox'],
-  ['extension-only-row', 'a project row that names only an executable extension (no executable type) is not driven: the classifier puts an executable into the executable class before any row is consulted'],
+  ['routing-rows', 'two policies are tried, each as its own reading: rows that name the elf-executable and script types, and a row that names only the sh extension (refused since #372); the product answers outbox-invalid for every policy error, so the rejection is pinned to the routing rule only by the policy texts being the store\'s own shape (a node test mirrors it), not by the banner'],
 ];
 
 const UNOBSERVABLE_LEGS = [
@@ -785,7 +826,8 @@ async function main() {
   const raw = {
     listings: [],
     pageTexts: [],
-    routingAttempt: null,
+    routingAttempts: { types: null, extension: null },
+    afterReadings: [],
     swapMade: null,
     swapAttempt: null,
     replacement: { present: null, sha256Before: null, sha256After: null },
@@ -795,8 +837,36 @@ async function main() {
     destPublished: null,
     destLanded: null,
     recoveryRows: null,
-    published: [],
   };
+
+  const replacementPath = join(outsideDir, 'swap-replacement.pdf');
+  // Files are read here, after every restore, and every judge runs on whatever
+  // was read: an unread part stays "not proven". Once only, whichever exit path
+  // gets here first: the normal end, a throw, or a termination signal.
+  let folded = false;
+  const foldOnce = () => {
+    if (folded) return;
+    folded = true;
+    runRestores();
+    try {
+      judgeAll({ parts, raw, sha, planted, hardLinkPlanted, hardTargetSha, entryPath, workspaceDir, replacementPath });
+    } catch (error) {
+      emitObservation('read_failed', `judge reason=${describeFailure(error)}`);
+    }
+    for (const [key, value] of Object.entries(buildFacts(parts))) emitObservation(key, value);
+    if (blocker !== null) emit('blocker', blocker);
+  };
+  // `timeout` sends SIGTERM and node then dies without running an async
+  // `finally`: these handlers restore the state and print the folded facts
+  // first. The session library's own SIGTERM handler (registered later, so it
+  // runs after this one) closes the session and exits 143; SIGINT is ours.
+  const onTerminate = () => foldOnce();
+  const onInterrupt = () => {
+    foldOnce();
+    process.exit(130);
+  };
+  process.once('SIGTERM', onTerminate);
+  process.once('SIGINT', onInterrupt);
 
   process.exitCode = await runScenarioSession({
     baseUrl,
@@ -832,7 +902,7 @@ async function main() {
           blocker = picked.blocker;
           return;
         }
-        emitObservation('status_lines_after_pick', asciiJson(picked.lines));
+        emitObservation('status_lines_after_pick', asciiJson(statusFacts(picked.lines, workspaceDir)));
         emitObservation('app_data_dir_found', appDataDir() !== null);
 
         // -- Phase 2: the whole-outbox listing. --
@@ -849,13 +919,12 @@ async function main() {
         // -- Phase 3: a synchronized policy that routes executables, then the control. --
         const countRecords = () => catalogRecords(workspaceDir)?.length ?? null;
         const countJournal = () => journalCount(appDataDir());
-        raw.routingAttempt = await attempt('policy-routing-row', () =>
-          attemptPolicy(ctx, {
-            policyText: ROUTING_POLICY,
-            snapshot: () => ({ fingerprint: listingFingerprint(outbox), records: countRecords(), journal: countJournal(), present: existsSync(entryPath(EXEC_SCRIPT)) }),
-          }),
-        );
-        emitObservation('policy_routing_row', asciiJson(raw.routingAttempt));
+        const snapshot = () => ({ fingerprint: listingFingerprint(outbox), records: countRecords(), journal: countJournal(), present: presence(entryPath(EXEC_SCRIPT)) });
+        // Each policy is its own reading, the valid one restored after each.
+        for (const [key, policyText, label] of [['types', ROUTING_TYPE_POLICY, 'policy-routing-types'], ['extension', ROUTING_EXTENSION_POLICY, 'policy-routing-extension']]) {
+          raw.routingAttempts[key] = await attempt(label, () => attemptPolicy(ctx, { policyText, snapshot }));
+          emitObservation(label.replaceAll('-', '_'), asciiJson(raw.routingAttempts[key]));
+        }
         // The valid policy is back (restored by the attempt): a fresh listing is the control.
         await attempt('reload-after-policy', () => refreshPage(baseUrl, sessionId));
         await pollUntil(async () => ((await script(STATUS_LINES_SCRIPT))?.workspace === `Workspace: ${workspaceDir}` ? true : null), STEP_TIMEOUT_MS);
@@ -866,7 +935,6 @@ async function main() {
         const heldSha = sha[SWAP_ENTRY];
         const swapApproved = await attempt('approve-swap', () => approveRow(ctx, { sha256: heldSha }));
         emitObservation('approve_swap', asciiJson({ status: swapApproved?.status ?? null }));
-        const replacementPath = join(outsideDir, 'swap-replacement.pdf');
         if (swapApproved?.status === 'approved') {
           writeFileSync(replacementPath, pdfBytes('swap-replacement'));
           raw.replacement.sha256Before = sha256OfFileOrNull(replacementPath);
@@ -879,7 +947,7 @@ async function main() {
             renameSync(staged, entryPath(SWAP_ENTRY));
             return entryKind(entryPath(SWAP_ENTRY));
           });
-          emitObservation('swap_made', asciiJson(raw.swapMade));
+          emitObservation('swap_made', asciiJson(linkFacts(raw.swapMade, { replacementPath, projectDir: workspaceDir })));
           if (raw.swapMade?.kind === 'link') {
             const transcriptBefore = await attempt('publication-lines-before', () => script(PUBLICATION_LINES_SCRIPT));
             const publishedSwap = await attempt('publish-swap', () => publishRow(ctx, { sha256: heldSha }));
@@ -915,7 +983,9 @@ async function main() {
         // The entries beyond the cap are published first: their handle was released, so each is re-opened.
         for (const entry of raw.beyondEntries) {
           entry.published = await attempt(`publish-${entry.name}`, () => publishRow(ctx, { sha256: sha[entry.name] }));
-          emitObservation('publish_beyond_cap', asciiJson({ name: entry.name, status: entry.published?.status ?? null, finalCell: entry.published?.finalCell ?? null, bannerCode: entry.published?.bannerCode ?? null, handles: productEntryHandles(outboxCanonical) }));
+          const handles = productEntryHandles(outboxCanonical);
+          raw.afterReadings.push(handles);
+          emitObservation('publish_beyond_cap', asciiJson({ name: entry.name, status: entry.published?.status ?? null, finalCell: entry.published?.finalCell ?? null, bannerCode: entry.published?.bannerCode ?? null, handles }));
         }
         // One entry within the cap, a positive control for the stores below.
         const firstName = capEntryName(1);
@@ -939,10 +1009,22 @@ async function main() {
           const target = join(workspaceDir, DESTINATION_TARGET_DIR);
           const aside = `${assetRoot}.vp27-aside`;
           let moved = false;
+          let forgetRestore = () => {};
+          // Synchronous and idempotent, so a SIGTERM can run it too.
+          const restoreAssetRoot = () => {
+            try {
+              unlinkSync(assetRoot);
+            } catch (error) {
+              // Nothing at the path (the link was never made, or it is already gone) is fine.
+              if (error?.code !== 'ENOENT') throw error;
+            }
+            renameSync(aside, assetRoot);
+          };
           try {
             mkdirSync(target);
             renameSync(assetRoot, aside);
             moved = true;
+            forgetRestore = registerRestore(restoreAssetRoot);
             symlinkSync(target, assetRoot);
             emitObservation('device_path_inside_workspace', asciiJson(lieUnder(assetRoot, workspaceDir)));
             raw.destPublished = await attempt('publish-dest', () => publishRow(ctx, { sha256: sha[DEST_ENTRY] }));
@@ -954,13 +1036,8 @@ async function main() {
             // The asset root is restored first and unconditionally.
             if (moved) {
               try {
-                unlinkSync(assetRoot);
-              } catch (error) {
-                // Nothing at the path (the link was never made) is fine; anything else is reported.
-                if (error?.code !== 'ENOENT') emitObservation('restore_failed', `asset-root-unlink reason=${describeFailure(error)}`);
-              }
-              try {
-                renameSync(aside, assetRoot);
+                restoreAssetRoot();
+                forgetRestore();
               } catch (error) {
                 emitObservation('restore_failed', `asset-root reason=${describeFailure(error)}`);
               }
@@ -987,18 +1064,12 @@ async function main() {
         blocker = `unexpected-error: ${describeFailure(error)}`;
         if (process.env.VP001_DEBUG) console.error(error);
       } finally {
-        // Files are read here, after every restore above, and every judge
-        // runs on whatever was read: an unread part stays "not proven".
-        try {
-          judgeAll({ parts, raw, sha, planted, hardLinkPlanted, hardTargetSha, entryPath, workspaceDir, replacementPath: join(outsideDir, 'swap-replacement.pdf') });
-        } catch (error) {
-          emitObservation('read_failed', `judge reason=${describeFailure(error)}`);
-        }
-        for (const [key, value] of Object.entries(buildFacts(parts))) emitObservation(key, value);
-        if (blocker !== null) emit('blocker', blocker);
+        foldOnce();
       }
     },
   });
+  process.off('SIGTERM', onTerminate);
+  process.off('SIGINT', onInterrupt);
 }
 
 // Only run when executed directly, never when imported (Windows CI runs the
