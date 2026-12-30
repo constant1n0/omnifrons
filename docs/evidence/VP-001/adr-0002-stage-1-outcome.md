@@ -79,17 +79,17 @@ Each item names the gap that keeps its scenario from a pass. It closes in one of
 | RM-3 | VP-S12 | No Omnifrons-owned OS credential storage exists; `unprovisioned-secret` covers only the Proton Drive path. |
 | RM-4 | VP-S15 | Subscription is one-shot, with no reconnection or replay, and the packaged build has no flooding kind for the backpressure leg. |
 | RM-5 | VP-S18 | The product keeps no Git-operation log to observe managed Git operations against execution-capable configurations. |
-| RM-6 | VP-S20 | Not run: a VP-001 scenario row requires `build_channel` and `variant_scan`, and no harness for quarantine and executable marking exists yet. |
+| RM-6 | VP-S20 | Not run: the product has no download surface, no mark-of-the-web flag or fallback, and no reveal action, so no leg of the scenario can be driven. |
 
 ### Uncertain rows
 
 | Item | Scenario | What stayed unobservable |
 | --- | --- | --- |
 | RM-7 | VP-S1 | No third-party app surface exists (ADR-0004 defers it), so `third_party_surface_exercised` is false; the surfaces that exist showed no bypass. |
-| RM-8 | VP-S22 | The attachment class of the published artifact. |
+| RM-8 | VP-S22 | The attachment class of the published artifact: no rendered surface names a content class. |
 | RM-9 | VP-S23 | The other registered project and vault, the enforced output-discipline label, the copy-in swap and the one-handle trace. |
-| RM-10 | VP-S25 | The device path change: the product has no relocation detection to observe. |
-| RM-11 | VP-S26 | The pre-planted run-subdirectory legs. |
+| RM-10 | VP-S25 | The device path change: no product surface changes a device asset path, so the procedure moved the directory on disk instead. |
+| RM-11 | VP-S26 | The run-subdirectory path pre-planted as a link and as a file: the product mints the run name at launch, so nothing can be planted at it beforehand. |
 | RM-12 | VP-S27 | The approved executable routing row (the policy refuses executable routing rows at load, by design) and the handle-anchored move (no adapter declares a move mode). |
 | RM-13 | VP-S29 | The three load legs (claude-code, stream-json-cli, pty-cli) showed no loaded-file notice; the switch leg passed. The run used the operator's real HOME, whose configuration reached the harnesses (follow-up #377). |
 
