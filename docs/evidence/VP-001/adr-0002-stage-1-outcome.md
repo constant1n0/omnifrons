@@ -36,7 +36,7 @@ VP-001-BASE-02 (the aws-kernel twin of BASE-03) holds earlier rows that the BASE
 
 ## Evidence matrix
 
-The row named is the latest filed for that scenario on the baseline shown. Rows live in [records.md](records.md).
+The row named is the one from the latest filed run of that scenario on the baseline shown. Rows live in [records.md](records.md).
 
 | Scenario | Row | Baseline | Run | Result | Observed state |
 | --- | --- | --- | --- | --- | --- |
@@ -59,12 +59,12 @@ The row named is the latest filed for that scenario on the baseline shown. Rows 
 | VP-S25 Provider failure and relocation | VP-001-VP-S25-01 | BASE-03 | CI 52266257524 | uncertain | unverified |
 | VP-S26 Launch environment and outbox validity | VP-001-VP-S26-01 | BASE-03 | CI 52141012288 | uncertain | unverified |
 | VP-S27 Executable routing and handle gates | VP-001-VP-S27-01 | BASE-03 | CI 52525556917 | uncertain | unverified |
-| VP-S28 Unmediated producer | VP-001-VP-S28-01 | BASE-03 | CI 52188814101 | pass | unmediated-outputs-verified |
+| VP-S28 Unmediated producer | VP-001-VP-S28-01 | BASE-03 | CI 52167429131 | pass | unmediated-outputs-verified |
 | VP-S29 One definition across adapters and a switch | VP-001-VP-S29-02 | BASE-04 | local-20261229-1 | uncertain | claimed |
 
 Totals: 8 pass, 7 uncertain, 6 not run, 0 fail.
 
-VP-S1-03 corrects VP-S1-01, an earlier run on the same baseline; VP-S1-02 is the later run and is the row this matrix uses. Several pass rows carry disclosed proxies (for example VP-S24's published-local kill and VP-S28's disclosures); the row itself states them.
+For VP-S1, VP-001-VP-S1-03 was filed last but only corrects VP-001-VP-S1-01, from an earlier run; VP-001-VP-S1-02 comes from the later run, so the matrix uses it. All three are uncertain. Several pass rows carry disclosed proxies (for example VP-S24's published-local kill and VP-S28's disclosures); the row itself states them.
 
 ## Remediation items
 
