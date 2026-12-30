@@ -19,7 +19,7 @@ Omnifrons is currently in the design phase. These documents describe target dire
 13. [Heavy-asset publication contract](heavy-asset-publication.md) — artifact classification policy and its owner, per-project and per-device destination mapping, write-side discovery, outbox publication with Context Catalog registration, wrong-root handling, unmediated producers, and storage-plane failure states (HAP-001).
 14. [Update trust architecture](update-trust-architecture.md) — trust roots and online roles, release metadata, freshness, anti-rollback, platform signing, compromise recovery, and app bundle signing (UTA-001).
 15. [Voice interaction contract](voice-interaction-contract.md) — consent, visibility, processing, retention, accessibility, and text fallback for voice interaction (VOC-001).
-16. [Desktop stack verification plan](desktop-stack-verification-plan.md) — pinned per-OS baselines, the scenario catalog, evidence record, exception rule, and cadence for ADR-0002's acceptance gate (VP-001).
+16. [Desktop stack verification plan](desktop-stack-verification-plan.md) — pinned per-OS baselines, the scenario catalog, evidence record, exception rule, and cadence for ADR-0002's acceptance gate (VP-001). The Linux stage's outcome is recorded in [ADR-0002 Stage 1 outcome](evidence/VP-001/adr-0002-stage-1-outcome.md).
 17. [Repository layout](repository-layout.md) — repository skeleton, planned crate map, renderer package, toolchain pins, and CI overview.
 18. [Spike log](spike-log.md) — ADR-0002 implementation spikes: what each slice proves, defers, its IPC contract, and its relationship to VP-001 acceptance evidence.
 19. [ADR index and convention](adr/README.md) — decision status and governance.

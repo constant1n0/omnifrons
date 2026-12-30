@@ -38,6 +38,11 @@ runner Linux fijada. Lo que se ha observado está archivado en
 El registro es de solo añadir: un resultado equivocado se corrige con un
 registro nuevo, nunca editando el anterior. Por eso los fallos siguen ahí.
 
+El resultado de la etapa Linux para ADR-0002 es **corregir**: de los 21
+escenarios exigidos pasan 8, ninguno falla, y el resto queda como tareas de
+corrección en
+[`docs/evidence/VP-001/adr-0002-stage-1-outcome.md`](docs/evidence/VP-001/adr-0002-stage-1-outcome.md).
+
 ## Por dónde entrar
 
 - **Compilar y probar:** [`docs/repository-layout.md`](docs/repository-layout.md),

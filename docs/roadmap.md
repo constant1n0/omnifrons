@@ -79,7 +79,7 @@ The pre-alpha workspace slice ([HTP-001 § Pre-alpha workspace slice](handoff-tr
 - **Markdown diagnostics and Orb hydration.** Outside this slice.
 - **Interruptions.** Prepare, publish, claim, and cleanup end recoverable or explicitly `uncertain` in tests that fail each Git step before or after it runs and lose each journal write. Receive's import ends recoverable or explicitly incomplete in tests that cut it off at the fetch, after the fetch or the pull, at the import's deadline, at the status read after it and at the ledger, and with a Git lock left behind. The switch ends recoverable or explicitly `uncertain` in tests that fail or cut off each step, including a crash after its target started (a durable started mark), and the Switch section lists a pending switch after an app restart so it can be resumed or cancelled. The VP-S17 matrix on packaged builds is still to run.
 - **Blocks.** Dirty submodules (every submodule pointer change blocks for now), nested repositories, LFS pointers and filter attributes, unselected binary files and files over 5 MiB, credential paths and secret-shaped content, and an operation in progress (merge, rebase, cherry-pick, revert, bisect) or a conflicted index are detected and block approval in the tests. Secret detection cannot prove absence.
-- **ADR-0002 outcome.** Outside this slice.
+- **ADR-0002 outcome.** Outside this slice. Stage 1 recorded **remediate** on 2026-12-30 ([ADR-0002 Stage 1 outcome](evidence/VP-001/adr-0002-stage-1-outcome.md)): 8 of the 21 Linux scenarios pass, 7 are uncertain, 6 have no row and none fails. The ADR stays Proposed until the remediation items close and Stage 1 is recorded again.
 
 ### Explicit non-goals
 

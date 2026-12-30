@@ -42,7 +42,7 @@ In scope:
 - the evidence record schema and its storage, signing, support-matrix mapping, and on-failure rules;
 - the bounded exception path, borrowed from GOV-001's own exception registry;
 - the cadence and ownership that trigger a rerun, full or delta;
-- the evidence matrix and accept/remediate/supersede recommendation ADR-0002's gate requires ([Planned verification artifact](adr/0002-desktop-technology-stack.md#planned-verification-artifact));
+- the evidence matrix and accept/remediate/supersede recommendation ADR-0002's gate requires ([Planned verification artifact](adr/0002-desktop-technology-stack.md#planned-verification-artifact)); the Linux stage's is recorded in [ADR-0002 Stage 1 outcome](evidence/VP-001/adr-0002-stage-1-outcome.md);
 - the acceptance evidence — schema, coverage, and disclosed debt — that lets VP-001 itself move past `Draft`.
 
 Out of scope:
@@ -306,7 +306,7 @@ These are the questions this draft proposes a default for without yet closing; t
 
 Debt, not drafted here. This document does not pin the exact OS build, architecture, WebView/runtime, packaging substrate, assistive-technology product, or toolchain version values themselves — each is a field this plan records only at first execution, never a default this draft assumes. The pointer from the target architecture's planned-assurance-artifacts row to this document was added by that table's first `Proposed` revision, accepted with the signed tag `accept/target-architecture/2026-09-05` (GOV-001-R16).
 
-It does not define the CI-runner or manual-execution infrastructure that will actually host a scenario run — that is open decision D2, undecided here. It does not bootstrap the `docs/evidence/VP-001/` directory GOV-001's storage rule requires for this plan's own results — that directory does not yet exist. `docs/evidence/approvals.md`, the append-only approvals file GOV-001 declares a precondition for any `Accepted` transition, including VP-001's own, exists since 2026-09-04 (governance.md § Approval record and repository integrity ("repository's `main` branch is protected")).
+It does not define the CI-runner or manual-execution infrastructure that will actually host a scenario run — that is open decision D2, undecided here. It does not bootstrap the `docs/evidence/VP-001/` directory GOV-001's storage rule requires for this plan's own results; that directory was created with the first Linux baseline and now holds the baselines, scenario records, procedures and the [ADR-0002 Stage 1 outcome](evidence/VP-001/adr-0002-stage-1-outcome.md). `docs/evidence/approvals.md`, the append-only approvals file GOV-001 declares a precondition for any `Accepted` transition, including VP-001's own, exists since 2026-09-04 (governance.md § Approval record and repository integrity ("repository's `main` branch is protected")).
 
 ## Related contracts
 

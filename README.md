@@ -8,7 +8,7 @@ Omnifrons is a planned cross-platform desktop facade for user-installed CLI agen
 
 > **Status:** development-mode spike. A Rust workspace plus a Tauri shell exist: a supervised harness runtime with typed IPC, executable approval, line and PTY adapters, and local publication and recovery surfaces. There is no supported release or installer.
 >
-> Formal verification against the desktop-stack verification plan (VP-001) has begun on a pinned Linux baseline. What that produced is filed in [`docs/evidence/VP-001/`](docs/evidence/VP-001/), failures included: the containment scenario's first completed run recorded a descendant that survived a stop the product had reported as clean, and that record is what drove the fix. The store is append-only, so a wrong result is corrected by a new record rather than an edit.
+> Formal verification against the desktop-stack verification plan (VP-001) has begun on a pinned Linux baseline. What that produced is filed in [`docs/evidence/VP-001/`](docs/evidence/VP-001/), failures included: the containment scenario's first completed run recorded a descendant that survived a stop the product had reported as clean, and that record is what drove the fix. The store is append-only, so a wrong result is corrected by a new record rather than an edit. The Linux stage's outcome for ADR-0002 is recorded as **remediate**: 8 of the 21 required scenarios pass, none fails, and the rest are listed as remediation items in [`docs/evidence/VP-001/adr-0002-stage-1-outcome.md`](docs/evidence/VP-001/adr-0002-stage-1-outcome.md).
 
 ## Reading this repository
 

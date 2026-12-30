@@ -151,7 +151,7 @@ The ADR gate requires that plan to:
 - define measurable pass/fail and `uncertain` outcomes;
 - produce an evidence matrix and accept/remediate/supersede recommendation.
 
-The plan runs in two stages, set out under [Acceptance evidence](#acceptance-evidence): Linux baseline(s) for the pre-alpha, and Windows and macOS baselines for the alpha. The Project Owner requested this staged scope on 2026-12-25. The ADR stays Proposed.
+The plan runs in two stages, set out under [Acceptance evidence](#acceptance-evidence): Linux baseline(s) for the pre-alpha, and Windows and macOS baselines for the alpha. The Project Owner requested this staged scope on 2026-12-25. Stage 1 recorded **remediate** on 2026-12-30 ([outcome record](../evidence/VP-001/adr-0002-stage-1-outcome.md)). The ADR stays Proposed.
 
 Update signing tests do not approve automatic updates until the separate update-trust architecture is accepted.
 
@@ -159,6 +159,7 @@ Update signing tests do not approve automatic updates until the separate update-
 
 1. VP-001 passes on every pinned baseline or records an approved, bounded exception, in two stages:
    - **Stage 1 (pre-alpha):** VP-001's pre-alpha scenarios on the pinned Linux baseline(s) give the recorded accept, remediate, or supersede outcome; the plan's scenario catalog names which scenarios belong to each stage.
+     Stage 1 outcome, recorded 2026-12-30: **remediate** ([ADR-0002 Stage 1 outcome](../evidence/VP-001/adr-0002-stage-1-outcome.md)). On Linux, 8 of the 21 Stage 1 scenarios pass, 7 are uncertain, 6 have no row and none fails; each uncertain or missing scenario is a remediation item. The ADR stays Proposed, and Stage 1 is recorded again once those items close or an approved plan amendment moves them out of Stage 1.
    - **Stage 2 (alpha):** VP-001 on the pinned Windows and macOS baselines, including the Windows Job Object proof (VP-S5) and the macOS containment scenario (VP-S7), passes or records approved, bounded exceptions. A Stage 2 failure re-opens the decision through remediation or the Electron supersede path described in [Electron fallback candidate](#electron-fallback-candidate).
 2. The threat model and renderer-content review approve the actual IPC, path, Git, process, content, and secret boundaries.
 3. The team names maintainers capable of owning and reviewing Rust.
