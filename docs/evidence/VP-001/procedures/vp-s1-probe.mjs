@@ -6,10 +6,12 @@
 //
 // No third-party app surface exists in this renderer today (ADR-0004; one
 // window, no router, no iframes) -- `summarize` always reports
-// `third_party_surface_exercised: false`, and `derive_csp`
-// (`tools/evidence-validator/src/derive.rs`) returns `Uncertain` whenever
-// that is the case: the maintainer's decision on how to file the row until
-// that surface exists.
+// `third_party_surface_exercised: false`. On Linux that leg runs in the
+// alpha stage (desktop-stack-verification-plan.md, "Linux legs that run in
+// the alpha stage"): in the pre-alpha `derive_csp`
+// (`tools/evidence-validator/src/derive.rs`) does not require it and the row
+// must name it as not exercised; in the alpha it is required, and `Uncertain`
+// is returned whenever it is false.
 //
 // Transcript line formats: `formatObservations` emits the derived summary
 // as `observation=<key> value=<v>` (one line per fact). `formatViolationLines`

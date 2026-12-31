@@ -50,6 +50,11 @@
 //     `publish_mode: copy` is driven;
 //   - a leg the procedure could not plant (a device node without
 //     CAP_MKNOD, a socket without python3, a hard link across filesystems).
+// On Linux the approved row and the `move` swap run in the alpha stage
+// (desktop-stack-verification-plan.md, "Linux legs that run in the alpha
+// stage"): in the pre-alpha they are not required and the row must name each
+// as not exercised; in the alpha they are required. An unplanted leg is
+// required in both stages.
 // Disclosed proxies and limits are printed as `observation=disclosure` lines.
 
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';

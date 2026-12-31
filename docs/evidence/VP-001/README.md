@@ -613,7 +613,7 @@ one per field, carry exactly the field names of `tools/evidence-validator`'s
    through.
 
 `derive_launch_environment` is the only place a result exists. `pass` needs every
-proof; `fail` needs a demonstrated contradiction, checked in this order: a
+proof, except the two pre-planted legs below in the pre-alpha stage; `fail` needs a demonstrated contradiction, checked in this order: a
 credential, planted key or secret-shaped name in the child; a run subdirectory
 that fails any of its checks once the report was read; a working directory other
 than the project path once the report was read; a launch that went ahead under an
@@ -621,10 +621,13 @@ invalid outbox; a publication accepted while the work area was inside a
 registered root; an escaped entry that was published or offered as a normal
 candidate. Everything else, including any unread fact, is `uncertain`.
 
-**The legs the product cannot show, reported and never faked** (the row stays
-`uncertain` until a hook exists):
+**The legs the product cannot show, reported and never faked:**
 
-- A symbolic link, then a file, pre-planted at the run subdirectory's path.
+- A symbolic link, then a file, pre-planted at the run subdirectory's path. On
+  Linux this leg runs in the alpha stage
+  ([Linux legs that run in the alpha stage](../../desktop-stack-verification-plan.md#linux-legs-that-run-in-the-alpha-stage)):
+  in the pre-alpha it is not required for `pass` and the row must name it as not
+  exercised; in the alpha it is required.
   The shell mints the name when the launch begins, from the wall clock's seconds
   and nanoseconds and a process-wide sequence (`mint_run_id`,
   `src-tauri/src/outbox_state.rs`), and nothing lets a caller choose or learn it
@@ -1201,8 +1204,13 @@ did not and could not prevent.
 
 **Legs the baseline cannot show, printed as `observation=unobservable_leg value=<leg>
 reason=<why>` before anything else and never faked.** Their proofs are `false` in every
-transcript, so a Pass is not reachable on this baseline and the row stays `uncertain`
-unless a contradiction is demonstrated:
+transcript. On Linux the `enforced` label, the swap during the copy-in and the handle trace
+run in the alpha stage
+([Linux legs that run in the alpha stage](../../desktop-stack-verification-plan.md#linux-legs-that-run-in-the-alpha-stage)):
+in the pre-alpha they are not required for `pass` and the row must name each as not
+exercised; in the alpha they are required. The other project and the vault stay required
+in both stages, so while either is unproven the row stays `uncertain` unless a
+contradiction is demonstrated:
 
 - *Another registered project* (`other_project_case_misplaced`) and *the vault*
   (`vault_case_misplaced`): the wrong-root scan walks the active workspace root only
@@ -1284,9 +1292,10 @@ folded on every exit path.
 - Handle traces are not captured; the "copies from one handle" claim is not observed
   directly. What is observed is the copy's digest against the scan's, and the refusals.
 
-A Pass here would be the Linux packaged-build half of VP-S23 on a baseline that offers a
-second registered project, a vault the scan covers, a `sandbox-enforced` adapter and a hook
-inside the copy-in. This baseline offers none of them: the run shows, at most, the
+An alpha-stage Pass here would be the Linux packaged-build half of VP-S23 on a baseline that
+offers a second registered project, a vault the scan covers, a `sandbox-enforced` adapter and
+a hook inside the copy-in; a pre-alpha Pass needs the first two only. This baseline offers
+none of them: the run shows, at most, the
 in-project cases rendered `misplaced` and unmoved, the three remedies, an ignore rule that
 changed nothing, a publish remedy that copied the scanned bytes, two swaps refused between
 the scan and the remedy, and the `advisory` label with the in-project disclosure; it does
@@ -1416,6 +1425,11 @@ proof is hard-coded `false`, never read):
 - `fifo`, `socket`, `device`, `hard-link`, when the driver could not plant the entry: a device
   node needs `CAP_MKNOD`, a socket needs `python3`, a hard link needs one filesystem.
 
+On Linux the first two legs run in the alpha stage
+([Linux legs that run in the alpha stage](../../desktop-stack-verification-plan.md#linux-legs-that-run-in-the-alpha-stage)):
+in the pre-alpha they are not required for `pass` and the row must name each as not
+exercised; in the alpha they are required. The last one stays required in both stages.
+
 **Disclosures, to be quoted in the filed record** (each is printed as an
 `observation=disclosure` line):
 
@@ -1458,12 +1472,12 @@ proof is hard-coded `false`, never read):
 `hard_link_not_refused`; `swapped_entry_published`; `path_rename_observed`;
 `handle_cap_exceeded`; `beyond_cap_left_candidate`; `invalid_destination_accepted`. Each is
 computed from its own readings and fails the row even when no sibling was read. The
-positive proofs (16) must all be true for a `pass`; with the approved-row and `move` legs
-hard-coded false, a run on this baseline can be at most `uncertain`.
+positive proofs (16) must all be true for a `pass` in the alpha stage; in the pre-alpha the
+approved-row and `move` legs, hard-coded false, are not required (14).
 
-A Pass here would be the Linux packaged-build half of VP-S27 on a baseline that offers an
-approved routing row, an adapter with a handle-anchored `move`, a hook inside the copy and a
-way to configure the device asset path. This baseline offers none of them: the run shows, at
+An alpha-stage Pass here would be the Linux packaged-build half of VP-S27 on a baseline that
+offers an approved routing row, an adapter with a handle-anchored `move`, a hook inside the
+copy and a way to configure the device asset path. This baseline offers none of them: the run shows, at
 most, the executables quarantined with no approval offered, a routing row refused, the three
 non-regular kinds and the hard link refused with nothing digested, a swap refused under
 `copy` with the approved bytes preserved outside the project, the cap held at 32 with the

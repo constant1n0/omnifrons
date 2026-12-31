@@ -34,6 +34,11 @@
 //   the scan and the remedy instead (`leg_route`, a disclosed proxy): the
 //   remedy then meets a link where it expects a regular file, or other bytes
 //   where it expects the digest the scan reported.
+// On Linux the `enforced` label, the copy-in swap and the handle trace run
+// in the alpha stage (desktop-stack-verification-plan.md, "Linux legs that
+// run in the alpha stage"): in the pre-alpha they are not required and the
+// row must name each as not exercised; in the alpha they are required. The
+// other project and the vault are required in both stages.
 //
 // "Tracked" is a fact of the filesystem here: `git ls-files` lists the file
 // (staged, never committed). The product does not consult Git for the scan;

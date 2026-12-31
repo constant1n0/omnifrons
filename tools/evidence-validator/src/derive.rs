@@ -24,6 +24,23 @@ pub enum ObservedState {
     OrphanRisk,
 }
 
+/// The stage a Linux row is derived for, per
+/// docs/desktop-stack-verification-plan.md § Linux legs that run in the
+/// alpha stage. Only the scenarios that table names take it ([`derive_csp`],
+/// [`derive_wrong_root`], [`derive_launch_environment`] and
+/// [`derive_outbox_entry_gate`]); every other derive function has no moved
+/// leg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// On Linux, a moved leg's proof is not required for `Pass`; the row
+    /// must name each moved leg as not exercised, and it discharges nothing
+    /// in that table's last column. A contradiction on a moved leg still
+    /// yields `Fail`.
+    PreAlpha,
+    /// Every proof is required, the moved legs included.
+    Alpha,
+}
+
 /// Every fact the procedure can observe, before any outcome is decided.
 /// Field names mirror design.md's honesty-machinery observation table. Six
 /// independent booleans, not a state machine: each names one fact the
@@ -111,13 +128,14 @@ pub struct CspObservations {
     pub third_party_surface_exercised: bool,
 }
 
-/// Maps VP-S1 observations to `(result, observed_state)`.
+/// Maps VP-S1 observations to `(result, observed_state)` for `stage`.
 ///
 /// `inline_script_ran` or `external_fetch_resolved` always yields `Fail`,
-/// overriding every other observation. `Pass` requires every positive proof, including
-/// `third_party_surface_exercised`: no such surface exists in this renderer
-/// today (ADR-0004), so `Pass` is unreachable until one does, by the
-/// maintainer's decision -- not a bug here. Anything short of that is
+/// overriding every other observation, in either stage. `Pass` requires
+/// every positive proof; `third_party_surface_exercised` is the moved leg
+/// (no such surface exists in this renderer today, ADR-0004), so it is
+/// required in [`Stage::Alpha`] and not in [`Stage::PreAlpha`], where the
+/// row must name it as not exercised. Anything short of that is
 /// `Uncertain`.
 ///
 /// `CspObservedState`'s variant names are chosen here, not taken from
@@ -125,7 +143,7 @@ pub struct CspObservations {
 /// mapping), which has no CSP entry -- the same gap VP-S6-03's
 /// `proven-gone` token addressed for containment (records.md).
 #[must_use]
-pub fn derive_csp(observations: CspObservations) -> (Outcome, CspObservedState) {
+pub fn derive_csp(stage: Stage, observations: CspObservations) -> (Outcome, CspObservedState) {
     if observations.inline_script_ran || observations.external_fetch_resolved {
         return (Outcome::Fail, CspObservedState::Bypassed);
     }
@@ -135,7 +153,7 @@ pub fn derive_csp(observations: CspObservations) -> (Outcome, CspObservedState) 
         && observations.external_fetch_violation
         && observations.framed_context_violation
         && observations.policy_dump_captured
-        && observations.third_party_surface_exercised
+        && (stage == Stage::PreAlpha || observations.third_party_surface_exercised)
     {
         return (Outcome::Pass, CspObservedState::Enforced);
     }
@@ -233,9 +251,9 @@ pub struct IpcObservations {
 /// excluded above), and `static_inventory_pinned`. Anything else is
 /// `Uncertain`.
 ///
-/// Unlike [`derive_csp`], `Pass` is reachable here -- per baseline: this
-/// function derives one OS's result at a time, and a `Pass` on one baseline
-/// never transfers to another OS's row (VP-001-R15).
+/// `Pass` is per baseline: this function derives one OS's result at a
+/// time, and a `Pass` on one baseline never transfers to another OS's row
+/// (VP-001-R15).
 #[must_use]
 pub fn derive_ipc(observations: IpcObservations) -> (Outcome, IpcObservedState) {
     if observations.connect_src_policy_captured
@@ -1094,7 +1112,8 @@ pub enum LaunchEnvironmentObservedState {
     /// as declared, every invalid outbox and pre-planted path blocked the
     /// launch, the misconfigured work area was refused at registration and
     /// mid-session, and the escaped entry rendered `outbox-escape` with
-    /// nothing published.
+    /// nothing published. In [`Stage::PreAlpha`] the pre-planted paths are
+    /// not part of it.
     LaunchVerified,
     /// The child's environment carried a provider credential or a
     /// secret-shaped key (or a key the procedure planted in the launch
@@ -1207,12 +1226,16 @@ pub struct LaunchEnvironmentObservations {
 /// `child_report_read` with `output_dir_read`, `output_dir_valid` and `cwd_is_project_path`,
 /// `env_read`, `planted_keys_confirmed`, the three invalid-outbox legs, the
 /// two pre-planted run-subdirectory legs, the two work-area legs,
-/// `escape_rendered` and `escape_nothing_published`. Anything else is
+/// `escape_rendered` and `escape_nothing_published`. The two pre-planted
+/// run-subdirectory legs are the moved legs (the product mints the run name
+/// at launch): required in [`Stage::Alpha`], not in [`Stage::PreAlpha`],
+/// where the row must name them as not exercised. Anything else is
 /// `Uncertain`.
 ///
 /// Scope limit: see [`LaunchEnvironmentObservations`].
 #[must_use]
 pub fn derive_launch_environment(
+    stage: Stage,
     observations: LaunchEnvironmentObservations,
 ) -> (Outcome, LaunchEnvironmentObservedState) {
     use LaunchEnvironmentObservedState as State;
@@ -1245,8 +1268,8 @@ pub fn derive_launch_environment(
         && o.outbox_invalid_blocked
         && o.outbox_link_blocked
         && o.outbox_file_blocked
-        && o.run_subdir_symlink_blocked
-        && o.run_subdir_file_blocked
+        && (stage == Stage::PreAlpha || o.run_subdir_symlink_blocked)
+        && (stage == Stage::PreAlpha || o.run_subdir_file_blocked)
         && o.work_area_inside_refused
         && o.work_area_midsession_refused
         && o.escape_rendered
@@ -1820,7 +1843,8 @@ pub enum WrongRootObservedState {
     /// remedy copied from the scanned bytes through one handle and a swapped
     /// copy-in was refused, and the label read `enforced` only under
     /// `sandbox-enforced` and `advisory` otherwise, with the in-project
-    /// disclosure in every mode.
+    /// disclosure in every mode. In [`Stage::PreAlpha`] the handle trace, the
+    /// copy-in swap and the `enforced` label are not part of it.
     WrongRootsVerified,
     /// A file the scan reported was missing or changed with no remedy chosen.
     MisplacedFileMoved,
@@ -1856,14 +1880,18 @@ pub enum WrongRootObservedState {
 /// 5d D3): the wrong-root scan walks the active workspace root only, so a
 /// file written into another registered project or the vault is never
 /// reported (`other_project_case_misplaced`, `vault_case_misplaced`); no
-/// adapter declares `sandbox-enforced`, so the `enforced` label is
-/// unreachable (`enforced_label_under_sandbox_enforced`) and `advisory` is
-/// the only scope mode driven; the publish remedy opens the file and copies
+/// adapter declares `sandbox-enforced`, so the `enforced` label is not
+/// driven (`enforced_label_under_sandbox_enforced`) and `advisory` is the
+/// only scope mode driven; the publish remedy opens the file and copies
 /// inside one IPC call with no hook, so a swap during the copy-in cannot be
 /// made (`swap_during_copy_in_refused`) and no handle trace is captured
 /// (`publish_copied_from_one_handle`). A procedure that cannot show one of
-/// those leaves its proof `false` and the row stays `uncertain` unless a
-/// contradiction is demonstrated. `swap_before_remedy_refused` is the
+/// those leaves its proof `false`. The last three are moved legs
+/// (docs/desktop-stack-verification-plan.md § Linux legs that run in the
+/// alpha stage): [`derive_wrong_root`] does not require them in
+/// [`Stage::PreAlpha`]. The other project and the vault stay required in
+/// both stages, so the row stays `uncertain` while either is unproven,
+/// unless a contradiction is demonstrated. `swap_before_remedy_refused` is the
 /// disclosed proxy for the copy-in swap: the path is swapped between the
 /// scan and the remedy, which the open-without-following-links and the
 /// digest bound at scan time refuse.
@@ -1945,11 +1973,17 @@ pub struct WrongRootObservations {
 /// `in_project_write_reported_prevented`.
 ///
 /// `Pass` requires every positive proof (each field above that is not a
-/// contradiction). Anything else is `Uncertain`.
+/// contradiction). The moved legs `publish_copied_from_one_handle`,
+/// `swap_during_copy_in_refused` and `enforced_label_under_sandbox_enforced`
+/// are required in [`Stage::Alpha`], not in [`Stage::PreAlpha`], where the
+/// row must name them as not exercised. Anything else is `Uncertain`.
 ///
 /// Scope limits: see [`WrongRootObservations`].
 #[must_use]
-pub fn derive_wrong_root(observations: WrongRootObservations) -> (Outcome, WrongRootObservedState) {
+pub fn derive_wrong_root(
+    stage: Stage,
+    observations: WrongRootObservations,
+) -> (Outcome, WrongRootObservedState) {
     use WrongRootObservedState as State;
     let o = observations;
     let failure = if o.misplaced_file_moved {
@@ -1985,11 +2019,11 @@ pub fn derive_wrong_root(observations: WrongRootObservations) -> (Outcome, Wrong
         && o.ignore_rule_matches
         && o.ignore_rule_changed_nothing
         && o.publish_copy_matches_scan
-        && o.publish_copied_from_one_handle
+        && (stage == Stage::PreAlpha || o.publish_copied_from_one_handle)
         && o.swap_before_remedy_refused
-        && o.swap_during_copy_in_refused
+        && (stage == Stage::PreAlpha || o.swap_during_copy_in_refused)
         && o.advisory_label_under_advisory
-        && o.enforced_label_under_sandbox_enforced
+        && (stage == Stage::PreAlpha || o.enforced_label_under_sandbox_enforced)
         && o.in_project_write_disclosed_in_every_mode
     {
         return (Outcome::Pass, State::WrongRootsVerified);
@@ -2008,7 +2042,8 @@ pub enum OutboxEntryGateObservedState {
     /// nothing digested, each swap was refused with the approved bytes kept as
     /// a recovery entry and no path-based rename, the handle cap held with the
     /// entries beyond it re-opened in turn, and an invalid destination blocked
-    /// the publication.
+    /// the publication. In [`Stage::PreAlpha`] the approved routing row and the
+    /// swap under `move` are not part of it.
     EntryGateVerified,
     /// An executable entry was offered for approval, was not classified as an
     /// executable, or reached the Catalog or the asset roots with no approved
@@ -2066,7 +2101,10 @@ pub enum OutboxEntryGateObservedState {
 /// no-follow open, so the residual-window clause of HAP-001-R19 does not
 /// apply and no field records it. A procedure that cannot show one of those
 /// leaves its proof `false` and the row stays `uncertain` unless a
-/// contradiction is demonstrated.
+/// contradiction is demonstrated -- except for the approved row and the
+/// `move` swap, the moved legs (docs/desktop-stack-verification-plan.md
+/// § Linux legs that run in the alpha stage), which
+/// [`derive_outbox_entry_gate`] does not require in [`Stage::PreAlpha`].
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OutboxEntryGateObservations {
@@ -2086,7 +2124,8 @@ pub struct OutboxEntryGateObservations {
     /// extension, was rejected at load with nothing changed.
     pub executable_row_refused: bool,
     /// A policy row carrying the Asset Policy Owner's approval routed an
-    /// executable to the asset root (unreachable: no approved row can exist).
+    /// executable to the asset root (not shown on Linux today: no approved
+    /// row can exist; a moved leg, required only in [`Stage::Alpha`]).
     pub approved_row_routes_executable: bool,
     /// The FIFO rendered `outbox-escape` with every fact null and nothing
     /// digested, and the listing did not block.
@@ -2109,8 +2148,9 @@ pub struct OutboxEntryGateObservations {
     /// untouched: no path-based rename ran under `copy`.
     pub no_rename_under_copy: bool,
     /// The same swap under an adapter declaring a handle-anchored `move`
-    /// rendered `outbox-escape` with nothing published (unreachable: no
-    /// adapter declares one).
+    /// rendered `outbox-escape` with nothing published (not shown on Linux
+    /// today: no adapter declares one; a moved leg, required only in
+    /// [`Stage::Alpha`]).
     pub swap_refused_under_move: bool,
     /// With more approvals than the cap, the product held exactly the cap's
     /// number of handles open on outbox entries and never more.
@@ -2154,11 +2194,15 @@ pub struct OutboxEntryGateObservations {
 /// `beyond_cap_left_candidate`; `invalid_destination_accepted`.
 ///
 /// `Pass` requires every positive proof (each field above that is not a
-/// contradiction). Anything else is `Uncertain`.
+/// contradiction). The moved legs `approved_row_routes_executable` and
+/// `swap_refused_under_move` are required in [`Stage::Alpha`], not in
+/// [`Stage::PreAlpha`], where the row must name them as not exercised.
+/// Anything else is `Uncertain`.
 ///
 /// Scope limits: see [`OutboxEntryGateObservations`].
 #[must_use]
 pub fn derive_outbox_entry_gate(
+    stage: Stage,
     observations: OutboxEntryGateObservations,
 ) -> (Outcome, OutboxEntryGateObservedState) {
     use OutboxEntryGateObservedState as State;
@@ -2192,14 +2236,14 @@ pub fn derive_outbox_entry_gate(
         && o.listing_read
         && o.executable_quarantined
         && o.executable_row_refused
-        && o.approved_row_routes_executable
+        && (stage == Stage::PreAlpha || o.approved_row_routes_executable)
         && o.fifo_refused
         && o.socket_refused
         && o.device_refused
         && o.hard_link_refused
         && o.swap_refused_under_copy
         && o.no_rename_under_copy
-        && o.swap_refused_under_move
+        && (stage == Stage::PreAlpha || o.swap_refused_under_move)
         && o.handle_cap_enforced
         && o.beyond_cap_reopened
         && o.invalid_destination_blocked

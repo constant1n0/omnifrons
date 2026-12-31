@@ -40,8 +40,11 @@
 //   nanoseconds and a process-wide sequence (`mint_run_id`,
 //   src-tauri/src/outbox_state.rs), so no path can be named before the
 //   launch that creates it, and there is no hook to choose it;
-//   `run_subdir_symlink_blocked` and `run_subdir_file_blocked` stay false
-//   and the row stays uncertain.
+//   `run_subdir_symlink_blocked` and `run_subdir_file_blocked` stay false.
+//   On Linux this leg runs in the alpha stage
+//   (desktop-stack-verification-plan.md, "Linux legs that run in the alpha
+//   stage"): in the pre-alpha it is not required and the row must name it
+//   as not exercised; in the alpha it is required.
 //
 // Invoked as `node vp-s26-scenario.mjs <baseUrl> <applicationPath>
 // <fixturePath> <rootDir>` by `vp-s26-linux.sh`, after its AV1/AV2 gate,

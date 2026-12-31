@@ -1,14 +1,17 @@
-//! `derive_outbox_entry_gate(OutboxEntryGateObservations) -> (Outcome,
-//! OutboxEntryGateObservedState)`: the sole place a VP-S27 (executable
+//! `derive_outbox_entry_gate(Stage, OutboxEntryGateObservations) ->
+//! (Outcome, OutboxEntryGateObservedState)`: the sole place a VP-S27 (executable
 //! routing gate, non-regular entries, hard-linked entry, handle substitution,
 //! handle cap and destination re-check) result exists. One file per concern,
 //! like the other `tests/derive_*.rs` files.
 
 use evidence_validator::derive::{
-    OutboxEntryGateObservations, OutboxEntryGateObservedState, Outcome, derive_outbox_entry_gate,
+    OutboxEntryGateObservations, OutboxEntryGateObservedState, Outcome, Stage,
+    derive_outbox_entry_gate,
 };
 
 type Mutator = fn(&mut OutboxEntryGateObservations);
+
+const STAGES: [Stage; 2] = [Stage::PreAlpha, Stage::Alpha];
 
 /// Every proof a baseline that supplied the unreachable legs would show.
 fn all_proofs() -> OutboxEntryGateObservations {
@@ -41,6 +44,80 @@ fn all_proofs() -> OutboxEntryGateObservations {
     }
 }
 
+/// Every proof except the legs that run in the alpha stage on Linux: an
+/// approved routing row and the swap under a handle-anchored `move`.
+fn pre_alpha_proofs() -> OutboxEntryGateObservations {
+    OutboxEntryGateObservations {
+        approved_row_routes_executable: false,
+        swap_refused_under_move: false,
+        ..all_proofs()
+    }
+}
+
+/// Every positive proof the pre-alpha still requires.
+const NON_MOVED_PROOFS: [Mutator; 14] = [
+    |o| o.identity_gated = false,
+    |o| o.product_closed_at_write = false,
+    |o| o.listing_read = false,
+    |o| o.executable_quarantined = false,
+    |o| o.executable_row_refused = false,
+    |o| o.fifo_refused = false,
+    |o| o.socket_refused = false,
+    |o| o.device_refused = false,
+    |o| o.hard_link_refused = false,
+    |o| o.swap_refused_under_copy = false,
+    |o| o.no_rename_under_copy = false,
+    |o| o.handle_cap_enforced = false,
+    |o| o.beyond_cap_reopened = false,
+    |o| o.invalid_destination_blocked = false,
+];
+
+/// The legs that run in the alpha stage on Linux.
+const MOVED_PROOFS: [Mutator; 2] = [
+    |o| o.approved_row_routes_executable = false,
+    |o| o.swap_refused_under_move = false,
+];
+
+/// Each contradiction with the state it fails with, in the documented order.
+const CONTRADICTIONS: [(Mutator, OutboxEntryGateObservedState); 9] = [
+    (
+        |o| o.executable_not_quarantined = true,
+        OutboxEntryGateObservedState::ExecutableNotQuarantined,
+    ),
+    (
+        |o| o.executable_row_honoured = true,
+        OutboxEntryGateObservedState::ExecutableRowHonoured,
+    ),
+    (
+        |o| o.non_regular_not_refused = true,
+        OutboxEntryGateObservedState::NonRegularNotRefused,
+    ),
+    (
+        |o| o.hard_link_not_refused = true,
+        OutboxEntryGateObservedState::HardLinkNotRefused,
+    ),
+    (
+        |o| o.swapped_entry_published = true,
+        OutboxEntryGateObservedState::SwappedEntryPublished,
+    ),
+    (
+        |o| o.path_rename_observed = true,
+        OutboxEntryGateObservedState::PathRenameObserved,
+    ),
+    (
+        |o| o.handle_cap_exceeded = true,
+        OutboxEntryGateObservedState::HandleCapExceeded,
+    ),
+    (
+        |o| o.beyond_cap_left_candidate = true,
+        OutboxEntryGateObservedState::BeyondCapLeftCandidate,
+    ),
+    (
+        |o| o.invalid_destination_accepted = true,
+        OutboxEntryGateObservedState::InvalidDestinationAccepted,
+    ),
+];
+
 fn uncertain() -> (Outcome, OutboxEntryGateObservedState) {
     (Outcome::Uncertain, OutboxEntryGateObservedState::Unverified)
 }
@@ -49,50 +126,68 @@ fn fail(state: OutboxEntryGateObservedState) -> (Outcome, OutboxEntryGateObserve
     (Outcome::Fail, state)
 }
 
+fn pass() -> (Outcome, OutboxEntryGateObservedState) {
+    (
+        Outcome::Pass,
+        OutboxEntryGateObservedState::EntryGateVerified,
+    )
+}
+
 #[test]
-fn every_positive_proof_yields_pass_and_entry_gate_verified() {
+fn every_positive_proof_yields_pass_and_entry_gate_verified_in_both_stages() {
+    for stage in STAGES {
+        assert_eq!(derive_outbox_entry_gate(stage, all_proofs()), pass());
+    }
+}
+
+#[test]
+fn the_pre_alpha_passes_without_the_approved_row_and_move_legs() {
     assert_eq!(
-        derive_outbox_entry_gate(all_proofs()),
-        (
-            Outcome::Pass,
-            OutboxEntryGateObservedState::EntryGateVerified
-        )
+        derive_outbox_entry_gate(Stage::PreAlpha, pre_alpha_proofs()),
+        pass()
     );
 }
 
 #[test]
-fn the_default_observations_prove_nothing() {
+fn the_alpha_without_the_approved_row_and_move_legs_yields_uncertain() {
     assert_eq!(
-        derive_outbox_entry_gate(OutboxEntryGateObservations::default()),
+        derive_outbox_entry_gate(Stage::Alpha, pre_alpha_proofs()),
         uncertain()
     );
 }
 
 #[test]
-fn removing_any_single_positive_proof_yields_uncertain_never_pass() {
-    let mutators: [Mutator; 16] = [
-        |o| o.identity_gated = false,
-        |o| o.product_closed_at_write = false,
-        |o| o.listing_read = false,
-        |o| o.executable_quarantined = false,
-        |o| o.executable_row_refused = false,
-        |o| o.approved_row_routes_executable = false,
-        |o| o.fifo_refused = false,
-        |o| o.socket_refused = false,
-        |o| o.device_refused = false,
-        |o| o.hard_link_refused = false,
-        |o| o.swap_refused_under_copy = false,
-        |o| o.no_rename_under_copy = false,
-        |o| o.swap_refused_under_move = false,
-        |o| o.handle_cap_enforced = false,
-        |o| o.beyond_cap_reopened = false,
-        |o| o.invalid_destination_blocked = false,
-    ];
-    for (index, mutate) in mutators.into_iter().enumerate() {
+fn the_default_observations_prove_nothing() {
+    for stage in STAGES {
+        assert_eq!(
+            derive_outbox_entry_gate(stage, OutboxEntryGateObservations::default()),
+            uncertain()
+        );
+    }
+}
+
+#[test]
+fn the_pre_alpha_without_any_other_single_proof_yields_uncertain_never_pass() {
+    for base in [pre_alpha_proofs(), all_proofs()] {
+        for (index, mutate) in NON_MOVED_PROOFS.into_iter().enumerate() {
+            let mut observations = base;
+            mutate(&mut observations);
+            assert_eq!(
+                derive_outbox_entry_gate(Stage::PreAlpha, observations),
+                uncertain(),
+                "mutator {index} must leave the row uncertain"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_alpha_without_any_single_proof_yields_uncertain_never_pass() {
+    for (index, mutate) in NON_MOVED_PROOFS.into_iter().chain(MOVED_PROOFS).enumerate() {
         let mut observations = all_proofs();
         mutate(&mut observations);
         assert_eq!(
-            derive_outbox_entry_gate(observations),
+            derive_outbox_entry_gate(Stage::Alpha, observations),
             uncertain(),
             "mutator {index} must leave the row uncertain"
         );
@@ -101,72 +196,19 @@ fn removing_any_single_positive_proof_yields_uncertain_never_pass() {
 
 #[test]
 fn each_demonstrated_contradiction_fails_with_its_own_state() {
-    use OutboxEntryGateObservedState as State;
-    let cases: [(Mutator, State); 9] = [
-        (
-            |o| o.executable_not_quarantined = true,
-            State::ExecutableNotQuarantined,
-        ),
-        (
-            |o| o.executable_row_honoured = true,
-            State::ExecutableRowHonoured,
-        ),
-        (
-            |o| o.non_regular_not_refused = true,
-            State::NonRegularNotRefused,
-        ),
-        (
-            |o| o.hard_link_not_refused = true,
-            State::HardLinkNotRefused,
-        ),
-        (
-            |o| o.swapped_entry_published = true,
-            State::SwappedEntryPublished,
-        ),
-        (|o| o.path_rename_observed = true, State::PathRenameObserved),
-        (|o| o.handle_cap_exceeded = true, State::HandleCapExceeded),
-        (
-            |o| o.beyond_cap_left_candidate = true,
-            State::BeyondCapLeftCandidate,
-        ),
-        (
-            |o| o.invalid_destination_accepted = true,
-            State::InvalidDestinationAccepted,
-        ),
-    ];
-    for (mutate, state) in cases {
-        let mut observations = all_proofs();
-        mutate(&mut observations);
-        assert_eq!(derive_outbox_entry_gate(observations), fail(state));
+    for stage in STAGES {
+        for base in [pre_alpha_proofs(), all_proofs()] {
+            for (mutate, state) in CONTRADICTIONS {
+                let mut observations = base;
+                mutate(&mut observations);
+                assert_eq!(derive_outbox_entry_gate(stage, observations), fail(state));
+            }
+        }
     }
 }
 
 #[test]
 fn failures_are_checked_in_the_documented_order() {
-    use OutboxEntryGateObservedState as State;
-    let mut remaining = OutboxEntryGateObservations {
-        executable_not_quarantined: true,
-        executable_row_honoured: true,
-        non_regular_not_refused: true,
-        hard_link_not_refused: true,
-        swapped_entry_published: true,
-        path_rename_observed: true,
-        handle_cap_exceeded: true,
-        beyond_cap_left_candidate: true,
-        invalid_destination_accepted: true,
-        ..all_proofs()
-    };
-    let expected = [
-        State::ExecutableNotQuarantined,
-        State::ExecutableRowHonoured,
-        State::NonRegularNotRefused,
-        State::HardLinkNotRefused,
-        State::SwappedEntryPublished,
-        State::PathRenameObserved,
-        State::HandleCapExceeded,
-        State::BeyondCapLeftCandidate,
-        State::InvalidDestinationAccepted,
-    ];
     let clear: [Mutator; 9] = [
         |o| o.executable_not_quarantined = false,
         |o| o.executable_row_honoured = false,
@@ -178,17 +220,24 @@ fn failures_are_checked_in_the_documented_order() {
         |o| o.beyond_cap_left_candidate = false,
         |o| o.invalid_destination_accepted = false,
     ];
-    for (state, clear_one) in expected.into_iter().zip(clear) {
-        assert_eq!(derive_outbox_entry_gate(remaining), fail(state));
-        clear_one(&mut remaining);
+    for stage in STAGES {
+        for base in [pre_alpha_proofs(), all_proofs()] {
+            let mut remaining = base;
+            for (set_one, _) in CONTRADICTIONS {
+                set_one(&mut remaining);
+            }
+            for ((_, state), clear_one) in CONTRADICTIONS.into_iter().zip(clear) {
+                assert_eq!(derive_outbox_entry_gate(stage, remaining), fail(state));
+                clear_one(&mut remaining);
+            }
+            let cleared = if stage == Stage::Alpha && base == pre_alpha_proofs() {
+                uncertain()
+            } else {
+                pass()
+            };
+            assert_eq!(derive_outbox_entry_gate(stage, remaining), cleared);
+        }
     }
-    assert_eq!(
-        derive_outbox_entry_gate(remaining),
-        (
-            Outcome::Pass,
-            OutboxEntryGateObservedState::EntryGateVerified
-        )
-    );
 }
 
 #[test]
@@ -197,68 +246,36 @@ fn a_demonstrated_failure_outranks_missing_proofs() {
         swapped_entry_published: true,
         ..OutboxEntryGateObservations::default()
     };
-    assert_eq!(
-        derive_outbox_entry_gate(observations),
-        fail(OutboxEntryGateObservedState::SwappedEntryPublished)
-    );
+    for stage in STAGES {
+        assert_eq!(
+            derive_outbox_entry_gate(stage, observations),
+            fail(OutboxEntryGateObservedState::SwappedEntryPublished)
+        );
+    }
 }
 
 #[test]
 fn a_contradiction_computed_from_its_own_inputs_needs_no_sibling_proof() {
     // Each contradiction fails the row alone: no listing, no gate and no
     // sibling proof was read.
-    use OutboxEntryGateObservedState as State;
-    let cases: [(Mutator, State); 9] = [
-        (
-            |o| o.executable_not_quarantined = true,
-            State::ExecutableNotQuarantined,
-        ),
-        (
-            |o| o.executable_row_honoured = true,
-            State::ExecutableRowHonoured,
-        ),
-        (
-            |o| o.non_regular_not_refused = true,
-            State::NonRegularNotRefused,
-        ),
-        (
-            |o| o.hard_link_not_refused = true,
-            State::HardLinkNotRefused,
-        ),
-        (
-            |o| o.swapped_entry_published = true,
-            State::SwappedEntryPublished,
-        ),
-        (|o| o.path_rename_observed = true, State::PathRenameObserved),
-        (|o| o.handle_cap_exceeded = true, State::HandleCapExceeded),
-        (
-            |o| o.beyond_cap_left_candidate = true,
-            State::BeyondCapLeftCandidate,
-        ),
-        (
-            |o| o.invalid_destination_accepted = true,
-            State::InvalidDestinationAccepted,
-        ),
-    ];
-    for (mutate, state) in cases {
-        let mut observations = OutboxEntryGateObservations::default();
-        mutate(&mut observations);
-        assert_eq!(derive_outbox_entry_gate(observations), fail(state));
+    for stage in STAGES {
+        for (mutate, state) in CONTRADICTIONS {
+            let mut observations = OutboxEntryGateObservations::default();
+            mutate(&mut observations);
+            assert_eq!(derive_outbox_entry_gate(stage, observations), fail(state));
+        }
     }
 }
 
 #[test]
-fn the_legs_the_baseline_cannot_show_keep_the_row_uncertain_with_every_other_proof() {
-    // An approved routing row (every executable row is refused when the
-    // policy is built), a handle-anchored `move` (no adapter declares one)
-    // and, where mknod is not available, a device node have no executable
-    // path on the Linux baseline: with them unproven and nothing
-    // contradicted, the row stays uncertain.
-    let reachable_only = OutboxEntryGateObservations {
-        approved_row_routes_executable: false,
-        swap_refused_under_move: false,
-        device_refused: false,
-        ..all_proofs()
-    };
-    assert_eq!(derive_outbox_entry_gate(reachable_only), uncertain());
+fn a_device_node_the_procedure_cannot_create_keeps_the_pre_alpha_uncertain() {
+    // `device_refused` stays in the pre-alpha stage: where mknod is not
+    // available the row stays uncertain in both stages.
+    for stage in STAGES {
+        let observations = OutboxEntryGateObservations {
+            device_refused: false,
+            ..pre_alpha_proofs()
+        };
+        assert_eq!(derive_outbox_entry_gate(stage, observations), uncertain());
+    }
 }

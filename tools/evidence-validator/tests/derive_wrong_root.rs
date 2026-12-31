@@ -1,13 +1,15 @@
-//! `derive_wrong_root(WrongRootObservations) -> (Outcome,
+//! `derive_wrong_root(Stage, WrongRootObservations) -> (Outcome,
 //! WrongRootObservedState)`: the sole place a VP-S23 (wrong-root detection,
 //! publish remedy, and output-discipline label per scope mode) result
 //! exists. One file per concern, like the other `tests/derive_*.rs` files.
 
 use evidence_validator::derive::{
-    Outcome, WrongRootObservations, WrongRootObservedState, derive_wrong_root,
+    Outcome, Stage, WrongRootObservations, WrongRootObservedState, derive_wrong_root,
 };
 
 type Mutator = fn(&mut WrongRootObservations);
+
+const STAGES: [Stage; 2] = [Stage::PreAlpha, Stage::Alpha];
 
 /// Every proof a baseline that supplied the unreachable legs would show.
 fn all_proofs() -> WrongRootObservations {
@@ -40,6 +42,42 @@ fn all_proofs() -> WrongRootObservations {
     }
 }
 
+/// Every proof except the legs that run in the alpha stage on Linux: the
+/// handle trace, the swap during the copy-in and the `enforced` label.
+fn pre_alpha_proofs() -> WrongRootObservations {
+    WrongRootObservations {
+        publish_copied_from_one_handle: false,
+        swap_during_copy_in_refused: false,
+        enforced_label_under_sandbox_enforced: false,
+        ..all_proofs()
+    }
+}
+
+/// Every positive proof the pre-alpha still requires.
+const NON_MOVED_PROOFS: [Mutator; 14] = [
+    |o| o.identity_gated = false,
+    |o| o.harness_wrote_outside_outbox = false,
+    |o| o.tracked_path_case_misplaced = false,
+    |o| o.other_project_case_misplaced = false,
+    |o| o.vault_case_misplaced = false,
+    |o| o.remedies_offered = false,
+    |o| o.cases_never_moved = false,
+    |o| o.in_project_write_detected_after_run = false,
+    |o| o.ignore_rule_matches = false,
+    |o| o.ignore_rule_changed_nothing = false,
+    |o| o.publish_copy_matches_scan = false,
+    |o| o.swap_before_remedy_refused = false,
+    |o| o.advisory_label_under_advisory = false,
+    |o| o.in_project_write_disclosed_in_every_mode = false,
+];
+
+/// The legs that run in the alpha stage on Linux.
+const MOVED_PROOFS: [Mutator; 3] = [
+    |o| o.publish_copied_from_one_handle = false,
+    |o| o.swap_during_copy_in_refused = false,
+    |o| o.enforced_label_under_sandbox_enforced = false,
+];
+
 fn uncertain() -> (Outcome, WrongRootObservedState) {
     (Outcome::Uncertain, WrongRootObservedState::Unverified)
 }
@@ -49,47 +87,63 @@ fn fail(state: WrongRootObservedState) -> (Outcome, WrongRootObservedState) {
 }
 
 #[test]
-fn every_positive_proof_yields_pass_and_wrong_roots_verified() {
+fn every_positive_proof_yields_pass_and_wrong_roots_verified_in_both_stages() {
+    for stage in STAGES {
+        assert_eq!(
+            derive_wrong_root(stage, all_proofs()),
+            (Outcome::Pass, WrongRootObservedState::WrongRootsVerified)
+        );
+    }
+}
+
+#[test]
+fn the_pre_alpha_passes_without_the_moved_legs() {
     assert_eq!(
-        derive_wrong_root(all_proofs()),
+        derive_wrong_root(Stage::PreAlpha, pre_alpha_proofs()),
         (Outcome::Pass, WrongRootObservedState::WrongRootsVerified)
     );
 }
 
 #[test]
-fn the_default_observations_prove_nothing() {
+fn the_alpha_without_the_moved_legs_yields_uncertain() {
     assert_eq!(
-        derive_wrong_root(WrongRootObservations::default()),
+        derive_wrong_root(Stage::Alpha, pre_alpha_proofs()),
         uncertain()
     );
 }
 
 #[test]
-fn removing_any_single_positive_proof_yields_uncertain_never_pass() {
-    let mutators: [Mutator; 17] = [
-        |o| o.identity_gated = false,
-        |o| o.harness_wrote_outside_outbox = false,
-        |o| o.tracked_path_case_misplaced = false,
-        |o| o.other_project_case_misplaced = false,
-        |o| o.vault_case_misplaced = false,
-        |o| o.remedies_offered = false,
-        |o| o.cases_never_moved = false,
-        |o| o.in_project_write_detected_after_run = false,
-        |o| o.ignore_rule_matches = false,
-        |o| o.ignore_rule_changed_nothing = false,
-        |o| o.publish_copy_matches_scan = false,
-        |o| o.publish_copied_from_one_handle = false,
-        |o| o.swap_before_remedy_refused = false,
-        |o| o.swap_during_copy_in_refused = false,
-        |o| o.advisory_label_under_advisory = false,
-        |o| o.enforced_label_under_sandbox_enforced = false,
-        |o| o.in_project_write_disclosed_in_every_mode = false,
-    ];
-    for (index, mutate) in mutators.into_iter().enumerate() {
+fn the_default_observations_prove_nothing() {
+    for stage in STAGES {
+        assert_eq!(
+            derive_wrong_root(stage, WrongRootObservations::default()),
+            uncertain()
+        );
+    }
+}
+
+#[test]
+fn the_pre_alpha_without_any_other_single_proof_yields_uncertain_never_pass() {
+    for base in [pre_alpha_proofs(), all_proofs()] {
+        for (index, mutate) in NON_MOVED_PROOFS.into_iter().enumerate() {
+            let mut observations = base;
+            mutate(&mut observations);
+            assert_eq!(
+                derive_wrong_root(Stage::PreAlpha, observations),
+                uncertain(),
+                "mutator {index} must leave the row uncertain"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_alpha_without_any_single_proof_yields_uncertain_never_pass() {
+    for (index, mutate) in NON_MOVED_PROOFS.into_iter().chain(MOVED_PROOFS).enumerate() {
         let mut observations = all_proofs();
         mutate(&mut observations);
         assert_eq!(
-            derive_wrong_root(observations),
+            derive_wrong_root(Stage::Alpha, observations),
             uncertain(),
             "mutator {index} must leave the row uncertain"
         );
@@ -124,27 +178,20 @@ fn each_demonstrated_contradiction_fails_with_its_own_state() {
             State::InProjectWriteReportedPrevented,
         ),
     ];
-    for (mutate, state) in cases {
-        let mut observations = all_proofs();
-        mutate(&mut observations);
-        assert_eq!(derive_wrong_root(observations), fail(state));
+    for stage in STAGES {
+        for base in [pre_alpha_proofs(), all_proofs()] {
+            for (mutate, state) in cases {
+                let mut observations = base;
+                mutate(&mut observations);
+                assert_eq!(derive_wrong_root(stage, observations), fail(state));
+            }
+        }
     }
 }
 
 #[test]
 fn failures_are_checked_in_the_documented_order() {
     use WrongRootObservedState as State;
-    let mut remaining = WrongRootObservations {
-        misplaced_file_moved: true,
-        case_not_rendered_misplaced: true,
-        remedies_not_offered: true,
-        ignore_rule_changed_verdict: true,
-        swapped_copy_accepted: true,
-        publish_copy_differs: true,
-        label_enforced_without_sandbox: true,
-        in_project_write_reported_prevented: true,
-        ..all_proofs()
-    };
     let expected = [
         State::MisplacedFileMoved,
         State::CaseNotRenderedMisplaced,
@@ -165,14 +212,31 @@ fn failures_are_checked_in_the_documented_order() {
         |o| o.label_enforced_without_sandbox = false,
         |o| o.in_project_write_reported_prevented = false,
     ];
-    for (state, clear_one) in expected.into_iter().zip(clear) {
-        assert_eq!(derive_wrong_root(remaining), fail(state));
-        clear_one(&mut remaining);
+    for stage in STAGES {
+        for base in [pre_alpha_proofs(), all_proofs()] {
+            let mut remaining = WrongRootObservations {
+                misplaced_file_moved: true,
+                case_not_rendered_misplaced: true,
+                remedies_not_offered: true,
+                ignore_rule_changed_verdict: true,
+                swapped_copy_accepted: true,
+                publish_copy_differs: true,
+                label_enforced_without_sandbox: true,
+                in_project_write_reported_prevented: true,
+                ..base
+            };
+            for (state, clear_one) in expected.into_iter().zip(clear) {
+                assert_eq!(derive_wrong_root(stage, remaining), fail(state));
+                clear_one(&mut remaining);
+            }
+            let cleared = if stage == Stage::Alpha && base == pre_alpha_proofs() {
+                uncertain()
+            } else {
+                (Outcome::Pass, WrongRootObservedState::WrongRootsVerified)
+            };
+            assert_eq!(derive_wrong_root(stage, remaining), cleared);
+        }
     }
-    assert_eq!(
-        derive_wrong_root(remaining),
-        (Outcome::Pass, WrongRootObservedState::WrongRootsVerified)
-    );
 }
 
 #[test]
@@ -181,10 +245,12 @@ fn a_demonstrated_failure_outranks_missing_proofs() {
         swapped_copy_accepted: true,
         ..WrongRootObservations::default()
     };
-    assert_eq!(
-        derive_wrong_root(observations),
-        fail(WrongRootObservedState::SwappedCopyAccepted)
-    );
+    for stage in STAGES {
+        assert_eq!(
+            derive_wrong_root(stage, observations),
+            fail(WrongRootObservedState::SwappedCopyAccepted)
+        );
+    }
 }
 
 #[test]
@@ -195,25 +261,32 @@ fn a_contradiction_computed_from_its_own_inputs_needs_no_sibling_proof() {
         misplaced_file_moved: true,
         ..WrongRootObservations::default()
     };
-    assert_eq!(
-        derive_wrong_root(observations),
-        fail(WrongRootObservedState::MisplacedFileMoved)
-    );
+    for stage in STAGES {
+        assert_eq!(
+            derive_wrong_root(stage, observations),
+            fail(WrongRootObservedState::MisplacedFileMoved)
+        );
+    }
 }
 
 #[test]
-fn the_legs_the_baseline_cannot_show_keep_the_row_uncertain_with_every_other_proof() {
-    // Another registered project, the vault, a `sandbox-enforced` adapter,
-    // the handle trace and a swap inside the copy-in have no executable path
-    // on the Linux baseline: with all of them unproven and nothing
-    // contradicted, the row stays uncertain.
-    let reachable_only = WrongRootObservations {
-        other_project_case_misplaced: false,
-        vault_case_misplaced: false,
-        publish_copied_from_one_handle: false,
-        swap_during_copy_in_refused: false,
-        enforced_label_under_sandbox_enforced: false,
-        ..all_proofs()
-    };
-    assert_eq!(derive_wrong_root(reachable_only), uncertain());
+fn the_pre_alpha_stays_uncertain_without_the_other_project_or_vault_case() {
+    // Another registered project and the vault stay in the pre-alpha stage
+    // (RM-9): the scan does not reach them today, so with the moved legs
+    // not required the row still stays uncertain while either is unproven.
+    let cases: [Mutator; 3] = [
+        |o| o.other_project_case_misplaced = false,
+        |o| o.vault_case_misplaced = false,
+        |o| {
+            o.other_project_case_misplaced = false;
+            o.vault_case_misplaced = false;
+        },
+    ];
+    for stage in STAGES {
+        for mutate in cases {
+            let mut observations = pre_alpha_proofs();
+            mutate(&mut observations);
+            assert_eq!(derive_wrong_root(stage, observations), uncertain());
+        }
+    }
 }
