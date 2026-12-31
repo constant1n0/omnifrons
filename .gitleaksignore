@@ -2,3 +2,5 @@
 # planted environment-key NAMES only. The planted values are fake and never
 # reach the transcript; gitleaks reads the quoted names as a generic API key.
 docs/evidence/VP-001/artifacts/vp-001-run-52141012288-vp-s26-transcript.txt:generic-api-key:22
+# The same line of run 52983985685's VP-S26 transcript, for the same reason.
+docs/evidence/VP-001/artifacts/vp-001-run-52983985685-vp-s26-transcript.txt:generic-api-key:22

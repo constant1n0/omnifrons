@@ -3586,3 +3586,432 @@ skill `release-notes` kept), the operator's hook output became
 `<redacted: operator hook output>`, and the account e-mail in the Antigravity banner
 became `<account>`. The raw logs stay local and are never committed. The redaction did
 not change any observation: the same results were derived from the raw copies first.
+
+## VP-001 VP-S1 scenario -- run 52983985685 (2026-12-31)
+
+A pre-alpha (Stage 1) row. VP-S1 ran against the packaged AppImage on the pinned
+Linux baseline VP-001-BASE-03, through `vp-s1-linux.sh`, with the probe
+`vp-s1-probe.mjs` run inside the renderer through WebDriver, as for VP-001-VP-S1-02.
+The result is derived under
+[Linux legs that run in the alpha stage](../../desktop-stack-verification-plan.md#linux-legs-that-run-in-the-alpha-stage):
+on Linux the third-party app surface runs in the alpha stage, so `derive_csp` with
+`Stage::PreAlpha` does not require `third_party_surface_exercised` for a `Pass`. It
+yields `(Pass, Enforced)`, and that `pass` covers the remaining legs only.
+
+**Leg not exercised.** The third-party app surface. The transcript prints
+`observation=third_party_surface_exercised value=false`. The plan gives the reason:
+the renderer has no such surface, and the app integration surface is an internal
+contract (ADR-0004). The row discharges nothing in that table's last column:
+RCS-001-R13 and VP-001-R11 stay undischarged for a third-party app surface.
+
+**Not a correction.** This row does not correct VP-001-VP-S1-02 (`uncertain`), the
+row the Stage 1 matrix uses, nor VP-001-VP-S1-01 or its correction VP-001-VP-S1-03.
+They stay as filed. The rule changed after them: the stage-aware derive rules
+landed on main f5d7a54 (PR #381), and the plan changes a result only through a new
+row. Run 52970197315 was also run and is not filed: its Ubuntu job ran on kernel
+7.0.0-1018-aws (VP-001-BASE-02), not on this row's baseline.
+
+Run 52983985685 (workflow_dispatch with `vp001_scenario: true` on `main`, head
+f5d7a54 `f5d7a54adeb2c66c500661e0147dbc97b5e75ca9`, created 2026-12-31T14:43:08Z, a
+single attempt, `run_attempt` 1; the Ubuntu, Windows and macOS packaging jobs all
+concluded success) ran on the VP-001-BASE-03 environment: the Ubuntu job
+(`package (ubuntu-24.04)`) log's Ubuntu 24.04.5, kernel 7.0.0-1020-azure,
+libwebkit2gtk-4.1-0 2.52.6-0ubuntu0.24.04.2, git 2.56.1, image ubuntu-24.04
+20261129.29.1, provisioner 20261111.635, runner 2.338.2, rustc 1.98.1, node 22.23.2,
+pnpm 11.25.0, tauri 2.11.5, @tauri-apps/cli 2.11.4, tauri-action action-v1.0.0 and
+tauri-driver 2.0.6 all equal the baseline's. The AppImage digest, gated by AV1 in
+every transcript below
+(`c12a4fc6a1e148403830d3006fffd8ef6a2d3e57a13480270af5fd0fd2950bae`, the Ubuntu job's
+own digest line for `Omnifrons_0.1.0_amd64.AppImage`), equals `build_channel_digest`
+and `exercised_artifact_digest`; AV2's `variant_scan` is `absent`. The retained
+feasibility transcript (`vp-001-run-52983985685-feasibility-transcript.txt`) carries
+`gate=av1-digest-match` after the connection-refused preamble described below.
+Retained transcripts have `/tmp/tmp.*/squashfs-root` redacted to
+`<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
+
+What the pass covers, on the one renderer surface that exists: the document's
+scheme was `tauri:`; no CSP `<meta>` element was present; a policy dump was
+captured, and it carries thirteen directives that equal `src-tauri/tauri.conf.json`'s
+`app.security.csp` at this head directive for directive, except `script-src`, which
+reads `'self' 'self' '<hash>'`, the repeated source expression both earlier VP-S1
+rows recorded (the hash differs from VP-001-VP-S1-02's). `connect-src` reads `ipc:`
+alone, where VP-001-VP-S1-02's dump read `ipc: http://ipc.localhost`; at this head
+the configuration reads `ipc:`. Three `securitypolicyviolation` events were captured,
+one per attempt, in the order the probe issues them: index 0 `script-src-elem` /
+blockedURI `"inline"`, index 1 `connect-src` / blockedURI `"https://vp-s1.invalid/"`,
+index 2 `frame-src` / blockedURI `"https://vp-s1.invalid"`. Each is
+`disposition="enforce"`, and each `originalPolicy` is byte-identical to the
+`policy_dump` value. The inline script did not run, the fetch settled
+`rejected:TypeError`, the frame was left holding `about:blank`, and
+`violation_count` is 3.
+
+Disclosures carried over from VP-001-VP-S1-02, each checked against this run's
+transcript:
+
+- `sourceFile`, `lineNumber` and `sample` are empty (`""`, `0`, `""`) on all three
+  events, so the attribution of an event to an attempt rests on `effectiveDirective`
+  and `blockedURI` alone.
+- The fetch's own rejection cannot be attributed: a `connect-src` block and the
+  reserved `.invalid` host never resolving both settle with the same `TypeError`.
+  The row rests on the `connect-src` event at index 1, whose `blockedURI` is the
+  fetch's own URL.
+- The policy's delivery path is not observed: no `<meta>` element was present, and
+  the run did not capture a response header.
+- Both retained transcripts open with `Error serving connection: ... client error
+  (Connect)` and a `Connection refused` cause: `tauri-driver` serving a request and
+  failing to connect to the upstream it proxies to (`with-webdriver.sh` starts it
+  with `--native-driver`). It precedes the first gate and is not part of the
+  scenario.
+- `identity_gated` is derived, not printed: `gate=av1-digest-match` and
+  `gate=av2-variant-scan-absent` both precede `gate=session-created`. The feasibility
+  gate (`gate=f1-session-created`) and its own `gate=session-closed` appear in the
+  VP-S1 transcript because `vp-s1-linux.sh` runs `vp-s6-linux.sh
+  --mode=feasibility-check` itself; the separately retained feasibility transcript is
+  the workflow's own earlier feasibility step, a distinct session gated against the
+  same digest.
+
+`observed_state: enforced` names the state `derive_csp`'s `Pass` branch returns
+(`CspObservedState::Enforced`). It does not name the third-party app surface, which
+this row does not show.
+
+Each `evidence_artifact` digest below is the SHA-256 of the retained, redacted file
+at the path it names, the file in this repository, not the CI artifact entry it was
+copied from.
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S1-04 |
+| `kind` | scenario |
+| `scenario_id` | VP-S1 |
+| `baseline_id` | VP-001-BASE-03 |
+| `result` | pass |
+| `observed_state` | enforced |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | c12a4fc6a1e148403830d3006fffd8ef6a2d3e57a13480270af5fd0fd2950bae |
+| `exercised_artifact_digest` | c12a4fc6a1e148403830d3006fffd8ef6a2d3e57a13480270af5fd0fd2950bae |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s1-linux.sh |
+| `legs_not_exercised` | the third-party app surface -- `observation=third_party_surface_exercised value=false`; the renderer has no such surface (ADR-0004); leaves RCS-001-R13 and VP-001-R11 for a third-party app surface undischarged |
+| `blocker` | none -- the scenario ran to completion and every `derive_csp` `Pass` proof that the pre-alpha stage requires was observed |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the scenario session |
+| `location_scheme_is_app_protocol` | true (`tauri:`) |
+| `inline_script_violation` | true |
+| `inline_script_ran` | false |
+| `external_fetch_violation` | true |
+| `external_fetch_resolved` | false (settled `rejected:TypeError`; a `connect-src` violation event was captured at index 1) |
+| `framed_context_violation` | true |
+| `policy_dump_captured` | true |
+| `third_party_surface_exercised` | false -- not exercised: a moved leg in the pre-alpha stage |
+| `meta_csp_present` | false -- recorded, not part of the outcome |
+| `violation_count` | 3 |
+| `run_date` | 2026-12-31 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true) on main, run 52983985685, head f5d7a54, attempt 1: Ubuntu, Windows and macOS packaging all success |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-31 |
+| `evidence_artifact` | f9810bd3b6a20ea08afdbcfa6395cf540bf9cc9acf02f7c50e3e78a0f6f2cbeb -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52983985685-vp-s1-transcript.txt`, copied from run 52983985685's `vp-001-transcripts` artifact entry `vp-001-vp-s1-transcript.txt` |
+| `feasibility_evidence_artifact` | 640c252b0d95ea7071d0225bea0fe70a377f591713de1833e4895262df86077e -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52983985685-feasibility-transcript.txt`, copied from run 52983985685's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+
+## VP-001 VP-S26 scenario -- run 52983985685 (2026-12-31)
+
+A pre-alpha (Stage 1) row. VP-S26 (launch environment, credential invisibility,
+outbox validity, exclusive run-subdirectory creation, product work area and outbox
+escape) ran through `vp-s26-linux.sh` with the `tools/vp-outbox-agent` fixture, on
+Linux baseline VP-001-BASE-03 only; the Windows ACL and junction halves are alpha
+criteria. The result is derived under
+[Linux legs that run in the alpha stage](../../desktop-stack-verification-plan.md#linux-legs-that-run-in-the-alpha-stage):
+on Linux the pre-planted run-subdirectory legs run in the alpha stage, so
+`derive_launch_environment` with `Stage::PreAlpha` does not require
+`run_subdir_symlink_blocked` or `run_subdir_file_blocked` for a `Pass`. It yields
+`(Pass, LaunchVerified)`, and that `pass` covers the remaining legs only.
+
+**Legs not exercised.** A symbolic link, then a file, pre-planted at the run
+subdirectory's path. The transcript prints
+`observation=unobservable_leg value=run-subdirectory-preplanted-symlink` and
+`...-preplanted-file`, both
+`reason=the-shell-mints-the-run-name-from-the-clock-and-a-sequence-and-no-hook-names-it-before-the-launch`,
+and both proofs as `false`. The plan gives the same reason: the product mints the
+run name at launch, so the path is not known beforehand. The row discharges nothing
+in that table's last column: HAP-001-R10 stays undischarged for a pre-existing
+path.
+
+**Not a correction.** This row does not correct VP-001-VP-S26-01 (`uncertain`); it
+stays as filed. The rule changed after it: the stage-aware derive rules landed on
+main f5d7a54 (PR #381), and the plan changes a result only through a new row. Run
+52970197315 was also run and is not filed: its Ubuntu job ran on kernel
+7.0.0-1018-aws (VP-001-BASE-02), not on this row's baseline.
+
+Run 52983985685 (workflow_dispatch with `vp001_scenario: true` on `main`, head
+f5d7a54 `f5d7a54adeb2c66c500661e0147dbc97b5e75ca9`, created 2026-12-31T14:43:08Z, a
+single attempt, `run_attempt` 1; the Ubuntu, Windows and macOS packaging jobs all
+concluded success) ran on the VP-001-BASE-03 environment: the Ubuntu job
+(`package (ubuntu-24.04)`) log's Ubuntu 24.04.5, kernel 7.0.0-1020-azure,
+libwebkit2gtk-4.1-0 2.52.6-0ubuntu0.24.04.2, git 2.56.1, image ubuntu-24.04
+20261129.29.1, provisioner 20261111.635, runner 2.338.2, rustc 1.98.1, node 22.23.2,
+pnpm 11.25.0, tauri 2.11.5, @tauri-apps/cli 2.11.4, tauri-action action-v1.0.0 and
+tauri-driver 2.0.6 all equal the baseline's. The AppImage digest, gated by AV1 in
+every transcript below
+(`c12a4fc6a1e148403830d3006fffd8ef6a2d3e57a13480270af5fd0fd2950bae`, the Ubuntu job's
+own digest line for `Omnifrons_0.1.0_amd64.AppImage`), equals `build_channel_digest`
+and `exercised_artifact_digest`; AV2's `variant_scan` is `absent`. The retained
+feasibility transcript (`vp-001-run-52983985685-feasibility-transcript.txt`, shared
+with the VP-S1 and VP-S27 rows of this run) carries `gate=av1-digest-match`.
+Retained transcripts have `/tmp/tmp.*/squashfs-root` redacted to
+`<extract-dir>/squashfs-root`, as earlier rows did. This transcript also printed
+runner paths in its workspace, status-line, child-report and outbox-link readings;
+they are redacted to the same kind of neutral placeholder: the runner's temp
+directory to `<runner-temp>` and the `mktemp` directory holding the outside target
+to `<tmp-dir>`. Nothing else was changed. VP-001-VP-S26-01's retained transcript
+kept those paths. The redaction changes no `observation=<fact> value=true|false`
+line, and `derive_launch_environment` gives the same result on the retained file as
+on the CI copy.
+
+What the pass covers. The child's report was read: its environment keys were
+`HOME`, `LANG`, `OMNIFRONS_OUTPUT_DIR` and `PATH`, its working directory the project
+path (`ws-main`), and `OMNIFRONS_OUTPUT_DIR` named `run-1798730198-113606344-1`
+directly under `ws-main/.omnifrons/outbox`, existing, a real directory, mode 700,
+with no entries; the shell side's `lstat` read the same (`isDir` true, `isSymlink`
+false, `modeOctal` 700). The three planted keys were confirmed in the launch
+environment (`planted_keys_confirmed value=true`, `app_environments_scanned
+value=4`) and absent from the child (`credentialInChild` false, `offending` empty).
+An invalid outbox declaration, an outbox that is a link and an outbox that is a
+regular file each blocked the launch with `outbox-unavailable`, one banner
+appearance, no child report, an unchanged outbox fingerprint and `started` false.
+The work area inside the registered root and the root registered mid-session over a
+valid work area each answered `work-area-invalid` with `publishReady` false and
+`accepted` false. The swapped entry rendered `outbox-escape refused` and nothing of
+it was published (`escape_state` `nothingPublished` true;
+`escape_target_digest_matches_manifest value=true`).
+
+Reading notes carried over from VP-001-VP-S26-01, each checked against this run:
+
+- Every invalid-outbox launch shows `outbox-unavailable` in the banner (prepare
+  failures and policy-load failures both map there); `outbox-invalid` appears only
+  in the Outbox status line. Both tokens are accepted by the row's wording.
+- The planted keys (`ANTHROPIC_API_KEY`, `VP_S26_PLANTED_KEY`,
+  `VP_S26_PLANTED_PLAIN`) carry an obviously fake value and are exported only in the
+  scenario step's subshell (the Ubuntu job log shows the step). The child report
+  lists key names only, never values.
+- The work area is placed inside the registered root: the step exports
+  `XDG_DATA_HOME=<root>/data` before `with-webdriver.sh` starts tauri-driver
+  (`workAreaBase` is `<root>/data`), and the product shows `work area invalid`.
+- The control entry `ok.pdf` is published before the escape check
+  (`work_area_control` `published` true), so the Catalog and asset-root reads free
+  of the escaped entry are not vacuous (`escape_store_reads` `journalLines` 5,
+  `catalogLines` 1, `assetRootCopies` 1).
+- The transcript opens with an Openbox menu warning, `gate=wm-ready` and the
+  connection-refused preamble (`tauri-driver` failing to connect to its upstream);
+  all precede the first gate and are not part of the scenario.
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S26-02 |
+| `kind` | scenario |
+| `scenario_id` | VP-S26 |
+| `baseline_id` | VP-001-BASE-03 |
+| `result` | pass |
+| `observed_state` | launch-verified |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | c12a4fc6a1e148403830d3006fffd8ef6a2d3e57a13480270af5fd0fd2950bae |
+| `exercised_artifact_digest` | c12a4fc6a1e148403830d3006fffd8ef6a2d3e57a13480270af5fd0fd2950bae |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s26-linux.sh |
+| `legs_not_exercised` | a symbolic link, then a file, pre-planted at the run subdirectory's path -- `observation=unobservable_leg value=run-subdirectory-preplanted-symlink` and `...-preplanted-file`; the product mints the run name at launch, so the path is not known beforehand; leaves HAP-001-R10 for a pre-existing path undischarged |
+| `blocker` | none -- the scenario ran to completion and every `derive_launch_environment` `Pass` proof that the pre-alpha stage requires was observed |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the scenario session was created; printed as `observation=identity_gated value=true` |
+| `child_report_read` | true -- `observation=child_report` carries the key names, working directory and run subdirectory; `child_checks` `read` true |
+| `output_dir_read` | true -- the child's own account (`entries` 0, `modeOctal` 700) and the shell side's `lstat` (`shell_side_run_subdirectory` `isDir` true, `isSymlink` false, `modeOctal` 700) were both read |
+| `output_dir_valid` | true -- `OMNIFRONS_OUTPUT_DIR` named `run-1798730198-113606344-1` directly under `.omnifrons/outbox`, existing, a real directory, mode 700 (`child_checks` `outputDirValid` true) |
+| `cwd_is_project_path` | true -- the child's `cwd` equals the project path (`child_checks` `cwdIsProject` true) |
+| `env_read` | true -- `child_checks` `envRead` true |
+| `planted_keys_confirmed` | true -- `observation=planted_keys_confirmed value=true` (`app_environments_scanned value=4`) |
+| `credential_in_child` | false -- `credentialInChild` false, `offending` empty |
+| `outbox_invalid_blocked` | true -- `launch_invalid_declaration` blocked with `outbox-unavailable`, `started` false |
+| `outbox_link_blocked` | true -- `launch_outbox_link` blocked with `outbox-unavailable`, `started` false |
+| `outbox_file_blocked` | true -- `launch_outbox_file` blocked with `outbox-unavailable`, `started` false |
+| `run_subdir_symlink_blocked` | false -- not exercised: a moved leg in the pre-alpha stage (`unobservable_leg value=run-subdirectory-preplanted-symlink`) |
+| `run_subdir_file_blocked` | false -- not exercised: a moved leg in the pre-alpha stage (`unobservable_leg value=run-subdirectory-preplanted-file`) |
+| `blocked_launch_started` | false -- no blocked launch produced a child report |
+| `work_area_inside_refused` | true -- `work_area_inside` `bannerCode` `work-area-invalid`, `publishReady` false, `refused` true |
+| `work_area_midsession_refused` | true -- `work_area_midsession` `bannerCode` `work-area-invalid`, `publishReady` false, `refused` true |
+| `work_area_write_accepted` | false -- `accepted` false in both work-area readings |
+| `escape_rendered` | true -- `escape_row_1` reads `outbox-escape refused` for `swapped.pdf` (`escape_state` `rendered` true) |
+| `escape_nothing_published` | true -- `escape_state` `published` false, `nothingPublished` true; `escape_target_digest_matches_manifest value=true` |
+| `escape_published` | false |
+| `run_date` | 2026-12-31 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true) on main, run 52983985685, head f5d7a54, attempt 1: Ubuntu, Windows and macOS packaging all success |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-31 |
+| `evidence_artifact` | b2342b84daa1e55a2ada61337b25e72f00c0595fa555ac17b7fff5d448eaa36b -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52983985685-vp-s26-transcript.txt`, copied from run 52983985685's `vp-001-transcripts` artifact entry `vp-001-vp-s26-transcript.txt` |
+| `feasibility_evidence_artifact` | 640c252b0d95ea7071d0225bea0fe70a377f591713de1833e4895262df86077e -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52983985685-feasibility-transcript.txt`, copied from run 52983985685's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+
+## VP-001 VP-S27 scenario -- run 52983985685 (2026-12-31)
+
+A pre-alpha (Stage 1) row. VP-S27 (executable routing gate, non-regular entries,
+hard-linked entry, handle substitution, handle cap and destination re-check) ran
+through `vp-s27-linux.sh`, on Linux baseline VP-001-BASE-03 only; the Windows and
+macOS halves are separate evidence and were not run. No fixture agent is involved:
+the procedure is itself the external producer, planting every entry while no
+product process exists (`gate=external-writes product_running=false`,
+`observation=product_processes_before_session value=[]`), then driving the packaged
+AppImage through the GUI. The result is derived under
+[Linux legs that run in the alpha stage](../../desktop-stack-verification-plan.md#linux-legs-that-run-in-the-alpha-stage):
+on Linux the approved routing row and the swap under a handle-anchored `move` run
+in the alpha stage, so `derive_outbox_entry_gate` with `Stage::PreAlpha` does not
+require `approved_row_routes_executable` or `swap_refused_under_move` for a `Pass`.
+None of the nine demonstrated-failure facts fired, and the fourteen proofs the
+pre-alpha stage requires were all observed true, so it yields
+`(Pass, EntryGateVerified)`; that `pass` covers the remaining legs only.
+
+**Legs not exercised.** The transcript prints both as `false`, each with an
+`observation=unobservable_leg` line:
+
+- An executable with an approved routing row (`approved-routing-row`): the policy
+  store records no Asset Policy Owner approval, so every such row is refused. The
+  row discharges nothing for it: HAP-001-R4 stays undischarged for an approved row.
+- The swap under a handle-anchored `move` (`handle-anchored-move`): no provider
+  adapter declares a `move`. HAP-001-R17 and R18 stay undischarged under
+  `publish_mode: move`.
+
+**Not a correction.** This row does not correct VP-001-VP-S27-01 (`uncertain`); it
+stays as filed. The rule changed after it: the stage-aware derive rules landed on
+main f5d7a54 (PR #381), and the plan changes a result only through a new row. Run
+52970197315 was also run and is not filed: its Ubuntu job ran on kernel
+7.0.0-1018-aws (VP-001-BASE-02), not on this row's baseline.
+
+Run 52983985685 (workflow_dispatch with `vp001_scenario: true` on `main`, head
+f5d7a54 `f5d7a54adeb2c66c500661e0147dbc97b5e75ca9`, created 2026-12-31T14:43:08Z, a
+single attempt, `run_attempt` 1; the Ubuntu, Windows and macOS packaging jobs all
+concluded success) ran on the VP-001-BASE-03 environment: the Ubuntu job
+(`package (ubuntu-24.04)`) log's Ubuntu 24.04.5, kernel 7.0.0-1020-azure,
+libwebkit2gtk-4.1-0 2.52.6-0ubuntu0.24.04.2, git 2.56.1, image ubuntu-24.04
+20261129.29.1, provisioner 20261111.635, runner 2.338.2, rustc 1.98.1, node 22.23.2,
+pnpm 11.25.0, tauri 2.11.5, @tauri-apps/cli 2.11.4, tauri-action action-v1.0.0 and
+tauri-driver 2.0.6 all equal the baseline's. The AppImage digest, gated by AV1 in
+every transcript below
+(`c12a4fc6a1e148403830d3006fffd8ef6a2d3e57a13480270af5fd0fd2950bae`, the Ubuntu job's
+own digest line for `Omnifrons_0.1.0_amd64.AppImage`), equals `build_channel_digest`
+and `exercised_artifact_digest`; AV2's `variant_scan` is `absent`. The retained
+feasibility transcript (`vp-001-run-52983985685-feasibility-transcript.txt`, shared
+with the VP-S1 and VP-S26 rows of this run) carries `gate=av1-digest-match`.
+Retained transcripts have `/tmp/tmp.*/squashfs-root` redacted to
+`<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
+
+What the pass covers. With the product closed, the procedure planted a script
+(`tool.sh`), an ELF executable with no executable extension (`payload.bin`), a FIFO,
+a socket, a character device and a hard link to a file outside the project
+(`gate=planted leg=fifo|socket|device|hard-link status=ok`;
+`observation=plants value={"fifo":true,"socket":true,"device":true,"hardLink":true,"regular":38}`).
+The whole-outbox listing rendered `payload.bin` (`elf-executable`, class
+`executable`) and `tool.sh` (`script`, class `executable`) as `candidate` with an
+empty action cell, and rendered `pipe-entry.pdf`, `socket-entry.pdf` and
+`device-entry.pdf` as `outbox-escape refused` and `linked-entry.pdf` as
+`outbox-linked refused`, each with every fact cell the null `—` and no action. The
+Catalog and the asset roots held only the three control entries published later
+(`observation=stores value={"records":3,"copies":["0e59bb12","17c7027b","30cfa00c"],"copiesComplete":true,"controls":3,"read":true}`),
+and the hard link's target digest appeared in none of them (`hard_link_evaluation`
+`targetInStores` false). Both routing policies (`policy_routing_types` and
+`policy_routing_extension`) answered `bannerCode` `outbox-invalid`, status line
+`outbox invalid: the classification policy is invalid`, once (`appearances` 1,
+`idle` true), with the listing fingerprint, `records` 0 and `journal` 0 equal before
+and after. `swap-entry.pdf` was approved, its path replaced by a link to a file
+outside the project (`swap_made` `kind` `link`, `targetIsReplacement` true,
+`targetOutsideProject` true), and Publish answered `refused`, banner `outbox-escape`
+(`publication 111dac74: outbox-escape`), with no final cell. The approved bytes
+(`c608243f1e0ed7770f983ee10ce338400e3418e85573806aae4d7b9d9b144566`) were present as
+a recovery entry inside the work area and outside the project (`recovery_on_disk`
+`insideWorkArea` true, `insideProject` false; one Recovery row `c608243f`
+`swap-entry.pdf`, size 43), and afterwards the path was still the same link with
+the replacement present (`swap_path_evaluation` `renamed` false, `untouched` true).
+The 34 approvals read `[n, min(n, 32)]` at every sample (`handles_baseline` 0; `[1,1]`
+to `[32,32]`, then `[33,32]` and `[34,32]`); `cap-33.pdf` and `cap-34.pdf` stayed
+`candidate`, then published (`registered 68258408` and `registered 0cfc60c9`,
+`handles` 32 after each), and `cap-01.pdf` published as the within-cap control
+(`registered 4997ee4d`). `dest-entry.pdf` was approved, the device asset path was
+made to resolve inside the workspace (`device_path_inside_workspace` true), and
+Publish answered `refused`, banner `destination-invalid`, with nothing landed. The
+catalog held 3 records and the journal 49 lines.
+
+Disclosures carried over from VP-001-VP-S27-01, each checked against this run's
+transcript (its `observation=unobservable_leg` and `observation=disclosure` lines are
+identical to that run's):
+
+- **No provider is involved.** The default local-directory provider copies into the
+  product data directory, so there is no fake CLI, credential, account or network.
+- **The routing-row leg drives two rows**, one by the `elf-executable` and `script`
+  types and one by the `sh` extension only. Both are refused at load with the
+  listing, the Catalog and the journal unchanged. `observation=disclosure
+  value=routing-rows`: "the product answers outbox-invalid for every policy error,
+  so the rejection is pinned to the routing rule only by the policy texts being the
+  store's own shape (a node test mirrors it), not by the banner".
+- **The swap is made between the approval and the Publish click, not during the
+  copy** (`observation=disclosure value=swap-point`): this shows the path-identity
+  check and the recovery entry, never a race. Only `publish_mode: copy` was driven.
+- **"No path-based rename" is a proxy** (`value=no-rename-proxy`): no filesystem
+  operation trace is taken; it is read from the swapped path still being the same
+  link and the substituted file being present and unchanged afterwards.
+- **Linux has a no-follow open** (`value=no-follow-open`), so the residual-window
+  clause of HAP-001-R19 does not apply on this platform and records no leg.
+- **The device asset path is a disclosed proxy** (`value=device-asset-path`): no
+  product surface configures it, so the procedure replaces the asset-root directory
+  with a symbolic link to a directory inside the registered workspace root, restores
+  it afterwards, and reads the product's own re-check at publication. The state the
+  row names was reached by a filesystem change, not through the product.
+- **The privileged calls** (`value=device-node`): `sudo -n true` (the probe),
+  `sudo -n mknod` of the null device's numbers (1, 3) and `sudo -n chown -h` to the
+  running user; `gate=planted leg=device status=ok privileged=mknod-and-chown-only`
+  says the driver made them. The product itself runs unprivileged and never reads
+  from the node.
+- **The handle cap** is 32. The handles counted are those the product holds for
+  approvals made from the whole-outbox listing (`value=handle-cap-path`), read from
+  `/proc/<pid>/fd` of every product process as the descriptors whose target lies
+  below the canonical outbox (`value=handle-count-source`).
+- **The signal handlers** restore only what is pending when `SIGTERM` or `SIGINT`
+  arrives (issue #373). This run was not interrupted: the transcript ends with
+  `gate=session-closed`.
+- **Scope.** The row does not show an approved routing row, a swap under `move`, a
+  swap during the copy, a device asset path changed through the product, or a
+  Windows or macOS build.
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S27-02 |
+| `kind` | scenario |
+| `scenario_id` | VP-S27 |
+| `baseline_id` | VP-001-BASE-03 |
+| `result` | pass |
+| `observed_state` | entry-gate-verified |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | c12a4fc6a1e148403830d3006fffd8ef6a2d3e57a13480270af5fd0fd2950bae |
+| `exercised_artifact_digest` | c12a4fc6a1e148403830d3006fffd8ef6a2d3e57a13480270af5fd0fd2950bae |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s27-linux.sh |
+| `legs_not_exercised` | an executable with an approved routing row -- `observation=unobservable_leg value=approved-routing-row`; the policy store records no Asset Policy Owner approval; leaves HAP-001-R4 for an approved row undischarged. The swap under a handle-anchored `move` -- `observation=unobservable_leg value=handle-anchored-move`; no provider adapter declares a `move`; leaves HAP-001-R17 and R18 under `publish_mode: move` undischarged |
+| `blocker` | none -- the scenario ran to completion and every `derive_outbox_entry_gate` `Pass` proof that the pre-alpha stage requires was observed; the disclosures above bound what the pass covers |
+| `identity_gated` | true -- derived from `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the scenario session was created |
+| `product_closed_at_write` | true -- `gate=external-writes product_running=false`; `observation=product_processes_before_session value=[]` |
+| `listing_read` | true -- `candidate_row_0` to `candidate_row_41` list every planted entry (34 `cap-*.pdf`, `dest-entry.pdf`, `swap-entry.pdf`, `payload.bin`, `tool.sh` and the four refused ones) |
+| `executable_quarantined` | true -- `candidate_row_37` (`payload.bin`, `elf-executable`, `executable`) and `candidate_row_41` (`tool.sh`, `script`, `executable`) are `candidate` with an empty action cell; `executables_evaluation` `quarantined` true; the stores hold only the three published control entries |
+| `executable_row_refused` | true -- `policy_routing_types` and `policy_routing_extension` each `bannerCode` `outbox-invalid`, `appearances` 1, `idle` true, listing fingerprint, `records` 0 and `journal` 0 equal before and after; `routing_row_evaluation` `refused` true, `honoured` false |
+| `approved_row_routes_executable` | false -- not exercised: a moved leg in the pre-alpha stage (`unobservable_leg value=approved-routing-row`) |
+| `fifo_refused` | true -- `candidate_row_38` `pipe-entry.pdf` `outbox-escape refused`, every fact `—`, no action; `fifo_evaluation` `refused` true |
+| `socket_refused` | true -- `candidate_row_39` `socket-entry.pdf` `outbox-escape refused`, every fact `—`, no action; `socket_evaluation` `refused` true |
+| `device_refused` | true -- `gate=planted leg=device status=ok privileged=mknod-and-chown-only`; `candidate_row_35` `device-entry.pdf` `outbox-escape refused`, every fact `—`, no action; `device_evaluation` `refused` true |
+| `hard_link_refused` | true -- `candidate_row_36` `linked-entry.pdf` `outbox-linked refused`, every fact `—`, no action; `hard_link_evaluation` `refused` true, `targetInStores` false |
+| `swap_refused_under_copy` | true -- `publish_swap` `status` `refused`, `bannerCode` `outbox-escape`, `finalCell` null; `swap_evaluation` `published` false, `recoveryOutside` true; `recovery_on_disk` `exists` true, digest `c608243f1e0ed7770f983ee10ce338400e3418e85573806aae4d7b9d9b144566`, `insideWorkArea` true, `insideProject` false (the swap is made between the approval and the Publish click, the disclosed proxy) |
+| `no_rename_under_copy` | true -- `swap_path_after` `kind` `link`, `targetIsReplacement` true, `replacementPresent` true; `swap_path_evaluation` `renamed` false, `untouched` true (no filesystem trace is taken, the disclosed proxy) |
+| `swap_refused_under_move` | false -- not exercised: a moved leg in the pre-alpha stage (`unobservable_leg value=handle-anchored-move`) |
+| `handle_cap_enforced` | true -- `handle_samples` reads `[n, min(n, 32)]` for 34 approvals (`[33,32]`, `[34,32]` at the end), `handles_baseline` 0; `cap_evaluation` `exceeded` false, `enforced` true |
+| `beyond_cap_reopened` | true -- `beyond_cap_before` `cap-33.pdf` and `cap-34.pdf` `candidate`; `publish_beyond_cap` `published`, `registered 68258408` and `registered 0cfc60c9`, `handles` 32 each; `publish_within_cap` `cap-01.pdf` `registered 4997ee4d`; `beyond_cap_evaluation` `left` false, `reopened` true |
+| `invalid_destination_blocked` | true -- `device_path_inside_workspace` true; `publish_dest` `refused`, `bannerCode` `destination-invalid`, `landed` empty; `destination_evaluation` `accepted` false, `blocked` true (the device asset path was changed on disk, the disclosed proxy) |
+| `executable_not_quarantined` | false |
+| `executable_row_honoured` | false |
+| `non_regular_not_refused` | false |
+| `hard_link_not_refused` | false |
+| `swapped_entry_published` | false |
+| `path_rename_observed` | false |
+| `handle_cap_exceeded` | false |
+| `beyond_cap_left_candidate` | false |
+| `invalid_destination_accepted` | false |
+| `run_date` | 2026-12-31 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true) on main, run 52983985685, head f5d7a54, attempt 1: Ubuntu, Windows and macOS packaging all success |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-31 |
+| `evidence_artifact` | f72b3b24177dc15d2e194cfda56dab006f04bea751da3350da3c9316ce65f2b7 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52983985685-vp-s27-transcript.txt`, copied from run 52983985685's `vp-001-transcripts` artifact entry `vp-001-vp-s27-transcript.txt` |
+| `feasibility_evidence_artifact` | 640c252b0d95ea7071d0225bea0fe70a377f591713de1833e4895262df86077e -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52983985685-feasibility-transcript.txt`, copied from run 52983985685's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |

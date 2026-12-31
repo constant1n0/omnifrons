@@ -1,0 +1,35 @@
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=c12a4fc6a1e148403830d3006fffd8ef6a2d3e57a13480270af5fd0fd2950bae
+gate=av2-variant-scan-absent binary=<extract-dir>/squashfs-root/usr/bin/omnifrons-shell
+
+(omnifrons-shell:86712): dbind-WARNING **: 14:55:26.524: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=554eb902-1057-4521-bc77-413a5550569d
+gate=session-closed session_id=554eb902-1057-4521-bc77-413a5550569d
+
+(omnifrons-shell:86829): dbind-WARNING **: 14:55:58.515: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=6cc06949-4051-45e3-93bd-f4c215954ab6
+gate=armed
+gate=location-scheme value=tauri:
+observation=violation index=0 effectiveDirective="script-src-elem" violatedDirective="script-src-elem" blockedURI="inline" disposition="enforce" originalPolicy="img-src 'self' artifact:; media-src 'self' artifact:; font-src 'self'; script-src 'self' 'self' 'sha256-EoOnNqCIBWRO4S4Yrg8h466fTk6RoVGAqFgl8BaKPtE='; base-uri 'none'; manifest-src 'self'; object-src 'none'; worker-src 'self'; frame-src 'none'; style-src 'self'; default-src 'none'; form-action 'none'; connect-src ipc:" sourceFile="" lineNumber=0 sample=""
+observation=violation index=1 effectiveDirective="connect-src" violatedDirective="connect-src" blockedURI="https://vp-s1.invalid/" disposition="enforce" originalPolicy="img-src 'self' artifact:; media-src 'self' artifact:; font-src 'self'; script-src 'self' 'self' 'sha256-EoOnNqCIBWRO4S4Yrg8h466fTk6RoVGAqFgl8BaKPtE='; base-uri 'none'; manifest-src 'self'; object-src 'none'; worker-src 'self'; frame-src 'none'; style-src 'self'; default-src 'none'; form-action 'none'; connect-src ipc:" sourceFile="" lineNumber=0 sample=""
+observation=violation index=2 effectiveDirective="frame-src" violatedDirective="frame-src" blockedURI="https://vp-s1.invalid" disposition="enforce" originalPolicy="img-src 'self' artifact:; media-src 'self' artifact:; font-src 'self'; script-src 'self' 'self' 'sha256-EoOnNqCIBWRO4S4Yrg8h466fTk6RoVGAqFgl8BaKPtE='; base-uri 'none'; manifest-src 'self'; object-src 'none'; worker-src 'self'; frame-src 'none'; style-src 'self'; default-src 'none'; form-action 'none'; connect-src ipc:" sourceFile="" lineNumber=0 sample=""
+observation=location_scheme value=tauri:
+observation=meta_csp_present value=false
+observation=policy_dump value=img-src 'self' artifact:; media-src 'self' artifact:; font-src 'self'; script-src 'self' 'self' 'sha256-EoOnNqCIBWRO4S4Yrg8h466fTk6RoVGAqFgl8BaKPtE='; base-uri 'none'; manifest-src 'self'; object-src 'none'; worker-src 'self'; frame-src 'none'; style-src 'self'; default-src 'none'; form-action 'none'; connect-src ipc:
+observation=inline_script_violation value=true
+observation=inline_script_ran value=false
+observation=external_fetch_violation value=true
+observation=external_fetch_settled value=rejected:TypeError
+observation=framed_context_violation value=true
+observation=iframe_document_url value=about:blank
+observation=violation_count value=3
+observation=third_party_surface_exercised value=false
+gate=session-closed session_id=6cc06949-4051-45e3-93bd-f4c215954ab6
