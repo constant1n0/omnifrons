@@ -93,6 +93,13 @@ Each item names the gap that keeps its scenario from a pass. It closes in one of
 | RM-12 | VP-S27 | The approved executable routing row (the policy refuses executable routing rows at load, by design) and the handle-anchored move (no adapter declares a move mode). |
 | RM-13 | VP-S29 | The three load legs (claude-code, stream-json-cli, pty-cli) showed no loaded-file notice; the switch leg passed. The run used the operator's real HOME, whose configuration reached the harnesses (follow-up #377). |
 
+## Dispositions after this record
+
+The outcome and the matrix above stay as recorded. This section says what an approved plan amendment has since done with an item.
+
+- 2026-12-31, [Linux legs that run in the alpha stage](../../desktop-stack-verification-plan.md#linux-legs-that-run-in-the-alpha-stage): RM-7, RM-11 and RM-12 leave Stage 1. RM-9 is split: the `enforced` label, the copy-in swap and its handle trace leave Stage 1, and the other registered project and the vault stay. VP-S1, VP-S23, VP-S26 and VP-S27 keep their `uncertain` rows until a new row replaces them.
+- Still open in Stage 1: RM-1 to RM-6, RM-8, RM-9 (other project and vault), RM-10 and RM-13, plus an automated test for the copy-in swap.
+
 ## Related follow-ups
 
 Open issues found while producing this evidence. None of them turns a row into a pass or a fail; they are robustness work on the product or the harnesses.
