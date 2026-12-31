@@ -270,7 +270,7 @@ fn a_contradiction_computed_from_its_own_inputs_needs_no_sibling_proof() {
 }
 
 #[test]
-fn the_pre_alpha_stays_uncertain_without_the_other_project_or_vault_case() {
+fn both_stages_stay_uncertain_without_the_other_project_or_vault_case() {
     // Another registered project and the vault stay in the pre-alpha stage
     // (RM-9): the scan does not reach them today, so with the moved legs
     // not required the row still stays uncertain while either is unproven.
@@ -282,11 +282,27 @@ fn the_pre_alpha_stays_uncertain_without_the_other_project_or_vault_case() {
             o.vault_case_misplaced = false;
         },
     ];
-    for stage in STAGES {
+    for (stage, proofs) in [
+        (Stage::PreAlpha, pre_alpha_proofs()),
+        (Stage::Alpha, all_proofs()),
+    ] {
         for mutate in cases {
-            let mut observations = pre_alpha_proofs();
+            let mut observations = proofs;
             mutate(&mut observations);
             assert_eq!(derive_wrong_root(stage, observations), uncertain());
         }
+    }
+}
+
+#[test]
+fn each_moved_proof_can_be_missing_on_its_own_in_the_pre_alpha_only() {
+    for mutate in MOVED_PROOFS {
+        let mut observations = all_proofs();
+        mutate(&mut observations);
+        assert_eq!(
+            derive_wrong_root(Stage::PreAlpha, observations),
+            (Outcome::Pass, WrongRootObservedState::WrongRootsVerified)
+        );
+        assert_eq!(derive_wrong_root(Stage::Alpha, observations), uncertain());
     }
 }

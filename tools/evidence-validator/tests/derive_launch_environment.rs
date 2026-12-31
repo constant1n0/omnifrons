@@ -334,3 +334,19 @@ fn a_demonstrated_failure_outranks_missing_proofs() {
         );
     }
 }
+
+#[test]
+fn each_moved_proof_can_be_missing_on_its_own_in_the_pre_alpha_only() {
+    for mutate in MOVED_PROOFS {
+        let mut observations = all_proofs();
+        mutate(&mut observations);
+        assert_eq!(
+            derive_launch_environment(Stage::PreAlpha, observations),
+            pass()
+        );
+        assert_eq!(
+            derive_launch_environment(Stage::Alpha, observations),
+            uncertain()
+        );
+    }
+}

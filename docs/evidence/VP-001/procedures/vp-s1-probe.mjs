@@ -10,8 +10,7 @@
 // alpha stage (desktop-stack-verification-plan.md, "Linux legs that run in
 // the alpha stage"): in the pre-alpha `derive_csp`
 // (`tools/evidence-validator/src/derive.rs`) does not require it and the row
-// must name it as not exercised; in the alpha it is required, and `Uncertain`
-// is returned whenever it is false.
+// must name it as not exercised; in the alpha `Pass` requires it.
 //
 // Transcript line formats: `formatObservations` emits the derived summary
 // as `observation=<key> value=<v>` (one line per fact). `formatViolationLines`

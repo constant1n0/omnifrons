@@ -619,7 +619,8 @@ that fails any of its checks once the report was read; a working directory other
 than the project path once the report was read; a launch that went ahead under an
 invalid outbox; a publication accepted while the work area was inside a
 registered root; an escaped entry that was published or offered as a normal
-candidate. Everything else, including any unread fact, is `uncertain`.
+candidate. Everything else is `uncertain`, including any unread fact that the
+stage requires.
 
 **The legs the product cannot show, reported and never faked:**
 

@@ -268,14 +268,33 @@ fn a_contradiction_computed_from_its_own_inputs_needs_no_sibling_proof() {
 }
 
 #[test]
-fn a_device_node_the_procedure_cannot_create_keeps_the_pre_alpha_uncertain() {
+fn a_device_node_the_procedure_cannot_create_keeps_both_stages_uncertain() {
     // `device_refused` stays in the pre-alpha stage: where mknod is not
     // available the row stays uncertain in both stages.
-    for stage in STAGES {
+    for (stage, proofs) in [
+        (Stage::PreAlpha, pre_alpha_proofs()),
+        (Stage::Alpha, all_proofs()),
+    ] {
         let observations = OutboxEntryGateObservations {
             device_refused: false,
-            ..pre_alpha_proofs()
+            ..proofs
         };
         assert_eq!(derive_outbox_entry_gate(stage, observations), uncertain());
+    }
+}
+
+#[test]
+fn each_moved_proof_can_be_missing_on_its_own_in_the_pre_alpha_only() {
+    for mutate in MOVED_PROOFS {
+        let mut observations = all_proofs();
+        mutate(&mut observations);
+        assert_eq!(
+            derive_outbox_entry_gate(Stage::PreAlpha, observations),
+            pass()
+        );
+        assert_eq!(
+            derive_outbox_entry_gate(Stage::Alpha, observations),
+            uncertain()
+        );
     }
 }
