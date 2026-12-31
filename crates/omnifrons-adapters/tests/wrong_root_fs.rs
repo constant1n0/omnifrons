@@ -1018,6 +1018,137 @@ fn an_entry_already_at_the_name_is_refused_from_its_own_handle_and_never_read() 
     );
 }
 
+/// A hasher that points `path` at another file before it reads the first
+/// byte: the copy-in's own streaming pass is then the moment of the swap.
+#[cfg(unix)]
+struct SwapDuringCopyHasher {
+    inner: Sha2Hasher,
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl omnifrons_app::content_hasher::ContentHasher for SwapDuringCopyHasher {
+    fn sha256(&self, input: &[u8]) -> Sha256Digest {
+        self.inner.sha256(input)
+    }
+
+    fn digest_reader(
+        &self,
+        reader: &mut dyn std::io::Read,
+    ) -> std::io::Result<(Sha256Digest, u64)> {
+        std::fs::remove_file(&self.path)?;
+        std::fs::write(&self.path, b"other bytes")?;
+        self.inner.digest_reader(reader)
+    }
+}
+
+/// HAP-001-R32 with R18: the publish remedy confirms that the misplaced
+/// file's name still holds the opened file before any byte moves. A name
+/// pointed at another file by then refuses the copy-in, nothing reaches the
+/// outbox, and the substituted file is left alone.
+///
+/// Unix-gated because the identity answer is `Unverifiable` on Windows, the
+/// residual `docs/spike-log.md` § Slice 5d discloses.
+#[cfg(unix)]
+#[test]
+fn a_path_swap_before_the_copy_in_is_refused_and_creates_nothing() {
+    use omnifrons_app::run_outbox::OpenedOutbox;
+    use omnifrons_app::wrong_root::{CopyInError, CopyInPorts, copy_in_from_misplaced};
+
+    let project = TempDir::new("copy-in-swap-before");
+    let misplaced = project.path().join("report.pdf");
+    let bytes = contract_bytes();
+    std::fs::write(&misplaced, &bytes).expect("fixture");
+    let outbox_path = project.path().join("outbox");
+    std::fs::create_dir_all(&outbox_path).expect("fixture outbox");
+
+    let hasher = Sha2Hasher::new();
+    let outbox = OpenedOutbox {
+        path: outbox_path.clone(),
+        handle: omnifrons_app::contract::wrong_root::open_contract_dir(&outbox_path),
+    };
+    let mut source = contract_source(project.path(), "report.pdf");
+    std::fs::remove_file(&misplaced).expect("unlink");
+    std::fs::write(&misplaced, b"other bytes").expect("swap");
+
+    let refused = copy_in_from_misplaced(
+        &CopyInPorts {
+            hasher: &hasher,
+            entry_ops: &FsOutboxEntryOps::new(),
+            prober: &omnifrons_adapters::FsCandidateProber::new(),
+        },
+        &mut source,
+        &outbox,
+        &hasher.sha256(&bytes),
+        &DisplayName::sanitize("report.pdf"),
+    );
+
+    assert_eq!(refused.err(), Some(CopyInError::PathChanged));
+    assert_eq!(
+        std::fs::read_dir(&outbox_path).expect("list").count(),
+        0,
+        "a refused copy-in leaves nothing in the outbox, a staging file included"
+    );
+    assert_eq!(
+        std::fs::read(&misplaced).expect("read"),
+        b"other bytes",
+        "the substituted file is untouched"
+    );
+}
+
+/// HAP-001-R32: the copy is made from the one held handle, never by path,
+/// so a swap once the bytes are moving has nothing to substitute. The new
+/// entry carries the bytes that were opened, and the file now at the name
+/// is neither copied nor touched.
+#[cfg(unix)]
+#[test]
+fn a_path_swap_during_the_copy_in_never_reaches_the_new_entry() {
+    use omnifrons_app::run_outbox::OpenedOutbox;
+    use omnifrons_app::wrong_root::{CopyInPorts, copy_in_from_misplaced};
+
+    let project = TempDir::new("copy-in-swap-during");
+    let misplaced = project.path().join("report.pdf");
+    let bytes = contract_bytes();
+    std::fs::write(&misplaced, &bytes).expect("fixture");
+    let outbox_path = project.path().join("outbox");
+    std::fs::create_dir_all(&outbox_path).expect("fixture outbox");
+
+    let expected = Sha2Hasher::new().sha256(&bytes);
+    let outbox = OpenedOutbox {
+        path: outbox_path.clone(),
+        handle: omnifrons_app::contract::wrong_root::open_contract_dir(&outbox_path),
+    };
+    let mut source = contract_source(project.path(), "report.pdf");
+
+    let copied = copy_in_from_misplaced(
+        &CopyInPorts {
+            hasher: &SwapDuringCopyHasher {
+                inner: Sha2Hasher::new(),
+                path: misplaced.clone(),
+            },
+            entry_ops: &FsOutboxEntryOps::new(),
+            prober: &omnifrons_adapters::FsCandidateProber::new(),
+        },
+        &mut source,
+        &outbox,
+        &expected,
+        &DisplayName::sanitize("report.pdf"),
+    )
+    .expect("the held handle still names the approved bytes");
+
+    assert_eq!(copied.digest, expected);
+    assert_eq!(
+        std::fs::read(outbox_path.join(&copied.name)).expect("the new entry"),
+        bytes,
+        "the entry carries the bytes that were opened, not the substituted ones"
+    );
+    assert_eq!(
+        std::fs::read(&misplaced).expect("read"),
+        b"other bytes",
+        "the swap did happen, and the file now at the name is untouched"
+    );
+}
+
 /// The Windows counterpart of the refusal above. The by-handle link-count
 /// accessor in `std::os::windows::fs::MetadataExt` is unstable and this
 /// repository adds no Windows API dependency, so the entry planted at the

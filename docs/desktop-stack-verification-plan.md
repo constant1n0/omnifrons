@@ -176,7 +176,7 @@ Some scenarios combine legs the pre-alpha product can show with legs it has no s
 | --- | --- | --- | --- | --- |
 | VP-S1 | The third-party app surface | The renderer has no such surface; the app integration surface is an internal contract ([ADR-0004](adr/0004-open-platform-and-custom-apps.md)) | None; there is no surface to test | RCS-001-R13 and VP-001-R11 for a third-party app surface |
 | VP-S23 | The `enforced` label under `sandbox-enforced` | No built-in adapter runs under a `sandbox-enforced` scope | `crates/omnifrons-domain/tests/wrong_root.rs` covers the label for every scope mode and write set | HAP-001-R33 for the `enforced` label |
-| VP-S23 | The path swap during the publish remedy's copy-in, and its handle trace | The copy-in is one operation, with no point at which a procedure can swap the path | None for the swap; owed (see below) | HAP-001-R32 for the publish remedy's single handle and swap refusal |
+| VP-S23 | The path swap during the publish remedy's copy-in, and its handle trace | The copy-in is one operation, with no point at which a procedure can swap the path | `crates/omnifrons-adapters/tests/wrong_root_fs.rs`, on Unix, covers a swap before the copy, which is refused, and a swap during it, which never reaches the new entry | HAP-001-R32 for the publish remedy's single handle and swap refusal |
 | VP-S26 | A link, then a file, pre-planted at the run subdirectory's path | The product mints the run name at launch, so the path is not known beforehand | `crates/omnifrons-adapters/tests/outbox_fs.rs` runs the preparer contract, which plants a file and, on Unix, a dangling link, and expects a refusal | HAP-001-R10 for a pre-existing path |
 | VP-S27 | An executable with an approved routing row | The policy store records no Asset Policy Owner approval, so every such row is refused | `crates/omnifrons-app/tests/outbox_policy.rs` covers the refusal, not an approved row | HAP-001-R4 for an approved row |
 | VP-S27 | The swap under a handle-anchored `move` | No provider adapter declares a `move` | None; there is no `move` to test | HAP-001-R17 and R18 under `publish_mode: move` |
@@ -184,7 +184,6 @@ Some scenarios combine legs the pre-alpha product can show with legs it has no s
 - A pre-alpha row for one of these scenarios MAY record `pass` on its remaining legs. It MUST name each moved leg as not exercised, and it discharges nothing in the last column.
 - A failure observed on a moved leg is still recorded as `fail`.
 - If the product gains the missing surface before the alpha, the leg returns to the pre-alpha stage.
-- The copy-in swap is a refusal the product implements and no automated test covers. That test MUST exist before the pre-alpha outcome is recorded again.
 - Rows already filed stay as filed. A result changes only through a new row, after the validator's rules follow this table.
 
 This is a stage split like the one above for whole scenarios, not an exception: it does not relax VP-001-R5, VP-001-R15, or the exception rule.

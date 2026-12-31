@@ -98,7 +98,7 @@ Each item names the gap that keeps its scenario from a pass. It closes in one of
 The outcome and the matrix above stay as recorded. This section says what an approved plan amendment has since done with an item.
 
 - 2026-12-31, [Linux legs that run in the alpha stage](../../desktop-stack-verification-plan.md#linux-legs-that-run-in-the-alpha-stage): RM-7, RM-11 and RM-12 leave Stage 1. RM-9 is split: the `enforced` label, the copy-in swap and its handle trace leave Stage 1, and the other registered project and the vault stay. VP-S1, VP-S23, VP-S26 and VP-S27 keep their `uncertain` rows until a new row replaces them.
-- Still open in Stage 1: RM-1 to RM-6, RM-8, RM-9 (other project and vault), RM-10 and RM-13, plus an automated test for the copy-in swap.
+- Still open in Stage 1: RM-1 to RM-6, RM-8, RM-9 (other project and vault), RM-10 and RM-13.
 
 ## Related follow-ups
 
