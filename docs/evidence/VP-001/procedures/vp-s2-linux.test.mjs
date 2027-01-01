@@ -663,6 +663,19 @@ test('a completed run prints one line per toggle and then the aggregate', async 
   assert.deepEqual(JSON.parse(totals[0]), rich.map((caseDef) => ({ id: caseDef.id, read: false, shown: false, differs: false })));
 });
 
+test('a transcript that was not settled, or lacks a message, toggles nothing and still prints the aggregate, every case unread', async () => {
+  const { runToggles } = await import('./vp-s2-scenario.mjs');
+  const { parseCorpus } = await import('./vp-s2-observations.mjs');
+  const corpus = parseCorpus(readFileSync(join(HERE, 'vp-s2-corpus.json'), 'utf8'));
+  const rich = corpus.cases.filter((caseDef) => caseDef.view === 'rich');
+  for (const transcript of [{ messageIds: null, countDiffers: false }, { messageIds: [1], countDiffers: true }]) {
+    const [lines, totals, parts] = [[], [], { canary: [] }];
+    const readings = await runToggles({ corpus, transcript, ctx: {}, parts, attempt: (label, read) => read(), toggle: () => assert.fail('nothing to toggle'), print: (line) => lines.push(line), printAll: (value) => totals.push(value) });
+    assert.deepEqual([readings, lines, parts.toggles.everyShown, parts.toggledStyles.read], [{}, [], false, false]);
+    assert.deepEqual(totals.map((value) => JSON.parse(value)), [rich.map((caseDef) => ({ id: caseDef.id, read: false, shown: false, differs: false }))]);
+  }
+});
+
 test('each toggle judgment reaches the folded facts as it is made, so an interruption keeps a mismatch already seen', async () => {
   const { runToggles } = await import('./vp-s2-scenario.mjs');
   const { parseCorpus, buildFacts } = await import('./vp-s2-observations.mjs');

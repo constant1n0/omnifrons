@@ -409,7 +409,8 @@ const truncate = (text) => (text.length > MAX_DETAIL_CHARS ? `${text.slice(0, MA
  * judgments and the original-view styles are folded into `parts` and one
  * line is printed for that case, so a signal or the deadline keeps every
  * judgment already made; a completed run prints them all once more, as
- * `toggles`. Returns the readings by case id.
+ * `toggles`. A transcript not settled with every case toggles nothing, and
+ * prints every case unread there. Returns the readings by case id.
  */
 export async function runToggles({ corpus, transcript, ctx, parts, attempt, toggle = toggleCase, print = (line) => emitObservation('toggle', line), printAll = (value) => emitObservation('toggles', value) }) {
   const readings = {};
@@ -419,8 +420,13 @@ export async function runToggles({ corpus, transcript, ctx, parts, attempt, togg
     parts.toggledStyles = judgeOriginalViewStyles(corpus, transcript.messageIds, readings);
   };
   fold();
+  const settled = transcript.messageIds !== null && !transcript.countDiffers;
   for (const [at, caseDef] of corpus.cases.entries()) {
     if (caseDef.view !== 'rich') continue;
+    if (!settled) {
+      all.push({ id: caseDef.id, read: false, shown: false, differs: false });
+      continue;
+    }
     readings[caseDef.id] = await attempt(`toggle-${caseDef.id}`, () => toggle(ctx, transcript.messageIds[at]));
     fold();
     const result = judgeToggle(caseDef, readings[caseDef.id]);
@@ -522,14 +528,8 @@ export async function observeRun({ corpus, index, script, startRun, listener, pa
   emitObservation('forbidden_scan', asciiJson(parts.scan));
 
   // -- Phase 6: every formatted case's toggle, by identity, each view judged whole. --
-  let readings = {};
-  if (transcript.messageIds !== null && !transcript.countDiffers) {
-    readings = await runToggles({ corpus, transcript, ctx, parts, attempt });
-  } else {
-    parts.toggles = judgeToggles(corpus, readings);
-    parts.toggledStyles = judgeOriginalViewStyles(corpus, transcript.messageIds, readings);
-    emitObservation('unobservable_leg', 'original-text-toggle reason=no-settled-transcript-with-every-case');
-  }
+  const readings = await runToggles({ corpus, transcript, ctx, parts, attempt });
+  if (transcript.messageIds === null || transcript.countDiffers) emitObservation('unobservable_leg', 'original-text-toggle reason=no-settled-transcript-with-every-case');
   emitObservation('styles_original_text', truncate(asciiJson(parts.toggledStyles)));
 
   // -- Phase 6b: a second whole snapshot, judged like the first and compared with it; the styles. --
