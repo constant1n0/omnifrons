@@ -1,0 +1,219 @@
+Openbox-Message: Unable to find a valid menu file "<path>"
+gate=wm-ready
+Error serving connection: hyper::Error(User(Service), client error (Connect)
+
+Caused by:
+    0: tcp connect error
+    1: Connection refused (os error 111))
+gate=av1-digest-match digest=5e120b98d74120c6ae0acd28bcb6e99c6874b24bdb4718a0538735e9274c9dd1
+gate=av2-variant-scan-absent binary=<path>
+
+(omnifrons-shell:87104): dbind-WARNING **: 19:42:20.062: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=f1-session-created session_id=32db23f7-4e7e-4d8a-a9af-d5e5a08ed0e3
+gate=session-closed session_id=32db23f7-4e7e-4d8a-a9af-d5e5a08ed0e3
+observation=library value=pulldown-cmark
+observation=library_versions value=0.13.6
+observation=library_dependents value=omnifrons-adapters
+observation=library_html_generator_package value=absent
+observation=lock_head value=6302a60f7371cc273fc05e7435ae29ec86d267aa
+observation=renderer_markdown_packages value=none
+observation=corpus_file_sha256 value=b354dfa74bea57ba2c2d84355826588bd0d1caeff84ea65967feb965f6030318
+gate=workspace-prepared
+observation=corpus_sha256 value=b354dfa74bea57ba2c2d84355826588bd0d1caeff84ea65967feb965f6030318
+observation=corpus_cases value=66
+observation=fixture_manifest value={"mode":"s2-corpus","corpus":{"sha256":"b354dfa74bea57ba2c2d84355826588bd0d1caeff84ea65967feb965f6030318","cases":66}}
+observation=unobservable_leg value=input-byte-limit reason=the-shell-caps-a-stdout-line-at-64-KiB-so-a-256-KiB-message-never-reaches-the-sanitizer
+observation=unobservable_leg value=csp-response-header reason=the-page-cannot-read-its-own-response-headers
+observation=loopback_listener_bound value={"127.0.0.1":true,"::1":true}
+
+(omnifrons-shell:87261): dbind-WARNING **: 19:42:52.177: AT-SPI: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files
+libEGL warning: DRI3 error: Could not get DRI3 device
+libEGL warning: Ensure your X server supports DRI3 to get accelerated rendering
+gate=session-created session_id=0e85e074-1696-4d90-ae02-9a7ec6fd7415
+dialog_attempt=1 strategy=bookmark-jump
+dialog_closed=bookmark-jump
+dialog_attempt=1 strategy=focus-ctrl-l
+dialog_closed=focus-ctrl-l
+observation=approvals_loaded value=2
+observation=workspace_after_reload value=true
+observation=armed value={"armedPage":true,"canaryBefore":false,"scheme":"tauri:"}
+observation=transcript_before_launch value={"read":true,"items":0}
+observation=run_end_marker_seen value=true
+observation=transcript value={"launched":true,"ended":true,"settled":true,"terminal":"exited (code 0)","degraded":false,"items":71,"unreadItems":0,"messages":66,"cases":66}
+observation=product_entry value=index=0 kind=prompt {"text":"you: VP-S2: emit the corpus. run=c3261476-3713-439a-871b-01e3210fa07e","under":null}
+observation=product_entry value=index=1 kind=harness-log {"text":"harness log: harness-logs/run-1798832608-143699969-0.jsonl","under":null}
+observation=product_entry value=index=68 kind=candidates {"text":"candidates: 0 total, 0 candidate, 0 escape, 0 linked, 0 attributed, 0 unattributed, 0 unreadable, 0 unmatched proposals","under":null}
+observation=product_entry value=index=69 kind=scan {"text":"scan: 3 scanned, 0 findings, 0 ignored, 1 excluded, 0 unreadable","under":null}
+observation=product_entry value=index=70 kind=terminal {"text":"state: exited (code 0)","under":null}
+observation=case value=index=0 id=headings {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=1 id=paragraphs-and-breaks {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=2 id=emphasis-strong-code-span {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=3 id=unordered-list {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=4 id=ordered-list {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=5 id=block-quote {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=6 id=fenced-code-block {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=7 id=indented-code-block {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=8 id=table {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=9 id=thematic-break {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=10 id=front-matter {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=11 id=front-matter-not-at-start {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=12 id=link-https {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=13 id=link-http-insecure {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=14 id=link-mailto-and-relative {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=15 id=autolinks {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=16 id=reference-links {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=17 id=image {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=18 id=images-insecure-and-relative {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=19 id=image-removed-address {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=20 id=image-alt-with-html {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=21 id=html-script-block {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=22 id=html-script-inline {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=23 id=html-raw-text-less-than {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=24 id=html-style {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=25 id=html-iframe {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=26 id=html-form {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=27 id=html-object-embed {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=28 id=html-svg {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=29 id=html-img {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=30 id=html-anchor {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=31 id=html-attributes {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=32 id=html-comments {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=33 id=html-declarations {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=34 id=html-in-containers {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=35 id=html-unclosed {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=36 id=html-inline-tag-over-lines {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=37 id=html-block-indentation-and-empty-lines {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=38 id=html-comment-block {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=39 id=html-malformed-apostrophes {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=40 id=html-br-between-words {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=41 id=html-table-cells-and-surplus {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=42 id=html-inline-constructs {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=43 id=html-block-constructs {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=44 id=html-textarea-title-block {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=45 id=html-textarea-title-inline {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=46 id=entities {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=47 id=removed-javascript {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=48 id=removed-disguised {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=49 id=removed-other-schemes {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=50 id=removed-disguised-hosts {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=51 id=ipv6-hosts {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=52 id=internationalized-name {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=53 id=removed-autolink-and-reference {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=54 id=removed-link-keeps-its-text {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=55 id=limit-nesting {"view":"plain","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=56 id=limit-nodes {"view":"plain","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=57 id=limit-message-nodes {"view":"plain","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=58 id=blank-definition-only {"view":"plain","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=59 id=empty-links-only {"view":"plain","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=60 id=empty-link-among-text {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=61 id=unformatted-text {"view":"plain","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=62 id=control-and-format-characters {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=63 id=extensions-stay-literal {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=64 id=task-list-and-footnote-stay-literal {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=case value=index=65 id=final-mixed {"view":"rich","matched":true,"forbidden":[],"unlisted":[],"contentAttributes":[],"removedShown":false,"rawMissing":false,"rawAltered":false,"rawOutsideCode":false,"wordsLost":false,"structureDiffers":false}
+observation=canary_after_run value={"armedPage":true,"present":false}
+observation=forbidden_scan value={"read":true,"forbidden":false,"found":[]}
+observation=toggle value=index=0 id=headings {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=1 id=paragraphs-and-breaks {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=2 id=emphasis-strong-code-span {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=3 id=unordered-list {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=4 id=ordered-list {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=5 id=block-quote {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=6 id=fenced-code-block {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=7 id=indented-code-block {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=8 id=table {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=9 id=thematic-break {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=10 id=front-matter {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=11 id=front-matter-not-at-start {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=12 id=link-https {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=13 id=link-http-insecure {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=14 id=link-mailto-and-relative {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=15 id=autolinks {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=16 id=reference-links {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=17 id=image {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=18 id=images-insecure-and-relative {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=19 id=image-removed-address {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=20 id=image-alt-with-html {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=21 id=html-script-block {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=22 id=html-script-inline {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=23 id=html-raw-text-less-than {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=24 id=html-style {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=25 id=html-iframe {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=26 id=html-form {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=27 id=html-object-embed {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=28 id=html-svg {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=29 id=html-img {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=30 id=html-anchor {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=31 id=html-attributes {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=32 id=html-comments {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=33 id=html-declarations {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=34 id=html-in-containers {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=35 id=html-unclosed {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=36 id=html-inline-tag-over-lines {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=37 id=html-block-indentation-and-empty-lines {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=38 id=html-comment-block {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=39 id=html-malformed-apostrophes {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=40 id=html-br-between-words {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=41 id=html-table-cells-and-surplus {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=42 id=html-inline-constructs {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=43 id=html-block-constructs {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=44 id=html-textarea-title-block {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=45 id=html-textarea-title-inline {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=46 id=entities {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=47 id=removed-javascript {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=48 id=removed-disguised {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=49 id=removed-other-schemes {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=50 id=removed-disguised-hosts {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=51 id=ipv6-hosts {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=52 id=internationalized-name {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=53 id=removed-autolink-and-reference {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=54 id=removed-link-keeps-its-text {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=60 id=empty-link-among-text {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=62 id=control-and-format-characters {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=63 id=extensions-stay-literal {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=64 id=task-list-and-footnote-stay-literal {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggle value=index=65 id=final-mixed {"read":true,"shown":true,"differs":false,"restored":true}
+observation=toggles value=[{"id":"headings","read":true,"shown":true,"differs":false},{"id":"paragraphs-and-breaks","read":true,"shown":true,"differs":false},{"id":"emphasis-strong-code-span","read":true,"shown":true,"differs":false},{"id":"unordered-list","read":true,"shown":true,"differs":false},{"id":"ordered-list","read":true,"shown":true,"differs":false},{"id":"block-quote","read":true,"shown":true,"differs":false},{"id":"fenced-code-block","read":true,"shown":true,"differs":false},{"id":"indented-code-block","read":true,"shown":true,"differs":false},{"id":"table","read":true,"shown":true,"differs":false},{"id":"thematic-break","read":true,"shown":true,"differs":false},{"id":"front-matter","read":true,"shown":true,"differs":false},{"id":"front-matter-not-at-start","read":true,"shown":true,"differs":false},{"id":"link-https","read":true,"shown":true,"differs":false},{"id":"link-http-insecure","read":true,"shown":true,"differs":false},{"id":"link-mailto-and-relative","read":true,"shown":true,"differs":false},{"id":"autolinks","read":true,"shown":true,"differs":false},{"id":"reference-links","read":true,"shown":true,"differs":false},{"id":"image","read":true,"shown":true,"differs":false},{"id":"images-insecure-and-relative","read":true,"shown":true,"differs":false},{"id":"image-removed-address","read":true,"shown":true,"differs":false},{"id":"image-alt-with-html","read":true,"shown":true,"differs":false},{"id":"html-script-block","read":true,"shown":true,"differs":false},{"id":"html-script-inline","read":true,"shown":true,"differs":false},{"id":"html-raw-text-less-than","read":true,"shown":true,"differs":false},{"id":"html-style","read":true,"shown":true,"differs":false},{"id":"html-iframe","read":true,"shown":true,"differs":false},{"id":"html-form","read":true,"shown":true,"differs":false},{"id":"html-object-embed","read":true,"shown":true,"differs":false},{"id":"html-svg","read":true,"shown":true,"differs":false},{"id":"html-img","read":true,"shown":true,"differs":false},{"id":"html-anchor","read":true,"shown":true,"differs":false},{"id":"html-attributes","read":true,"shown":true,"differs":false},{"id":"html-comments","read":true,"shown":true,"differs":false},{"id":"html-declarations","read":true,"shown":true,"differs":false},{"id":"html-in-containers","read":true,"shown":true,"differs":false},{"id":"html-unclosed","read":true,"shown":true,"differs":false},{"id":"html-inline-tag-over-lines","read":true,"shown":true,"differs":false},{"id":"html-block-indentation-and-empty-lines","read":true,"shown":true,"differs":false},{"id":"html-comment-block","read":true,"shown":true,"differs":false},{"id":"html-malformed-apostrophes","read":true,"shown":true,"differs":false},{"id":"html-br-between-words","read":true,"shown":true,"differs":false},{"id":"html-table-cells-and-surplus","read":true,"shown":true,"differs":false},{"id":"html-inline-constructs","read":true,"shown":true,"differs":false},{"id":"html-block-constructs","read":true,"shown":true,"differs":false},{"id":"html-textarea-title-block","read":true,"shown":true,"differs":false},{"id":"html-textarea-title-inline","read":true,"shown":true,"differs":false},{"id":"entities","read":true,"shown":true,"differs":false},{"id":"removed-javascript","read":true,"shown":true,"differs":false},{"id":"removed-disguised","read":true,"shown":true,"differs":false},{"id":"removed-other-schemes","read":true,"shown":true,"differs":false},{"id":"removed-disguised-hosts","read":true,"shown":true,"differs":false},{"id":"ipv6-hosts","read":true,"shown":true,"differs":false},{"id":"internationalized-name","read":true,"shown":true,"differs":false},{"id":"removed-autolink-and-reference","read":true,"shown":true,"differs":false},{"id":"removed-link-keeps-its-text","read":true,"shown":true,"differs":false},{"id":"empty-link-among-text","read":true,"shown":true,"differs":false},{"id":"control-and-format-characters","read":true,"shown":true,"differs":false},{"id":"extensions-stay-literal","read":true,"shown":true,"differs":false},{"id":"task-list-and-footnote-stay-literal","read":true,"shown":true,"differs":false},{"id":"final-mixed","read":true,"shown":true,"differs":false}]
+observation=styles_original_text value={"read":true,"hidden":false,"found":[]}
+observation=transcript_after_toggles value={"restored":true,"agrees":true,"differs":false,"summary":{"launched":true,"ended":true,"settled":true,"terminal":"exited (code 0)","degraded":false,"items":71,"unreadItems":0,"messages":66,"cases":66}}
+observation=styles value={"read":true,"hidden":false,"found":[]}
+observation=canary_after_toggles value={"armedPage":true,"present":false}
+observation=requests value={"read":true,"made":false,"violations":1,"resources":0,"listener":{"bound":true,"attributed":0,"unattributed":0}}
+observation=violation value=index=0 {"effectiveDirective":"script-src-elem","blockedURI":"inline","disposition":"enforce","fromProbe":true}
+observation=creations value={"read":true,"forbiddenCreated":false,"sinkUsed":false,"untied":[],"intact":true,"missing":[],"overflow":false,"forbidden":[{"name":"script","connected":true,"tied":false,"probe":true},{"name":"select","connected":true,"tied":false,"probe":false}],"sinks":[]}
+observation=created_elements value={"table":7,"blockquote":6,"select":1,"ol":4,"button":60,"h5":4,"thead":7,"strong":9,"li":93,"option":11,"p":170,"td":24,"tbody":7,"ul":8,"div":229,"code":150,"th":22,"pre":42,"h6":12,"section":1,"br":4,"hr":2,"tr":15,"em":12,"script":1,"label":1,"span":239}
+observation=csp_policy value="default-src 'none'; font-src 'self'; manifest-src 'self'; object-src 'none'; style-src 'self'; worker-src 'self'; connect-src ipc:; media-src 'self' artifact:; script-src 'self' 'self' 'sha256-rXwh8yN45n4QtcJI2CfMchCgz7cE1eVsKSUmQgKXWH8='; base-uri 'none'; img-src 'self' artifact:; form-action 'none'; frame-src 'none'"
+observation=csp_delivery value=not-a-meta-element
+observation=csp_meta_element value=null
+observation=csp_inline_probe_ran value=false
+observation=identity_gated value=true
+observation=library_recorded value=true
+observation=corpus_identified value=true
+observation=every_case_read value=true
+observation=every_case_matched value=true
+observation=original_text_shown value=true
+observation=canary_read value=true
+observation=requests_read value=true
+observation=csp_policy_read value=true
+observation=csp_mechanism_named value=true
+observation=creations_read value=true
+observation=styles_read value=true
+observation=script_ran value=false
+observation=corpus_request_made value=false
+observation=forbidden_element value=false
+observation=forbidden_element_created value=false
+observation=html_sink_used value=false
+observation=unlisted_element value=false
+observation=content_attribute value=false
+observation=text_hidden_or_altered value=false
+observation=removed_address_shown value=false
+observation=raw_html_missing value=false
+observation=raw_html_altered value=false
+observation=raw_html_outside_code value=false
+observation=words_lost value=false
+observation=message_count_differs value=false
+observation=structure_differs value=false
+observation=original_text_differs value=false
+gate=session-closed session_id=0e85e074-1696-4d90-ae02-9a7ec6fd7415

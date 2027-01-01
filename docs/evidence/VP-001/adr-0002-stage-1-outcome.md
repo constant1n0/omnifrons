@@ -99,7 +99,8 @@ The outcome and the matrix above stay as recorded. This section says what an app
 
 - 2026-12-31, [Linux legs that run in the alpha stage](../../desktop-stack-verification-plan.md#linux-legs-that-run-in-the-alpha-stage): RM-7, RM-11 and RM-12 leave Stage 1. RM-9 is split: the `enforced` label, the copy-in swap and its handle trace leave Stage 1, and the other registered project and the vault stay. VP-S1, VP-S23, VP-S26 and VP-S27 keep their `uncertain` rows until a new row replaces them.
 - 2026-12-31, [records.md](records.md): VP-001-VP-S1-04, VP-001-VP-S26-02 and VP-001-VP-S27-02, from CI run 52983985685 on VP-001-BASE-03, were filed as `pass` on their pre-alpha legs; each names its moved legs as not exercised and discharges nothing the plan's table leaves undischarged in the pre-alpha. VP-S23 stays `uncertain` (VP-001-VP-S23-01). The recorded outcome, the matrix and its totals above are as of 2026-12-30 and are not changed here.
-- Still open in Stage 1: RM-1 to RM-6, RM-8, RM-9 (other project and vault), RM-10 and RM-13.
+- 2027-01-01, [records.md](records.md): RM-1 closes. The product renders assistant messages through a Markdown sanitizer (PRs #383, #384 and #385), and VP-001-VP-S2-01, from CI run 53188054779 on VP-001-BASE-03, is the first VP-S2 row, filed as `pass`. It names the 256 KiB input limit and the CSP response header as not exercised.
+- Still open in Stage 1: RM-2 to RM-6, RM-8, RM-9 (other project and vault), RM-10 and RM-13.
 
 ## Related follow-ups
 

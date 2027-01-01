@@ -4015,3 +4015,115 @@ identical to that run's):
 | `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-03-31 |
 | `evidence_artifact` | f72b3b24177dc15d2e194cfda56dab006f04bea751da3350da3c9316ce65f2b7 -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52983985685-vp-s27-transcript.txt`, copied from run 52983985685's `vp-001-transcripts` artifact entry `vp-001-vp-s27-transcript.txt` |
 | `feasibility_evidence_artifact` | 640c252b0d95ea7071d0225bea0fe70a377f591713de1833e4895262df86077e -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-52983985685-feasibility-transcript.txt`, copied from run 52983985685's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
+
+## VP-001 VP-S2 scenario -- run 53188054779 (2027-01-01)
+
+The first VP-S2 row. VP-S2 (sanitizer and CSP-delivery binding on the pinned stack)
+ran through `vp-s2-linux.sh` with the `tools/vp-outbox-agent` fixture in its
+`s2-corpus` mode, on Linux baseline VP-001-BASE-03 only; Windows and macOS are alpha
+criteria. It closes the gap RM-1 names: the product now renders the assistant
+messages of the `claude-code` and `stream-json-cli` adapters through a Markdown
+sanitizer (PRs #383, #384 and #385). `derive_markdown_sanitizer`, applied to the
+facts this transcript prints, yields `(Pass, SanitizerVerified)`.
+
+**Legs not exercised.** The transcript prints two `unobservable_leg` lines. The
+sanitizer's 256 KiB input limit cannot be reached through the shell, which caps a
+line at 64 KiB; unit tests cover it. The CSP response header cannot be read by the
+page, so the delivery is named only by what the page shows: an enforced policy that
+no `<meta>` element carries.
+
+Run 53188054779 (workflow_dispatch with `vp001_scenario: true` on `main`, head
+6302a60 `6302a60f7371cc273fc05e7435ae29ec86d267aa`, created 2027-01-01T19:29:30Z, a
+single attempt, `run_attempt` 1; the Ubuntu, Windows and macOS packaging jobs all
+concluded success) ran on the VP-001-BASE-03 environment: the Ubuntu job
+(`package (ubuntu-24.04)`) log's Ubuntu 24.04.5, kernel 7.0.0-1020-azure,
+libwebkit2gtk-4.1-0 2.52.6-0ubuntu0.24.04.2, git 2.56.1, image ubuntu-24.04
+20261129.29.1, provisioner 20261111.635, runner 2.338.2, rustc 1.98.1, node 22.23.2,
+pnpm 11.25.0, tauri 2.11.5, @tauri-apps/cli 2.11.4, tauri-action action-v1.0.0 and
+tauri-driver 2.0.6 all equal the baseline's. The AppImage digest, gated by AV1
+(`5e120b98d74120c6ae0acd28bcb6e99c6874b24bdb4718a0538735e9274c9dd1`, the
+Ubuntu job's own digest line for `Omnifrons_0.1.0_amd64.AppImage`, and the SHA-256 of
+the downloaded file), equals `build_channel_digest` and `exercised_artifact_digest`;
+AV2's `variant_scan` is `absent`. The VP-S2 transcript is retained byte for byte as
+the CI artifact holds it: the driver replaces paths with `<path>` as it prints. The
+feasibility transcript has `/tmp/tmp.*/squashfs-root` redacted to
+`<extract-dir>/squashfs-root`, as earlier rows did, and nothing else.
+
+What the pass covers, on the agent panel's transcript:
+
+- The fixture sent the 66 corpus cases as assistant messages through the approved
+  launch, and the run ended by itself (`exited (code 0)`). The transcript held 71
+  entries: the 66 messages and five of the product's own (the prompt, the harness
+  log, the outbox candidates, the scan and the terminal state).
+- Every message had exactly its expected elements, attributes and text, against an
+  allow-list. Raw HTML, scripts and styles included, was there verbatim as code, no
+  removed address was shown as a target, and no style hid or altered the text.
+- No corpus script ran, and no corpus address was requested. The one violation event
+  was the harness's own inline probe (`script-src-elem`, blocked URI `inline`).
+- The page created two elements of the forbidden or watched names, both outside the
+  transcript: the probe's `script` and the panel's own `select`. No HTML sink was
+  used.
+- The enforced policy equals `src-tauri/tauri.conf.json`'s `app.security.csp` at this
+  head directive for directive, except `script-src`, which reads
+  `'self' 'self' '<hash>'`, as the VP-S1 rows recorded.
+
+Disclosures:
+
+- What a pass does not prove is listed in the VP-S2 section of the
+  [VP-001 README](README.md). It includes effects a page undoes within one
+  synchronous step, elements made by cloning, colour, clipping and off-screen
+  placement, and the toggle's reach by mouse, since the harness clicks it by script.
+- Two diagnostic runs of earlier harness versions, 53162973841 and 53174181963, also
+  found no contradiction. They ran from a feature branch and are not filed.
+- The transcript opens with an Openbox menu warning, `gate=wm-ready` and the
+  connection-refused preamble (`tauri-driver` failing to connect to its upstream);
+  all precede the first gate and are not part of the scenario.
+
+| field | value |
+| --- | --- |
+| `record_id` | VP-001-VP-S2-01 |
+| `kind` | scenario |
+| `scenario_id` | VP-S2 |
+| `baseline_id` | VP-001-BASE-03 |
+| `result` | pass |
+| `observed_state` | sanitizer-verified |
+| `build_channel` | packaged-ci |
+| `build_channel_digest` | 5e120b98d74120c6ae0acd28bcb6e99c6874b24bdb4718a0538735e9274c9dd1 |
+| `exercised_artifact_digest` | 5e120b98d74120c6ae0acd28bcb6e99c6874b24bdb4718a0538735e9274c9dd1 |
+| `variant_scan` | absent |
+| `procedure_ref` | docs/evidence/VP-001/procedures/vp-s2-linux.sh |
+| `legs_not_exercised` | the sanitizer's 256 KiB input limit (`unobservable_leg value=input-byte-limit`) and the CSP response header (`unobservable_leg value=csp-response-header`) |
+| `blocker` | none -- the scenario ran to completion, every `derive_markdown_sanitizer` `Pass` proof was observed and no contradiction was |
+| `identity_gated` | true -- `gate=av1-digest-match` and `gate=av2-variant-scan-absent`, both before the scenario session |
+| `library_recorded` | true -- `pulldown-cmark` 0.13.6, from the head's `Cargo.lock`; its only dependent is `omnifrons-adapters`, and the HTML generator package is absent |
+| `corpus_identified` | true -- 66 cases, SHA-256 b354dfa74bea57ba2c2d84355826588bd0d1caeff84ea65967feb965f6030318, equal in the committed file, the workspace copy and the fixture's manifest |
+| `every_case_read` | true -- 66 messages for 66 cases, no unread item; the transcript was empty before the launch, its prompt carried this launch's nonce, and the second snapshot agreed with the first |
+| `every_case_matched` | true -- 60 formatted views and 6 plain ones |
+| `original_text_shown` | true -- 60 toggles, each pressed, read, pressed back and confirmed restored |
+| `canary_read` | true -- after the run and after the toggles; absent both times |
+| `requests_read` | true -- violations, resource entries and the loopback listener (IPv4 and IPv6 bound, 0 connections) |
+| `csp_policy_read` | true -- from the probe's own violation event, `disposition` `enforce` |
+| `csp_mechanism_named` | true -- `csp_delivery` `not-a-meta-element` |
+| `creations_read` | true -- armed before the launch, wrappers intact, nothing untied |
+| `styles_read` | true -- every message, and every original-text view |
+| `script_ran` | false |
+| `corpus_request_made` | false |
+| `forbidden_element` | false |
+| `forbidden_element_created` | false |
+| `html_sink_used` | false |
+| `unlisted_element` | false |
+| `content_attribute` | false |
+| `text_hidden_or_altered` | false |
+| `removed_address_shown` | false |
+| `raw_html_missing` | false |
+| `raw_html_altered` | false |
+| `raw_html_outside_code` | false |
+| `words_lost` | false |
+| `message_count_differs` | false |
+| `structure_differs` | false |
+| `original_text_differs` | false |
+| `run_date` | 2027-01-01 |
+| `ci_run` | workflow tauri-build.yml, workflow_dispatch (vp001_scenario: true) on main, run 53188054779, head 6302a60, attempt 1: Ubuntu, Windows and macOS packaging all success |
+| `retention` | GitHub retains this run's `vp-001-linux-baseline` and `vp-001-transcripts` artifacts only until 2027-04-01 |
+| `evidence_artifact` | 2261cf5b780ea640433ee80372d7dbe7af6f10c6420e02e81bc4657d0dd4d6c3 -- SHA-256 of the retained file `docs/evidence/VP-001/artifacts/vp-001-run-53188054779-vp-s2-transcript.txt`, copied from run 53188054779's `vp-001-transcripts` artifact entry `vp-001-vp-s2-transcript.txt` |
+| `feasibility_evidence_artifact` | 944c437f64c99b7ce87115a95788d1130615c2aa152984d3c1c8ab82cfb2f04c -- SHA-256 of the retained redacted file `docs/evidence/VP-001/artifacts/vp-001-run-53188054779-feasibility-transcript.txt`, copied from run 53188054779's `vp-001-transcripts` artifact entry `vp-001-feasibility-transcript.txt` |
