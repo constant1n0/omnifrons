@@ -281,7 +281,7 @@ Each requirement is an acceptance gate with a testable condition.
 | Remote resource referenced from rich content | Placeholder | `unresolved` | URL shown as text; explicit fetch-through-core action offered |
 | Redaction applied to an export | Manifest attached | — (export carries its own manifest) | User previews counts and exclusions before sharing |
 | Producer verdict `untrusted` | Rendered with verdict shown | `untrusted` | Content visible; every action on it disabled |
-| Raw HTML or script encountered in rich content | Shown as source | `failed` (per-node, diagnostics only) | No element created; the source, its text content included, shown in place as inert code per Third-party apps and accessibility interplay |
+| Raw HTML or script encountered in rich content | Shown as source | — (ordinary content, not a failure) | No element created; the source, its text content included, shown in place as inert code per Third-party apps and accessibility interplay |
 | Clipboard write attempted outside a gesture or opted-in scope | Refused | `failed` | No system clipboard mutation occurs |
 | Support export requested with raw output included | Warned, not blocked | — (export not yet shared) | Warning shown in the preview; user confirms before the export leaves the device |
 | Renderer unavailable | Full text and recovery control preserved | `uncertain` (assigned by RCS-001; the failure table itself names no token) | Target architecture's required failure table states this condition verbatim as "preserve full text and recovery control" |

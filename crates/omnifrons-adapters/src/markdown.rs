@@ -228,6 +228,15 @@ impl<'a> Builder<'a> {
                 self.close(range)
             }
             Event::Text(s) => match self.stack.last_mut()? {
+                // A removed autolink's text is its address: not kept, and
+                // so not counted either.
+                Frame::Inlines(
+                    InlinesKind::Link {
+                        target: Target::Removed,
+                        autolink: true,
+                    },
+                    _,
+                ) => Some(()),
                 Frame::Code { text, .. } | Frame::Metadata { text, .. } => {
                     text.push_str(&s);
                     Some(())
@@ -386,14 +395,10 @@ impl<'a> Builder<'a> {
                 InlinesKind::Heading(level) => self.attach_block(Block::Heading { level, inlines }),
                 InlinesKind::Emphasis => self.attach_inline(Inline::Emphasis(inlines)),
                 InlinesKind::Strong => self.attach_inline(Inline::Strong(inlines)),
-                InlinesKind::Link { target, autolink } => {
-                    let children = if autolink && target == Target::Removed {
-                        Vec::new()
-                    } else {
-                        inlines
-                    };
-                    self.attach_inline(Inline::Link { children, target })
-                }
+                InlinesKind::Link { target, .. } => self.attach_inline(Inline::Link {
+                    children: inlines,
+                    target,
+                }),
                 InlinesKind::Cell => match self.stack.last_mut()? {
                     Frame::Row {
                         cells,

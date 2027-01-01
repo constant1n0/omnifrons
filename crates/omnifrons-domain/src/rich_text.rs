@@ -366,10 +366,8 @@ fn names_its_host(address: &str, scheme: &str) -> bool {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if let Some(rest) = authority.strip_prefix('[') {
         return rest.split_once(']').is_some_and(|(host, port)| {
-            // One spelling only: compressed, and with no dotted tail, which
-            // a browser would rewrite as groups.
             host.parse::<Ipv6Addr>()
-                .is_ok_and(|ip| !host.contains('.') && ip.to_string().eq_ignore_ascii_case(host))
+                .is_ok_and(|ip| browser_ipv6(ip).eq_ignore_ascii_case(host))
                 && (port.is_empty() || is_port_suffix(port))
         });
     }
@@ -380,10 +378,43 @@ fn names_its_host(address: &str, scheme: &str) -> bool {
     is_plain_host(host) && (port.is_empty() || is_port_suffix(port))
 }
 
+/// `ip` as a browser spells it: hexadecimal groups, never a dotted tail,
+/// with the first of the longest runs of two or more zero groups written
+/// as `::`.
+fn browser_ipv6(ip: Ipv6Addr) -> String {
+    let groups = ip.segments();
+    let (mut start, mut length) = (0, 0);
+    for first in 0..groups.len() {
+        let run = groups[first..]
+            .iter()
+            .take_while(|&&group| group == 0)
+            .count();
+        if run > length {
+            (start, length) = (first, run);
+        }
+    }
+    let spell = |groups: &[u16]| {
+        let groups: Vec<_> = groups.iter().map(|group| format!("{group:x}")).collect();
+        groups.join(":")
+    };
+    if length < 2 {
+        return spell(&groups);
+    }
+    format!(
+        "{}::{}",
+        spell(&groups[..start]),
+        spell(&groups[start + length..])
+    )
+}
+
 /// Whether `host` is a name of ASCII letters, digits, `-`, `_` and `.`, or
 /// an IPv4 address in its one canonical form. A last label that starts a
 /// number makes a browser read the whole host as IPv4, in any of several
 /// spellings, so such a host must parse as the canonical one.
+///
+/// An `xn--` label is kept as it is written, which is how a browser spells
+/// it. A malformed one is not recognized here: a browser refuses it, so it
+/// goes nowhere, but it does not show one host and go to another.
 fn is_plain_host(host: &str) -> bool {
     let plain = host
         .chars()
@@ -396,8 +427,9 @@ fn is_plain_host(host: &str) -> bool {
         .unwrap_or_default();
     let numeric = last_label.chars().all(|c| c.is_ascii_digit())
         || last_label
-            .get(..2)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("0x"));
+            .strip_prefix("0x")
+            .or_else(|| last_label.strip_prefix("0X"))
+            .is_some_and(|digits| digits.chars().all(|c| c.is_ascii_hexdigit()));
     plain && (!numeric || host.parse::<Ipv4Addr>().is_ok())
 }
 

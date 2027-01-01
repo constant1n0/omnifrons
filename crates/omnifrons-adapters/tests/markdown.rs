@@ -1457,3 +1457,38 @@ fn entities_decode_in_markdown() {
         [plain("<script>alert(1)</script> & café")]
     );
 }
+
+/// A removed autolink keeps no text, so its address spends neither the
+/// node bound nor the depth bound.
+#[test]
+fn a_removed_autolinks_address_spends_no_bound() {
+    let links = MAX_NODES - 1;
+    let document = sanitize(&"<ab:x>".repeat(links));
+    assert_eq!(node_count(&document), MAX_NODES);
+    assert_eq!(sanitize_markdown(&"<ab:x>".repeat(links + 1)), None);
+
+    // A quote per level, then the paragraph, then the link at the bound.
+    let quotes = "> ".repeat(MAX_NESTING - 2);
+    let document = sanitize(&format!("{quotes}<ab:x>"));
+    assert_eq!(depth(&document), MAX_NESTING);
+    assert_eq!(sanitize_markdown(&format!("> {quotes}<ab:x>")), None);
+}
+
+/// The table syntax pads each row to the header's width, so cells can far
+/// outnumber the bytes that ask for them. That must not cost the time of
+/// building them all.
+#[test]
+fn wide_tables_with_short_rows_take_bounded_work() {
+    for columns in [50, 500, 5_000, 30_000] {
+        let head = format!("{}\n{}\n", "|a".repeat(columns), "|-".repeat(columns));
+        let rows = (MAX_INPUT_BYTES - head.len()) / 2;
+        let one = format!("{head}{}", "|\n".repeat(rows));
+        let table = format!("{head}{}\n", "|\n".repeat(columns.min(rows)));
+        let many = table.repeat(MAX_INPUT_BYTES / table.len());
+        for input in [one, many] {
+            let start = std::time::Instant::now();
+            let _ = sanitize_markdown(&input);
+            assert!(start.elapsed().as_secs() < 5, "{columns} columns");
+        }
+    }
+}
