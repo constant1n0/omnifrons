@@ -184,13 +184,16 @@ echo "observation=lock_head value=${lock_head}"
 echo "observation=renderer_markdown_packages value=${renderer_markdown}"
 echo "observation=corpus_file_sha256 value=$(sha256sum "${corpus_file}" | cut -d' ' -f1)"
 
-# The EXIT trap removes the workspace (checked absent above, so created
-# here) and restores (or removes) the bookmark seeded below. Bash runs it on
+# The EXIT trap removes the workspace only once this script created it, with
+# an exclusive, non-recursive mkdir after the AV gate (a `ws` that appeared
+# meanwhile is refused and left as it is), and restores (or removes) the
+# bookmark seeded below. Bash runs it on
 # TERM and INT too; the two traps below only pin the exit status. The root
 # is the caller's.
 bookmarks_file="${HOME}/.config/gtk-3.0/bookmarks"
 bookmarks_backup=""
 bookmarks_seeded="0"
+workspace_created="0"
 cleanup() {
   set +e
   if [[ -n "${bookmarks_backup}" ]]; then
@@ -199,14 +202,21 @@ cleanup() {
     rm -f "${bookmarks_file}"
   fi
   # `workspace_dir` is `<checked absolute root>/ws`, never a caller value.
-  rm -rf "${workspace_dir}"
+  if [[ "${workspace_created}" == "1" ]]; then
+    rm -rf "${workspace_dir}"
+  fi
   return 0
 }
 trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 
-mkdir -p "${workspace_dir}/.omnifrons"
+if ! mkdir "${workspace_dir}" 2>/dev/null; then
+  echo "vp-s2-linux.sh: ws appeared while the gate ran; refusing to reuse or remove it" >&2
+  exit 2
+fi
+workspace_created="1"
+mkdir "${workspace_dir}/.omnifrons"
 printf '%s\n' '{"schema":1,"outbox":".omnifrons/outbox","assetRootId":"main"}' > "${workspace_dir}/.omnifrons/asset-policy.json"
 printf '%s\n' 's2-corpus' > "${workspace_dir}/vp-outbox-agent.mode"
 cp "${corpus_file}" "${workspace_dir}/vp-s2-corpus.json"

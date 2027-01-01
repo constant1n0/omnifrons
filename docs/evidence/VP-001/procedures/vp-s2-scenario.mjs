@@ -257,27 +257,46 @@ async function startRun(ctx, prompt) {
 /**
  * One formatted case's toggle, its message found by its page identity
  * (`id`), never by a position an entry arriving meanwhile could shift: the
- * item read before, after one click and after a second. Each wait looks
- * for the toggle's own pressed state; a reading that never got there is
- * unread (`null`).
+ * item read before, after one click (with the original view's styles) and
+ * after a second. Each wait looks for the toggle's own pressed state; a
+ * reading that never got there, or that failed, is unread (`null`). Once
+ * the first click may have registered, the formatted view is put back
+ * whatever failed after it, and `restored` says whether that was confirmed.
  */
-async function toggleCase(ctx, id) {
+export async function toggleCase(ctx, id) {
   const readItem = () => ctx.script(READ_ITEM_SCRIPT, [id, MAX_ITEM_NODES]);
   const pressedIs = (reading, value) => reading?.complete === true && messageView(reading.node).pressed === value;
+  const waitFor = (value) => pollUntil(async () => {
+    const reading = await readItem();
+    return pressedIs(reading, value) ? reading : null;
+  }, ctx.timeouts.toggle);
   const first = await readItem();
-  if ((await ctx.script(CLICK_TOGGLE_SCRIPT, [id])) !== 'clicked') return { first, toggled: null, back: null, styles: null };
-  const toggled = await pollUntil(async () => {
-    const reading = await readItem();
-    return pressedIs(reading, 'true') ? reading : null;
-  }, ctx.timeouts.toggle);
-  // The original-text view's styles, read while it is shown.
-  const styles = toggled === null ? null : await ctx.script(STYLE_SCRIPT, [[id]]);
-  if (toggled === null || (await ctx.script(CLICK_TOGGLE_SCRIPT, [id])) !== 'clicked') return { first, toggled, back: null, styles };
-  const back = await pollUntil(async () => {
-    const reading = await readItem();
-    return pressedIs(reading, 'false') ? reading : null;
-  }, ctx.timeouts.toggle);
-  return { first, toggled, back, styles };
+  if ((await ctx.script(CLICK_TOGGLE_SCRIPT, [id])) !== 'clicked') return { first, toggled: null, back: null, styles: null, restored: true };
+  let toggled = null;
+  let styles = null;
+  try {
+    toggled = await waitFor('true');
+    // The original-text view's styles, read while it is shown.
+    if (toggled !== null) styles = await ctx.script(STYLE_SCRIPT, [[id]]);
+  } catch {
+    // Whatever failed, the view is put back below.
+  }
+  let back = null;
+  for (let attempt = 0; attempt < 2 && back === null; attempt += 1) {
+    try {
+      const now = await readItem();
+      if (pressedIs(now, 'false')) back = now;
+      else if ((await ctx.script(CLICK_TOGGLE_SCRIPT, [id])) === 'clicked') back = await waitFor('false');
+    } catch {
+      back = null;
+    }
+  }
+  return { first, toggled, back, styles, restored: back !== null };
+}
+
+/** Whether every toggled case was put back: a reading that failed before its first click toggled nothing. */
+export function allRestored(readings) {
+  return Object.values(readings).every((reading) => reading === null || reading === undefined || reading.restored !== false);
 }
 
 const sha256Of = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -484,7 +503,8 @@ export async function observeRun({ corpus, index, script, startRun, listener, pa
 
   // -- Phase 6b: a second whole snapshot, judged like the first and compared with it; the styles. --
   const again = await readTranscript('transcript-after-toggles');
-  parts.again = compareSnapshots(corpus, transcript, snapshot, again, nonce);
+  // A message left in its original view would read as a difference: unread instead.
+  parts.again = allRestored(readings) ? compareSnapshots(corpus, transcript, snapshot, again, nonce) : { read: false, structureDiffers: false, second: null };
   emitObservation('transcript_after_toggles', asciiJson({ agrees: parts.again.read, differs: parts.again.structureDiffers, summary: parts.again.second === null ? null : JSON.parse(transcriptSummary(corpus, again, parts.again.second)) }));
   const styled = transcript.messageIds === null ? null : await attempt('styles', () => script(STYLE_SCRIPT, [transcript.messageIds]));
   parts.styles = judgeStyles(styled, transcript.messageIds);

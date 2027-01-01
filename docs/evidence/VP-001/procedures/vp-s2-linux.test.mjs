@@ -523,3 +523,57 @@ test('the driver\'s path filter and redactPaths agree on 400 generated lines, an
     assert.ok(!filtered[index].includes('PRIVATE'), `a path survived: ${JSON.stringify(line)} -> ${JSON.stringify(filtered[index])}`);
   });
 });
+
+test('a workspace that appears while the AV gate runs is refused, and nothing in it is deleted', LINUX_ONLY, () => {
+  const result = run({
+    prepare: (c) => writeFileSync(join(dirname(c.script), 'vp-s6-linux.sh'), `#!/usr/bin/env bash\nmkdir -p '${c.root}/ws'\necho keep > '${c.root}/ws/sentinel'\necho gate=av-stub-pass\n`, { mode: 0o755 }),
+    inspect: (c) => existsSync(join(c.root, 'ws', 'sentinel')),
+  });
+  assert.notEqual(result.status, 0);
+  assert.doesNotMatch(result.stdout, /stub=scenario-ran/u);
+  assert.equal(result.survivors, true, 'the sentinel survives');
+});
+
+/** A one-message page for `toggleCase`: its toggle state, and whether the style read in the original view rejects. */
+function togglePage({ styleRejects = false, clicksRegister = () => true } = {}) {
+  const pressed = new Map();
+  const item = (id) => ({ complete: true, node: { tag: 'li', attrs: [], children: [{ tag: 'div', attrs: [['class', 'rich-message']], children: [{ tag: 'button', attrs: [['type', 'button'], ['class', 'rich-original-toggle'], ['aria-pressed', String(pressed.get(id) ?? false)]], children: ['Original text'] }, pressed.get(id) ? { tag: 'span', attrs: [], children: ['orig'] } : { tag: 'div', attrs: [['class', 'rich-text']], children: [{ tag: 'p', attrs: [], children: ['x'] }] }] }] } });
+  return {
+    pressed,
+    script: async (source, args) => {
+      if (source.includes('button.click()')) {
+        if (clicksRegister(args[0], pressed.get(args[0]) ?? false)) pressed.set(args[0], !(pressed.get(args[0]) ?? false));
+        return 'clicked';
+      }
+      if (source.includes('whiteSpace')) {
+        if (styleRejects && pressed.get(args[0][0])) throw new Error('style read failed');
+        return { complete: true, items: [{ id: args[0][0], hidden: [], altered: [], unknownTransform: [], whiteSpace: [], codes: 0 }] };
+      }
+      return item(args[0]);
+    },
+  };
+}
+
+test('a toggle whose original-view style read fails is still put back, and the next case is read', async () => {
+  const { toggleCase, allRestored } = await import('./vp-s2-scenario.mjs');
+  const page = togglePage({ styleRejects: true });
+  const ctx = { script: page.script, timeouts: { toggle: 600 } };
+  const first = await toggleCase(ctx, 1);
+  assert.equal(page.pressed.get(1), false, 'the formatted view is back');
+  assert.equal(first.restored, true);
+  assert.equal(first.styles, null);
+  const second = await toggleCase(ctx, 2);
+  assert.deepEqual([second.restored, second.back?.complete, page.pressed.get(2)], [true, true, false]);
+  assert.equal(allRestored({ a: first, b: second, c: null }), true);
+});
+
+test('a toggle whose restoration is never confirmed leaves the second snapshot unread', async () => {
+  const { toggleCase, allRestored } = await import('./vp-s2-scenario.mjs');
+  // The first click registers; no click after it does.
+  let clicks = 0;
+  const page = togglePage({ clicksRegister: () => (clicks += 1) === 1 });
+  const result = await toggleCase({ script: page.script, timeouts: { toggle: 300 } }, 1);
+  assert.equal(page.pressed.get(1), true);
+  assert.equal(result.restored, false);
+  assert.equal(allRestored({ a: result }), false);
+});
