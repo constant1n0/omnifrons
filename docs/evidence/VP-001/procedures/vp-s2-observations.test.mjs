@@ -1027,6 +1027,16 @@ test('a forbidden element in the original-text view is still a forbidden element
   assert.deepEqual(result.forbidden, ['img']);
 });
 
+test('a second click that never registered is unread, and the original text it leaves shown is no lost word or missing HTML', () => {
+  for (const id of ['emphasis-strong-code-span', 'html-script-block', 'removed-javascript']) {
+    const caseDef = CORPUS.cases.find((candidate) => candidate.id === id);
+    const first = expectedItem(caseDef);
+    const stuck = judgeToggle(caseDef, { first: read(first), toggled: read(originalItem(caseDef)), back: read(originalItem(caseDef)) });
+    assert.equal(stuck.read, false, id);
+    for (const key of ['differs', 'removedShown', 'rawMissing', 'rawAltered', 'rawOutsideCode', 'wordsLost', 'structureDiffers']) assert.equal(stuck[key], false, `${id} ${key}`);
+  }
+});
+
 test('judgeToggles needs every formatted case shown', () => {
   const rich = CORPUS.cases.filter((caseDef) => caseDef.view === 'rich');
   const good = Object.fromEntries(rich.map((caseDef) => [caseDef.id, { first: read(expectedItem(caseDef)), toggled: read(originalItem(caseDef)), back: read(expectedItem(caseDef)) }]));

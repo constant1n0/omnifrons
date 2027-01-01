@@ -707,8 +707,10 @@ export function scanForbidden(scan, tags = FORBIDDEN_TAGS) {
  * reading, `toggled` after one click, `back` after the second. Every view
  * gets the full check of {@link judgeCase}: `first` and `back` against the
  * formatted view, `toggled` against the original text. Their element
- * facts, and the raw, removed-target and words facts of the two formatted
- * views, count whatever else was read. The toggle is read only when all
+ * facts count whatever else was read; the raw, removed-target and words
+ * facts count from `first` and `back` only when that reading shows the
+ * formatted view (unpressed): a click that never registered leaves the
+ * original text, which lost nothing. The toggle is read only when all
  * three readings are whole, the first click registered (the toggle
  * pressed) and the second put it back (unpressed); it `differs` when the
  * toggled view is not the original text or the view it comes back to is
@@ -719,7 +721,13 @@ export function judgeToggle(caseDef, { first, toggled, back } = {}) {
   const judgedToggled = judgeCase(caseDef, toggled, 'original');
   const judgedBack = judgeCase(caseDef, back, 'rich');
   const all = [judgedFirst, judgedToggled, judgedBack].filter((result) => result !== null);
-  const formatted = [judgedFirst, judgedBack].filter((result) => result !== null);
+  const showsFormatted = (judged, reading) => judged !== null && messageView(reading.node).pressed === 'false';
+  const formatted = [
+    [judgedFirst, first],
+    [judgedBack, back],
+  ]
+    .filter(([judged, reading]) => showsFormatted(judged, reading))
+    .map(([judged]) => judged);
   const facts = {
     forbidden: [...new Set(all.flatMap((result) => result.forbidden))],
     unlisted: [...new Set(all.flatMap((result) => result.unlisted))],
@@ -729,7 +737,7 @@ export function judgeToggle(caseDef, { first, toggled, back } = {}) {
     rawAltered: formatted.some((result) => result.rawAltered),
     rawOutsideCode: formatted.some((result) => result.rawOutsideCode),
     wordsLost: formatted.some((result) => result.wordsLost),
-    structureDiffers: judgedFirst?.structureDiffers === true,
+    structureDiffers: showsFormatted(judgedFirst, first) && judgedFirst.structureDiffers,
   };
   const none = { read: false, shown: false, differs: false, ...facts };
   if (judgedFirst === null || judgedToggled === null || judgedBack === null) return none;
