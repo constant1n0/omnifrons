@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from 'react'
 
 import { executablePresenceNote, isLaunchableApproval } from './approvalText'
 import { stripControlCharacters } from './controlCharacters'
@@ -18,6 +18,8 @@ import {
   guidanceSnapshots,
   guidanceStatus,
   harnessSendInput,
+  harnessAttach,
+  harnessKeptRun,
   harnessSpawn,
   harnessStop,
   isShellError,
@@ -61,6 +63,8 @@ import {
   type OutboxStatus,
   type OutputDiscipline,
   type ProcessId,
+  type AttachedRun,
+  type KeptRun,
   type ProcessTerminalState,
   type ProviderState,
   type Publication,
@@ -790,6 +794,12 @@ type TranscriptItem =
    * beside the candidates table, never here).
    */
   | { type: 'publication-state'; key: string; text: string }
+  /**
+   * The product's own line after a recovered run's attachment (RM-4, S15):
+   * how many of the run's entries the shell still kept, and what it no
+   * longer keeps. Never agent output.
+   */
+  | { type: 'recovery'; key: string; text: string }
 
 /**
  * Caps the rendered transcript to the most recent entries, mirroring
@@ -853,6 +863,25 @@ function appendTranscriptEntry(previous: TranscriptState, entry: TranscriptItem)
   const overflow = entries.length - MAX_TRANSCRIPT_ENTRIES
   return { entries: entries.slice(overflow), trimmedCount: previous.trimmedCount + overflow }
 }
+
+/**
+ * The recovery line (RM-4, S15): the entries the attachment replayed, the
+ * older ones the shell evicted, and the drops those evicted frames had
+ * announced, which no replayed entry can show any more.
+ */
+function formatRecoveryLine({ replayed, evictedFrames, evictedDrops }: AttachedRun): string {
+  let line = `Omnifrons recovered ${replayed} ${replayed === 1 ? 'entry' : 'entries'} of this run after the window restarted`
+  if (evictedFrames > 0) {
+    line += `; ${evictedFrames} older ${evictedFrames === 1 ? 'entry is' : 'entries are'} no longer kept`
+    if (evictedDrops > 0) {
+      line += `, and they had reported ${evictedDrops} ${evictedDrops === 1 ? 'frame' : 'frames'} dropped before them`
+    }
+  }
+  return `${line}.`
+}
+
+/** The banner's first line when attaching to a kept run that is still running failed (RM-4). */
+const ATTACH_FAILED_LINE = 'An agent run is still running, but this window could not reattach to it.'
 
 /**
  * The transcript entry one frame of a run adds, or `null` for a frame that
@@ -954,7 +983,20 @@ interface RestoredRunError {
  * other write replaces it whole, so the restored run's line goes with the
  * banner's own error the next time an act clears or sets it.
  */
-type BannerError = PanelError | RestoredRunError
+type BannerError = PanelError | RestoredRunError | AttachFailedError
+
+/**
+ * The banner after the attachment to a kept run that is still running
+ * failed (RM-4): the panel shows no run, so without it the user would not
+ * know an agent is at work.
+ */
+interface AttachFailedError {
+  attachFailed: PanelError
+}
+
+function isAttachFailedError(banner: BannerError): banner is AttachFailedError {
+  return typeof banner === 'object' && 'attachFailed' in banner
+}
 
 function isRestoredRunError(banner: BannerError): banner is RestoredRunError {
   return typeof banner === 'object' && 'restored' in banner
@@ -1098,6 +1140,14 @@ const TranscriptEntryView = memo(function TranscriptEntryView({
     return (
       <li key={item.key}>
         <PlainTextLine text={item.text} />
+      </li>
+    )
+  }
+
+  if (item.type === 'recovery') {
+    return (
+      <li key={item.key}>
+        <mark>{item.text}</mark>
       </li>
     )
   }
@@ -3512,6 +3562,29 @@ export function AgentPanel() {
   const runEndedRef = useRef(true)
 
   /**
+   * The recovery of the kept run while its attachment is pending, or `null`
+   * (RM-4, S15): its generation, and the step that takes back everything it
+   * put on screen. A Start, a switch restart, a handoff resume or a
+   * workspace pick made meanwhile wins over it ({@link abandonRecovery}).
+   */
+  const recoveryRef = useRef<{ generation: number; rollback: () => void } | null>(null)
+
+  /**
+   * False once anything a recovery must yield to has happened on this
+   * panel -- a launch or a workspace pick -- so a kept-run answer landing
+   * after it starts no recovery (RM-4).
+   */
+  const recoveryOpenRef = useRef(true)
+
+  /**
+   * The generation of a recovered run that had already ended when the panel
+   * asked for it (RM-4): its terminal frame is a replay, and the memory
+   * proposal a run's end makes is not made again for it. Candidates and
+   * wrong-root refreshes are read-only and are repeated.
+   */
+  const replayedEndGenerationRef = useRef<number | null>(null)
+
+  /**
    * The current run's candidates table (`docs/spike-log.md` § Slice 5):
    * the rows `candidates_list` returned for the run id the run's own
    * `candidates` event named, with that run id, or `null` until then.
@@ -3784,7 +3857,9 @@ export function AgentPanel() {
       runActiveRef.current = false
       setActiveId(null)
       setBadge(formatTerminalToken(frame.body))
-      proposeMemoryPublish()
+      // A replayed end is an old one: its proposal belongs to the window
+      // that saw it, and the Memory section still offers publishing.
+      if (generation !== replayedEndGenerationRef.current) proposeMemoryPublish()
     } else if (frame.stream === 'event') {
       if (frame.body.kind === 'candidates') {
         // The run's subdirectory has been inventoried: fetch the rows behind
@@ -3897,6 +3972,10 @@ export function AgentPanel() {
     // and the window it closes -- "confirm quarantine, then pick another
     // project" -- is ordinary clicking, not a race the user has to lose.
     if (remedyBusyRef.current) return
+    // A pick wins over a recovery still pending (RM-4): nothing of that
+    // run lands over the project the user is moving to.
+    recoveryOpenRef.current = false
+    abandonRecovery()
     setError(null)
     setWorkspaceStatus(null)
     setIsPickingWorkspace(true)
@@ -4030,7 +4109,14 @@ export function AgentPanel() {
     runAdapterId: string,
     call: (onFrame: (frame: HarnessFrame) => void) => Promise<T>,
     spawned: (value: T) => ProcessId | null,
+    recovery: { ended: boolean } | null = null,
   ): Promise<LaunchOutcome<T>> {
+    // A launch wins over a recovery still pending (RM-4); a recovery is
+    // this path too, and only ever the first thing a panel does.
+    if (recovery === null) {
+      recoveryOpenRef.current = false
+      abandonRecovery()
+    }
     // The previous run's transcript and candidates table, kept aside so a
     // launch that starts nothing can put them back (R3-019): both are
     // replaced below on the premise that a new run replaces them, and a
@@ -4060,7 +4146,9 @@ export function AgentPanel() {
     runEndedRef.current = false
     runIdRef.current = null
     runAdapterIdRef.current = runAdapterId
-    setError(null)
+    replayedEndGenerationRef.current = recovery?.ended === true ? generation : null
+    // A recovery keeps the banner: a mount-time fetch may have failed.
+    if (recovery === null) setError(null)
     // The echoed prompt is entered before the spawn is even requested,
     // keyed by generation rather than by id, so a frame that beats the
     // spawn promise still lands after it in the transcript.
@@ -4072,13 +4160,35 @@ export function AgentPanel() {
     // Synchronously, beside the state update it mirrors: a remedy click
     // batched into this same tick must see the run as active, and the
     // pending-spawn count will not be visible to it until the next render.
-    runActiveRef.current = true
-    setPendingSpawns((pending) => pending + 1)
+    // Not for a recovery, which holds no freeze while its attachment is
+    // pending, so a Start or a pick made meanwhile can win over it (RM-4).
+    if (recovery === null) {
+      runActiveRef.current = true
+      setPendingSpawns((pending) => pending + 1)
+    }
     const isCurrent = () => mountedRef.current && generation === spawnGenerationRef.current
     /** Stops keeping the outgoing run's frames aside, unless a later launch keeps its own by now. */
     const releaseOutgoing = () => {
       if (outgoingRunRef.current === outgoing) outgoingRunRef.current = null
     }
+    /**
+     * Takes back everything a recovery put on screen (RM-4): the panel is
+     * left as it was before it, and its channel's later frames are stale.
+     */
+    const rollback = () => {
+      if (recoveryRef.current?.generation === generation) recoveryRef.current = null
+      releaseOutgoing()
+      spawnGenerationRef.current += 1
+      runEndedRef.current = true
+      runIdRef.current = null
+      runAdapterIdRef.current = outgoing.run.adapterId
+      replayedEndGenerationRef.current = null
+      updateTranscript(() => outgoing.transcript)
+      showCandidates(outgoing.candidates)
+      // A recovery only starts on a panel that has run nothing yet.
+      setBadge('idle')
+    }
+    if (recovery !== null) recoveryRef.current = { generation, rollback }
     const withdraw = () => {
       // No process started, so nothing is in flight any more -- and the
       // retry the banner invites is a Start click that must not be
@@ -4120,7 +4230,14 @@ export function AgentPanel() {
       const kept = outgoing.error
       if (restored && kept !== null) {
         setError((current) => ({
-          error: current !== null && isRestoredRunError(current) ? current.error : current,
+          error:
+            current === null
+              ? null
+              : isRestoredRunError(current)
+                ? current.error
+                : isAttachFailedError(current)
+                  ? current.attachFailed
+                  : current,
           restored: kept,
         }))
       }
@@ -4130,9 +4247,11 @@ export function AgentPanel() {
       if (!isCurrent()) return { settled: 'answered', value, current: false }
       const id = spawned(value)
       if (id === null) {
-        withdraw()
+        if (recovery !== null) rollback()
+        else withdraw()
         return { settled: 'answered', value, current: true }
       }
+      if (recoveryRef.current?.generation === generation) recoveryRef.current = null
       // A run replaced the outgoing one: what that run printed meanwhile
       // has no screen to come back to.
       releaseOutgoing()
@@ -4143,20 +4262,86 @@ export function AgentPanel() {
       // ended it before the id was known: leave it ended, never mark it
       // active after the fact (R3-002).
       if (runEndedRef.current) return { settled: 'answered', value, current: true }
+      // A launch holds this since its start; a recovery from here (RM-4).
+      runActiveRef.current = true
       setActiveId(id)
       setBadge('running')
       return { settled: 'answered', value, current: true }
     } catch (launchError: unknown) {
       if (!isCurrent()) return { settled: 'rejected', error: launchError, current: false }
-      withdraw()
+      if (recovery !== null) rollback()
+      else withdraw()
       return { settled: 'rejected', error: launchError, current: true }
     } finally {
       // This spawn's own share of the count, never the whole flag: a spawn
       // whose generation a later Start replaced must not report that no
       // spawn is pending (R3-034).
-      if (mountedRef.current) setPendingSpawns((pending) => pending - 1)
+      if (mountedRef.current && recovery === null) setPendingSpawns((pending) => pending - 1)
     }
   }
+
+  /** Takes back a recovery whose attachment is still pending, if there is one (RM-4). */
+  function abandonRecovery() {
+    const pending = recoveryRef.current
+    if (pending !== null && pending.generation === spawnGenerationRef.current) pending.rollback()
+    recoveryRef.current = null
+  }
+
+  /**
+   * Recovers the run the shell kept (RM-4, S15): attaches to it through
+   * {@link launchRun}, so the run takes its own generation and its frames,
+   * replayed and live, reach {@link handleFrame} like a launch's. Once
+   * attached, the adapter select shows the run's adapter, as it would after
+   * its own Start, and the transcript gets the recovery line. A refused
+   * attachment leaves the panel as it was; only for a run still running is
+   * the refusal shown, since nothing else would say an agent is at work.
+   */
+  async function recoverKeptRun(kept: KeptRun) {
+    const outcome = await launchRun(
+      kept.prompt,
+      kept.adapterId,
+      (onFrame) => harnessAttach(kept.runId, onFrame),
+      () => kept.id,
+      { ended: kept.ended },
+    )
+    if (!outcome.current) return
+    if (outcome.settled === 'rejected') {
+      if (!kept.ended) {
+        setError({ attachFailed: isShellError(outcome.error) ? outcome.error : 'unexpected' })
+      }
+      return
+    }
+    setAdapterId(kept.adapterId)
+    updateTranscript((previous) =>
+      appendTranscriptEntry(previous, {
+        type: 'recovery',
+        key: `recovery-${spawnGenerationRef.current}`,
+        text: formatRecoveryLine(outcome.value),
+      }),
+    )
+  }
+
+  const startRecovery = useEffectEvent((kept: KeptRun) => {
+    if (!mountedRef.current || !recoveryOpenRef.current) return
+    recoveryOpenRef.current = false
+    void recoverKeptRun(kept)
+  })
+
+  // On mount, the run the shell kept, if any (RM-4, S15). Under StrictMode's
+  // second mount the first answer is dropped, so the run is attached once.
+  // A failed read leaves the panel as it is with no kept run.
+  useEffect(() => {
+    let cancelled = false
+    harnessKeptRun().then(
+      (kept) => {
+        if (!cancelled && kept !== null) startRecovery(kept)
+      },
+      () => {},
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   /**
    * Stops the run `activeId` names, and applies the confirmed terminal
@@ -5430,6 +5615,13 @@ export function AgentPanel() {
               )}
               <div>
                 <PanelErrorLine error={error.restored} />
+              </div>
+            </>
+          ) : isAttachFailedError(error) ? (
+            <>
+              <div>{ATTACH_FAILED_LINE}</div>
+              <div>
+                <PanelErrorLine error={error.attachFailed} />
               </div>
             </>
           ) : (

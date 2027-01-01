@@ -1,5 +1,6 @@
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { StrictMode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AgentPanel } from './AgentPanel'
@@ -20,6 +21,7 @@ import type {
   AdapterDescriptor,
   Approval,
   ArtifactApproval,
+  AttachedRun,
   ArtifactStateFrame,
   Candidate,
   CatalogRepairPreview,
@@ -29,6 +31,7 @@ import type {
   GuidancePreview,
   GuidanceStatus,
   HarnessFrame,
+  KeptRun,
   MisplacedRow,
   OutboxReason,
   OutboxStatus,
@@ -55,6 +58,25 @@ import { PROMPT_MAX_BYTES } from './promptLimits'
  * this file sees exactly what ships.
  */
 const richMessageRenders = vi.hoisted(() => ({ count: 0 }))
+/**
+ * `harnessAttach` at its own contract (RM-4): kept frames reach `onFrame`
+ * first, then live ones, before or after the promise settles. A test sets
+ * `attach` to answer it; left unset, the real wrapper runs, so every other
+ * test in this file sees exactly what ships.
+ */
+const attachOverride = vi.hoisted(() => ({
+  attach: undefined as
+    | undefined
+    | ((runId: string, onFrame: (frame: HarnessFrame) => void) => Promise<AttachedRun>),
+}))
+vi.mock('./ipc/harness', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./ipc/harness')>()
+  return {
+    ...actual,
+    harnessAttach: (runId: string, onFrame: (frame: HarnessFrame) => void) =>
+      attachOverride.attach ? attachOverride.attach(runId, onFrame) : actual.harnessAttach(runId, onFrame),
+  }
+})
 vi.mock('./RichText', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./RichText')>()
   function CountedRichMessage(props: Parameters<typeof actual.RichMessage>[0]) {
@@ -168,6 +190,8 @@ const SWITCH_CHECK_FIXTURE: DefinitionSwitchCheck = {
 interface MockOptions {
   outbox?: OutboxStatus
   adapters?: AdapterDescriptor[]
+  /** What `harness_kept_run` answers (RM-4): a kept run, or a thunk for a rejection; none by default. */
+  keptRun?: KeptRun | (() => unknown)
 }
 
 function defaultHandlers(
@@ -184,6 +208,12 @@ function defaultHandlers(
     // an empty table and the fault line, never an alert.
     if (cmd === 'recovery_list') return Promise.reject(OUTBOX_NO_WORKSPACE)
     if (cmd === 'adapters_list') return options.adapters ?? [SAMPLE_ADAPTER, PTY_ADAPTER]
+    // The shell keeps no adapter run before the first launch (RM-4): the
+    // panel's mount asks, and a fresh app has nothing to recover.
+    if (cmd === 'harness_kept_run') {
+      const kept = options.keptRun
+      return typeof kept === 'function' ? kept() : (kept ?? null)
+    }
     if (cmd === 'approvals_list') return [sampleApproval({ approvalId: '42' })]
     // `DefinitionSection` (ADR-0005 sub-slice 1i) fetches on mount like the
     // five commands above; a neutral empty scan keeps every test that does
@@ -17678,5 +17708,428 @@ describe('AgentPanel rich messages (ADR-0002 remediation RM-1)', () => {
     expect(shown).not.toContain('FORGED')
     expect(transcript.querySelectorAll(`${MESSAGE_FORBIDDEN}, b, strong, h5, h6`)).toHaveLength(0)
     expect(within(transcript).queryByRole('button', { name: 'Original text' })).toBeNull()
+  })
+})
+
+describe('AgentPanel recovers the kept run on mount (ADR-0002 remediation RM-4, S15)', () => {
+  const KEPT_RUNNING: KeptRun = {
+    id: 7,
+    runId: 'run-7',
+    adapterId: 'pty-cli',
+    prompt: 'kept prompt',
+    ended: false,
+    kept: 2,
+    evictedFrames: 0,
+    evictedDrops: 0,
+  }
+  const KEPT_ENDED: KeptRun = { ...KEPT_RUNNING, adapterId: 'claude-code', ended: true }
+
+  function keptText(seq: number, text: string, droppedBefore = 0): HarnessFrame {
+    return { stream: 'event', body: { id: 7, seq, droppedBefore, kind: 'terminal-text', payload: { text } } }
+  }
+  function keptMessage(seq: number, text: string): HarnessFrame {
+    return { stream: 'event', body: { id: 7, seq, droppedBefore: 0, kind: 'message', payload: { text } } }
+  }
+  function keptEnd(seq: number): HarnessFrame {
+    return { stream: 'state', body: { id: 7, seq, droppedBefore: 0, state: 'exited', code: 0 } }
+  }
+  function attached(replayed: number, evictedFrames = 0, evictedDrops = 0): AttachedRun {
+    return { replayed, evictedFrames, evictedDrops }
+  }
+
+  /**
+   * Mounts the panel over `keptRun`. `attach` answers `harnessAttach` and
+   * may send frames on its channel first; left out, the attachment stays
+   * pending until the test settles it. Every command is recorded.
+   */
+  function mountRecovering(
+    keptRun: KeptRun | (() => unknown) | undefined,
+    {
+      attach,
+      onCommand,
+      strict = false,
+    }: {
+      attach?: (channel: LiveChannel) => unknown
+      onCommand?: (cmd: string, args: Record<string, unknown>) => unknown
+      strict?: boolean
+    } = {},
+  ) {
+    const commands: { cmd: string; args: Record<string, unknown> }[] = []
+    const attachCalls: string[] = []
+    const state: {
+      channel?: LiveChannel
+      resolve?: (answer: AttachedRun) => void
+      reject?: (error: unknown) => void
+    } = {}
+    attachOverride.attach = (runId, onFrame) => {
+      attachCalls.push(runId)
+      state.channel = { onmessage: onFrame }
+      if (attach) return Promise.resolve().then(() => attach(state.channel as LiveChannel)) as Promise<AttachedRun>
+      return new Promise<AttachedRun>((resolve, reject) => {
+        state.resolve = resolve
+        state.reject = reject
+      })
+    }
+    const handlers = defaultHandlers(
+      (cmd, args) => {
+        if (cmd === 'harness_stop') return { state: 'killed', code: null }
+        if (cmd === 'harness_spawn') {
+          state.channel = undefined
+          return 8
+        }
+        if (onCommand) return onCommand(cmd, args)
+        return null
+      },
+      { keptRun },
+    )
+    mockIPC((cmd, args) => {
+      commands.push({ cmd, args: (args ?? {}) as Record<string, unknown> })
+      return handlers(cmd, args)
+    })
+    const view = render(strict ? <StrictMode>{<AgentPanel />}</StrictMode> : <AgentPanel />)
+    const sent = (cmd: string) => commands.filter((entry) => entry.cmd === cmd)
+    const attachedTo = () => [...attachCalls]
+    const channel = async (): Promise<LiveChannel> => {
+      await waitFor(() => {
+        expect(state.channel).toBeDefined()
+      })
+      return state.channel as LiveChannel
+    }
+    return { view, state, sent, attachedTo, channel }
+  }
+
+  afterEach(() => {
+    attachOverride.attach = undefined
+  })
+
+  function button(name: string): HTMLButtonElement {
+    return screen.getByRole('button', { name }) as HTMLButtonElement
+  }
+
+  async function settle(run: () => void): Promise<void> {
+    await act(async () => {
+      run()
+      await Promise.resolve()
+    })
+    await flush()
+  }
+
+  it('rebuilds a running kept run as a launch does: prompt, frames, badge, adapter, Stop, the terminal input and a recovery line', async () => {
+    const { sent, attachedTo, channel } = mountRecovering(KEPT_RUNNING, {
+      attach: (channel) => {
+        channel.onmessage(keptText(0, 'first\n'))
+        channel.onmessage(keptText(1, 'second\n'))
+        return attached(2)
+      },
+    })
+
+    await screen.findByText('running')
+    expect(attachedTo()).toEqual(['run-7'])
+    expect(transcriptTexts()).toEqual([
+      'you: kept prompt',
+      expect.stringContaining('first'),
+      expect.stringContaining('second'),
+      'Omnifrons recovered 2 entries of this run after the window restarted.',
+    ])
+    await waitFor(() => {
+      expect((screen.getByLabelText('Adapter') as HTMLSelectElement).value).toBe('pty-cli')
+    })
+    expect(screen.getByTestId('agent-transport-disclosure')).toBeTruthy()
+    expect(screen.getByRole('group', { name: TERMINAL_INPUT_GROUP })).toBeTruthy()
+    expect(button('Stop').disabled).toBe(false)
+    expect(button('Start').disabled).toBe(true)
+    expect(button('Pick workspace').disabled).toBe(true)
+
+    // Live frames follow on the same channel, after the recovery line.
+    const live = await channel()
+    act(() => {
+      live.onmessage(keptText(2, 'third\n'))
+    })
+    expect(transcriptTexts().at(-1)).toContain('third')
+
+    fireEvent.click(button('Stop'))
+    await screen.findByText('killed')
+    expect(sent('harness_stop').map((entry) => entry.args.id)).toEqual([7])
+    expect(button('Stop').disabled).toBe(true)
+  })
+
+  it('rebuilds an ended kept run: its terminal badge and no Stop, and the next Start replaces it', async () => {
+    const { sent } = mountRecovering(KEPT_ENDED, {
+      attach: (channel) => {
+        channel.onmessage(keptMessage(0, 'old answer'))
+        channel.onmessage(keptEnd(1))
+        return attached(2)
+      },
+    })
+
+    await screen.findByText('Omnifrons recovered 2 entries of this run after the window restarted.')
+    expect(transcriptTexts()).toEqual([
+      'you: kept prompt',
+      'old answer',
+      'state: exited (code 0)',
+      'Omnifrons recovered 2 entries of this run after the window restarted.',
+    ])
+    expect(screen.getByText('exited (code 0)', { selector: 'strong' })).toBeTruthy()
+    expect(button('Stop').disabled).toBe(true)
+    expect((screen.getByLabelText('Adapter') as HTMLSelectElement).value).toBe('claude-code')
+
+    await selectOption('Approval', '42')
+    fireEvent.change(screen.getByLabelText('Prompt'), { target: { value: 'do the thing' } })
+    fireEvent.click(button('Start'))
+    await screen.findByText('running')
+    expect(sent('harness_spawn')[0].args.kind).toEqual({
+      type: 'adapter',
+      adapterId: 'claude-code',
+      approvalId: '42',
+      prompt: 'do the thing',
+    })
+    expect(transcriptTexts()).toEqual(['you: do the thing'])
+  })
+
+  it('applies the frames, the terminal one included, that arrive before the attachment answers', async () => {
+    const { state, channel } = mountRecovering(KEPT_RUNNING)
+    const kept = await channel()
+
+    act(() => {
+      kept.onmessage(keptText(0, 'early\n'))
+      kept.onmessage(keptEnd(1))
+    })
+    expect(transcriptTexts()).toEqual([
+      'you: kept prompt',
+      expect.stringContaining('early'),
+      'state: exited (code 0)',
+    ])
+    expect(screen.getByText('exited (code 0)', { selector: 'strong' })).toBeTruthy()
+
+    await settle(() => state.resolve?.(attached(2)))
+
+    expect(transcriptTexts().at(-1)).toBe('Omnifrons recovered 2 entries of this run after the window restarted.')
+    expect(screen.getByText('exited (code 0)', { selector: 'strong' })).toBeTruthy()
+    expect(button('Stop').disabled).toBe(true)
+    expect(button('Pick workspace').disabled).toBe(false)
+  })
+
+  it('lets a Start made while the recovery is pending win: nothing of the recovered run lands on top', async () => {
+    const { state, channel, sent } = mountRecovering({ ...KEPT_RUNNING, adapterId: 'claude-code' })
+    const kept = await channel()
+    act(() => {
+      kept.onmessage(keptMessage(0, 'old output'))
+    })
+
+    await selectOption('Adapter', 'claude-code')
+    await selectOption('Approval', '42')
+    fireEvent.change(screen.getByLabelText('Prompt'), { target: { value: 'do the thing' } })
+    fireEvent.click(button('Start'))
+    await screen.findByText('running')
+
+    act(() => {
+      kept.onmessage(keptMessage(1, 'late output'))
+      kept.onmessage(keptEnd(2))
+    })
+    await settle(() => state.resolve?.(attached(3)))
+
+    expect(transcriptTexts()).toEqual(['you: do the thing'])
+    expect(screen.getByText('running', { selector: 'strong' })).toBeTruthy()
+    fireEvent.click(button('Stop'))
+    await screen.findByText('killed')
+    expect(sent('harness_stop').map((entry) => entry.args.id)).toEqual([8])
+  })
+
+  it('lets a workspace pick made while the recovery is pending win, as the panel was before it', async () => {
+    const { state, channel } = mountRecovering(KEPT_RUNNING, {
+      onCommand: (cmd) =>
+        cmd === 'workspace_pick' ? { displayPath: '/home/user/project-b', workArea: 'valid' } : null,
+    })
+    const kept = await channel()
+    act(() => {
+      kept.onmessage(keptText(0, 'old output\n'))
+    })
+
+    fireEvent.click(button('Pick workspace'))
+    await screen.findByText('/home/user/project-b')
+    act(() => {
+      kept.onmessage(keptText(1, 'late output\n'))
+    })
+    await settle(() => state.resolve?.(attached(2)))
+
+    expect(transcriptTexts()).toEqual([])
+    expect(screen.getByText('idle', { selector: 'strong' })).toBeTruthy()
+    expect(button('Stop').disabled).toBe(true)
+  })
+
+  it('drops the recovery once the panel unmounts while it is pending', async () => {
+    const { state, channel, sent, view } = mountRecovering(KEPT_ENDED)
+    const kept = await channel()
+    view.unmount()
+
+    act(() => {
+      kept.onmessage({
+        stream: 'event',
+        body: { id: 7, seq: 0, droppedBefore: 0, kind: 'candidates', payload: CANDIDATES_SUMMARY },
+      })
+    })
+    await settle(() => state.resolve?.(attached(1)))
+
+    expect(sent('candidates_list')).toEqual([])
+  })
+
+  it('attaches once and shows the recovered run once under StrictMode', async () => {
+    const { attachedTo } = mountRecovering(KEPT_ENDED, {
+      strict: true,
+      attach: (channel) => {
+        channel.onmessage(keptMessage(0, 'old answer'))
+        channel.onmessage(keptEnd(1))
+        return attached(2)
+      },
+    })
+
+    await screen.findByText('Omnifrons recovered 2 entries of this run after the window restarted.')
+    await flush()
+    expect(attachedTo()).toHaveLength(1)
+    expect(transcriptTexts()).toEqual([
+      'you: kept prompt',
+      'old answer',
+      'state: exited (code 0)',
+      'Omnifrons recovered 2 entries of this run after the window restarted.',
+    ])
+  })
+
+  it('repeats only read-only refreshes on replay: candidates and wrong-root are read again, memory is not proposed, nothing is published', async () => {
+    const memoryWire = {
+      schema: 'omnifrons.memory/1',
+      state: 'publication-pending',
+      reason: 'export-not-published',
+      posture: 'manual',
+      watermark: null,
+      counts: { localChunks: 1, remoteChunks: 1, pendingImport: 0 },
+      engram: { version: '3.7.2', supported: true },
+      binary: 'approved',
+      repository: '/home/me/memory',
+      project: 'omnifrons',
+      readAt: 1_800_000_000,
+      lastPublishedAt: 1_799_999_000,
+      visibilityUnverified: true,
+    }
+    const { sent } = mountRecovering(KEPT_ENDED, {
+      onCommand: (cmd) => {
+        if (cmd === 'candidates_list') return []
+        if (cmd === 'memory_status') return memoryWire
+        return null
+      },
+      attach: (channel) => {
+        channel.onmessage({
+          stream: 'event',
+          body: { id: 7, seq: 0, droppedBefore: 0, kind: 'candidates', payload: CANDIDATES_SUMMARY },
+        })
+        channel.onmessage({
+          stream: 'event',
+          body: { id: 7, seq: 1, droppedBefore: 0, kind: 'misplaced', payload: SCAN_SUMMARY },
+        })
+        channel.onmessage(keptEnd(2))
+        return attached(3)
+      },
+    })
+
+    await screen.findByText('Omnifrons recovered 3 entries of this run after the window restarted.')
+    await flush()
+    expect(sent('candidates_list').map((entry) => entry.args.runId)).toEqual([CANDIDATES_SUMMARY.runId])
+    await waitFor(() => {
+      expect(sent('wrongroot_status').length).toBeGreaterThanOrEqual(2)
+    })
+    expect(sent('memory_status')).toEqual([])
+    expect(screen.queryByLabelText('Memory publication proposal')).toBeNull()
+    for (const cmd of ['memory_publish', 'artifact_approve', 'artifact_publish', 'harness_spawn']) {
+      expect(sent(cmd)).toEqual([])
+    }
+  })
+
+  it('still proposes publishing memory when a recovered run ends live, after the attachment', async () => {
+    const { sent, channel } = mountRecovering(
+      { ...KEPT_RUNNING, adapterId: 'claude-code' },
+      {
+        onCommand: (cmd) => (cmd === 'memory_status' ? Promise.reject(new Error('no memory')) : null),
+        attach: () => attached(0),
+      },
+    )
+    const kept = await channel()
+    await screen.findByText('running')
+    expect(sent('memory_status')).toEqual([])
+
+    act(() => {
+      kept.onmessage(keptEnd(0))
+    })
+    await waitFor(() => {
+      expect(sent('memory_status')).toHaveLength(1)
+    })
+  })
+
+  it('says how many older entries are no longer kept and the drops they had reported, beside the markers kept frames carry', async () => {
+    mountRecovering(KEPT_RUNNING, {
+      attach: (channel) => {
+        channel.onmessage(keptText(30, 'kept\n', 3))
+        return attached(1, 30, 5)
+      },
+    })
+
+    await screen.findByText('running')
+    expect(transcriptTexts()).toEqual([
+      'you: kept prompt',
+      expect.stringContaining('3 frames dropped before this entry — degraded, restart to replay'),
+      'Omnifrons recovered 1 entry of this run after the window restarted; 30 older entries are no longer kept, and they had reported 5 frames dropped before them.',
+    ])
+    cleanup()
+
+    mountRecovering(KEPT_RUNNING, { attach: () => attached(0, 1, 0) })
+    await screen.findByText('running')
+    expect(transcriptTexts()).toEqual([
+      'you: kept prompt',
+      'Omnifrons recovered 0 entries of this run after the window restarted; 1 older entry is no longer kept.',
+    ])
+  })
+
+  it('behaves as before with no kept run or a failed call, and shows a failed attachment to a running run', async () => {
+    const noKeptRun = mountRecovering(undefined)
+    await selectOption('Adapter', 'claude-code')
+    await flush()
+    expect(noKeptRun.sent('harness_kept_run')).toHaveLength(1)
+    expect(noKeptRun.attachedTo()).toEqual([])
+    expect(transcriptTexts()).toEqual([])
+    expect(screen.queryByRole('alert')).toBeNull()
+    cleanup()
+
+    const summaryFailed = mountRecovering(() =>
+      Promise.reject({ code: 'launch-panicked', message: 'reading the kept run panicked' }),
+    )
+    await selectOption('Adapter', 'claude-code')
+    await flush()
+    expect(summaryFailed.attachedTo()).toEqual([])
+    expect(screen.queryByRole('alert')).toBeNull()
+    cleanup()
+
+    const notKept = { code: 'run-not-kept', message: 'no kept run has that id; a newer launch may have replaced it' }
+    const endedFailed = mountRecovering(KEPT_ENDED, {
+      attach: (channel) => {
+        channel.onmessage(keptEnd(0))
+        return Promise.reject(notKept)
+      },
+    })
+    await endedFailed.channel()
+    await flush()
+    expect(transcriptTexts()).toEqual([])
+    expect(screen.getByText('idle', { selector: 'strong' })).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
+    cleanup()
+
+    const runningFailed = mountRecovering(KEPT_RUNNING, {
+      attach: () => Promise.reject({ code: 'launch-panicked', message: 'attaching to the kept run panicked' }),
+    })
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toBe(
+      'An agent run is still running, but this window could not reattach to it.' +
+        'launch-panicked: attaching to the kept run panicked',
+    )
+    expect(transcriptTexts()).toEqual([])
+    expect(button('Stop').disabled).toBe(true)
+    expect(runningFailed.attachedTo()).toHaveLength(1)
   })
 })
