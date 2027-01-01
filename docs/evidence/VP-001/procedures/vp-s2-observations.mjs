@@ -1131,7 +1131,8 @@ export function judgeStyles(reading, ids) {
 /**
  * The styles of every formatted case's original-text view (`readings`
  * keyed by case id, each with the `styles` read while that view was shown,
- * `messageIds` in case order): each valid reading counts on its own, so a
+ * `messageIds` in case order): each holds its own message and no other, so
+ * none stands for another case's; each valid one counts on its own, so a
  * missing one leaves the proof incomplete but drops no contradiction
  * another one showed.
  */
@@ -1143,7 +1144,7 @@ export function judgeOriginalViewStyles(corpus, messageIds, readings) {
     if (caseDef.view !== 'rich') return;
     ids.push(messageIds[at]);
     const styles = isPlainObject(readings) && isPlainObject(readings[caseDef.id]) ? readings[caseDef.id].styles : null;
-    if (isPlainObject(styles) && styles.complete === true && Array.isArray(styles.items)) items.push(...styles.items);
+    if (isPlainObject(styles) && styles.complete === true && Array.isArray(styles.items) && styles.items.length === 1 && styles.items[0]?.id === messageIds[at]) items.push(styles.items[0]);
   });
   return judgeStyles({ complete: true, items }, ids);
 }

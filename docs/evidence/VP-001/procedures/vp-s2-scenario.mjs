@@ -298,7 +298,8 @@ export async function toggleCase(ctx, id) {
   let back = null;
   let formatted = false;
   try {
-    const now = await readItem();
+    // A read changes nothing, so one that failed is tried once more.
+    const now = await readItem().catch(readItem);
     if (pressedIs(now, 'true')) {
       // One click only: a second could undo one that registers late.
       if ((await click()) === 'clicked') back = await waitFor('false');
@@ -535,7 +536,7 @@ export async function observeRun({ corpus, index, script, startRun, listener, pa
   const again = await readTranscript('transcript-after-toggles');
   // A message left in its original view would read as a difference: unread instead.
   parts.again = allRestored(readings) ? compareSnapshots(corpus, transcript, snapshot, again, nonce) : { read: false, structureDiffers: false, second: null };
-  emitObservation('transcript_after_toggles', asciiJson({ agrees: parts.again.read, differs: parts.again.structureDiffers, summary: parts.again.second === null ? null : JSON.parse(transcriptSummary(corpus, again, parts.again.second)) }));
+  emitObservation('transcript_after_toggles', asciiJson({ restored: allRestored(readings), agrees: parts.again.read, differs: parts.again.structureDiffers, summary: parts.again.second === null ? null : JSON.parse(transcriptSummary(corpus, again, parts.again.second)) }));
   const styled = transcript.messageIds === null ? null : await attempt('styles', () => script(STYLE_SCRIPT, [transcript.messageIds]));
   parts.styles = judgeStyles(styled, transcript.messageIds);
   emitObservation('styles', truncate(asciiJson(parts.styles)));

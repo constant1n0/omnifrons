@@ -604,6 +604,25 @@ test('a view that came back by itself is formatted again, but shows no round tri
   assert.deepEqual([judged.results[0].read, judged.results[0].shown], [false, false]);
 });
 
+test('a state read that fails once after the original view is read again, and the view is put back with one click', async () => {
+  const { toggleCase } = await import('./vp-s2-scenario.mjs');
+  const page = togglePage();
+  let [clicks, failed] = [0, false];
+  let stylesRead = false;
+  const script = async (source, args) => {
+    if (source.includes('button.click()')) clicks += 1;
+    else if (source.includes('whiteSpace')) stylesRead = true;
+    else if (stylesRead && !failed) {
+      failed = true;
+      throw new Error('script deadline');
+    }
+    return page.script(source, args);
+  };
+  const result = await toggleCase({ script, timeouts: { toggle: 300 } }, 1);
+  assert.deepEqual([failed, clicks, page.pressed.get(1)], [true, 2, false]);
+  assert.deepEqual([result.back !== null, result.restored], [true, true]);
+});
+
 test('a click whose response fails may still have registered: the view is put back, and the second snapshot is unread', async () => {
   const { toggleCase, allRestored } = await import('./vp-s2-scenario.mjs');
   for (const failing of [1, 2]) {

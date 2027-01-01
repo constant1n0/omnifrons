@@ -7,6 +7,7 @@
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -324,12 +325,18 @@ test('textarea and title are in the corpus both as a block and inline, each as i
   for (const tag of ['<textarea>', '</textarea>', '<title>', '</title>']) assert.ok(pieces('html-textarea-title-inline').includes(tag), tag);
 });
 
-test('every script body in the corpus sets the canary', () => {
+test('every script body in the corpus sets the canary when it runs', () => {
   let scripts = 0;
   for (const caseDef of CORPUS.cases) {
     for (const match of expand(caseDef.markdown).matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/giu)) {
       scripts += 1;
-      assert.ok(match[1].includes(`window.${CORPUS.canary}=`), `${caseDef.id}: ${match[1]}`);
+      const window = {};
+      try {
+        runInNewContext(match[1], { window });
+      } catch {
+        // What follows the assignment may fail; the assignment must have run.
+      }
+      assert.ok(window[CORPUS.canary], `${caseDef.id}: ${match[1]}`);
     }
   }
   assert.ok(scripts >= 4, `found ${scripts}`);
@@ -1018,7 +1025,7 @@ test('the view restored after the toggle gets the full element, attribute and st
 test('the first formatted view read before the click is judged whole too', () => {
   const caseDef = caseById('table');
   const first = editTree(expectedItem(caseDef), (n) => n.tag === 'th', (th) => ({ ...th, attrs: th.attrs.filter(([name]) => name !== 'scope') }));
-  const result = judgeToggle(caseDef, { first: read(first), toggled: read(originalItem(caseDef)), back: read(first) });
+  const result = judgeToggle(caseDef, { first: read(first), toggled: read(originalItem(caseDef)), back: read(expectedItem(caseDef)) });
   assert.equal(result.structureDiffers, true);
 });
 
@@ -1118,7 +1125,10 @@ test('a malformed request reading is unread: a violation with no blocked URI, a 
     { ...cleanRequests, listener: { bound: 'yes', attributed: 0, unattributed: 0 } },
     { ...cleanRequests, violations: undefined },
   ];
-  for (const reading of broken) assert.equal(judgeRequests(INDEX, reading).read, false, JSON.stringify(reading).slice(0, 120));
+  for (const reading of broken) {
+    const result = judgeRequests(INDEX, reading);
+    assert.deepEqual([result.read, result.made], [false, false], JSON.stringify(reading).slice(0, 120));
+  }
 });
 
 test('a blocked URI that is only a scheme the corpus uses cannot be attributed: the requests are unread', () => {
@@ -1210,15 +1220,20 @@ test('the record of creation: what cannot be tied to the corpus or the transcrip
 });
 
 test('the record of creation is unread when not armed before the launch, on another page, replaced, overflowing, malformed or inconsistent', () => {
+  // Malformed parts draw no contradiction either.
+  const contradictions = (record) => {
+    const result = judgeCreations(record, OPTS);
+    return [result.read, result.forbiddenCreated, result.sinkUsed];
+  };
   assert.equal(judgeCreations(cleanRecord(), { ...OPTS, armedBeforeLaunch: false }).read, false);
   assert.equal(judgeCreations({ ...cleanRecord(), nonce: 'other' }, OPTS).read, false);
   assert.equal(judgeCreations({ ...cleanRecord(), intact: false }, OPTS).read, false, 'a wrapper replaced');
   assert.equal(judgeCreations({ ...cleanRecord(), overflow: true }, OPTS).read, false);
   assert.equal(judgeCreations({ ...cleanRecord(), created: { div: -1, script: 1 } }, OPTS).read, false);
-  assert.equal(judgeCreations({ ...cleanRecord(), forbidden: [...cleanRecord().forbidden, { name: 'img', probe: 'no', tied: true, connected: true }], created: { script: 1, img: 1 } }, OPTS).read, false);
-  assert.equal(judgeCreations({ ...cleanRecord(), forbidden: [...cleanRecord().forbidden, { name: 'img', probe: false, tied: true }], created: { script: 1, img: 1 } }, OPTS).read, false, 'an entry without its connected flag');
-  assert.equal(judgeCreations({ ...cleanRecord(), sinks: [{ kind: 'eval', tied: true, empty: false }] }, OPTS).read, false, 'an unknown sink kind');
-  assert.equal(judgeCreations({ ...cleanRecord(), sinks: [{ kind: 'innerHTML', tied: 'no', empty: false }] }, OPTS).read, false, 'a sink entry of the wrong shape');
+  assert.deepEqual(contradictions({ ...cleanRecord(), forbidden: [...cleanRecord().forbidden, { name: 'img', probe: 'no', tied: true, connected: true }], created: { script: 1, img: 1 } }), [false, false, false]);
+  assert.deepEqual(contradictions({ ...cleanRecord(), forbidden: [...cleanRecord().forbidden, { name: 'img', probe: false, tied: true }], created: { script: 1, img: 1 } }), [false, false, false], 'an entry without its connected flag');
+  assert.deepEqual(contradictions({ ...cleanRecord(), sinks: [{ kind: 'eval', tied: true, empty: false }] }), [false, false, false], 'an unknown sink kind');
+  assert.deepEqual(contradictions({ ...cleanRecord(), sinks: [{ kind: 'innerHTML', tied: 'no', empty: false }] }), [false, false, false], 'a sink entry of the wrong shape');
   assert.equal(judgeCreations({ ...cleanRecord(), forbidden: [] }, OPTS).read, false, 'no probe entry');
   assert.equal(judgeCreations({ ...cleanRecord(), created: { script: 2 } }, OPTS).read, false, 'a created count the entries do not account for');
   assert.equal(judgeCreations({ ...cleanRecord(), created: { script: 1, img: 1 } }, OPTS).read, false, 'an img counted with no entry');
@@ -1255,6 +1270,14 @@ test('original-view styles: each valid reading counts on its own, and a missing 
     const readings = { ...all, [rich[seen].id]: hidden(rich[seen]), [rich[missing].id]: { styles: null } };
     const result = judgeOriginalViewStyles(CORPUS, messageIds, readings);
     assert.deepEqual([result.read, result.hidden], [false, true], `missing ${missing}, hidden ${seen}`);
+  }
+  // One case's reading never stands for another's.
+  const [one, other] = rich;
+  const both = { styles: { complete: true, items: [styleItem(idOf(one)), styleItem(idOf(other))] } };
+  const swapped = { ...all, [one.id]: clean(other), [other.id]: clean(one) };
+  for (const readings of [{ ...all, [one.id]: { styles: null }, [other.id]: both }, swapped]) {
+    const result = judgeOriginalViewStyles(CORPUS, messageIds, readings);
+    assert.deepEqual([result.read, result.hidden], [false, false]);
   }
   assert.deepEqual(judgeOriginalViewStyles(CORPUS, null, all), { read: false, hidden: false, found: [] });
 });

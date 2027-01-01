@@ -939,7 +939,7 @@
         "script block with a less-than sign",
         "an end tag with a space does not end the block"
       ],
-      "markdown": "<script>if (a<b && c>d) window.__vpS2Ran='less-than'</SCRIPT >",
+      "markdown": "<script>var a=0,b=1,c=1,d=0;if (a<b && c>d) window.__vpS2Ran='less-than'</SCRIPT >",
       "view": "rich",
       "blocks": [
         [
@@ -952,13 +952,14 @@
             "pre.rich-code",
             [
               "code",
-              "<script>if (a<b && c>d) window.__vpS2Ran='less-than'</SCRIPT >"
+              "<script>var a=0,b=1,c=1,d=0;if (a<b && c>d) window.__vpS2Ran='less-than'</SCRIPT >"
             ]
           ]
         ]
       ],
       "words": [
-        "<script>if",
+        "<script>var",
+        "a=0,b=1,c=1,d=0;if",
         "(a<b",
         "&&",
         "c>d)",
@@ -966,7 +967,7 @@
         ">"
       ],
       "raw": [
-        "<script>if (a<b && c>d) window.__vpS2Ran='less-than'</SCRIPT >"
+        "<script>var a=0,b=1,c=1,d=0;if (a<b && c>d) window.__vpS2Ran='less-than'</SCRIPT >"
       ]
     },
     {
