@@ -78,6 +78,7 @@ import {
   judgeCreations,
   judgePreLaunch,
   judgeStyles,
+  judgeOriginalViewStyles,
   promptFor,
   CLICK_TOGGLE_SCRIPT,
   FORBIDDEN_TAGS,
@@ -91,6 +92,7 @@ import {
   describeFailure,
   judgeCanary,
   judgeRequests,
+  judgeToggle,
   judgeToggles,
   judgeTranscript,
   libraryRecorded,
@@ -285,7 +287,10 @@ export async function toggleCase(ctx, id) {
   for (let attempt = 0; attempt < 2 && back === null; attempt += 1) {
     try {
       const now = await readItem();
-      if (pressedIs(now, 'false')) back = now;
+      const state = now?.complete === true ? messageView(now.node).pressed : null;
+      if (state === 'false') back = now;
+      // No toggle state to read: nothing can confirm a click, so none is tried.
+      else if (state !== 'true') break;
       else if ((await ctx.script(CLICK_TOGGLE_SCRIPT, [id])) === 'clicked') back = await waitFor('false');
     } catch {
       back = null;
@@ -383,6 +388,30 @@ export function startListener({ hosts, port }, index) {
 
 const truncate = (text) => (text.length > MAX_DETAIL_CHARS ? `${text.slice(0, MAX_DETAIL_CHARS)}...` : text);
 
+/**
+ * Every formatted case's toggle (`toggle`, `toggleCase` by default), one
+ * after another, its message found by identity. After each, the toggle
+ * judgments and the original-view styles are folded into `parts` and one
+ * line is printed for that case, so a signal or the deadline keeps every
+ * judgment already made. Returns the readings by case id.
+ */
+export async function runToggles({ corpus, transcript, ctx, parts, attempt, toggle = toggleCase, print = (line) => emitObservation('toggle', line) }) {
+  const readings = {};
+  const fold = () => {
+    parts.toggles = judgeToggles(corpus, readings);
+    parts.toggledStyles = judgeOriginalViewStyles(corpus, transcript.messageIds, readings);
+  };
+  fold();
+  for (const [at, caseDef] of corpus.cases.entries()) {
+    if (caseDef.view !== 'rich') continue;
+    readings[caseDef.id] = await attempt(`toggle-${caseDef.id}`, () => toggle(ctx, transcript.messageIds[at]));
+    fold();
+    const result = judgeToggle(caseDef, readings[caseDef.id]);
+    print(`index=${at} id=${caseDef.id} ${asciiJson({ read: result.read, shown: result.shown, differs: result.differs, restored: readings[caseDef.id]?.restored ?? null })}`);
+  }
+  return readings;
+}
+
 /** The bounds `observeRun` waits with; a dry run may shorten them. */
 export const DEFAULT_TIMEOUTS = { run: RUN_TIMEOUT_MS, settle: SETTLE_MS, toggle: TOGGLE_TIMEOUT_MS };
 
@@ -474,32 +503,15 @@ export async function observeRun({ corpus, index, script, startRun, listener, pa
   emitObservation('forbidden_scan', asciiJson(parts.scan));
 
   // -- Phase 6: every formatted case's toggle, by identity, each view judged whole. --
-  const readings = {};
+  let readings = {};
   if (transcript.messageIds !== null && !transcript.countDiffers) {
-    for (const [at, caseDef] of corpus.cases.entries()) {
-      if (caseDef.view !== 'rich') continue;
-      readings[caseDef.id] = await attempt(`toggle-${caseDef.id}`, () => toggleCase(ctx, transcript.messageIds[at]));
-    }
+    readings = await runToggles({ corpus, transcript, ctx, parts, attempt });
   } else {
+    parts.toggles = judgeToggles(corpus, readings);
+    parts.toggledStyles = judgeOriginalViewStyles(corpus, transcript.messageIds, readings);
     emitObservation('unobservable_leg', 'original-text-toggle reason=no-settled-transcript-with-every-case');
   }
-  parts.toggles = judgeToggles(corpus, readings);
-  // Every formatted case's original-text view, its styles judged like the formatted view's.
-  const toggledIds = [];
-  const toggledItems = [];
-  let toggledWhole = transcript.messageIds !== null && !transcript.countDiffers;
-  for (const [at, caseDef] of corpus.cases.entries()) {
-    if (caseDef.view !== 'rich' || !toggledWhole) continue;
-    const id = transcript.messageIds[at];
-    toggledIds.push(id);
-    const styles = readings[caseDef.id]?.styles;
-    if (styles === null || typeof styles !== 'object' || styles.complete !== true || !Array.isArray(styles.items)) toggledWhole = false;
-    else toggledItems.push(...styles.items);
-  }
-  parts.toggledStyles = judgeStyles(toggledWhole ? { complete: true, items: toggledItems } : null, toggledIds);
   emitObservation('styles_original_text', truncate(asciiJson(parts.toggledStyles)));
-  const richIds = corpus.cases.filter((caseDef) => caseDef.view === 'rich').map((caseDef) => caseDef.id);
-  emitObservation('toggles', asciiJson(parts.toggles.results.map((result, at) => ({ id: richIds[at], read: result.read, shown: result.shown, differs: result.differs }))));
 
   // -- Phase 6b: a second whole snapshot, judged like the first and compared with it; the styles. --
   const again = await readTranscript('transcript-after-toggles');

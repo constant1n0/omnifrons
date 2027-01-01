@@ -496,7 +496,7 @@ function seeded(seed) {
   };
 }
 
-test('the driver\'s path filter and redactPaths agree on 400 generated lines, and no path after a separator survives', LINUX_ONLY, async () => {
+test('the driver\'s path filter and redactPaths agree on 400 generated lines, quoted paths with spaces among them, and no path after a separator survives', LINUX_ONLY, async () => {
   const { redactPaths } = await import('./vp-s2-observations.mjs');
   const random = seeded(20_270_101);
   const pick = (list) => list[Math.floor(random() * list.length)];
@@ -505,12 +505,19 @@ test('the driver\'s path filter and redactPaths agree on 400 generated lines, an
   const separators = [' ', '\u00a0', '\t', '[', '(', '<', '"', "'", '`', '=', ',', '|', '{', ' ('];
   const closers = ['', ']', ')', '>', '"', "'", '`', '}', ',', ' '];
   const others = ['https://127.0.0.1:47619/vp-s2-corpus/x', 'tauri://localhost/#/view', 'https://[::1]/a', '?next=/page', 'harness-logs/run-1.jsonl', 'word', 'a / b', '1/2', 'reason:', 'ENOENT:', 'é'];
+  // A quoted path may hold spaces: it is redacted up to its closing quote.
+  const quoted = ['/home/PRIVATE dir/a b.json', 'file:///home/PRIVATE dir/x', 'C:\\Program Files\\PRIVATE', '/tmp/PRIVATE\u00a0x'];
   const lines = [];
   for (let index = 0; index < 400; index += 1) {
     let line = pick(others);
     const parts = 1 + Math.floor(random() * 4);
     for (let part = 0; part < parts; part += 1) {
-      line += pick(separators) + (random() < 0.5 ? pick(others) : pick(flags) + pick(paths)) + pick(closers);
+      if (random() < 0.25) {
+        const quote = pick(['"', "'", '`']);
+        line += ` ${quote}${pick(quoted)}${quote}`;
+      } else {
+        line += pick(separators) + (random() < 0.5 ? pick(others) : pick(flags) + pick(paths)) + pick(closers);
+      }
     }
     lines.push(line);
   }
@@ -576,4 +583,27 @@ test('a toggle whose restoration is never confirmed leaves the second snapshot u
   assert.equal(page.pressed.get(1), true);
   assert.equal(result.restored, false);
   assert.equal(allRestored({ a: result }), false);
+});
+
+test('each toggle judgment reaches the folded facts as it is made, so an interruption keeps a mismatch already seen', async () => {
+  const { runToggles } = await import('./vp-s2-scenario.mjs');
+  const { parseCorpus, buildFacts } = await import('./vp-s2-observations.mjs');
+  const corpus = parseCorpus(readFileSync(join(HERE, 'vp-s2-corpus.json'), 'utf8'));
+  const rich = corpus.cases.filter((caseDef) => caseDef.view === 'rich');
+  const tree = (pressed, text) => ({ complete: true, node: { tag: 'li', attrs: [], children: [{ tag: 'div', attrs: [['class', 'rich-message']], children: [{ tag: 'button', attrs: [['type', 'button'], ['class', 'rich-original-toggle'], ['aria-pressed', String(pressed)]], children: ['Original text'] }, pressed ? { tag: 'span', attrs: [], children: [text] } : { tag: 'div', attrs: [['class', 'rich-text']], children: [{ tag: 'p', attrs: [], children: [text] }] }] }] } });
+  let calls = 0;
+  const toggle = () => {
+    calls += 1;
+    // The first toggle shows other text than the original; the second never ends.
+    return calls === 1 ? Promise.resolve({ first: tree(false, 'x'), toggled: tree(true, 'not the original'), back: tree(false, 'x'), styles: null, restored: true }) : new Promise(() => {});
+  };
+  const parts = { canary: [] };
+  const lines = [];
+  void runToggles({ corpus, transcript: { messageIds: corpus.cases.map((_, index) => index + 1), countDiffers: false }, ctx: {}, parts, attempt: (label, read) => read(), toggle, print: (line) => lines.push(line) });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls, 2, 'the second toggle is pending');
+  assert.equal(parts.toggles.differs, true);
+  assert.equal(buildFacts(parts).original_text_differs, true);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], new RegExp(`id=${rich[0].id} .*"differs":true`, 'u'));
 });

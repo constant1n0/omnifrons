@@ -1520,7 +1520,8 @@ whole text of one `code` element of the formatted view. Two places hold HTML-loo
 that is not raw HTML, because the tree gives them text only: an image description (the
 domain's alt text, shown as written inside the placeholder, on one line) and the surplus
 cells of a table row (kept as one more cell of literal text); the corpus expects both as
-text. The corpus covers every allowed element (headings 1-6 and setext, paragraphs, soft
+text. Every script body in the corpus sets the page-global canary, the one with a
+less-than sign and the one inside a table cell included (a test checks each). The corpus covers every allowed element (headings 1-6 and setext, paragraphs, soft
 and hard breaks, emphasis, strong, code spans, fenced and indented code blocks, lists with
 a start and nested, block quotes, tables with every alignment, rules, front matter, links,
 autolinks, reference links and images); every raw HTML construct both as a block and
@@ -1617,7 +1618,10 @@ field, carry exactly the field names of `tools/evidence-validator`'s
    not a pointer event), its message found by page identity (an entry arriving meanwhile
    shifts nothing), reads the original text, clicks
    it back and reads the formatted view again; each of the three views gets the full
-   element, attribute and structure check. After the last toggle it takes a second whole
+   element, attribute and structure check. Once the first click may have registered, the
+   formatted view is put back whatever fails afterwards, and each case's judgment is
+   folded into the facts and printed (`observation=toggle`) as soon as it is made, so a
+   signal or the deadline keeps it. After the last toggle it takes a second whole
    snapshot, judges it exactly like the first and compares the two by identity. It reads
    the computed styles where the shown content is, in every message after the toggles
    and in each original-text view while it is shown: for every element that directly
@@ -1705,8 +1709,10 @@ a kept transcript) leaves `every_case_read` unproven. A dropped-frames or trimme
 item not read whole (at the ends as in the middle), leaves the count and every case
 unread: a count differs only when every item was read whole. The second snapshot makes
 the run unread when it has a later marker, a changed terminal entry, another number of
-items, a lost identity or no nonce; a message that differs in it is a structure
-difference. A failed scan leaves `every_case_read` unproven. The element checks still run
+items, a lost identity or no nonce, or when a toggled message could not be confirmed
+back in its formatted view; a message that differs in it is a structure difference. In
+the original-text views, each style reading counts on its own: a missing one leaves
+`styles_read` unproven and drops no contradiction another one showed. A failed scan leaves `every_case_read` unproven. The element checks still run
 over every item read whole, a canary found set counts on whatever page it was read, each
 request source counts alone, a listener connection or a scheme-only report that cannot be
 attributed leaves the requests unread and is never a failure, and what the record of
@@ -1714,22 +1720,29 @@ creation holds is a fact even when the record could not be read whole.
 
 **The script removes only what it created, and no line holds a path.**
 `vp-s2-linux.sh` refuses (exit 2) a root inside any Git repository (a `.git` entry in it
-or above it) and a root that already holds `ws`, removes `ws` on exit (a signal
-included) and restores the caller's bookmark. Everything the procedure prints after its
+or above it) and a root that already holds `ws`, creates `ws` after the AV gate with an
+exclusive, non-recursive `mkdir` (a `ws` that appeared meanwhile is refused and left as
+it is), removes it on exit only once it created it (a signal included), and restores the
+caller's GTK bookmark. Two runs that overlap under one `HOME` can lose that bookmark:
+each saves and restores the same file, so the one that ends last may put back the other
+run's seeded line. Everything the procedure prints after its
 argument count is checked goes through `procedures/vp-s2-redact.sed`, run with
 `LC_ALL=C.UTF-8` so it reads characters. It and the scenario's `redactPaths` use one
 explicit white space set (tab, line feed, vertical tab, form feed, carriage return,
 space, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, U+3000,
 U+FEFF) and the same rules, and a test checks they agree on 400 generated lines of
-paths, flags, brackets, quotes, non-breaking spaces and addresses. They replace with
-`<path>`: any `file:/` URI; a path glued to a command-line flag (`-I/home/x`,
+paths, flags, brackets, quotes (with quoted paths holding spaces), non-breaking spaces
+and addresses. They replace with `<path>`: an absolute path, `file:/` URI or drive path
+right after a double quote, single quote or backquote, up to the matching one, spaces
+included; any `file:/` URI; a path glued to a command-line flag (`-I/home/x`,
 `--sysroot=/opt`, `-IC:\x`) after any character that is not a letter, digit or one of
 `_ . ~ % / @ + : -` (so `[-I/home/x]` and a flag after a non-breaking space count); an
 absolute POSIX path (one or two leading slashes) after such a character; a path right
 after a `:` that is not `://`; and a drive path (`C:\x`). They may redact part of an
 unusual web address (`https://[::1]/a`, `tauri://localhost/#/view`, `?next=/page`), and
 both do the same; plain `https://host/x` and `tauri://localhost/x` stay. They do not
-cover a relative path, `~`, or a path glued to a word (`a/tmp/x`). The filter
+cover a relative path, `~`, or a path glued to a word (`a/tmp/x`). In sed a byte that is
+not valid UTF-8 ends a path, so the rest of such a path after it may stay. The filter
 applies to the driver's own lines, the AV gate's, the scenario's, a tool's error and a
 crash's stack trace. The workflow step's first command sends both of its
 streams through the same file, so nothing that can print a path runs before it, and the

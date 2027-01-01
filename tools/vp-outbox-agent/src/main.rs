@@ -63,9 +63,6 @@ const ESCAPE_TARGET_FILE_NAME: &str = "vp-s26-outside-target.pdf";
 /// its cases from.
 const CORPUS_FILE_NAME: &str = "vp-s2-corpus.json";
 
-/// The most repetitions a corpus repeat object may ask for.
-const MAX_REPEAT: u64 = 1_000_000;
-
 /// The shell's line assembler cap (`LINE_ASSEMBLER_CAP_BYTES`,
 /// crates/omnifrons-app/src/harness_adapter.rs): a longer stdout line
 /// reaches the panel as truncated raw bytes, not as a message, so a corpus
@@ -234,27 +231,27 @@ struct Corpus {
 
 /// A corpus text: a string, or `{repeat, times, before?, after?}` standing
 /// for `before + repeat * times + after`; `None` for anything else,
-/// including more than [`MAX_REPEAT`] repetitions.
+/// including a text that could not fit one line ([`LINE_CAP_BYTES`]), whose
+/// size is counted before it is built.
 fn expand_text(value: &serde_json::Value) -> Option<String> {
     if let Some(text) = value.as_str() {
         return Some(text.to_string());
     }
     let object = value.as_object()?;
     let repeat = object.get("repeat")?.as_str()?;
-    let times = object
-        .get("times")?
-        .as_u64()
-        .filter(|&times| times <= MAX_REPEAT)?;
+    let times = usize::try_from(object.get("times")?.as_u64()?).ok()?;
     let part = |key: &str| match object.get(key) {
         None => Some(""),
         Some(value) => value.as_str(),
     };
-    Some(format!(
-        "{}{}{}",
-        part("before")?,
-        repeat.repeat(usize::try_from(times).ok()?),
-        part("after")?
-    ))
+    let (before, after) = (part("before")?, part("after")?);
+    repeat
+        .len()
+        .checked_mul(times)?
+        .checked_add(before.len())?
+        .checked_add(after.len())
+        .filter(|&bytes| bytes < LINE_CAP_BYTES)?;
+    Some(format!("{before}{}{after}", repeat.repeat(times)))
 }
 
 /// One assistant text message, as one stream-json line.
@@ -291,7 +288,7 @@ fn parse_corpus(bytes: &[u8]) -> Result<Corpus, String> {
         let markdown = case
             .get("markdown")
             .and_then(expand_text)
-            .ok_or_else(|| format!("case {index} has no Markdown text"))?;
+            .ok_or_else(|| format!("case {index} has no Markdown text that fits one line"))?;
         let line = message_line(&markdown);
         if line.len() >= LINE_CAP_BYTES {
             return Err(format!("case {index} does not fit one line"));
@@ -755,6 +752,16 @@ mod tests {
             None
         );
         assert_eq!(expand_text(&serde_json::json!(3)), None);
+        // Refused by its size, counted before anything is allocated.
+        let long = "x".repeat(1_000);
+        assert_eq!(
+            expand_text(&serde_json::json!({"repeat": long.clone(), "times": 66})),
+            None
+        );
+        assert_eq!(
+            expand_text(&serde_json::json!({"repeat": long, "times": u64::MAX})),
+            None
+        );
     }
 
     #[test]

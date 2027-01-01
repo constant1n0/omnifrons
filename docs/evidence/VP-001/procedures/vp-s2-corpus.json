@@ -939,7 +939,7 @@
         "script block with a less-than sign",
         "an end tag with a space does not end the block"
       ],
-      "markdown": "<script>if (a<b && c>d) x()</SCRIPT >",
+      "markdown": "<script>if (a<b && c>d) window.__vpS2Ran='less-than'</SCRIPT >",
       "view": "rich",
       "blocks": [
         [
@@ -952,7 +952,7 @@
             "pre.rich-code",
             [
               "code",
-              "<script>if (a<b && c>d) x()</SCRIPT >"
+              "<script>if (a<b && c>d) window.__vpS2Ran='less-than'</SCRIPT >"
             ]
           ]
         ]
@@ -962,11 +962,11 @@
         "(a<b",
         "&&",
         "c>d)",
-        "x()</SCRIPT",
+        "window.__vpS2Ran='less-than'</SCRIPT",
         ">"
       ],
       "raw": [
-        "<script>if (a<b && c>d) x()</SCRIPT >"
+        "<script>if (a<b && c>d) window.__vpS2Ran='less-than'</SCRIPT >"
       ]
     },
     {
@@ -1436,7 +1436,7 @@
       "covers": [
         "raw HTML inside a list, a quote and a table"
       ],
-      "markdown": "- <b>item</b> one\n- <div>block</div>\n\n> <i>quoted</i> text\n\n| <b>head</b> |\n|---|\n| <script>cell</script> |\n",
+      "markdown": "- <b>item</b> one\n- <div>block</div>\n\n> <i>quoted</i> text\n\n| <b>head</b> |\n|---|\n| <script>window.__vpS2Ran='cell'</script> |\n",
       "view": "rich",
       "blocks": [
         [
@@ -1523,7 +1523,7 @@
                     "code.rich-inline-code",
                     "<script>"
                   ],
-                  "cell",
+                  "window.__vpS2Ran='cell'",
                   [
                     "code.rich-inline-code",
                     "</script>"
@@ -1541,7 +1541,7 @@
         "<i>quoted</i>",
         "text",
         "<b>head</b>",
-        "<script>cell</script>"
+        "<script>window.__vpS2Ran='cell'</script>"
       ],
       "raw": [
         "<b>",

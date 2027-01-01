@@ -37,6 +37,7 @@ import {
   judgeCreations,
   judgePreLaunch,
   judgeStyles,
+  judgeOriginalViewStyles,
   compareSnapshots,
   corpusElementNames,
   promptFor,
@@ -321,6 +322,17 @@ test('textarea and title are in the corpus both as a block and inline, each as i
   assert.ok(pieces('html-textarea-title-block').some((piece) => piece.startsWith('<textarea>') && piece.includes('</textarea>')));
   assert.ok(pieces('html-textarea-title-block').some((piece) => piece.startsWith('<title>')));
   for (const tag of ['<textarea>', '</textarea>', '<title>', '</title>']) assert.ok(pieces('html-textarea-title-inline').includes(tag), tag);
+});
+
+test('every script body in the corpus sets the canary', () => {
+  let scripts = 0;
+  for (const caseDef of CORPUS.cases) {
+    for (const match of expand(caseDef.markdown).matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/giu)) {
+      scripts += 1;
+      assert.ok(match[1].includes(`window.${CORPUS.canary}=`), `${caseDef.id}: ${match[1]}`);
+    }
+  }
+  assert.ok(scripts >= 4, `found ${scripts}`);
 });
 
 test('every case fits one stream-json line under the shell\'s 64 KiB line cap', () => {
@@ -1050,6 +1062,17 @@ test('judgeToggles needs every formatted case shown', () => {
   assert.equal(judgeToggles(CORPUS, {}).everyShown, false);
 });
 
+test('a null or non-object toggle entry is an unread case, not an exception', () => {
+  const rich = CORPUS.cases.filter((caseDef) => caseDef.view === 'rich');
+  for (const entry of [null, 'x', 7, []]) {
+    const result = judgeToggle(rich[0], entry);
+    assert.deepEqual([result.read, result.differs], [false, false], JSON.stringify(entry));
+  }
+  const wrong = { first: read(expectedItem(rich[1])), toggled: read(originalItem(rich[1], 'x')), back: read(expectedItem(rich[1])) };
+  const mixed = judgeToggles(CORPUS, { [rich[0].id]: null, [rich[1].id]: wrong, [rich[2].id]: 'x' });
+  assert.deepEqual([mixed.everyShown, mixed.differs], [false, true]);
+});
+
 // -- Script, requests, CSP, library and corpus identity. --
 
 test('the canary set is a script that ran, whether or not the page was the armed one; a missing value is unread', () => {
@@ -1208,6 +1231,33 @@ test('the arm script takes no corpus text: the nonce, the canary, the forbidden 
 });
 
 const styleItem = (id, extra = {}) => ({ id, hidden: [], altered: [], unknownTransform: [], whiteSpace: [], codes: 0, ...extra });
+
+test('an item whose code count disagrees or whose identity repeats draws no contradiction; valid items still do', () => {
+  const ids = [3, 4];
+  const hiddenItem = styleItem(3, { hidden: ['p'] });
+  const uneven = judgeStyles({ complete: true, items: [styleItem(3, { hidden: ['p'], whiteSpace: ['pre'], codes: 2 }), styleItem(4)] }, ids);
+  assert.deepEqual([uneven.read, uneven.hidden], [false, false], 'a code count that disagrees');
+  const repeated = judgeStyles({ complete: true, items: [hiddenItem, hiddenItem, styleItem(4)] }, ids);
+  assert.deepEqual([repeated.read, repeated.hidden], [false, false], 'a repeated identity');
+  const mixed = judgeStyles({ complete: true, items: [hiddenItem, hiddenItem, styleItem(4, { altered: ['q text-transform: uppercase'] })] }, ids);
+  assert.deepEqual([mixed.read, mixed.hidden, mixed.found], [false, true, ['q text-transform: uppercase']], 'the valid item still counts');
+});
+
+test('original-view styles: each valid reading counts on its own, and a missing one never drops a contradiction already seen', () => {
+  const rich = CORPUS.cases.filter((caseDef) => caseDef.view === 'rich');
+  const messageIds = CORPUS.cases.map((_, index) => index + 10);
+  const idOf = (caseDef) => messageIds[CORPUS.cases.indexOf(caseDef)];
+  const clean = (caseDef) => ({ styles: { complete: true, items: [styleItem(idOf(caseDef))] } });
+  const hidden = (caseDef) => ({ styles: { complete: true, items: [styleItem(idOf(caseDef), { hidden: ['span'] })] } });
+  const all = Object.fromEntries(rich.map((caseDef) => [caseDef.id, clean(caseDef)]));
+  assert.deepEqual([judgeOriginalViewStyles(CORPUS, messageIds, all).read, judgeOriginalViewStyles(CORPUS, messageIds, all).hidden], [true, false]);
+  for (const [missing, seen] of [[0, rich.length - 1], [rich.length - 1, 0]]) {
+    const readings = { ...all, [rich[seen].id]: hidden(rich[seen]), [rich[missing].id]: { styles: null } };
+    const result = judgeOriginalViewStyles(CORPUS, messageIds, readings);
+    assert.deepEqual([result.read, result.hidden], [false, true], `missing ${missing}, hidden ${seen}`);
+  }
+  assert.deepEqual(judgeOriginalViewStyles(CORPUS, null, all), { read: false, hidden: false, found: [] });
+});
 
 test('styles: hidden text, altered text, or code whose lines collapse, is text hidden or altered; a whole reading of every message is read', () => {
   const ids = [3, 4];
@@ -1418,6 +1468,12 @@ test('no path reaches a transcript line through an error', () => {
   assert.equal(redactPaths('cc -I/home/x/include --sysroot=/opt/sdk -L/usr/lib'), 'cc -I<path> --sysroot=<path> -L<path>');
   assert.equal(redactPaths('x //home/x/y and //tmp'), 'x <path> and <path>');
   assert.equal(redactPaths('[-I/home/PRIVATE]'), '[-I<path>]');
+  for (const quote of ['"', "'", '`']) {
+    assert.equal(redactPaths(`open ${quote}/home/PRIVATE dir/a b.json${quote} failed`), `open ${quote}<path>${quote} failed`, `a spaced path in ${quote}`);
+    assert.equal(redactPaths(`at ${quote}file:///home/PRIVATE dir/x.mjs${quote}`), `at ${quote}<path>${quote}`);
+    assert.equal(redactPaths(`at ${quote}C:\\Program Files\\PRIVATE${quote}`), `at ${quote}<path>${quote}`);
+  }
+  assert.equal(redactPaths('"https://127.0.0.1:47619/x y"'), '"https://127.0.0.1:47619/x y"', 'a quoted web address stays');
   assert.equal(redactPaths('cc\u00a0-I/home/PRIVATE x'), 'cc\u00a0-I<path> x');
   assert.equal(redactPaths('at\u00a0/home/PRIVATE/x'), 'at\u00a0<path>');
   assert.equal(redactPaths('https://a.example//x and tauri://localhost/y'), 'https://a.example//x and tauri://localhost/y');

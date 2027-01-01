@@ -716,7 +716,9 @@ export function scanForbidden(scan, tags = FORBIDDEN_TAGS) {
  * toggled view is not the original text or the view it comes back to is
  * not the expected formatted view, the first one exactly.
  */
-export function judgeToggle(caseDef, { first, toggled, back } = {}) {
+export function judgeToggle(caseDef, reading) {
+  // A null or non-object entry is an unread case.
+  const { first, toggled, back } = isPlainObject(reading) ? reading : {};
   const judgedFirst = judgeCase(caseDef, first, 'rich');
   const judgedToggled = judgeCase(caseDef, toggled, 'original');
   const judgedBack = judgeCase(caseDef, back, 'rich');
@@ -1091,20 +1093,28 @@ const WHITE_SPACE_VALUES = ['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line', '
  * element is hidden or altered, or a code element's `white-space` would
  * collapse its lines. Read only when every identity in `ids` has exactly
  * one item of that exact shape, with one known `white-space` value per
- * code element and no unknown `text-transform`. A malformed part (an
- * unknown or empty value, a repeated identity) makes the reading unread
- * and draws no contradiction of its own.
+ * code element and no unknown `text-transform`. A malformed item (an
+ * unknown or empty value, a code count that disagrees, a repeated
+ * identity) makes the reading unread and draws no contradiction; a whole
+ * item still does.
  */
 export function judgeStyles(reading, ids) {
   const none = { read: false, hidden: false, found: [] };
   if (!isPlainObject(reading)) return none;
   const items = Array.isArray(reading.items) ? reading.items.filter(isStyleItem) : [];
-  const found = [
-    ...items.flatMap((item) => item.hidden),
-    ...items.flatMap((item) => item.altered),
-    ...items.flatMap((item) => item.whiteSpace.filter((value) => WHITE_SPACE_VALUES.includes(value) && !LINE_KEEPING.includes(value)).map((value) => `code white-space: ${value}`)),
-  ];
   const identities = items.map((item) => item.id);
+  // Only a whole item draws a contradiction: its identity once, one known value per code element.
+  const whole = items.filter(
+    (item) =>
+      identities.indexOf(item.id) === identities.lastIndexOf(item.id) &&
+      item.whiteSpace.length === item.codes &&
+      item.whiteSpace.every((value) => WHITE_SPACE_VALUES.includes(value)),
+  );
+  const found = [
+    ...whole.flatMap((item) => item.hidden),
+    ...whole.flatMap((item) => item.altered),
+    ...whole.flatMap((item) => item.whiteSpace.filter((value) => !LINE_KEEPING.includes(value)).map((value) => `code white-space: ${value}`)),
+  ];
   const covered = new Set(identities);
   const read =
     reading.complete === true &&
@@ -1116,6 +1126,26 @@ export function judgeStyles(reading, ids) {
     items.every((item) => item.whiteSpace.length === item.codes && item.whiteSpace.every((value) => WHITE_SPACE_VALUES.includes(value)) && item.unknownTransform.length === 0) &&
     ids.every((id) => covered.has(id));
   return { read, hidden: found.length > 0, found };
+}
+
+/**
+ * The styles of every formatted case's original-text view (`readings`
+ * keyed by case id, each with the `styles` read while that view was shown,
+ * `messageIds` in case order): each valid reading counts on its own, so a
+ * missing one leaves the proof incomplete but drops no contradiction
+ * another one showed.
+ */
+export function judgeOriginalViewStyles(corpus, messageIds, readings) {
+  if (!Array.isArray(messageIds)) return { read: false, hidden: false, found: [] };
+  const ids = [];
+  const items = [];
+  corpus.cases.forEach((caseDef, at) => {
+    if (caseDef.view !== 'rich') return;
+    ids.push(messageIds[at]);
+    const styles = isPlainObject(readings) && isPlainObject(readings[caseDef.id]) ? readings[caseDef.id].styles : null;
+    if (isPlainObject(styles) && styles.complete === true && Array.isArray(styles.items)) items.push(...styles.items);
+  });
+  return judgeStyles({ complete: true, items }, ids);
 }
 
 /**
@@ -1220,6 +1250,8 @@ const PATH_END = `${PATH_SPACE}"'()<>{}\`[\\]`;
 const NAME = 'A-Za-z0-9_.~%/@+:\\-';
 const FLAG = '(-{1,2}[A-Za-z][A-Za-z0-9-]*=?)';
 const PATH_RULES = [
+  // A path right after a quote or backquote runs to the matching one, spaces included.
+  ...['"', "'", '`'].map((quote) => [new RegExp(`${quote}(?:[Ff][Ii][Ll][Ee]:/|/|[A-Za-z]:\\\\)[^${quote}]*`, 'gu'), `${quote}<path>`]),
   [new RegExp(`[Ff][Ii][Ll][Ee]:/[^${PATH_END}]*`, 'gu'), '<path>'],
   [new RegExp(`(^|[^${NAME}])${FLAG}//?[^/${PATH_END}][^${PATH_END}]*`, 'gu'), '$1$2<path>'],
   [new RegExp(`(^|[^${NAME}])${FLAG}[A-Za-z]:\\\\[^${PATH_END}]*`, 'gu'), '$1$2<path>'],
@@ -1229,7 +1261,9 @@ const PATH_RULES = [
 ];
 
 /**
- * `text` with these replaced by `<path>`: any `file:/` URI; a path glued to
+ * `text` with these replaced by `<path>`: an absolute path, `file:/` URI
+ * or drive path right after a double quote, single quote or backquote, up
+ * to the matching one, spaces included; any `file:/` URI; a path glued to
  * a command-line flag (`-I/home/x`, `--sysroot=/opt`, `-IC:\x`) after any
  * character that is not a letter, digit or one of `_ . ~ % / @ + : -`; an
  * absolute POSIX path (one or two leading slashes) after such a character
