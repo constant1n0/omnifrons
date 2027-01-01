@@ -1,186 +1,27 @@
 import { useMemo, useState } from 'react'
 
 import './RichText.css'
-import { stripControlCharacters } from './controlCharacters'
-import type { RichBlock, RichDocument, RichInline, RichTarget } from './ipc/harness'
+import type { RichBlock, RichDocument, RichInline } from './ipc/harness'
 import { PlainTextLine } from './PlainTextLine'
+import {
+  clean,
+  cleanKeepingNewlines,
+  inlinesShow,
+  linkNote,
+  linkShows,
+  richNodeCount,
+  targetNote,
+  type LinkInline,
+} from './richTextTree'
 
-/**
- * The deepest a node may sit, and the most nodes a document may hold:
- * `omnifrons_domain::rich_text`'s `MAX_NESTING` and `MAX_NODES`, counted
- * the same way (a top-level block at depth 1; a list item one level below
- * its list, a table row below its table, a cell below its row). The core
- * never sends more; a payload that does was not made by the core.
- */
-const MAX_NESTING = 32
-const MAX_NODES = 20_000
-
-/** The node budget one check of a document spends. */
-interface Budget {
-  nodes: number
-}
-
-/** Count one node at `depth`; `false` past either bound, before anything descends. */
-function enter(depth: number, budget: Budget): boolean {
-  if (depth > MAX_NESTING) return false
-  budget.nodes += 1
-  return budget.nodes <= MAX_NODES
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function isString(value: unknown): value is string {
-  return typeof value === 'string'
-}
-
-/** Whether `value` is an array whose every element passes `check`, a hole counting as `undefined`. */
-function isArrayOf(value: unknown, check: (element: unknown) => boolean): boolean {
-  if (!Array.isArray(value)) return false
-  // Not `every`, which skips holes and would leave one to the painting.
-  for (let index = 0; index < value.length; index += 1) {
-    if (!check(value[index])) return false
-  }
-  return true
-}
-
-function isTarget(value: unknown): boolean {
-  if (!isRecord(value)) return false
-  switch (value.kind) {
-    case 'https':
-    case 'http':
-    case 'mailto':
-    case 'relative':
-      return isString(value.address)
-    case 'removed':
-      return true
-    default:
-      return false
-  }
-}
-
-function isInlines(value: unknown, depth: number, budget: Budget): boolean {
-  return isArrayOf(value, (inline) => isInline(inline, depth, budget))
-}
-
-function isInline(value: unknown, depth: number, budget: Budget): boolean {
-  if (!enter(depth, budget) || !isRecord(value)) return false
-  switch (value.kind) {
-    case 'text':
-    case 'code':
-      return isString(value.text)
-    case 'emphasis':
-    case 'strong':
-      return isInlines(value.children, depth + 1, budget)
-    case 'soft-break':
-    case 'hard-break':
-      return true
-    case 'link':
-      return isTarget(value.target) && isInlines(value.children, depth + 1, budget)
-    case 'image':
-      return isString(value.alt) && isTarget(value.target)
-    default:
-      return false
-  }
-}
-
-function isBlocks(value: unknown, depth: number, budget: Budget): boolean {
-  return isArrayOf(value, (block) => isBlock(block, depth, budget))
-}
-
-/** A table row at `depth`: its cells one level below it, their inlines one below that. */
-function isRow(value: unknown, depth: number, budget: Budget): boolean {
-  return (
-    enter(depth, budget) &&
-    isArrayOf(value, (cell) => enter(depth + 1, budget) && isInlines(cell, depth + 2, budget))
-  )
-}
-
-function isBlock(value: unknown, depth: number, budget: Budget): boolean {
-  if (!enter(depth, budget) || !isRecord(value)) return false
-  switch (value.kind) {
-    case 'heading':
-      return (
-        Number.isInteger(value.level) &&
-        (value.level as number) >= 1 &&
-        (value.level as number) <= 6 &&
-        isInlines(value.inlines, depth + 1, budget)
-      )
-    case 'paragraph':
-      return isInlines(value.inlines, depth + 1, budget)
-    case 'list':
-      return (
-        (value.start === null || (Number.isSafeInteger(value.start) && (value.start as number) >= 0)) &&
-        isArrayOf(value.items, (item) => enter(depth + 1, budget) && isBlocks(item, depth + 2, budget))
-      )
-    case 'block-quote':
-      return isBlocks(value.blocks, depth + 1, budget)
-    case 'code-block':
-      return (value.language === null || isString(value.language)) && isString(value.text)
-    case 'table':
-      return (
-        isArrayOf(value.alignments, (alignment) =>
-          ['none', 'left', 'center', 'right'].includes(alignment as string),
-        ) &&
-        isRow(value.header, depth + 1, budget) &&
-        isArrayOf(value.rows, (row) => isRow(row, depth + 1, budget))
-      )
-    case 'rule':
-      return true
-    case 'front-matter':
-      return isString(value.text)
-    default:
-      return false
-  }
-}
-
-/**
- * Whether `value` is a document this component can paint whole: every
- * block, inline and target of a kind it knows, every field it reads of
- * the type it expects, and within the core's bounds. Fields it does not
- * read are never looked at, so a forged one changes nothing.
- */
-function isRichDocument(value: unknown): value is RichDocument {
-  return isRecord(value) && isBlocks(value.blocks, 1, { nodes: 0 })
-}
-
-/** `text` with its control characters stripped, newlines included. */
-function clean(text: string): string {
-  return stripControlCharacters(text)
-}
-
-/** `text` with its control characters stripped, newlines kept: code, inline or in a block, and front matter. */
-function cleanKeepingNewlines(text: string): string {
-  return text.split('\n').map(stripControlCharacters).join('\n')
-}
-
-/** The address `target` keeps, cleaned; `null` for a removed one. */
-function targetAddress(target: RichTarget): string | null {
-  return target.kind === 'removed' ? null : clean(target.address)
-}
-
-/** What follows a target's own text in parentheses: its address, insecure mark or removal. */
-function targetNote(target: RichTarget, label: string | null): string | null {
-  const address = targetAddress(target)
-  if (address === null) return 'address removed'
-  const insecure = target.kind === 'http'
-  if (address === label) return insecure ? 'not secure' : null
-  return insecure ? `${address}, not secure` : address
-}
-
-function LinkView({ inline }: { inline: Extract<RichInline, { kind: 'link' }> }) {
-  const { children, target } = inline
-  // The address may go unrepeated only when the label is that address as
-  // one plain text, as in an autolink. Any other label, one holding an
-  // image above all, could look like the address without being it.
-  const [only] = children
-  const label = children.length === 1 && only.kind === 'text' ? clean(only.text) : null
-  const note = targetNote(target, label)
+function LinkView({ inline }: { inline: LinkInline }) {
+  if (!linkShows(inline)) return null
+  const note = linkNote(inline)
+  const labelShows = inlinesShow(inline.children)
   return (
     <span className="rich-link">
-      <Inlines inlines={children} />
-      {note !== null && <span className="rich-link-address">{`${children.length === 0 ? '' : ' '}(${note})`}</span>}
+      <Inlines inlines={inline.children} />
+      {note !== null && <span className="rich-link-address">{`${labelShows ? ' ' : ''}(${note})`}</span>}
     </span>
   )
 }
@@ -357,66 +198,6 @@ function BlockView({ block }: { block: RichBlock }) {
   }
 }
 
-/** Whether painting `inlines` would show a reader anything. */
-function inlinesShow(inlines: RichInline[]): boolean {
-  return inlines.some((inline) => {
-    switch (inline.kind) {
-      case 'text':
-        return clean(inline.text).trim() !== ''
-      case 'code':
-        return cleanKeepingNewlines(inline.text).trim() !== ''
-      case 'emphasis':
-      case 'strong':
-        return inlinesShow(inline.children)
-      case 'soft-break':
-      case 'hard-break':
-        return false
-      case 'link':
-      case 'image':
-        return true
-    }
-  })
-}
-
-/**
- * Whether painting `blocks` would show a reader anything. Markdown can
- * hold nothing visible while its text does -- a link definition alone --
- * and a message must never look empty when it is not.
- */
-function blocksShow(blocks: RichBlock[]): boolean {
-  return blocks.some((block) => {
-    switch (block.kind) {
-      case 'heading':
-      case 'paragraph':
-        return inlinesShow(block.inlines)
-      case 'list':
-        return block.items.some(blocksShow)
-      case 'block-quote':
-        return blocksShow(block.blocks)
-      case 'code-block':
-        return block.language !== null || cleanKeepingNewlines(block.text).trim() !== ''
-      case 'table':
-        return [block.header, ...block.rows].some((row) => row.some(inlinesShow))
-      case 'rule':
-        return true
-      case 'front-matter':
-        return cleanKeepingNewlines(block.text).trim() !== ''
-    }
-  })
-}
-
-/**
- * Whether `rich` is `text` and nothing else: one paragraph of plain text
- * equal to it. There is nothing to format and nothing Markdown hid, so
- * the message needs neither the tree nor a way back from it.
- */
-function isUnformatted(text: string, rich: RichDocument): boolean {
-  const [block, ...others] = rich.blocks
-  if (others.length > 0 || block?.kind !== 'paragraph') return false
-  const parts = block.inlines.map((inline) => (inline.kind === 'text' ? inline.text : null))
-  return !parts.includes(null) && parts.join('') === text
-}
-
 function RichText({ document }: { document: RichDocument }) {
   return (
     <div className="rich-text">
@@ -456,11 +237,13 @@ interface RichMessageProps {
  * A payload this component cannot paint whole -- an unknown kind, a field
  * of the wrong type, or a tree past the core's bounds -- falls back to the
  * original text as plain text: never a crash, never a blank. So does a
- * message with no formatting at all, which has nothing to switch between,
- * and one whose tree would show nothing.
+ * message over {@link MAX_MESSAGE_NODES} nodes (S11), a message with no
+ * formatting at all, which has nothing to switch between, and one whose
+ * tree would show nothing -- a link with neither a visible label nor an
+ * address shows nothing.
  */
 export function RichMessage({ text, rich }: RichMessageProps) {
-  const formatted = useMemo(() => isRichDocument(rich) && blocksShow(rich.blocks) && !isUnformatted(text, rich), [text, rich])
+  const formatted = useMemo(() => richNodeCount(text, rich) > 0, [text, rich])
   const [original, setOriginal] = useState(false)
   if (!formatted) return <PlainTextLine text={text} />
   return (

@@ -4,9 +4,12 @@ import { describe, expect, it } from 'vitest'
 import type { RichBlock, RichDocument, RichInline, RichTarget } from './ipc/harness'
 import { PlainTextLine } from './PlainTextLine'
 import { RichMessage } from './RichText'
+import { richNodeCount } from './richTextTree'
+
 // The component's own source, as text: "no HTML sink" is a property of
 // where the code is written, so the guard reads the file.
-import RICH_TEXT_SOURCE from './RichText.tsx?raw'
+import RICH_TEXT_COMPONENT from './RichText.tsx?raw'
+import RICH_TEXT_TREE from './richTextTree.ts?raw'
 
 // RM-1 (S5, S6, S8; RCS-001-R1, R2, R3, R7, R9, R18): the tree the core
 // sanitized from an agent's Markdown, painted as React elements only.
@@ -220,6 +223,40 @@ describe('RichMessage links and images', () => {
     const lines = Array.from(container.querySelectorAll('p')).map((p) => p.textContent)
     expect(lines).toEqual(['click me (address removed)', '(address removed)'])
     expectInert(container)
+  })
+
+  it('shows nothing for a link with neither a visible label nor an address, and keeps one that has either', () => {
+    const empty: RichInline = { kind: 'link', children: [], target: { kind: 'relative', address: '' } }
+    const blank: RichInline = { kind: 'link', children: [text(' '), { kind: 'soft-break' }], target: { kind: 'https', address: `${ESC} ` } }
+    const container = renderMessage(
+      doc([
+        paragraph(text('before'), empty, blank, text('after')),
+        paragraph({ kind: 'link', children: [text('label only')], target: { kind: 'relative', address: '' } }),
+        paragraph({ kind: 'link', children: [], target: { kind: 'relative', address: 'docs/a.md' } }),
+        paragraph({ kind: 'link', children: [], target: { kind: 'removed' } }),
+      ]),
+    )
+    const lines = Array.from(container.querySelectorAll('p')).map((p) => p.textContent)
+    expect(lines).toEqual(['beforeafter', 'label only', '(docs/a.md)', '(address removed)'])
+    expect(container.querySelectorAll('.rich-link')).toHaveLength(3)
+    expectInert(container)
+  })
+
+  it('falls back to the original text for a message made only of links that show nothing', () => {
+    const original = '[]() [ ]( )'
+    const container = renderMessage(
+      doc([
+        paragraph(
+          { kind: 'link', children: [], target: { kind: 'relative', address: '' } },
+          text(' '),
+          { kind: 'link', children: [text(' ')], target: { kind: 'relative', address: '' } },
+        ),
+      ]),
+      original,
+    )
+    expect(container.textContent).toBe(original)
+    expect(container.querySelector('button')).toBeNull()
+    expect(container.querySelector('.rich-text')).toBeNull()
   })
 
   it('shows mailto and relative addresses as text too', () => {
@@ -475,6 +512,27 @@ describe('RichMessage defence in depth', () => {
     expect(container.querySelector('blockquote')).toBeNull()
   })
 
+  it('formats a message of exactly 5,000 nodes and shows one of 5,001 as plain text, as before RM-1', () => {
+    // A paragraph is one node, each of its inlines one more.
+    const atBound = renderMessage(doc([paragraph(...Array.from({ length: 4_999 }, () => text('x')))]), 'at the bound')
+    expect(atBound.querySelector('.rich-text p')?.textContent).toBe('x'.repeat(4_999))
+    expect(atBound.querySelector('button')?.textContent).toBe('Original text')
+
+    const past = renderMessage(doc([paragraph(...Array.from({ length: 5_000 }, () => text('y')))]), 'past the bound')
+    expect(past.innerHTML).toBe('<span>past the bound</span>')
+  })
+
+  it('counts the nodes of a message it formats, and none for one it shows as plain text', () => {
+    const list: RichBlock = { kind: 'list', start: null, items: [[paragraph(text('a'))], []] }
+    const table: RichBlock = { kind: 'table', alignments: ['none'], header: [[text('h')]], rows: [[[text('c')], []]] }
+    // list 1 + two items 2 + paragraph 1 + text 1; table 1 + header row 1 + cell 1 + text 1 + row 1 + two cells 2 + text 1.
+    expect(richNodeCount('md', doc([list, table]))).toBe(5 + 8)
+    expect(richNodeCount('plain', doc([paragraph(text('plain'))]))).toBe(0)
+    expect(richNodeCount('blank', doc([paragraph()]))).toBe(0)
+    expect(richNodeCount('forged', { blocks: [{ kind: 'html' }] } as unknown as RichDocument)).toBe(0)
+    expect(richNodeCount('wide', doc([paragraph(...Array.from({ length: 5_000 }, () => text('y')))]))).toBe(0)
+  })
+
   it('falls back to plain text for a forged tree holding more nodes than the core bound', () => {
     const inlines = Array.from({ length: 20_001 }, () => text('x'))
     const container = renderMessage(doc([paragraph(...inlines)]), 'wide original')
@@ -492,6 +550,8 @@ describe('RichMessage defence in depth', () => {
     expect(container.querySelector('.rich-text')).not.toBeNull()
   })
 })
+
+const RICH_TEXT_SOURCE = RICH_TEXT_COMPONENT + RICH_TEXT_TREE
 
 describe('RichText source', () => {
   it('names no HTML sink and no element that could fetch, navigate, run or submit', () => {

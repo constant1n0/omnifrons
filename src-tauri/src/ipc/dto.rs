@@ -6238,19 +6238,39 @@ mod tests {
     }
 
     /// The hostile message the renderer's tests feed through the panel
-    /// (`renderer/src/AgentPanel.test.tsx`, `HOSTILE_MESSAGE_JSON`): its
-    /// exact wire JSON, so both sides read the same bytes.
+    /// (`renderer/src/AgentPanel.test.tsx`): one fixture file, read by both
+    /// sides, holding its exact wire JSON. The message's text comes from the
+    /// fixture too, so the file is the only copy.
+    const HOSTILE_MESSAGE_JSON: &str = include_str!("fixtures/hostile-message.json");
+
     #[test]
     fn a_hostile_message_has_this_exact_wire_json() {
-        let original = "<script>\n  steal()\n\n</script>\n<img src=x onerror=alert(1)>**hi** [go](javascript:alert(1)) <b\nonclick=\"x()\">w</b>";
+        let expected = HOSTILE_MESSAGE_JSON.trim_end();
+        let fixture: serde_json::Value =
+            serde_json::from_str(expected).expect("the fixture is JSON");
+        let original = fixture["payload"]["text"]
+            .as_str()
+            .expect("the fixture carries the message text");
+        // The fixture must stay hostile: every construct the renderer's test
+        // checks is in it.
+        for construct in [
+            "<script>",
+            "onerror=",
+            "javascript:",
+            "onclick=",
+            "**hi**",
+            "\n\n",
+        ] {
+            assert!(
+                original.contains(construct),
+                "{construct} missing from the fixture"
+            );
+        }
         let event =
             super::AdapterEventDto::from_domain(omnifrons_domain::adapter::AdapterEvent::Message {
                 text: original.to_string(),
             });
-        assert_eq!(
-            serde_json::to_string(&event).expect("serializes"),
-            r#"{"kind":"message","payload":{"text":"<script>\n  steal()\n\n</script>\n<img src=x onerror=alert(1)>**hi** [go](javascript:alert(1)) <b\nonclick=\"x()\">w</b>","rich":{"blocks":[{"kind":"code-block","language":"html","text":"<script>\n  steal()\n\n</script>\n"},{"kind":"paragraph","inlines":[{"kind":"code","text":"<img src=x onerror=alert(1)>"},{"kind":"strong","children":[{"kind":"text","text":"hi"}]},{"kind":"text","text":" "},{"kind":"link","children":[{"kind":"text","text":"go"}],"target":{"kind":"removed"}},{"kind":"text","text":" "},{"kind":"code","text":"<b\nonclick=\"x()\">"},{"kind":"text","text":"w"},{"kind":"code","text":"</b>"}]}]}}}"#
-        );
+        assert_eq!(serde_json::to_string(&event).expect("serializes"), expected);
     }
 
     /// RM-1 (S8): every kind other than `message` stays plain text, even

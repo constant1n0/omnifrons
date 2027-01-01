@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 
 import { executablePresenceNote, isLaunchableApproval } from './approvalText'
 import { stripControlCharacters } from './controlCharacters'
@@ -95,6 +95,7 @@ import { PlainTextLine } from './PlainTextLine'
 import { PublicationActions } from './PublicationActions'
 import { PROMPT_MAX_BYTES, promptByteLength } from './promptLimits'
 import { RichMessage } from './RichText'
+import { richNodeCount } from './richTextTree'
 import { SwitchCheckLine } from './SwitchCheckLine'
 import { SwitchSection, type SwitchRestartAnswer, type SwitchRestartRequest } from './SwitchSection'
 
@@ -798,6 +799,43 @@ type TranscriptItem =
  */
 const MAX_TRANSCRIPT_ENTRIES = 2000
 
+/**
+ * The most rich nodes the transcript paints in all (S11), counted from the
+ * newest entry back: every message older than the first that would take
+ * the total past it is shown as plain text, as before RM-1. With a message
+ * capped at `MAX_MESSAGE_NODES` (5,000), at least the newest 40 rich
+ * messages always keep their format.
+ */
+const MAX_TRANSCRIPT_RICH_NODES = 200_000
+
+/**
+ * The keys of the `message` entries the transcript shows as plain text
+ * because they lie past {@link MAX_TRANSCRIPT_RICH_NODES} (S11). Walks from
+ * the newest entry back, adding each rich message's node count -- computed
+ * once per message by `richNodeCount`, so this walk only adds
+ * numbers. A message shown as plain text for its own reasons counts
+ * nothing. Once one message does not fit, it and every older one are
+ * plain, so the newest always keep their format.
+ */
+function entriesPastRichBudget(entries: TranscriptItem[]): ReadonlySet<string> {
+  const past = new Set<string>()
+  let total = 0
+  let full = false
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const item = entries[index]
+    if (item.type !== 'agent-event' || item.event.kind !== 'message' || item.event.payload.rich === undefined) continue
+    const nodes = richNodeCount(item.event.payload.text, item.event.payload.rich)
+    if (nodes === 0) continue
+    if (!full && total + nodes <= MAX_TRANSCRIPT_RICH_NODES) {
+      total += nodes
+      continue
+    }
+    full = true
+    past.add(item.key)
+  }
+  return past
+}
+
 interface TranscriptState {
   entries: TranscriptItem[]
   /** Cumulative count of entries ever trimmed from the front of the transcript. */
@@ -1027,8 +1065,18 @@ function DroppedFramesMarker({ droppedBefore }: { droppedBefore: number }) {
  * Memoized: an entry is immutable once appended, and the transcript keeps
  * each entry's object as it grows, so a new entry renders itself alone
  * rather than repainting up to 2,000 entries, rich messages included.
+ * `pastBudget` marks a rich message that lies past the transcript's rich
+ * node budget ({@link entriesPastRichBudget}), shown as plain text; it
+ * changes only for the entry that crosses the budget, so only that one
+ * renders again.
  */
-const TranscriptEntryView = memo(function TranscriptEntryView({ item }: { item: TranscriptItem }) {
+const TranscriptEntryView = memo(function TranscriptEntryView({
+  item,
+  pastBudget,
+}: {
+  item: TranscriptItem
+  pastBudget: boolean
+}) {
   if (item.type === 'prompt') {
     return (
       <li key={item.key}>
@@ -1059,7 +1107,7 @@ const TranscriptEntryView = memo(function TranscriptEntryView({ item }: { item: 
     <li key={item.key}>
       <DroppedFramesMarker droppedBefore={droppedBefore} />
       {event.kind === 'message' &&
-        (event.payload.rich === undefined ? (
+        (event.payload.rich === undefined || pastBudget ? (
           <PlainTextLine text={event.payload.text} />
         ) : (
           <RichMessage text={event.payload.text} rich={event.payload.rich} />
@@ -2566,6 +2614,8 @@ export function AgentPanel() {
     )
   }
   const [transcript, setTranscriptState] = useState<TranscriptState>(EMPTY_TRANSCRIPT)
+  /** The rich messages shown as plain text for the transcript's node budget (S11). */
+  const pastRichBudget = useMemo(() => entriesPastRichBudget(transcript.entries), [transcript.entries])
   /**
    * The transcript as every write so far has left it, ahead of the render
    * that shows it (S13): a launch keeps the outgoing run's transcript from
@@ -5654,7 +5704,7 @@ export function AgentPanel() {
           </li>
         )}
         {transcript.entries.map((item) => (
-          <TranscriptEntryView key={item.key} item={item} />
+          <TranscriptEntryView key={item.key} item={item} pastBudget={pastRichBudget.has(item.key)} />
         ))}
       </ul>
 

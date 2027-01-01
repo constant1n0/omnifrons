@@ -9,6 +9,8 @@ import { AgentPanel } from './AgentPanel'
 // `?raw`, the technique the cross-language DTO guard introduced in
 // `ipc/harness.test.ts`.
 import PANEL_SOURCE from './AgentPanel.tsx?raw'
+// The hostile wire message both this file and the shell's `dto.rs` read (S11).
+import HOSTILE_MESSAGE_FIXTURE from '../../src-tauri/src/ipc/fixtures/hostile-message.json?raw'
 import { ApprovalSurface } from './ApprovalSurface'
 import { HarnessPanel } from './HarnessPanel'
 import { executableRevoke } from './ipc/harness'
@@ -59,6 +61,7 @@ vi.mock('./RichText', async (importOriginal) => {
     richMessageRenders.count += 1
     return <actual.RichMessage {...props} />
   }
+  // The transcript's node budget reads the component's own count.
   return { ...actual, RichMessage: CountedRichMessage }
 })
 
@@ -17339,14 +17342,14 @@ describe('AgentPanel memory publication proposal (RSP-001 D2)', () => {
 // -- ADR-0002 remediation RM-1: a message the core sanitized renders as rich text --
 
 /**
- * The exact wire JSON `src-tauri/src/ipc/dto.rs`'s
- * `a_hostile_message_has_this_exact_wire_json` pins for this message: a
- * `<script>` HTML block with an indented and an empty line, an
- * `<img onerror>` tag, bold text, a `javascript:` link the core already
- * removed, and a `<b onclick>` tag spread over two lines. Raw HTML is
- * shown as written, as code (S7, S8).
+ * The hostile message's exact wire JSON, from the one fixture file
+ * `src-tauri/src/ipc/dto.rs`'s `a_hostile_message_has_this_exact_wire_json`
+ * also reads (`include_str!`): a `<script>` HTML block with an indented and
+ * an empty line, an `<img onerror>` tag, bold text, a `javascript:` link the
+ * core already removed, and a `<b onclick>` tag spread over two lines. Raw
+ * HTML is shown as written, as code (S7, S8).
  */
-const HOSTILE_MESSAGE_JSON = String.raw`{"kind":"message","payload":{"text":"<script>\n  steal()\n\n</script>\n<img src=x onerror=alert(1)>**hi** [go](javascript:alert(1)) <b\nonclick=\"x()\">w</b>","rich":{"blocks":[{"kind":"code-block","language":"html","text":"<script>\n  steal()\n\n</script>\n"},{"kind":"paragraph","inlines":[{"kind":"code","text":"<img src=x onerror=alert(1)>"},{"kind":"strong","children":[{"kind":"text","text":"hi"}]},{"kind":"text","text":" "},{"kind":"link","children":[{"kind":"text","text":"go"}],"target":{"kind":"removed"}},{"kind":"text","text":" "},{"kind":"code","text":"<b\nonclick=\"x()\">"},{"kind":"text","text":"w"},{"kind":"code","text":"</b>"}]}]}}}`
+const HOSTILE_MESSAGE_JSON = HOSTILE_MESSAGE_FIXTURE.trimEnd()
 
 /** One event frame of run 7 at `seq`, its kind and payload parsed from `eventJson` as the wire carries it. */
 function wireEvent(seq: number, eventJson: string): HarnessFrame {
@@ -17533,6 +17536,106 @@ describe('AgentPanel rich messages (ADR-0002 remediation RM-1)', () => {
     })
 
     expect(richMessageRenders.count - before).toBe(1)
+  })
+
+  /**
+   * A `message` of run 7 at `seq` whose tree holds exactly `nodes` nodes: a
+   * rule alone for one, else a paragraph (one node) of `nodes - 1` texts.
+   * Its original text, `m<seq>`, differs from what the tree shows.
+   */
+  function sizedMessage(seq: number, nodes: number): HarnessFrame {
+    const blocks =
+      nodes === 1
+        ? [{ kind: 'rule' }]
+        : [{ kind: 'paragraph', inlines: Array.from({ length: nodes - 1 }, () => ({ kind: 'text', text: 'x' })) }]
+    return wireEvent(seq, JSON.stringify({ kind: 'message', payload: { text: `m${seq}`, rich: { blocks } } }))
+  }
+
+  /** The transcript's message entries, oldest first: every entry after the sent prompt. */
+  function messageEntries(transcript: HTMLElement): Element[] {
+    const [prompt, ...messages] = Array.from(transcript.querySelectorAll(':scope > li'))
+    expect(prompt?.textContent).toBe('you: do the thing')
+    return messages
+  }
+
+  /** Each message entry of the transcript, oldest first, as `formatted` or its plain text. */
+  function entryModes(transcript: HTMLElement): string[] {
+    return messageEntries(transcript).map((entry) =>
+      entry.querySelector('.rich-message') === null ? (entry.textContent ?? '') : 'formatted',
+    )
+  }
+
+  it('formats the newest entries up to 200,000 rich nodes, shows the older ones as plain text, and repaints only the one that crosses', async () => {
+    const channel = await startAndCaptureChannel()
+    act(() => {
+      for (let seq = 0; seq < 40; seq += 1) channel.onmessage(sizedMessage(seq, 5_000))
+    })
+    const transcript = screen.getByLabelText('Agent transcript')
+    // 40 messages of 5,000 nodes: exactly 200,000, all formatted.
+    expect(entryModes(transcript)).toEqual(Array<string>(40).fill('formatted'))
+    const second = within(transcript).getAllByRole('button', { name: 'Original text' })[1]!
+    fireEvent.click(second)
+    const before = richMessageRenders.count
+
+    act(() => {
+      channel.onmessage(sizedMessage(40, 1))
+    })
+
+    // One node more: the oldest goes past the budget and shows its
+    // original text, as before RM-1; the newest keep their format, and no
+    // entry is lost.
+    expect(entryModes(transcript)).toEqual(['m0', ...Array<string>(40).fill('formatted')])
+    expect(messageEntries(transcript)[0]!.innerHTML).toBe('<span>m0</span>')
+    expect(second.isConnected).toBe(true)
+    expect(second.getAttribute('aria-pressed')).toBe('true')
+    expect(messageEntries(transcript)[1]!.textContent).toContain('m1')
+    // The new entry painted itself; the crossing one went to plain text;
+    // no other rich message was painted again.
+    expect(richMessageRenders.count - before).toBe(1)
+  }, 60_000)
+
+  it('shows a message of 5,001 nodes as plain text, and it spends none of the budget', async () => {
+    const channel = await startAndCaptureChannel()
+    act(() => {
+      channel.onmessage(sizedMessage(0, 5_000))
+      channel.onmessage(sizedMessage(1, 5_001))
+      for (let seq = 2; seq < 41; seq += 1) channel.onmessage(sizedMessage(seq, 5_000))
+    })
+    const transcript = screen.getByLabelText('Agent transcript')
+    // 40 formatted messages of 5,000 nodes fit; the wide one is plain and counts nothing.
+    expect(entryModes(transcript)).toEqual(['formatted', 'm1', ...Array<string>(39).fill('formatted')])
+  }, 60_000)
+
+  it('counts a message once, not on every render of the transcript', async () => {
+    const channel = await startAndCaptureChannel()
+    let reads = 0
+    const blocks = [{ kind: 'paragraph', inlines: [{ kind: 'strong', children: [{ kind: 'text', text: 'counted' }] }] }]
+    const rich = {
+      get blocks() {
+        reads += 1
+        return blocks
+      },
+    }
+    act(() => {
+      channel.onmessage({
+        stream: 'event',
+        body: { id: 7, seq: 0, droppedBefore: 0, kind: 'message', payload: { text: 'counted **md**', rich } },
+      } as unknown as HarnessFrame)
+    })
+    const transcript = screen.getByLabelText('Agent transcript')
+    expect(transcript.querySelector('strong')?.textContent).toBe('counted')
+    // One check of the tree, one painting of it.
+    expect(reads).toBe(2)
+
+    act(() => {
+      for (let seq = 1; seq < 6; seq += 1) channel.onmessage(richMessage(seq, `m${seq}`, `rich ${seq}`))
+      channel.onmessage({
+        stream: 'event',
+        body: { id: 7, seq: 6, droppedBefore: 0, kind: 'diagnostic', payload: { text: 'later' } },
+      })
+    })
+
+    expect(reads).toBe(2)
   })
 
   it('keeps PTY, diagnostic, tool-call and unknown events plain text, even with Markdown and a forged rich field', async () => {
