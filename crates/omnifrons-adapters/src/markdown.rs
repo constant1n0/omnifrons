@@ -241,7 +241,9 @@ impl<'a> Builder<'a> {
                 Some(())
             }
             // One tag, comment or similar, kept as it is written.
-            Event::InlineHtml(s) | Event::Html(s) => self.inline_leaf(Inline::Code(one_line(&s))),
+            Event::InlineHtml(s) | Event::Html(s) => self.inline_leaf(Inline::Code(
+                rich_text::strip_control_characters_keeping_newlines(&s),
+            )),
             Event::Code(s) => {
                 self.inline_leaf(Inline::Code(rich_text::strip_control_characters(&s)))
             }

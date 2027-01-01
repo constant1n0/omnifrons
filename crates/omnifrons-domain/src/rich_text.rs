@@ -29,9 +29,9 @@
 //!   [`MAX_NODES`] nodes (see [`RichDocument::new`] for how both are
 //!   counted), so building, comparing, cloning, formatting and dropping a
 //!   document recurse a bounded number of frames;
-//! - no text, inline code, alt text, code-block language or address holds
-//!   a character [`is_stripped_control`] names; a code block's text and
-//!   front matter may still hold a newline;
+//! - no text, alt text, code-block language or address holds a character
+//!   [`is_stripped_control`] names, and neither does code, inline or in a
+//!   block, or front matter, except that they may hold a newline;
 //! - every [`Target`] is the one [`Target::from_address`] gives for its
 //!   own address.
 //!
@@ -246,7 +246,7 @@ pub enum Block {
 pub enum Inline {
     /// Text.
     Text(String),
-    /// Inline code, shown verbatim.
+    /// Inline code, shown verbatim; may hold newlines.
     Code(String),
     /// Emphasis.
     Emphasis(Vec<Inline>),
@@ -497,7 +497,8 @@ fn check_inlines(inlines: &[Inline], depth: usize, nodes: &mut usize) -> Result<
     for inline in inlines {
         enter(depth, nodes)?;
         match inline {
-            Inline::Text(text) | Inline::Code(text) => check_line(text)?,
+            Inline::Text(text) => check_line(text)?,
+            Inline::Code(text) => check_multiline(text)?,
             Inline::Emphasis(children) | Inline::Strong(children) => {
                 check_inlines(children, depth + 1, nodes)?;
             }

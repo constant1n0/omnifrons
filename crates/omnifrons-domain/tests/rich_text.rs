@@ -332,6 +332,7 @@ fn a_control_character_is_refused_in_every_string() {
             language: Some("rust".into()),
             text: "a\n\tb\n".into(),
         },
+        Block::Paragraph(vec![Inline::Code("a\n\tb".into())]),
         Block::FrontMatter("a: 1\nb: 2\n".into()),
     ] {
         assert!(document(block.clone()).is_ok(), "{block:?}");

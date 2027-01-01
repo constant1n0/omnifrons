@@ -171,7 +171,8 @@ fn all_strings(doc: &RichDocument) -> Vec<(String, bool)> {
     fn from_inlines(inlines: &[Inline], out: &mut Vec<(String, bool)>) {
         for inline in inlines {
             match inline {
-                Inline::Text(s) | Inline::Code(s) => out.push((s.clone(), false)),
+                Inline::Text(s) => out.push((s.clone(), false)),
+                Inline::Code(s) => out.push((s.clone(), true)),
                 Inline::Image { alt, target } => {
                     out.push((alt.clone(), false));
                     target_string(target, out);
@@ -1384,7 +1385,7 @@ fn inline_html_is_shown_as_written() {
             "x <span\nclass=\"a\">*y*</span> z",
             vec![
                 text("x "),
-                code("<span class=\"a\">"),
+                code("<span\nclass=\"a\">"),
                 Inline::Emphasis(vec![text("y")]),
                 code("</span>"),
                 text(" z"),
@@ -1429,6 +1430,13 @@ fn inline_html_is_shown_as_written() {
             [paragraph(inlines)],
             "{markdown}"
         );
+    }
+    let source = "<button onclick=\"a() // b\n  c()\n\td()\">";
+    for (lead, item) in [("x ", "\n"), ("> x ", "\n> "), ("- x ", "\n  ")] {
+        let document = sanitize(&format!("{lead}{}", source.replace('\n', item)));
+        let shown = format!("{:?}", document.blocks());
+        let expected = format!("{:?}", paragraph(vec![text("x "), code(source)]));
+        assert!(shown.contains(&expected), "{lead}: {shown}");
     }
     let document = sanitize("| <b>h</b> |\n|---|\n| c | <ops@example.com> a < b |\n");
     assert_eq!(
