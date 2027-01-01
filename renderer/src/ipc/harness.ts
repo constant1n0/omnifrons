@@ -183,6 +183,65 @@ export interface CandidatesSummary {
 }
 
 /**
+ * Where a link or image in a {@link RichDocument} points, mirroring
+ * `src-tauri/src/ipc/rich_text.rs`'s `RichTargetDto`. `removed` carries no
+ * address: the core kept none (RCS-001-R7). `http` is shown as insecure.
+ */
+export type RichTarget =
+  | { kind: 'https'; address: string }
+  | { kind: 'http'; address: string }
+  | { kind: 'mailto'; address: string }
+  | { kind: 'relative'; address: string }
+  | { kind: 'removed' }
+
+/** A table column's alignment, mirroring `RichAlignmentDto`. */
+export type RichAlignment = 'none' | 'left' | 'center' | 'right'
+
+/** One inline of a {@link RichDocument}, mirroring `RichInlineDto`. */
+export type RichInline =
+  | { kind: 'text'; text: string }
+  /** Inline code, or one raw HTML tag, comment or similar as written; keeps its newlines. */
+  | { kind: 'code'; text: string }
+  | { kind: 'emphasis'; children: RichInline[] }
+  | { kind: 'strong'; children: RichInline[] }
+  | { kind: 'soft-break' }
+  | { kind: 'hard-break' }
+  | { kind: 'link'; children: RichInline[]; target: RichTarget }
+  | { kind: 'image'; alt: string; target: RichTarget }
+
+/** One block of a {@link RichDocument}, mirroring `RichBlockDto`. */
+export type RichBlock =
+  | { kind: 'heading'; level: number; inlines: RichInline[] }
+  | { kind: 'paragraph'; inlines: RichInline[] }
+  /** `start` is the first item's number, `null` for an unordered list. */
+  | { kind: 'list'; start: number | null; items: RichBlock[][] }
+  | { kind: 'block-quote'; blocks: RichBlock[] }
+  /**
+   * `language` is shown as text, never used as a name; `text` keeps its
+   * newlines. A raw HTML block arrives as one of these, language `html`,
+   * holding its source as written.
+   */
+  | { kind: 'code-block'; language: string | null; text: string }
+  /** A body row may hold more cells than the header. */
+  | { kind: 'table'; alignments: RichAlignment[]; header: RichInline[][]; rows: RichInline[][][] }
+  | { kind: 'rule' }
+  /** Shown as data, never interpreted; keeps its newlines. */
+  | { kind: 'front-matter'; text: string }
+
+/**
+ * The sanitized tree the core made of a `message`'s Markdown (ADR-0002
+ * remediation RM-1), mirroring `src-tauri/src/ipc/rich_text.rs`'s
+ * `RichDocumentDto`: a closed set of blocks and inlines, none of which can
+ * carry markup. Raw HTML is in it only as the text of code, as written;
+ * nothing was removed. Wire data the renderer still checks before painting
+ * (`RichText.tsx`), never trusts; a field it does not name, such as the
+ * `strippedHtml` count an earlier shell sent, is ignored.
+ */
+export interface RichDocument {
+  blocks: RichBlock[]
+}
+
+/**
  * [`omnifrons_domain::adapter::AdapterEvent`], as it crosses IPC.
  * Adjacently tagged (`kind` + `payload`), mirroring
  * `src-tauri/src/ipc/dto.rs`'s `AdapterEventDto` verbatim -- added in the
@@ -223,13 +282,18 @@ export interface CandidatesSummary {
  * run id and the fixed relative name `harness-logs/<run id>.jsonl` to show,
  * never a path: the log lives in the app's local data directory and the
  * renderer never learns where.
+ *
+ * `message` carries the agent's text verbatim and, since RM-1, an optional
+ * `rich`: the {@link RichDocument} the core sanitized from it, absent when
+ * the core refused the text as over a limit. Without `rich` the text is
+ * shown as plain text, exactly as before; every other kind is plain text.
  */
 export type AgentEvent =
   | {
       kind: 'state'
       payload: { phase: AgentPhaseTag; subtype: string | null; observations: Observation[] }
     }
-  | { kind: 'message'; payload: { text: string } }
+  | { kind: 'message'; payload: { text: string; rich?: RichDocument } }
   | { kind: 'tool-call'; payload: { name: string; argumentsText: string } }
   | { kind: 'diagnostic'; payload: { text: string } }
   | { kind: 'unknown'; payload: { raw: string; truncated: boolean } }

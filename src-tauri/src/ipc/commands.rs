@@ -3992,7 +3992,7 @@ mod tests {
         assert_eq!(summarize(&second[0]), (0, 2, "message"));
         match &second[0] {
             HarnessFrame::Event {
-                event: AdapterEventDto::Message { text },
+                event: AdapterEventDto::Message { text, .. },
                 ..
             } => assert_eq!(text, "abcdef"),
             other => panic!("expected the assembled message, got {other:?}"),
@@ -6614,6 +6614,7 @@ mod tests {
                 vec![
                     sequencer.shell_event(crate::ipc::dto::AdapterEventDto::Message {
                         text: "m".to_string(),
+                        rich: None,
                     }),
                 ]
             },
@@ -6674,6 +6675,7 @@ mod tests {
                 vec![
                     sequencer.shell_event(crate::ipc::dto::AdapterEventDto::Message {
                         text: "m".to_string(),
+                        rich: None,
                     }),
                 ]
             },

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 
 import { executablePresenceNote, isLaunchableApproval } from './approvalText'
 import { stripControlCharacters } from './controlCharacters'
@@ -94,6 +94,7 @@ import { requestVaultRefresh } from './ipc/vault'
 import { PlainTextLine } from './PlainTextLine'
 import { PublicationActions } from './PublicationActions'
 import { PROMPT_MAX_BYTES, promptByteLength } from './promptLimits'
+import { RichMessage } from './RichText'
 import { SwitchCheckLine } from './SwitchCheckLine'
 import { SwitchSection, type SwitchRestartAnswer, type SwitchRestartRequest } from './SwitchSection'
 
@@ -987,7 +988,9 @@ function DroppedFramesMarker({ droppedBefore }: { droppedBefore: number }) {
  * entry, the run's terminal state as a `state: <token>` line, or one
  * adapter event by its `kind` -- `message`/`state`/`diagnostic`/`unknown`
  * as plain text through {@link PlainTextLine} (RCS-001-R1: no markup sink,
- * ever), and `tool-call` inside a labelled "proposal, not executed" block
+ * ever), except a `message` carrying `rich` (ADR-0002 remediation RM-1),
+ * which {@link RichMessage} paints as React elements with a toggle back to
+ * its original text -- and `tool-call` inside a labelled "proposal, not executed" block
  * containing zero interactive elements -- nothing this slice ships ever
  * executes a proposed tool call (`docs/spike-log.md` § Slice 3, VP-S18
  * notes).
@@ -1020,8 +1023,12 @@ function DroppedFramesMarker({ droppedBefore }: { droppedBefore: number }) {
  *
  * `harness-log` (task 5d) renders as the one line `harness log: <name>`, the
  * fixed relative name of the run's retained log and never a path.
+ *
+ * Memoized: an entry is immutable once appended, and the transcript keeps
+ * each entry's object as it grows, so a new entry renders itself alone
+ * rather than repainting up to 2,000 entries, rich messages included.
  */
-function TranscriptEntryView({ item }: { item: TranscriptItem }) {
+const TranscriptEntryView = memo(function TranscriptEntryView({ item }: { item: TranscriptItem }) {
   if (item.type === 'prompt') {
     return (
       <li key={item.key}>
@@ -1051,7 +1058,12 @@ function TranscriptEntryView({ item }: { item: TranscriptItem }) {
   return (
     <li key={item.key}>
       <DroppedFramesMarker droppedBefore={droppedBefore} />
-      {event.kind === 'message' && <PlainTextLine text={event.payload.text} />}
+      {event.kind === 'message' &&
+        (event.payload.rich === undefined ? (
+          <PlainTextLine text={event.payload.text} />
+        ) : (
+          <RichMessage text={event.payload.text} rich={event.payload.rich} />
+        ))}
       {event.kind === 'state' && <PlainTextLine text={formatStateEventLine(event.payload)} />}
       {event.kind === 'diagnostic' && (
         <PlainTextLine text={`diagnostic: ${event.payload.text}`} />
@@ -1112,7 +1124,7 @@ function TranscriptEntryView({ item }: { item: TranscriptItem }) {
       )}
     </li>
   )
-}
+})
 
 // -- Slice 5c: the guidance-note installer (HAP-001 D18, R42) --
 

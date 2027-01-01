@@ -5,6 +5,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 // closed there, so the guard at the end of this file reads them from there
 // (R1-002 / R1-011).
 import DTO_SOURCE from '../../../src-tauri/src/ipc/dto.rs?raw'
+// The rich-text DTOs (ADR-0002 remediation RM-1) live in their own module
+// beside it, read the same way.
+import RICH_TEXT_SOURCE from '../../../src-tauri/src/ipc/rich_text.rs?raw'
 
 import {
   adaptersList,
@@ -57,6 +60,10 @@ import {
   type AdapterDescriptor,
   type AgentEvent,
   type AgentPhaseTag,
+  type RichAlignment,
+  type RichBlock,
+  type RichInline,
+  type RichTarget,
   type Approval,
   type ApprovalStatus,
   type ArtifactApproval,
@@ -3932,6 +3939,15 @@ describe('definitionCreate wrappers (ADR-0005 slice 3, sub-slice 3d)', () => {
   })
 })
 
+/** One shell source file the guard reads: its text, and its name for errors. */
+interface RustSource {
+  name: string
+  text: string
+}
+
+const DTO_RUST_SOURCE: RustSource = { name: 'dto.rs', text: DTO_SOURCE }
+const RICH_TEXT_RUST_SOURCE: RustSource = { name: 'rich_text.rs', text: RICH_TEXT_SOURCE }
+
 /**
  * The attribute block and the body of one `pub enum` in the shell's own
  * `dto.rs`, read as text through Vite's `?raw`.
@@ -3951,18 +3967,21 @@ describe('definitionCreate wrappers (ADR-0005 slice 3, sub-slice 3d)', () => {
  * `#[serde(rename_all = ...)]` lives, and reading it is the difference
  * between mirroring the wire spelling and guessing at it.
  */
-function rustEnumSource(enumName: string): { attributes: string; body: string } {
+function rustEnumSource(
+  enumName: string,
+  source: RustSource = DTO_RUST_SOURCE,
+): { attributes: string; body: string } {
   const header = `pub enum ${enumName} {`
-  const start = DTO_SOURCE.indexOf(header)
-  if (start === -1) throw new Error(`${enumName} was not found in dto.rs`)
-  const end = DTO_SOURCE.indexOf('\n}', start)
-  if (end === -1) throw new Error(`${enumName}'s body was not terminated in dto.rs`)
-  const before = DTO_SOURCE.slice(0, start).split('\n')
+  const start = source.text.indexOf(header)
+  if (start === -1) throw new Error(`${enumName} was not found in ${source.name}`)
+  const end = source.text.indexOf('\n}', start)
+  if (end === -1) throw new Error(`${enumName}'s body was not terminated in ${source.name}`)
+  const before = source.text.slice(0, start).split('\n')
   const attributes: string[] = []
   for (let line = before.length - 2; line >= 0 && before[line]?.trim() !== ''; line -= 1) {
     attributes.unshift(before[line] ?? '')
   }
-  return { attributes: attributes.join('\n'), body: DTO_SOURCE.slice(start + header.length, end) }
+  return { attributes: attributes.join('\n'), body: source.text.slice(start + header.length, end) }
 }
 
 /**
@@ -3994,8 +4013,8 @@ const RENAME_ALL: Readonly<Record<string, (variant: string) => string>> = {
  * same drift as a unit one, and the comma-only pattern let it through with
  * the suite green.
  */
-function rustEnumTokens(enumName: string): string[] {
-  const { attributes, body } = rustEnumSource(enumName)
+function rustEnumTokens(enumName: string, source: RustSource = DTO_RUST_SOURCE): string[] {
+  const { attributes, body } = rustEnumSource(enumName, source)
   const renameAll = /rename_all\s*=\s*"([a-zA-Z-]+)"/.exec(attributes)?.[1] ?? null
   const rename = renameAll === null ? (variant: string) => variant : RENAME_ALL[renameAll]
   if (rename === undefined) {
@@ -4521,6 +4540,73 @@ describe('closed sets, read out of the shell (slice 5e; re-review R3-102, R3-103
     const enums = MIRRORED_UNIONS.map(([enumName]) => enumName)
     expect(new Set(enums).size).toBe(enums.length)
     expect(enums).toHaveLength(46)
+  })
+})
+
+/** Every token {@link RichBlock}'s `kind` declares (RM-1). */
+const RICH_BLOCK_KINDS = [
+  'heading',
+  'paragraph',
+  'list',
+  'block-quote',
+  'code-block',
+  'table',
+  'rule',
+  'front-matter',
+] as const
+/** Every token {@link RichInline}'s `kind` declares. */
+const RICH_INLINE_KINDS = [
+  'text',
+  'code',
+  'emphasis',
+  'strong',
+  'soft-break',
+  'hard-break',
+  'link',
+  'image',
+] as const
+/** Every token {@link RichTarget}'s `kind` declares. */
+const RICH_TARGET_KINDS = ['https', 'http', 'mailto', 'relative', 'removed'] as const
+/** Every token {@link RichAlignment} declares. */
+const RICH_ALIGNMENTS = ['none', 'left', 'center', 'right'] as const
+
+const _richAssertions: [
+  CoversExactly<RichBlock['kind'], typeof RICH_BLOCK_KINDS>,
+  CoversExactly<RichInline['kind'], typeof RICH_INLINE_KINDS>,
+  CoversExactly<RichTarget['kind'], typeof RICH_TARGET_KINDS>,
+  CoversExactly<RichAlignment, typeof RICH_ALIGNMENTS>,
+] = [true, true, true, true]
+
+/** The rich-text closed sets, paired with the `rich_text.rs` enum that closes each. */
+const MIRRORED_RICH_UNIONS: readonly (readonly [string, readonly string[]])[] = [
+  ['RichBlockDto', RICH_BLOCK_KINDS],
+  ['RichInlineDto', RICH_INLINE_KINDS],
+  ['RichTargetDto', RICH_TARGET_KINDS],
+  ['RichAlignmentDto', RICH_ALIGNMENTS],
+]
+
+describe('rich-text closed sets, read out of the shell (ADR-0002 remediation RM-1)', () => {
+  it.each(MIRRORED_RICH_UNIONS)(
+    '%s: this file declares exactly the kinds rich_text.rs emits',
+    (enumName, tokens) => {
+      expect([...tokens].sort()).toEqual(rustEnumTokens(enumName, RICH_TEXT_RUST_SOURCE).sort())
+    },
+  )
+
+  it('reads rich_text.rs, not an empty match: a name it does not define throws', () => {
+    expect(() => rustEnumTokens('NoSuchEnum', RICH_TEXT_RUST_SOURCE)).toThrow(/was not found in rich_text\.rs/)
+    expect(_richAssertions.every((assertion) => assertion)).toBe(true)
+  })
+
+  it('delivers a message frame carrying rich to the onFrame callback verbatim', async () => {
+    const { channel, received } = await spawnAdapterAndCapture('claude-code')
+    const frame = JSON.parse(
+      '{"stream":"event","body":{"id":42,"seq":0,"droppedBefore":0,"kind":"message","payload":{"text":"hello","rich":{"blocks":[{"kind":"paragraph","inlines":[{"kind":"text","text":"hello"}]}]}}}}',
+    ) as HarnessFrame
+
+    channel.onmessage(frame)
+
+    expect(received).toEqual([frame])
   })
 })
 

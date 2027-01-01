@@ -1,0 +1,97 @@
+/*
+ * An agent message the core sanitized (RichText.tsx, ADR-0002 remediation
+ * RM-1). Every class here is the component's own; none comes from content.
+ */
+
+.rich-message {
+  text-align: start;
+}
+
+.rich-original-toggle {
+  font: inherit;
+  font-size: 0.8em;
+  margin-block-end: 4px;
+}
+
+/* Long unbroken text, such as an address, wraps instead of widening the panel. */
+.rich-text {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.rich-text p,
+.rich-text ul,
+.rich-text ol,
+.rich-text blockquote,
+.rich-text hr {
+  margin-block: 4px;
+}
+
+.rich-heading {
+  font-size: 1em;
+  font-weight: 600;
+  color: var(--text-h);
+  margin-block: 8px 4px;
+}
+
+.rich-list-ordered {
+  list-style: none;
+  padding-inline-start: 1.5em;
+}
+
+/* The item number is text; the first paragraph sits on its line. */
+.rich-list-ordered > li > .rich-list-number + p {
+  display: inline;
+}
+
+.rich-quote {
+  margin-inline: 0;
+  padding-inline-start: 8px;
+  border-inline-start: 3px solid var(--border);
+}
+
+/* Code keeps its lines and scrolls sideways rather than wrapping. */
+.rich-code {
+  overflow-x: auto;
+  max-width: 100%;
+  margin: 4px 0;
+  padding: 8px;
+  white-space: pre;
+  background: var(--code-bg);
+  border-radius: 4px;
+}
+
+.rich-code code {
+  display: block;
+  padding: 0;
+  background: none;
+}
+
+/* Inline code, or a raw HTML tag shown as written, keeps its lines and indentation. */
+.rich-inline-code {
+  white-space: pre-wrap;
+}
+
+.rich-code-info,
+.rich-front-matter-label,
+.rich-image,
+.rich-link-address {
+  font-style: italic;
+}
+
+/* A wide table scrolls inside its own box. */
+.rich-table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.rich-table-scroll table {
+  border-collapse: collapse;
+}
+
+.rich-table-scroll th,
+.rich-table-scroll td {
+  border: 1px solid var(--border);
+  padding: 2px 6px;
+  text-align: start;
+}

@@ -11,6 +11,7 @@ pub mod memory;
 pub mod provider;
 pub mod publication;
 pub mod recovery;
+pub mod rich_text;
 pub mod switch;
 pub mod vault;
 pub mod wrong_root;

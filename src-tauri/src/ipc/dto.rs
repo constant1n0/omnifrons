@@ -9,6 +9,8 @@ use omnifrons_app::definition_plan::PlanOutcome;
 use omnifrons_domain::definition_plan::{InputFingerprint, Notice, Operation, PlanRefusal};
 use serde::{Deserialize, Serialize};
 
+use crate::ipc::rich_text::RichDocumentDto;
+
 /// The closed set of harness kinds a caller may request, as it crosses
 /// IPC.
 ///
@@ -578,6 +580,13 @@ pub struct ProposedEntryDto {
 /// text only, and the per-family counts of dropped sequences since the
 /// previous `terminal-drops` of the same launch (`docs/spike-log.md` §
 /// Slice 4).
+///
+/// `message` carries the agent's text verbatim and, beside it, `rich`:
+/// the tree [`omnifrons_adapters::sanitize_markdown`] made of that text
+/// (ADR-0002 remediation RM-1), absent when the core refused it as over a
+/// limit, so the renderer shows the text as plain text instead. `text`
+/// never changes because `rich` is there: it is the original the
+/// renderer offers to show, and every other kind stays plain text.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(
     tag = "kind",
@@ -593,6 +602,8 @@ pub enum AdapterEventDto {
     },
     Message {
         text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rich: Option<RichDocumentDto>,
     },
     ToolCall {
         name: String,
@@ -685,7 +696,12 @@ impl AdapterEventDto {
                         .collect(),
                 }
             }
-            AdapterEvent::Message { text } => Self::Message { text },
+            AdapterEvent::Message { text } => Self::Message {
+                rich: omnifrons_adapters::sanitize_markdown(&text)
+                    .as_ref()
+                    .map(RichDocumentDto::from),
+                text,
+            },
             AdapterEvent::ToolCall(proposal) => Self::ToolCall {
                 name: proposal.name,
                 arguments_text: proposal.arguments_text,
@@ -6143,7 +6159,8 @@ mod tests {
         );
     }
 
-    /// R3-006: the `message` event's documented wire shape.
+    /// R3-006: the `message` event's documented wire shape. Since RM-1 the
+    /// payload also carries `rich`, the sanitized tree of the same text.
     #[test]
     fn harness_frame_event_message_json_shape() {
         let frame = HarnessFrame::event(
@@ -6160,10 +6177,120 @@ mod tests {
                 "stream": "event",
                 "body": {
                     "id": 42, "seq": 4, "droppedBefore": 0,
-                    "kind": "message", "payload": {"text": "hello"}
+                    "kind": "message",
+                    "payload": {
+                        "text": "hello",
+                        "rich": {
+                            "blocks": [{"kind": "paragraph", "inlines": [{"kind": "text", "text": "hello"}]}],
+                        },
+                    }
                 }
             })
         );
+    }
+
+    /// The `message` payload of `text`, as JSON.
+    fn message_payload(text: &str) -> serde_json::Value {
+        let frame = HarnessFrame::event(
+            ProcessIdDto(42),
+            4,
+            0,
+            omnifrons_domain::adapter::AdapterEvent::Message {
+                text: text.to_string(),
+            },
+        );
+        json(&frame)["body"]["payload"].clone()
+    }
+
+    /// RM-1 (S8): `text` is the original, byte for byte, control
+    /// characters, line endings and markup included; `rich` rides beside it.
+    #[test]
+    fn a_message_keeps_its_text_byte_identical_beside_rich() {
+        let original = "# T\r\n\u{1b}[31m**x**\u{202e} <b>y</b>\r\n[z](javascript:alert(1))\n";
+        let payload = message_payload(original);
+        assert_eq!(payload["text"].as_str(), Some(original));
+        assert!(payload["rich"].is_object(), "{payload}");
+    }
+
+    /// RM-1 (S8): a message the core refuses carries no `rich` key at all,
+    /// so the renderer shows it exactly as before.
+    #[test]
+    fn a_message_over_the_core_limit_carries_no_rich_key() {
+        let original = "a".repeat(omnifrons_domain::rich_text::MAX_INPUT_BYTES + 1);
+        let payload = message_payload(&original);
+        assert_eq!(payload, serde_json::json!({ "text": original }));
+    }
+
+    /// RCS-001-R7 at the wire: a removed address appears nowhere in
+    /// `rich`, while `text` keeps the original the user may read.
+    #[test]
+    fn a_removed_address_never_reaches_rich() {
+        let original = "[x](javascript:alert(document.cookie))";
+        let payload = message_payload(original);
+        assert_eq!(payload["text"].as_str(), Some(original));
+        assert_eq!(
+            payload["rich"]["blocks"][0]["inlines"][0]["target"],
+            serde_json::json!({"kind": "removed"})
+        );
+        let rich = payload["rich"].to_string();
+        assert!(!rich.contains("javascript"), "{rich}");
+        assert!(!rich.contains("cookie"), "{rich}");
+    }
+
+    /// The hostile message the renderer's tests feed through the panel
+    /// (`renderer/src/AgentPanel.test.tsx`, `HOSTILE_MESSAGE_JSON`): its
+    /// exact wire JSON, so both sides read the same bytes.
+    #[test]
+    fn a_hostile_message_has_this_exact_wire_json() {
+        let original = "<script>\n  steal()\n\n</script>\n<img src=x onerror=alert(1)>**hi** [go](javascript:alert(1)) <b\nonclick=\"x()\">w</b>";
+        let event =
+            super::AdapterEventDto::from_domain(omnifrons_domain::adapter::AdapterEvent::Message {
+                text: original.to_string(),
+            });
+        assert_eq!(
+            serde_json::to_string(&event).expect("serializes"),
+            r#"{"kind":"message","payload":{"text":"<script>\n  steal()\n\n</script>\n<img src=x onerror=alert(1)>**hi** [go](javascript:alert(1)) <b\nonclick=\"x()\">w</b>","rich":{"blocks":[{"kind":"code-block","language":"html","text":"<script>\n  steal()\n\n</script>\n"},{"kind":"paragraph","inlines":[{"kind":"code","text":"<img src=x onerror=alert(1)>"},{"kind":"strong","children":[{"kind":"text","text":"hi"}]},{"kind":"text","text":" "},{"kind":"link","children":[{"kind":"text","text":"go"}],"target":{"kind":"removed"}},{"kind":"text","text":" "},{"kind":"code","text":"<b\nonclick=\"x()\">"},{"kind":"text","text":"w"},{"kind":"code","text":"</b>"}]}]}}}"#
+        );
+    }
+
+    /// RM-1 (S8): every kind other than `message` stays plain text, even
+    /// when its text is Markdown.
+    #[test]
+    fn no_other_event_kind_gains_rich() {
+        use omnifrons_domain::adapter::{AdapterEvent, ToolCallProposal};
+        let markdown = "# **x** [y](https://z.example)";
+        let cases = [
+            (
+                AdapterEvent::Diagnostic {
+                    text: markdown.to_string(),
+                },
+                serde_json::json!({ "text": markdown }),
+            ),
+            (
+                AdapterEvent::TerminalText {
+                    text: markdown.to_string(),
+                },
+                serde_json::json!({ "text": markdown }),
+            ),
+            (
+                AdapterEvent::ToolCall(ToolCallProposal {
+                    name: markdown.to_string(),
+                    arguments_text: markdown.to_string(),
+                }),
+                serde_json::json!({ "name": markdown, "argumentsText": markdown }),
+            ),
+            (
+                AdapterEvent::Unknown {
+                    raw: markdown.as_bytes().to_vec(),
+                    truncated: false,
+                },
+                serde_json::json!({ "raw": markdown, "truncated": false }),
+            ),
+        ];
+        for (event, payload) in cases {
+            let frame = HarnessFrame::event(ProcessIdDto(1), 0, 0, event);
+            assert_eq!(json(&frame)["body"]["payload"], payload);
+        }
     }
 
     /// R3-006: the `tool-call` event's documented wire shape, including

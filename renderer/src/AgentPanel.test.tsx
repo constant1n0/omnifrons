@@ -46,6 +46,21 @@ import type {
   WrongRootStatus,
 } from './ipc/harness'
 import { PROMPT_MAX_BYTES } from './promptLimits'
+/**
+ * Every render of a rich message, counted: the transcript holds up to 2,000
+ * entries, and a new one must not repaint every rich message already there
+ * (RM-1). The wrapper renders the real component, so every other test in
+ * this file sees exactly what ships.
+ */
+const richMessageRenders = vi.hoisted(() => ({ count: 0 }))
+vi.mock('./RichText', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./RichText')>()
+  function CountedRichMessage(props: Parameters<typeof actual.RichMessage>[0]) {
+    richMessageRenders.count += 1
+    return <actual.RichMessage {...props} />
+  }
+  return { ...actual, RichMessage: CountedRichMessage }
+})
 
 // The jsdom crypto polyfill and React Testing Library's `cleanup()` are
 // installed once for every test file by `testSupport/setup.ts` -- not
@@ -17321,3 +17336,227 @@ describe('AgentPanel memory publication proposal (RSP-001 D2)', () => {
   })
 })
 
+// -- ADR-0002 remediation RM-1: a message the core sanitized renders as rich text --
+
+/**
+ * The exact wire JSON `src-tauri/src/ipc/dto.rs`'s
+ * `a_hostile_message_has_this_exact_wire_json` pins for this message: a
+ * `<script>` HTML block with an indented and an empty line, an
+ * `<img onerror>` tag, bold text, a `javascript:` link the core already
+ * removed, and a `<b onclick>` tag spread over two lines. Raw HTML is
+ * shown as written, as code (S7, S8).
+ */
+const HOSTILE_MESSAGE_JSON = String.raw`{"kind":"message","payload":{"text":"<script>\n  steal()\n\n</script>\n<img src=x onerror=alert(1)>**hi** [go](javascript:alert(1)) <b\nonclick=\"x()\">w</b>","rich":{"blocks":[{"kind":"code-block","language":"html","text":"<script>\n  steal()\n\n</script>\n"},{"kind":"paragraph","inlines":[{"kind":"code","text":"<img src=x onerror=alert(1)>"},{"kind":"strong","children":[{"kind":"text","text":"hi"}]},{"kind":"text","text":" "},{"kind":"link","children":[{"kind":"text","text":"go"}],"target":{"kind":"removed"}},{"kind":"text","text":" "},{"kind":"code","text":"<b\nonclick=\"x()\">"},{"kind":"text","text":"w"},{"kind":"code","text":"</b>"}]}]}}}`
+
+/** One event frame of run 7 at `seq`, its kind and payload parsed from `eventJson` as the wire carries it. */
+function wireEvent(seq: number, eventJson: string): HarnessFrame {
+  return JSON.parse(`{"stream":"event","body":{"id":7,"seq":${seq},"droppedBefore":0,${eventJson.slice(1)}}`) as HarnessFrame
+}
+
+/** A `message` with `text` and a one-paragraph `rich` tree of `richText` in bold. */
+function richMessage(seq: number, text: string, richText: string): HarnessFrame {
+  return wireEvent(
+    seq,
+    JSON.stringify({
+      kind: 'message',
+      payload: {
+        text,
+        rich: {
+          blocks: [{ kind: 'paragraph', inlines: [{ kind: 'strong', children: [{ kind: 'text', text: richText }] }] }],
+        },
+      },
+    }),
+  )
+}
+
+const MESSAGE_FORBIDDEN = 'a, img, iframe, script, style, form'
+
+describe('AgentPanel rich messages (ADR-0002 remediation RM-1)', () => {
+  it('paints a hostile message from its exact wire JSON as inert rich text, with no a, img, iframe, script, style or form', async () => {
+    const channel = await startAndCaptureChannel()
+
+    act(() => {
+      channel.onmessage(wireEvent(0, HOSTILE_MESSAGE_JSON))
+    })
+
+    const transcript = screen.getByLabelText('Agent transcript')
+    expect(transcript.querySelectorAll(`${MESSAGE_FORBIDDEN}, b`)).toHaveLength(0)
+    expect(transcript.querySelector('strong')?.textContent).toBe('hi')
+    const block = transcript.querySelector('pre code')
+    expect(block?.textContent).toBe('<script>\n  steal()\n\n</script>\n')
+    expect(block?.childElementCount).toBe(0)
+    const inline = Array.from(transcript.querySelectorAll('.rich-text > p > code'))
+    expect(inline.map((code) => code.textContent)).toEqual(['<img src=x onerror=alert(1)>', '<b\nonclick="x()">', '</b>'])
+    for (const code of inline) expect(code.childElementCount).toBe(0)
+    expect(transcript.querySelector('.rich-text > p')?.textContent).toBe(
+      '<img src=x onerror=alert(1)>hi go (address removed) <b\nonclick="x()">w</b>',
+    )
+    expect(transcript.textContent).not.toMatch(/HTML fragment|javascript/)
+
+    fireEvent.click(within(transcript).getByRole('button', { name: 'Original text' }))
+    expect(transcript.textContent).toContain('<img src=x onerror=alert(1)>**hi** [go](javascript:alert(1)) <b')
+    expect(transcript.querySelectorAll(`${MESSAGE_FORBIDDEN}, b`)).toHaveLength(0)
+  })
+
+  it('renders a payload that still carries strippedHtml normally: an unknown field, ignored', async () => {
+    const channel = await startAndCaptureChannel()
+    const old = JSON.stringify({
+      kind: 'message',
+      payload: {
+        text: '**old** <b>x</b>',
+        rich: {
+          blocks: [
+            {
+              kind: 'paragraph',
+              inlines: [
+                { kind: 'strong', children: [{ kind: 'text', text: 'old' }] },
+                { kind: 'text', text: ' x' },
+              ],
+            },
+          ],
+          strippedHtml: 2,
+        },
+      },
+    })
+
+    act(() => {
+      channel.onmessage(wireEvent(0, old))
+    })
+
+    const transcript = screen.getByLabelText('Agent transcript')
+    expect(transcript.querySelector('strong')?.textContent).toBe('old')
+    expect(transcript.querySelector('.rich-text')?.textContent).toBe('old x')
+    expect(within(transcript).getByRole('button', { name: 'Original text' })).not.toBeNull()
+  })
+
+  it('falls back to the plain text of a forged rich payload holding an unknown kind, an href and an HTML string', async () => {
+    const channel = await startAndCaptureChannel()
+    const forged = JSON.stringify({
+      kind: 'message',
+      payload: {
+        text: 'the <b>original</b>',
+        rich: {
+          blocks: [{ kind: 'html', html: '<script>alert(1)</script>', href: 'javascript:alert(1)' }],
+        },
+      },
+    })
+
+    act(() => {
+      channel.onmessage(wireEvent(0, forged))
+    })
+
+    const transcript = screen.getByLabelText('Agent transcript')
+    expect(transcript.textContent).toContain('the <b>original</b>')
+    expect(transcript.querySelectorAll(`${MESSAGE_FORBIDDEN}, b`)).toHaveLength(0)
+    expect(within(transcript).queryByRole('button', { name: 'Original text' })).toBeNull()
+  })
+
+  it('renders a message without rich exactly as before: one plain span, no button', async () => {
+    const channel = await startAndCaptureChannel()
+
+    act(() => {
+      channel.onmessage({
+        stream: 'event',
+        body: { id: 7, seq: 0, droppedBefore: 0, kind: 'message', payload: { text: '**not** <b>formatted</b>' } },
+      })
+    })
+
+    const entries = screen.getByLabelText('Agent transcript').querySelectorAll('li')
+    const entry = entries[entries.length - 1]
+    expect(entry?.innerHTML).toBe('<span>**not** &lt;b&gt;formatted&lt;/b&gt;</span>')
+  })
+
+  it('places content headings below the panel outline', async () => {
+    const channel = await startAndCaptureChannel()
+    const heading = JSON.stringify({
+      kind: 'message',
+      payload: {
+        text: '# Title',
+        rich: { blocks: [{ kind: 'heading', level: 1, inlines: [{ kind: 'text', text: 'Title' }] }] },
+      },
+    })
+
+    act(() => {
+      channel.onmessage(wireEvent(0, heading))
+    })
+
+    const transcript = screen.getByLabelText('Agent transcript')
+    expect(within(transcript).getByRole('heading', { name: 'Title' }).tagName).toBe('H5')
+    expect(transcript.querySelectorAll('h1, h2, h3, h4')).toHaveLength(0)
+    expect(screen.getByRole('heading', { name: 'Agent' }).tagName).toBe('H2')
+  })
+
+  it('keeps each entry\'s original-text choice when new entries arrive', async () => {
+    const channel = await startAndCaptureChannel()
+
+    act(() => {
+      channel.onmessage(richMessage(0, 'first **original**', 'first rich'))
+      channel.onmessage(richMessage(1, 'second **original**', 'second rich'))
+    })
+    const transcript = screen.getByLabelText('Agent transcript')
+    const [first, second] = within(transcript).getAllByRole('button', { name: 'Original text' })
+    fireEvent.click(first!)
+
+    act(() => {
+      channel.onmessage(richMessage(2, 'third **original**', 'third rich'))
+      channel.onmessage({
+        stream: 'event',
+        body: { id: 7, seq: 3, droppedBefore: 0, kind: 'diagnostic', payload: { text: 'later' } },
+      })
+    })
+
+    expect(first!.getAttribute('aria-pressed')).toBe('true')
+    expect(second!.getAttribute('aria-pressed')).toBe('false')
+    const shown = transcript.textContent ?? ''
+    expect(shown).toContain('first **original**')
+    expect(shown).not.toContain('first rich')
+    expect(shown).toContain('second rich')
+    expect(shown).toContain('third rich')
+  })
+
+  it('does not repaint the rich messages already in the transcript when a new entry arrives', async () => {
+    const channel = await startAndCaptureChannel()
+    act(() => {
+      for (let seq = 0; seq < 20; seq += 1) channel.onmessage(richMessage(seq, `m${seq}`, `rich ${seq}`))
+    })
+    expect(screen.getAllByRole('button', { name: 'Original text' })).toHaveLength(20)
+    const before = richMessageRenders.count
+
+    act(() => {
+      channel.onmessage(richMessage(20, 'm20', 'rich 20'))
+    })
+    act(() => {
+      channel.onmessage({
+        stream: 'event',
+        body: { id: 7, seq: 21, droppedBefore: 0, kind: 'diagnostic', payload: { text: 'later' } },
+      })
+    })
+
+    expect(richMessageRenders.count - before).toBe(1)
+  })
+
+  it('keeps PTY, diagnostic, tool-call and unknown events plain text, even with Markdown and a forged rich field', async () => {
+    const channel = await startAndCaptureChannel()
+    const markdown = '# **x** [y](https://z.example) <b>w</b>'
+    const forgedRich = { blocks: [{ kind: 'heading', level: 1, inlines: [{ kind: 'text', text: 'FORGED' }] }] }
+    const events = [
+      { kind: 'terminal-text', payload: { text: `${markdown}\n`, rich: forgedRich } },
+      { kind: 'diagnostic', payload: { text: markdown, rich: forgedRich } },
+      { kind: 'tool-call', payload: { name: markdown, argumentsText: markdown, rich: forgedRich } },
+      { kind: 'unknown', payload: { raw: markdown, truncated: false, rich: forgedRich } },
+    ]
+
+    act(() => {
+      events.forEach((event, seq) => channel.onmessage(wireEvent(seq, JSON.stringify(event))))
+    })
+
+    const transcript = screen.getByLabelText('Agent transcript')
+    const shown = transcript.textContent ?? ''
+    expect(shown).toContain(`diagnostic: ${markdown}`)
+    expect(shown).toContain(`Tool: ${markdown}`)
+    expect(shown.split(markdown).length - 1).toBe(5)
+    expect(shown).not.toContain('FORGED')
+    expect(transcript.querySelectorAll(`${MESSAGE_FORBIDDEN}, b, strong, h5, h6`)).toHaveLength(0)
+    expect(within(transcript).queryByRole('button', { name: 'Original text' })).toBeNull()
+  })
+})
