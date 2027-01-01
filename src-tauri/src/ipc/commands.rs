@@ -65,7 +65,7 @@ use crate::ipc::dto::{
     WorkAreaStateTag, WorkspaceDto,
 };
 use crate::ipc::switch::{SlotClaim, slot_refused};
-use crate::kept_run::{FrameSink, KeptRunInfo, KeptRunWriter, KeptRuns};
+use crate::kept_run::{AttachError, FrameSink, KeptRunInfo, KeptRunWriter, KeptRuns};
 use crate::outbox_state::{MAX_PROPOSED_ENTRIES, OutboxState, RunRecord, RunTable};
 use crate::publication_state::PublicationState;
 use omnifrons_app::work_area::WorkAreaRoot;
@@ -2772,6 +2772,8 @@ pub async fn harness_kept_run(app: AppHandle) -> Result<Option<KeptRunDto>, Shel
 /// # Errors
 ///
 /// [`ShellErrorCode::RunNotKept`] when `run_id` is not the kept run's;
+/// [`ShellErrorCode::ReplayInterrupted`] when the window went away during
+/// the replay;
 /// [`ShellErrorCode::LaunchPanicked`] when the attachment panicked.
 #[tauri::command]
 pub async fn harness_attach(
@@ -2809,11 +2811,15 @@ fn attach_kept_run(
     run_id: &str,
     sink: FrameSink,
 ) -> Result<AttachedRunDto, ShellError> {
-    let attached = runs.attach(run_id, sink).map_err(|_| {
-        ShellError::new(
+    let attached = runs.attach(run_id, sink).map_err(|error| match error {
+        AttachError::NotKept => ShellError::new(
             ShellErrorCode::RunNotKept,
             "no kept run has that id; a newer launch may have replaced it",
-        )
+        ),
+        AttachError::SinkLost { .. } => ShellError::new(
+            ShellErrorCode::ReplayInterrupted,
+            "the window stopped taking frames before the replay ended",
+        ),
     })?;
     Ok(AttachedRunDto {
         replayed: attached.replayed,
@@ -7062,6 +7068,12 @@ mod tests {
         assert_eq!(
             serde_json::to_value(attached).expect("serializes"),
             serde_json::json!({"replayed": 2000, "evictedFrames": 1, "evictedDrops": 3})
+        );
+        let interrupted = super::attach_kept_run(&runs, "run-9-000000000-9", Box::new(|_| false))
+            .expect_err("the window took nothing");
+        assert_eq!(
+            serde_json::to_value(&interrupted).expect("serializes")["code"],
+            "replay-interrupted"
         );
     }
 }

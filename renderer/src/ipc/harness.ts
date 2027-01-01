@@ -585,6 +585,7 @@ export type ShellErrorCode =
    * was attached (RM-4).
    */
   | 'run-not-kept'
+  | 'replay-interrupted'
   /** {@link switchPrepare} found no live run and no finished run of this app instance to switch from. */
   | 'no-run-to-switch'
   /** A switch named a checkpoint id the store does not hold: never issued, or pruned. */
@@ -935,7 +936,9 @@ export async function harnessKeptRun(): Promise<KeptRun | null> {
 /**
  * Attach `onFrame` to the kept run `runId`: every kept frame, in order, then
  * the live ones. A window attached before is sent nothing more. Rejects with
- * `run-not-kept` when `runId` is not the kept run's.
+ * `run-not-kept` when `runId` is not the kept run's, and with
+ * `replay-interrupted` when the channel failed before every kept frame was
+ * sent: it is not attached.
  */
 export async function harnessAttach(
   runId: string,

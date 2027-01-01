@@ -82,10 +82,16 @@ pub(crate) struct Attached {
     pub evicted: Evicted,
 }
 
-/// Why an attachment was refused: the run id is not the kept run's,
-/// because it was never kept or a newer launch replaced it.
+/// Why an attachment did not happen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct NotKept;
+pub(crate) enum AttachError {
+    /// The run id is not the kept run's: it was never kept, or a newer
+    /// launch replaced it.
+    NotKept,
+    /// The sink failed during the replay, after taking this many frames.
+    /// It is dropped; the sink attached before stays.
+    SinkLost { delivered: usize },
+}
 
 struct Run {
     info: KeptRunInfo,
@@ -151,32 +157,43 @@ impl KeptRuns {
     ///
     /// # Errors
     ///
-    /// [`NotKept`] when `run_id` is not the kept run's.
-    pub(crate) fn attach(&self, run_id: &str, mut sink: FrameSink) -> Result<Attached, NotKept> {
-        let run = self.current().ok_or(NotKept)?;
-        let (attached, alive, earlier) = {
+    /// [`AttachError::NotKept`] when `run_id` is not the kept run's;
+    /// [`AttachError::SinkLost`] when `sink` failed before taking every
+    /// kept frame.
+    pub(crate) fn attach(
+        &self,
+        run_id: &str,
+        mut sink: FrameSink,
+    ) -> Result<Attached, AttachError> {
+        let run = self.current().ok_or(AttachError::NotKept)?;
+        let (answer, unused) = {
             let mut run = lock_run(&run);
             // A launch may have replaced the run since the slot was read.
             if run.replaced || run.info.run_id.as_str() != run_id {
-                return Err(NotKept);
+                return Err(AttachError::NotKept);
             }
-            let alive = run.frames.iter().all(|(frame, _)| sink(frame.clone()));
-            let earlier = if alive {
-                run.sink.replace(sink)
+            let replayed = run.frames.len();
+            let delivered = run
+                .frames
+                .iter()
+                .take_while(|(frame, _)| sink(frame.clone()))
+                .count();
+            if delivered == replayed {
+                let attached = Attached {
+                    replayed,
+                    evicted: run.evicted,
+                };
+                (Ok(attached), run.sink.replace(sink))
             } else {
-                Some(sink)
-            };
-            let attached = Attached {
-                replayed: run.frames.len(),
-                evicted: run.evicted,
-            };
-            (attached, alive, earlier)
+                (Err(AttachError::SinkLost { delivered }), Some(sink))
+            }
         };
-        drop(earlier);
-        if !alive {
+        // The earlier or the failed sink, dropped outside the lock.
+        drop(unused);
+        if answer.is_err() {
             tracing::warn!("the window attaching to the kept run went away during the replay");
         }
-        Ok(attached)
+        answer
     }
 
     fn slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<Mutex<Run>>>> {
@@ -260,8 +277,8 @@ mod tests {
     use omnifrons_domain::outbox::RunId;
 
     use super::{
-        Attached, Evicted, FrameSink, KeptRunInfo, KeptRuns, MAX_KEPT_BYTES, MAX_KEPT_FRAMES,
-        NotKept,
+        AttachError, Attached, Evicted, FrameSink, KeptRunInfo, KeptRuns, MAX_KEPT_BYTES,
+        MAX_KEPT_FRAMES,
     };
     use crate::ipc::dto::{AdapterEventDto, HarnessFrame, ProcessIdDto, ProcessTerminalStateDto};
 
@@ -581,14 +598,14 @@ mod tests {
     fn an_unknown_or_replaced_run_id_is_refused() {
         let runs = KeptRuns::default();
         let (nothing, sink) = recorder();
-        assert_eq!(runs.attach("run-1-0-1", sink), Err(NotKept));
+        assert_eq!(runs.attach("run-1-0-1", sink), Err(AttachError::NotKept));
         let old = runs.begin(info("run-1-0-1", "p"), quiet());
         old.push(event(0, 0, "x"));
         let (unknown, sink) = recorder();
-        assert_eq!(runs.attach("run-9-9-9", sink), Err(NotKept));
+        assert_eq!(runs.attach("run-9-9-9", sink), Err(AttachError::NotKept));
         let _new = runs.begin(info("run-1-0-2", "q"), quiet());
         let (replaced, sink) = recorder();
-        assert_eq!(runs.attach("run-1-0-1", sink), Err(NotKept));
+        assert_eq!(runs.attach("run-1-0-1", sink), Err(AttachError::NotKept));
 
         assert!(seen(&nothing).is_empty() && seen(&unknown).is_empty());
         assert!(seen(&replaced).is_empty());
@@ -657,6 +674,39 @@ mod tests {
         text
     }
 
+    /// S14: a window lost partway through the replay is an error, never an
+    /// attachment; the window attached before keeps the live frames, and a
+    /// retry gets everything.
+    #[test]
+    fn a_sink_that_fails_partway_through_the_replay_is_not_attached() {
+        let runs = KeptRuns::default();
+        let earlier = Arc::new(Mutex::new(0));
+        let count = Arc::clone(&earlier);
+        let writer = runs.begin(
+            info("run-1-0-1", "p"),
+            Box::new(move |_| {
+                *count.lock().expect("count") += 1;
+                true
+            }),
+        );
+        for seq in 0..3 {
+            writer.push(event(seq, 0, "x"));
+        }
+        let mut taken = 0;
+        let failing = Box::new(move |_| {
+            taken += 1;
+            taken <= 2
+        });
+        assert_eq!(
+            runs.attach("run-1-0-1", failing),
+            Err(AttachError::SinkLost { delivered: 2 })
+        );
+        writer.push(event(3, 0, "x"));
+        assert_eq!(*earlier.lock().expect("count"), 4, "still attached");
+        let retried = runs.attach("run-1-0-1", Box::new(|_| true));
+        assert_eq!(retried.map(|attached| attached.replayed), Ok(4));
+    }
+
     /// S13: neither the prompt nor a frame is ever logged, including when a
     /// sink dies, which is logged.
     #[test]
@@ -666,7 +716,10 @@ mod tests {
             let writer = runs.begin(info("run-1-0-1", "PROMPT-MARKER"), Box::new(|_| false));
             writer.push(event(0, 3, "FRAME-MARKER"));
             writer.push(state(1));
-            runs.attach("run-1-0-1", Box::new(|_| false)).expect("kept");
+            assert_eq!(
+                runs.attach("run-1-0-1", Box::new(|_| false)),
+                Err(AttachError::SinkLost { delivered: 0 })
+            );
             let _ = runs.summary();
         });
         assert!(log.contains("WARN"), "the dead sink was logged: {log}");
