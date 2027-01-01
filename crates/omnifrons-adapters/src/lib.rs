@@ -92,6 +92,14 @@
 //! HandoffStore`; owner-only records under the app data directory's
 //! `handoffs/`, a terminal state written once). Dependency tables
 //! unchanged.
+//!
+//! For ADR-0002 remediation RM-1 it implements the Markdown sanitizer,
+//! [`sanitize_markdown`] (`markdown`'s module docs): an agent's untrusted
+//! Markdown becomes `omnifrons_domain::rich_text::RichDocument`, a tree
+//! that cannot hold HTML, or `None` past a size or nesting bound. This is
+//! why the always-present table gains `pulldown-cmark`, with its default
+//! features (the HTML generator and its command-line binary) off. It is
+//! not the `KnowledgePort` above.
 
 mod apply_record_dto;
 mod catalog_record_dto;
@@ -128,6 +136,7 @@ pub mod local_dir_blob_store;
 /// let _: fn(&std::path::Path) -> CleanupReport = cleanup_staging;
 /// ```
 pub mod local_staging_cleanup;
+pub mod markdown;
 mod proton_drive_cli;
 pub mod proton_drive_cli_blob_store;
 pub mod pty_cli;
@@ -160,6 +169,7 @@ pub use jsonl_memory_ledger::JsonlMemoryLedger;
 pub use jsonl_publication_journal::JsonlPublicationJournal;
 pub use line_agent::LineAgent;
 pub use local_dir_blob_store::LocalDirBlobStore;
+pub use markdown::sanitize_markdown;
 pub use omnifrons_app::harness_adapter::HarnessAdapter;
 pub use proton_drive_cli_blob_store::ProtonDriveCliBlobStore;
 pub use pty_cli::PtyCli;

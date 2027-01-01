@@ -14,6 +14,16 @@ omnifrons-app = { path = "../omnifrons-app" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# The CommonMark parser behind `sanitize_markdown` (`src/markdown.rs`,
+# ADR-0002 remediation RM-1). The workspace pin turns its default features
+# off: `html` (its HTML generator and the `pulldown-cmark-escape` crate it
+# pulls in) and `getopts` (its command-line binary) are never compiled, so
+# nothing in this crate can turn parsed Markdown into HTML. `simd` and
+# `serde` stay off as well. Verified against the vendored 0.13.6 source:
+# its `[features]` table is `default = ["getopts", "html"]`, `html =
+# ["pulldown-cmark-escape"]`, and its only non-optional dependencies are
+# `bitflags`, `memchr` and `unicase`.
+pulldown-cmark = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # `fs` gates the filesystem APIs this crate needs from `nix`: `OFlag::O_NOFOLLOW`
