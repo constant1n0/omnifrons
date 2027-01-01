@@ -173,6 +173,32 @@ describe('RichMessage links and images', () => {
     expect(container.querySelector('p')?.textContent).toBe('https://a.example/')
   })
 
+  it.each([
+    [
+      'an image whose alt text completes the address',
+      [text('https://docs.example'), { kind: 'image', alt: '.evil.example', target: { kind: 'relative', address: 'x' } }],
+      'https://docs.example.evil.example',
+      'https://docs.exampleimage, not loaded: .evil.example (x) (https://docs.example.evil.example)',
+    ],
+    [
+      'a label split over emphasis and code',
+      [text('https://'), { kind: 'strong', children: [text('a.example')] }, { kind: 'code', text: '/b' }],
+      'https://a.example/b',
+      'https://a.example/b (https://a.example/b)',
+    ],
+    [
+      'a nested link',
+      [{ kind: 'link', children: [text('https://a.example')], target: { kind: 'removed' } }],
+      'https://a.example',
+      'https://a.example (address removed) (https://a.example)',
+    ],
+    ['a soft break', [text('https://a.example/a'), { kind: 'soft-break' }, text('b')], 'https://a.example/a b', 'https://a.example/a b (https://a.example/a b)'],
+  ] as [string, RichInline[], string, string][])('always shows the full address of a label that is not it alone: %s', (_case, children, address, shown) => {
+    const container = renderMessage(doc([paragraph({ kind: 'link', children, target: { kind: 'https', address } })]))
+    expect(container.querySelector('p')?.textContent).toBe(shown)
+    expectInert(container)
+  })
+
   it('marks an http link not secure, with or without its own text', () => {
     const container = renderMessage(
       doc([

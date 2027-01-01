@@ -155,36 +155,13 @@ function cleanKeepingNewlines(text: string): string {
   return text.split('\n').map(stripControlCharacters).join('\n')
 }
 
-/** The text a reader sees for `inlines`, as one string. */
-function visibleText(inlines: RichInline[]): string {
-  return inlines
-    .map((inline) => {
-      switch (inline.kind) {
-        case 'text':
-          return clean(inline.text)
-        case 'code':
-          return cleanKeepingNewlines(inline.text)
-        case 'emphasis':
-        case 'strong':
-        case 'link':
-          return visibleText(inline.children)
-        case 'soft-break':
-        case 'hard-break':
-          return ' '
-        case 'image':
-          return clean(inline.alt)
-      }
-    })
-    .join('')
-}
-
 /** The address `target` keeps, cleaned; `null` for a removed one. */
 function targetAddress(target: RichTarget): string | null {
   return target.kind === 'removed' ? null : clean(target.address)
 }
 
 /** What follows a target's own text in parentheses: its address, insecure mark or removal. */
-function targetNote(target: RichTarget, label: string): string | null {
+function targetNote(target: RichTarget, label: string | null): string | null {
   const address = targetAddress(target)
   if (address === null) return 'address removed'
   const insecure = target.kind === 'http'
@@ -193,19 +170,24 @@ function targetNote(target: RichTarget, label: string): string | null {
 }
 
 function LinkView({ inline }: { inline: Extract<RichInline, { kind: 'link' }> }) {
-  const label = visibleText(inline.children)
-  const note = targetNote(inline.target, label)
+  const { children, target } = inline
+  // The address may go unrepeated only when the label is that address as
+  // one plain text, as in an autolink. Any other label, one holding an
+  // image above all, could look like the address without being it.
+  const [only] = children
+  const label = children.length === 1 && only.kind === 'text' ? clean(only.text) : null
+  const note = targetNote(target, label)
   return (
     <span className="rich-link">
-      <Inlines inlines={inline.children} />
-      {note !== null && <span className="rich-link-address">{`${label === '' ? '' : ' '}(${note})`}</span>}
+      <Inlines inlines={children} />
+      {note !== null && <span className="rich-link-address">{`${children.length === 0 ? '' : ' '}(${note})`}</span>}
     </span>
   )
 }
 
 function ImageView({ inline }: { inline: Extract<RichInline, { kind: 'image' }> }) {
   const alt = clean(inline.alt)
-  const note = targetNote(inline.target, '') ?? ''
+  const note = targetNote(inline.target, null) ?? ''
   return <span className="rich-image">{`image, not loaded: ${alt === '' ? 'no description' : alt} (${note})`}</span>
 }
 
