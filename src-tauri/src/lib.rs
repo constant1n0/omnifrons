@@ -12,6 +12,7 @@ mod handoff_state;
 mod harness_log;
 mod health;
 mod ipc;
+mod kept_run;
 mod lock_recovery;
 mod memory_state;
 mod outbox_state;
@@ -26,8 +27,8 @@ use health::ShellHealth;
 use ipc::catalog_repair::{catalog_repair, catalog_repair_preview};
 use ipc::commands::{
     adapters_list, approvals_list, candidates_list, executable_approve, executable_pick_and_probe,
-    executable_revoke, harness_observe, harness_send_input, harness_spawn, harness_stop,
-    outbox_status, workspace_current, workspace_pick,
+    executable_revoke, harness_attach, harness_kept_run, harness_observe, harness_send_input,
+    harness_spawn, harness_stop, outbox_status, workspace_current, workspace_pick,
 };
 use ipc::definition::{
     definition_apply, definition_create_apply, definition_create_fields, definition_create_preview,
@@ -172,6 +173,9 @@ pub fn run() {
             // beside it (`crate::memory_state`): the memory repository,
             // the Engram project and the approved binary's approval.
             app.manage(MemorySetup::under(&store_dir));
+            // The latest adapter run's wire frames, in memory only
+            // (`crate::kept_run`).
+            app.manage(kept_run::KeptRuns::default());
             // The latest agent run end (RSP-001 S5), in memory only.
             app.manage(std::sync::Arc::new(RunEndClock::default()));
             app.manage(ExecutableState::open(store_dir)?);
@@ -201,6 +205,8 @@ pub fn run() {
             harness_stop,
             harness_send_input,
             harness_observe,
+            harness_kept_run,
+            harness_attach,
             executable_pick_and_probe,
             executable_approve,
             executable_revoke,

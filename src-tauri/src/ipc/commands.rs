@@ -58,12 +58,14 @@ use crate::adapter_state::{AdapterState, LaunchOrigin, LaunchTicket, RunTracker,
 use crate::executable_state::{CandidateId, CandidateTable, ExecutableState, ShellLaunchGate};
 use crate::harness_log::{self, HarnessLog, HarnessLogDir, HarnessLogError, HarnessLogs};
 use crate::ipc::dto::{
-    AdapterDescriptorDto, AdapterEventDto, ApprovalDto, CandidateDto, CandidateIdDto, EvidenceDto,
-    HarnessFrame, HarnessKindDto, OutboxReasonTag, OutboxStateTag, OutboxStatusDto, ProbeResultDto,
-    ProcessIdDto, ProcessStatusDto, ProcessTerminalStateDto, ShellError, ShellErrorCode,
-    ShellErrorDetail, TerminalInputDto, WorkAreaStateTag, WorkspaceDto,
+    AdapterDescriptorDto, AdapterEventDto, ApprovalDto, AttachedRunDto, CandidateDto,
+    CandidateIdDto, EvidenceDto, HarnessFrame, HarnessKindDto, KeptRunDto, OutboxReasonTag,
+    OutboxStateTag, OutboxStatusDto, ProbeResultDto, ProcessIdDto, ProcessStatusDto,
+    ProcessTerminalStateDto, ShellError, ShellErrorCode, ShellErrorDetail, TerminalInputDto,
+    WorkAreaStateTag, WorkspaceDto,
 };
 use crate::ipc::switch::{SlotClaim, slot_refused};
+use crate::kept_run::{FrameSink, KeptRunInfo, KeptRunWriter, KeptRuns};
 use crate::outbox_state::{MAX_PROPOSED_ENTRIES, OutboxState, RunRecord, RunTable};
 use crate::publication_state::PublicationState;
 use omnifrons_app::work_area::WorkAreaRoot;
@@ -428,8 +430,8 @@ fn forward_output(id: ProcessId, receiver: Receiver<OutputFrame>, on_frame: Chan
 
 /// Start a detached forwarder thread for an adapter launch: every captured
 /// raw frame is mapped to the zero, one, or several `event`/`state` wire
-/// frames it produces, which are then relayed onto `on_frame` in order
-/// (`docs/spike-log.md` § Slice 3: `stdout`/`stderr` raw frames are never
+/// frames it produces, which are then kept and relayed through `kept` in
+/// order (`crate::kept_run`; `docs/spike-log.md` § Slice 3: `stdout`/`stderr` raw frames are never
 /// emitted for an adapter launch). The mapping is chosen by the adapter's
 /// transport class: [`adapter_wire_frames`] (a `LineAssembler` plus the
 /// adapter's own `parse_line`) for `StructuredStreamingCli`, or
@@ -451,7 +453,7 @@ fn forward_adapter_output(
     adapter_id: AdapterId,
     run_id: RunId,
     receiver: Receiver<OutputFrame>,
-    on_frame: Channel<HarnessFrame>,
+    kept: KeptRunWriter,
     app: AppHandle,
 ) {
     let id_dto = ProcessIdDto::from(id);
@@ -498,7 +500,7 @@ fn forward_adapter_output(
         // frame of the run (`crate::harness_log`).
         let (mut run_log, opening) =
             open_run_log(&app.state::<HarnessLogs>().0, &run_id, &adapter_id);
-        let mut send = |frame: HarnessFrame| on_frame.send(frame).is_ok();
+        let mut send = keep_and_send(&kept);
         let terminal = match forwarder_for(adapter.describe().transport_class) {
             ForwarderKind::Line => {
                 let mut assembler = LineAssembler::new();
@@ -531,6 +533,22 @@ fn forward_adapter_output(
         // waiting on it may now take its inventory (`crate::ipc::switch`).
         adapter_state.runs.record_finished(&run_id, terminal);
     });
+}
+
+/// The forwarder's `send` for an adapter run: keep the frame, which sends
+/// it to the window attached to the run. Always `true`: a window that went
+/// away costs only its own sink, and [`relay_logged_run`], which stops
+/// sending for good at the first `false`, goes on keeping the run.
+fn keep_and_send(kept: &KeptRunWriter) -> impl FnMut(HarnessFrame) -> bool + '_ {
+    move |frame| {
+        kept.push(frame);
+        true
+    }
+}
+
+/// A Tauri channel as a kept run's sink.
+fn channel_sink(channel: Channel<HarnessFrame>) -> FrameSink {
+    Box::new(move |frame| channel.send(frame).is_ok())
 }
 
 /// Relay one adapter run: send the `opening` event, then for every raw
@@ -1898,8 +1916,21 @@ async fn spawn_adapter_harness(
             run_workspace,
         ));
 
+    // Kept from here, before the forwarder can send its first frame, so a
+    // window restarted at once still finds the run; a launch refused above
+    // leaves the previous run kept.
+    let kept = app.state::<KeptRuns>().begin(
+        KeptRunInfo {
+            process: ProcessIdDto::from(id),
+            run_id: minted_run_id.clone(),
+            adapter: adapter_id.clone(),
+            prompt: launched_prompt,
+        },
+        channel_sink(on_frame),
+    );
+
     progress.reach("forwarder");
-    forward_adapter_output(id, adapter_id, minted_run_id, receiver, on_frame, app);
+    forward_adapter_output(id, adapter_id, minted_run_id, receiver, kept, app);
     Ok(ProcessIdDto::from(id))
 }
 
@@ -2713,6 +2744,82 @@ where
 {
     let input = TerminalInput::try_from(input)?;
     send(input).await.map_err(ShellError::from)
+}
+
+/// `harness_kept_run` (RM-4): the latest adapter run this app instance
+/// keeps in memory (`crate::kept_run`), or `null` before the first
+/// accepted adapter launch.
+///
+/// # Errors
+///
+/// [`ShellErrorCode::LaunchPanicked`] when the read panicked.
+#[tauri::command]
+pub async fn harness_kept_run(app: AppHandle) -> Result<Option<KeptRunDto>, ShellError> {
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::LaunchPanicked,
+            "reading the kept run panicked",
+        ),
+        move || kept_run_dto(&app.state::<KeptRuns>()),
+    )
+    .await
+}
+
+/// `harness_attach` (RM-4): send every kept frame of `run_id` to
+/// `on_frame`, in order, then the run's live frames. The window attached
+/// before, if any, is sent nothing more.
+///
+/// # Errors
+///
+/// [`ShellErrorCode::RunNotKept`] when `run_id` is not the kept run's;
+/// [`ShellErrorCode::LaunchPanicked`] when the attachment panicked.
+#[tauri::command]
+pub async fn harness_attach(
+    app: AppHandle,
+    run_id: String,
+    on_frame: Channel<HarnessFrame>,
+) -> Result<AttachedRunDto, ShellError> {
+    run_blocking(
+        task_panicked(
+            ShellErrorCode::LaunchPanicked,
+            "attaching to the kept run panicked",
+        ),
+        move || attach_kept_run(&app.state::<KeptRuns>(), &run_id, channel_sink(on_frame)),
+    )
+    .await?
+}
+
+/// [`harness_kept_run`]'s answer over `runs`.
+fn kept_run_dto(runs: &KeptRuns) -> Option<KeptRunDto> {
+    runs.summary().map(|run| KeptRunDto {
+        id: run.process,
+        run_id: run.run_id,
+        adapter_id: run.adapter,
+        prompt: run.prompt,
+        ended: run.ended,
+        kept: run.kept,
+        evicted_frames: run.evicted.frames,
+        evicted_drops: run.evicted.drops,
+    })
+}
+
+/// [`harness_attach`]'s answer over `runs`.
+fn attach_kept_run(
+    runs: &KeptRuns,
+    run_id: &str,
+    sink: FrameSink,
+) -> Result<AttachedRunDto, ShellError> {
+    let attached = runs.attach(run_id, sink).map_err(|_| {
+        ShellError::new(
+            ShellErrorCode::RunNotKept,
+            "no kept run has that id; a newer launch may have replaced it",
+        )
+    })?;
+    Ok(AttachedRunDto {
+        replayed: attached.replayed,
+        evicted_frames: attached.evicted.frames,
+        evicted_drops: attached.evicted.drops,
+    })
 }
 
 /// Observe a spawned demo harness's current status.
@@ -6773,5 +6880,188 @@ mod tests {
             serde_json::json!("missing")
         );
         assert_eq!(presence(revoked), serde_json::json!(null));
+    }
+
+    // ---- the kept run (RM-4, `crate::kept_run`) ----
+
+    /// Relays a short claude-code run through `send`: text lines, a
+    /// stderr line and the terminal frame, with the launch's opening.
+    fn relay_a_claude_code_run(send: &mut dyn FnMut(HarnessFrame) -> bool) {
+        let state = crate::adapter_state::AdapterState::new();
+        let adapter = state
+            .catalog
+            .get(&omnifrons_domain::adapter::AdapterId::claude_code())
+            .expect("built in");
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (seq, line) in [
+            r#"{"type":"system","subtype":"init"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"**hi**"}]}}"#,
+            "not json",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tx.send(a_text_frame(seq as u64, line)).expect("queue");
+        }
+        tx.send(stderr_frame(3, 4, "warning")).expect("queue");
+        tx.send(state_frame(4, 0)).expect("queue");
+        drop(tx);
+        let mut assembler = LineAssembler::new();
+        super::relay_logged_run(
+            ProcessIdDto(7),
+            rx,
+            send,
+            &mut super::RunLog { log: None },
+            &mut AdapterWireSequencer::new(ProcessIdDto(7)),
+            crate::ipc::dto::AdapterEventDto::HarnessLog {
+                run_id: "run-9-000000000-7".to_string(),
+                name: "harness-logs/run-9-000000000-7.jsonl".to_string(),
+            },
+            &mut |sequencer, frame| adapter_wire_frames(adapter, &mut assembler, sequencer, frame),
+        );
+    }
+
+    fn kept_info(run: &str) -> crate::kept_run::KeptRunInfo {
+        crate::kept_run::KeptRunInfo {
+            process: ProcessIdDto(7),
+            run_id: omnifrons_domain::outbox::RunId::new(run).expect("valid"),
+            adapter: omnifrons_domain::adapter::AdapterId::claude_code(),
+            prompt: omnifrons_domain::adapter::AgentPrompt::new("say hi".to_string())
+                .expect("valid"),
+        }
+    }
+
+    fn json_sink() -> (
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        crate::kept_run::FrameSink,
+    ) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let into = std::sync::Arc::clone(&seen);
+        let sink: crate::kept_run::FrameSink = Box::new(move |frame| {
+            into.lock()
+                .expect("sink")
+                .push(serde_json::to_string(&frame).expect("serializes"));
+            true
+        });
+        (seen, sink)
+    }
+
+    /// A normal launch's window receives, through the kept run, the very
+    /// bytes it received before the run was kept; a later attachment
+    /// replays the same bytes.
+    #[test]
+    fn a_normal_launch_sends_the_same_wire_bytes_through_the_kept_run() {
+        let mut direct = Vec::new();
+        relay_a_claude_code_run(&mut |frame| {
+            direct.push(serde_json::to_string(&frame).expect("serializes"));
+            true
+        });
+        let runs = crate::kept_run::KeptRuns::default();
+        let (window, sink) = json_sink();
+        let writer = runs.begin(kept_info("run-9-000000000-7"), sink);
+
+        relay_a_claude_code_run(&mut super::keep_and_send(&writer));
+
+        assert!(direct.len() >= 5, "{direct:?}");
+        assert_eq!(*window.lock().expect("sink"), direct);
+        let (replay, sink) = json_sink();
+        runs.attach("run-9-000000000-7", sink).expect("kept");
+        assert_eq!(*replay.lock().expect("sink"), direct);
+    }
+
+    /// A window that goes away mid-run costs only its sink: the relay goes
+    /// on keeping every frame to the terminal one.
+    #[test]
+    fn a_window_lost_mid_run_leaves_the_whole_run_kept() {
+        let runs = crate::kept_run::KeptRuns::default();
+        let mut sent = 0;
+        let writer = runs.begin(
+            kept_info("run-9-000000000-8"),
+            Box::new(move |_| {
+                sent += 1;
+                sent <= 2
+            }),
+        );
+
+        relay_a_claude_code_run(&mut super::keep_and_send(&writer));
+
+        let (replay, sink) = json_sink();
+        runs.attach("run-9-000000000-8", sink).expect("kept");
+        let replay = replay.lock().expect("sink").clone();
+        let mut direct = Vec::new();
+        relay_a_claude_code_run(&mut |frame| {
+            direct.push(serde_json::to_string(&frame).expect("serializes"));
+            true
+        });
+        assert_eq!(replay, direct);
+        assert!(runs.summary().expect("kept").ended);
+    }
+
+    /// S13: the run is kept only once the launch has started (a launch
+    /// refused at any earlier step returns before it and leaves the
+    /// previous run kept), and before the forwarder that sends its frames.
+    #[test]
+    fn a_run_is_kept_only_after_its_launch_started_and_before_its_forwarder() {
+        let source = include_str!("commands.rs");
+        let start = source
+            .find("async fn spawn_adapter_harness(")
+            .expect("the adapter launch");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        let subscribed = body
+            .find("supervisor.subscribe(")
+            .expect("the subscribe step");
+        let kept = body.find("KeptRuns>().begin(").expect("the kept run");
+        let forwarded = body.find("forward_adapter_output(").expect("the forwarder");
+        assert!(subscribed < kept && kept < forwarded);
+        assert_eq!(body.matches(".begin(").count(), 1);
+        assert_eq!(
+            body[kept..].matches('?').count(),
+            0,
+            "nothing can refuse after it"
+        );
+    }
+
+    /// S14: the two commands' answers and the typed refusal, as JSON.
+    #[test]
+    fn the_kept_run_commands_answer_their_wire_shapes() {
+        let runs = crate::kept_run::KeptRuns::default();
+        assert_eq!(super::kept_run_dto(&runs), None);
+        let (_, sink) = json_sink();
+        let refused =
+            super::attach_kept_run(&runs, "run-9-000000000-9", sink).expect_err("nothing is kept");
+        assert_eq!(
+            serde_json::to_value(&refused).expect("serializes"),
+            serde_json::json!({
+                "code": "run-not-kept",
+                "message": "no kept run has that id; a newer launch may have replaced it"
+            })
+        );
+        let writer = runs.begin(kept_info("run-9-000000000-9"), Box::new(|_| true));
+        for seq in 0..=crate::kept_run::MAX_KEPT_FRAMES as u64 {
+            writer.push(HarnessFrame::event_dto(
+                ProcessIdDto(7),
+                seq,
+                u64::from(seq == 0) * 3,
+                crate::ipc::dto::AdapterEventDto::Diagnostic {
+                    text: "d".to_string(),
+                },
+            ));
+        }
+
+        assert_eq!(
+            serde_json::to_value(super::kept_run_dto(&runs)).expect("serializes"),
+            serde_json::json!({
+                "id": 7, "runId": "run-9-000000000-9", "adapterId": "claude-code",
+                "prompt": "say hi", "ended": false, "kept": 2000,
+                "evictedFrames": 1, "evictedDrops": 3
+            })
+        );
+        let (_, sink) = json_sink();
+        let attached = super::attach_kept_run(&runs, "run-9-000000000-9", sink).expect("kept");
+        assert_eq!(
+            serde_json::to_value(attached).expect("serializes"),
+            serde_json::json!({"replayed": 2000, "evictedFrames": 1, "evictedDrops": 3})
+        );
     }
 }

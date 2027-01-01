@@ -1,3 +1,4 @@
+import { Channel } from '@tauri-apps/api/core'
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
 import { afterEach, describe, expect, it } from 'vitest'
 
@@ -36,6 +37,8 @@ import {
   guidanceRestore,
   guidanceSnapshots,
   guidanceStatus,
+  harnessAttach,
+  harnessKeptRun,
   harnessObserve,
   harnessSendInput,
   harnessSpawn,
@@ -463,6 +466,60 @@ describe('harnessObserve', () => {
     const result = await harnessObserve(7)
 
     expect(result).toEqual({ status: 'terminal', state: 'orphan-risk/uncertain', code: null })
+  })
+})
+
+describe('the kept run (RM-4)', () => {
+  const KEPT = {
+    id: 7,
+    runId: 'run-1-0-1',
+    adapterId: 'claude-code',
+    prompt: 'fix the bug',
+    ended: false,
+    kept: 2000,
+    evictedFrames: 12,
+    evictedDrops: 3,
+  }
+
+  it('harnessKeptRun invokes harness_kept_run with no arguments and returns the kept run, or null', async () => {
+    const answers: unknown[] = [KEPT, null]
+    const calls: unknown[] = []
+    mockIPC((cmd, args) => {
+      if (cmd === 'harness_kept_run') {
+        calls.push(args)
+        return answers.shift()
+      }
+      throw new Error(`unexpected command: ${cmd}`)
+    })
+
+    expect(await harnessKeptRun()).toEqual(KEPT)
+    expect(await harnessKeptRun()).toBeNull()
+    expect(calls).toEqual([{}, {}])
+  })
+
+  it('harnessAttach invokes harness_attach with exactly runId and onFrame and returns what was replayed', async () => {
+    let captured: Record<string, unknown> | undefined
+    mockIPC((cmd, args) => {
+      if (cmd === 'harness_attach') {
+        captured = args as Record<string, unknown>
+        return { replayed: 2000, evictedFrames: 12, evictedDrops: 3 }
+      }
+      throw new Error(`unexpected command: ${cmd}`)
+    })
+
+    const attached = await harnessAttach('run-1-0-1', () => {})
+
+    expect(attached).toEqual({ replayed: 2000, evictedFrames: 12, evictedDrops: 3 })
+    expect(Object.keys(captured!).sort()).toEqual(['onFrame', 'runId'])
+    expect(captured!.runId).toBe('run-1-0-1')
+    expect(captured!.onFrame).toBeInstanceOf(Channel)
+  })
+
+  it('harnessAttach rejects with the typed run-not-kept ShellError verbatim', async () => {
+    const error: ShellError = { code: 'run-not-kept', message: 'no kept run has that id' }
+    mockIPC(() => Promise.reject(error))
+
+    await expect(harnessAttach('run-9-9-9', () => {})).rejects.toEqual(error)
   })
 })
 
@@ -1822,6 +1879,7 @@ describe('slice 5b closed sets', () => {
         case 'input-not-typeable':
         case 'input-too-large':
         case 'input-write-failed':
+        case 'run-not-kept':
         case 'no-run-to-switch':
         case 'checkpoint-unknown':
         case 'checkpoint-store-unavailable':
@@ -1985,6 +2043,7 @@ describe('slice 5b closed sets', () => {
       'input-not-typeable',
       'input-too-large',
       'input-write-failed',
+      'run-not-kept',
       'no-run-to-switch',
       'checkpoint-unknown',
       'checkpoint-store-unavailable',
@@ -2086,7 +2145,7 @@ describe('slice 5b closed sets', () => {
       'memory-publish-interrupted',
       'memory-receive-first-unrecorded',
     ]
-    expect(new Set(codes).size).toBe(154)
+    expect(new Set(codes).size).toBe(155)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -4113,6 +4172,7 @@ const SHELL_ERROR_CODES = [
   'input-not-typeable',
   'input-too-large',
   'input-write-failed',
+  'run-not-kept',
   'no-run-to-switch',
   'checkpoint-unknown',
   'checkpoint-store-unavailable',

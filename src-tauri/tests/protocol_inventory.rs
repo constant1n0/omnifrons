@@ -394,3 +394,24 @@ fn csp_scheme_sources_are_the_inventoried_ones() {
          inventoried ones, nothing else"
     );
 }
+
+/// RM-4 (S14): the kept run's two commands are registered typed handlers,
+/// next to the harness commands whose frames they replay.
+#[test]
+fn the_kept_run_commands_are_registered_handlers() {
+    let lib = fs::read_to_string(format!("{}/src/lib.rs", env!("CARGO_MANIFEST_DIR")))
+        .expect("src/lib.rs must be readable")
+        .replace("\r\n", "\n");
+    let start = lib
+        .find("tauri::generate_handler![")
+        .expect("the handler list");
+    let list = &lib[start..start + lib[start..].find("])").expect("its end")];
+    let handlers: BTreeSet<&str> = list
+        .lines()
+        .skip(1)
+        .map(|line| line.trim().trim_end_matches(','))
+        .collect();
+    for command in ["harness_kept_run", "harness_attach", "harness_spawn"] {
+        assert!(handlers.contains(command), "{command} is not registered");
+    }
+}

@@ -417,6 +417,33 @@ impl AdapterDescriptorDto {
     }
 }
 
+/// `harness_kept_run`'s answer (RM-4): the latest adapter run this app
+/// instance keeps in memory. `kept` frames remain; `evictedFrames` older
+/// ones are gone, and they had announced `evictedDrops` frames the
+/// supervisor dropped before them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeptRunDto {
+    pub id: ProcessIdDto,
+    pub run_id: String,
+    pub adapter_id: String,
+    pub prompt: String,
+    pub ended: bool,
+    pub kept: usize,
+    pub evicted_frames: u64,
+    pub evicted_drops: u64,
+}
+
+/// `harness_attach`'s answer (RM-4): how many kept frames it replayed, and
+/// the evictions as in [`KeptRunDto`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachedRunDto {
+    pub replayed: usize,
+    pub evicted_frames: u64,
+    pub evicted_drops: u64,
+}
+
 /// A process identifier crossing IPC: transparently the platform process
 /// id, matching [`omnifrons_app::ProcessId`]'s own transparency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2256,7 +2283,8 @@ pub enum ShellErrorCode {
     /// steps) is stopped through the supervisor, and the stop's result is
     /// logged with its id, at error level when the stop fails (#185).
     /// `harness_stop` and `harness_observe` answer it too when their
-    /// supervisor task panics; their message names the call, not a step.
+    /// supervisor task panics, and `harness_kept_run` and `harness_attach`
+    /// when theirs does; their message names the call, not a step.
     LaunchPanicked,
     /// `harness_spawn`'s launch did not finish within its budget; the
     /// message names the budget and the last step it reached. A process
@@ -2284,6 +2312,10 @@ pub enum ShellErrorCode {
     /// progress, or did not finish within the supervisor's bounded wait;
     /// part of the input may have reached the terminal (#187).
     InputWriteFailed,
+    /// `harness_attach` named a run id that is not the kept run's: no
+    /// adapter run was kept under it, or a newer launch replaced it (RM-4).
+    /// Nothing was attached.
+    RunNotKept,
     /// `switch_prepare` found no live run to stop and no finished run of
     /// this app instance to switch from (checkpoint-and-restart
     /// switching). Nothing was stopped or saved.

@@ -544,8 +544,9 @@ export type ShellErrorCode =
   /**
    * `harness_spawn`'s launch panicked before it answered. The message names
    * the last launch step reached; nothing is known to have been spawned.
-   * `harness_stop` and `harness_observe` answer it too when their shell task
-   * panics; their message names the call instead.
+   * `harness_stop`, `harness_observe`, `harness_kept_run` and
+   * `harness_attach` answer it too when their shell task panics; their
+   * message names the call instead.
    */
   | 'launch-panicked'
   /**
@@ -578,6 +579,12 @@ export type ShellErrorCode =
    * not finish within the shell's bounded wait (#187).
    */
   | 'input-write-failed'
+  /**
+   * {@link harnessAttach} named a run id that is not the kept run's: no
+   * adapter run was kept under it, or a newer launch replaced it. Nothing
+   * was attached (RM-4).
+   */
+  | 'run-not-kept'
   /** {@link switchPrepare} found no live run and no finished run of this app instance to switch from. */
   | 'no-run-to-switch'
   /** A switch named a checkpoint id the store does not hold: never issued, or pruned. */
@@ -894,6 +901,50 @@ export type TerminalInput = { kind: 'line'; text: string } | { kind: 'key'; key:
  */
 export async function harnessSendInput(id: ProcessId, input: TerminalInput): Promise<void> {
   await invoke('harness_send_input', { id, input })
+}
+
+/**
+ * The latest adapter run the shell keeps in memory (RM-4), as
+ * `harness_kept_run` returns it: `kept` frames remain, `evictedFrames`
+ * older ones are gone, and those had announced `evictedDrops` frames the
+ * supervisor dropped before them.
+ */
+export interface KeptRun {
+  id: ProcessId
+  runId: string
+  adapterId: string
+  prompt: string
+  ended: boolean
+  kept: number
+  evictedFrames: number
+  evictedDrops: number
+}
+
+/** What {@link harnessAttach} replayed, with the evictions as in {@link KeptRun}. */
+export interface AttachedRun {
+  replayed: number
+  evictedFrames: number
+  evictedDrops: number
+}
+
+/** The kept adapter run, or `null` before the first accepted adapter launch. */
+export async function harnessKeptRun(): Promise<KeptRun | null> {
+  return invoke('harness_kept_run')
+}
+
+/**
+ * Attach `onFrame` to the kept run `runId`: every kept frame, in order, then
+ * the live ones. A window attached before is sent nothing more. Rejects with
+ * `run-not-kept` when `runId` is not the kept run's.
+ */
+export async function harnessAttach(
+  runId: string,
+  onFrame: (frame: HarnessFrame) => void,
+): Promise<AttachedRun> {
+  const channel = new Channel<HarnessFrame>()
+  channel.onmessage = onFrame
+
+  return invoke('harness_attach', { runId, onFrame: channel })
 }
 
 /** Observe a spawned demo harness's current status. */
