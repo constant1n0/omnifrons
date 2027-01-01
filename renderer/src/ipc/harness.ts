@@ -585,7 +585,6 @@ export type ShellErrorCode =
    * was attached (RM-4).
    */
   | 'run-not-kept'
-  | 'replay-interrupted'
   /** {@link switchPrepare} found no live run and no finished run of this app instance to switch from. */
   | 'no-run-to-switch'
   /** A switch named a checkpoint id the store does not hold: never issued, or pruned. */
@@ -936,18 +935,29 @@ export async function harnessKeptRun(): Promise<KeptRun | null> {
 /**
  * Attach `onFrame` to the kept run `runId`: every kept frame, in order, then
  * the live ones. A window attached before is sent nothing more. Rejects with
- * `run-not-kept` when `runId` is not the kept run's, and with
- * `replay-interrupted` when the channel failed before every kept frame was
- * sent: it is not attached.
+ * `run-not-kept` when `runId` is not the kept run's.
+ *
+ * The kept frames come in the command's answer, and a live frame can arrive
+ * before it: those wait here until the kept ones were delivered.
  */
 export async function harnessAttach(
   runId: string,
   onFrame: (frame: HarnessFrame) => void,
 ): Promise<AttachedRun> {
+  const early: HarnessFrame[] = []
+  let deliver = (frame: HarnessFrame) => {
+    early.push(frame)
+  }
   const channel = new Channel<HarnessFrame>()
-  channel.onmessage = onFrame
+  channel.onmessage = (frame) => deliver(frame)
 
-  return invoke('harness_attach', { runId, onFrame: channel })
+  const { frames, evictedFrames, evictedDrops } = await invoke<
+    Omit<AttachedRun, 'replayed'> & { frames: HarnessFrame[] }
+  >('harness_attach', { runId, onFrame: channel })
+  deliver = onFrame
+  for (const frame of frames) onFrame(frame)
+  for (const frame of early) onFrame(frame)
+  return { replayed: frames.length, evictedFrames, evictedDrops }
 }
 
 /** Observe a spawned demo harness's current status. */

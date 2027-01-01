@@ -497,19 +497,29 @@ describe('the kept run (RM-4)', () => {
     expect(calls).toEqual([{}, {}])
   })
 
-  it('harnessAttach invokes harness_attach with exactly runId and onFrame and returns what was replayed', async () => {
+  it('harnessAttach delivers the kept frames of the answer, then the live ones, and says what was replayed', async () => {
+    const frame = (seq: number): HarnessFrame => ({
+      stream: 'event',
+      body: { id: 7, seq, droppedBefore: 0, kind: 'diagnostic', payload: { text: 'd' } },
+    })
     let captured: Record<string, unknown> | undefined
     mockIPC((cmd, args) => {
       if (cmd === 'harness_attach') {
         captured = args as Record<string, unknown>
-        return { replayed: 2000, evictedFrames: 12, evictedDrops: 3 }
+        // A live frame that beats the answer.
+        ;(captured.onFrame as Channel<HarnessFrame>).onmessage(frame(14))
+        return { frames: [frame(12), frame(13)], evictedFrames: 12, evictedDrops: 3 }
       }
       throw new Error(`unexpected command: ${cmd}`)
     })
+    const seen: number[] = []
 
-    const attached = await harnessAttach('run-1-0-1', () => {})
+    const attached = await harnessAttach('run-1-0-1', (live) => seen.push(live.body.seq))
 
-    expect(attached).toEqual({ replayed: 2000, evictedFrames: 12, evictedDrops: 3 })
+    expect(attached).toEqual({ replayed: 2, evictedFrames: 12, evictedDrops: 3 })
+    expect(seen).toEqual([12, 13, 14])
+    ;(captured!.onFrame as Channel<HarnessFrame>).onmessage(frame(15))
+    expect(seen).toEqual([12, 13, 14, 15])
     expect(Object.keys(captured!).sort()).toEqual(['onFrame', 'runId'])
     expect(captured!.runId).toBe('run-1-0-1')
     expect(captured!.onFrame).toBeInstanceOf(Channel)
@@ -1880,7 +1890,6 @@ describe('slice 5b closed sets', () => {
         case 'input-too-large':
         case 'input-write-failed':
         case 'run-not-kept':
-        case 'replay-interrupted':
         case 'no-run-to-switch':
         case 'checkpoint-unknown':
         case 'checkpoint-store-unavailable':
@@ -2045,7 +2054,6 @@ describe('slice 5b closed sets', () => {
       'input-too-large',
       'input-write-failed',
       'run-not-kept',
-      'replay-interrupted',
       'no-run-to-switch',
       'checkpoint-unknown',
       'checkpoint-store-unavailable',
@@ -2147,7 +2155,7 @@ describe('slice 5b closed sets', () => {
       'memory-publish-interrupted',
       'memory-receive-first-unrecorded',
     ]
-    expect(new Set(codes).size).toBe(156)
+    expect(new Set(codes).size).toBe(155)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -4175,7 +4183,6 @@ const SHELL_ERROR_CODES = [
   'input-too-large',
   'input-write-failed',
   'run-not-kept',
-  'replay-interrupted',
   'no-run-to-switch',
   'checkpoint-unknown',
   'checkpoint-store-unavailable',

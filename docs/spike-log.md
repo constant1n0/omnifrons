@@ -49,7 +49,7 @@ Three typed commands, registered next to `shell_health`:
 | `harness_observe` | `id: ProcessIdDto` | `ProcessStatusDto` |
 | `harness_send_input` (added by #187) | `id: ProcessIdDto`, `input: TerminalInputDto` (`{ kind: "line", text }` \| `{ kind: "key", key: "enter" \| "escape" \| "up" \| "down" \| "left" \| "right" }`) | `null` |
 | `harness_kept_run` (added by RM-4) | none | `KeptRunDto` (`{ id, runId, adapterId, prompt, ended, kept, evictedFrames, evictedDrops }`) or `null` |
-| `harness_attach` (added by RM-4) | `runId: string`, `onFrame: Channel<HarnessFrame>` | `AttachedRunDto` (`{ replayed, evictedFrames, evictedDrops }`); `run-not-kept` for an unknown or replaced run id, `replay-interrupted` when the channel failed before every kept frame was sent |
+| `harness_attach` (added by RM-4) | `runId: string`, `onFrame: Channel<HarnessFrame>` | `AttachedRunDto` (`{ frames, evictedFrames, evictedDrops }`, every kept frame in order; the live ones follow on `onFrame`); `run-not-kept` for an unknown or replaced run id |
 
 No program path or argument vector ever crosses this boundary in either direction: `kind` names one of two closed, synthetic behaviors, and `rateHz`/`lines` are small bounded numbers, validated (`1..=1000`, `1..=100_000`) into an `omnifrons_app::HarnessRequest` before the supervisor ever sees them. The supervisor turns a validated request into a real `ProcessSpec` internally, execing a launcher path fixed once at construction (`tauri::process::current_binary`) — never a path carried by any command argument.
 

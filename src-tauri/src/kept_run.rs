@@ -6,18 +6,19 @@
 //! hands the run's forwarder a [`KeptRunWriter`]. The writer keeps every
 //! frame it is given, as it leaves the sequencer, up to [`MAX_KEPT_FRAMES`]
 //! frames and [`MAX_KEPT_BYTES`] of serialized JSON, evicting the oldest,
-//! and sends it to the run's one attached sink. [`KeptRuns::attach`] sends
-//! every kept frame, then installs its sink for the live ones.
+//! and sends it to the run's one attached sink. [`KeptRuns::attach`]
+//! returns every kept frame and installs its sink for the live ones.
 //!
 //! Each run has one lock, taken for push, eviction, live send and attach,
 //! so an attachment can neither miss nor repeat a frame. It is held while
-//! frames are serialized and handed to the sink: for a push, one frame;
-//! for an attach, every kept frame (at most 2,000 and 8 MiB of JSON). A
-//! forwarder pushing meanwhile waits that long; while it waits, the
-//! supervisor's bounded channel fills and drops text frames, which it
-//! counts and the next delivered frame announces. The lock is never held
-//! across a disk write, a log event or another lock of the shell; a
-//! Tauri channel takes its own short internal locks while sending.
+//! one frame is handed to the sink, or while the kept frames are copied for
+//! an attachment. It is never held across a disk write or another lock of
+//! the shell; a Tauri channel takes its own short internal locks while
+//! sending. A sink must not call back into [`KeptRuns`].
+//!
+//! An attachment's kept frames are its answer, never sent through the sink:
+//! Tauri holds a channel's larger messages until the page fetches them, so
+//! a page that died would leave a copy of the whole run behind each time.
 //!
 //! The slot naming the current run is a separate lock, never held while a
 //! run's lock is taken. A replaced run stops keeping, and its memory is
@@ -75,23 +76,18 @@ pub(crate) struct KeptRunSummary {
     pub evicted: Evicted,
 }
 
-/// What an accepted attachment replayed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What an accepted attachment gets: every kept frame, in order. The live
+/// ones after them go to its sink.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Attached {
-    pub replayed: usize,
+    pub frames: Vec<HarnessFrame>,
     pub evicted: Evicted,
 }
 
-/// Why an attachment did not happen.
+/// Why an attachment was refused: the run id is not the kept run's,
+/// because it was never kept or a newer launch replaced it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AttachError {
-    /// The run id is not the kept run's: it was never kept, or a newer
-    /// launch replaced it.
-    NotKept,
-    /// The sink failed during the replay, after taking this many frames.
-    /// It is dropped; the sink attached before stays.
-    SinkLost { delivered: usize },
-}
+pub(crate) struct NotKept;
 
 struct Run {
     info: KeptRunInfo,
@@ -117,15 +113,7 @@ pub(crate) struct KeptRunWriter {
 impl KeptRuns {
     /// Keep a new run, replacing the previous one, with `sink` attached.
     pub(crate) fn begin(&self, info: KeptRunInfo, sink: FrameSink) -> KeptRunWriter {
-        let run = Arc::new(Mutex::new(Run {
-            info,
-            frames: VecDeque::new(),
-            bytes: 0,
-            evicted: Evicted::default(),
-            ended: false,
-            replaced: false,
-            sink: Some(sink),
-        }));
+        let run = Run::new(info, sink, false);
         let previous = self.slot().replace(Arc::clone(&run));
         if let Some(previous) = previous {
             let mut previous = lock_run(&previous);
@@ -158,54 +146,36 @@ impl KeptRuns {
         }
     }
 
-    /// Send every kept frame of `run_id` to `sink`, in order, then attach
-    /// it for the live frames in place of the previous sink.
+    /// Every kept frame of `run_id`, in order, with `sink` attached for the
+    /// live ones after them in place of the previous sink.
     ///
     /// # Errors
     ///
-    /// [`AttachError::NotKept`] when `run_id` is not the kept run's;
-    /// [`AttachError::SinkLost`] when `sink` failed before taking every
-    /// kept frame.
-    pub(crate) fn attach(
-        &self,
-        run_id: &str,
-        mut sink: FrameSink,
-    ) -> Result<Attached, AttachError> {
-        let run = self.current().ok_or(AttachError::NotKept)?;
-        let (answer, unused) = {
+    /// [`NotKept`] when `run_id` is not the kept run's.
+    pub(crate) fn attach(&self, run_id: &str, sink: FrameSink) -> Result<Attached, NotKept> {
+        let run = self.current().ok_or(NotKept)?;
+        let (attached, unused) = {
             let mut run = lock_run(&run);
             // A launch may have replaced the run since the slot was read.
             if run.replaced || run.info.run_id.as_str() != run_id {
-                return Err(AttachError::NotKept);
+                return Err(NotKept);
             }
-            let replayed = run.frames.len();
-            let delivered = run
-                .frames
-                .iter()
-                .take_while(|(frame, _)| sink(frame.clone()))
-                .count();
-            if delivered == replayed {
-                let attached = Attached {
-                    replayed,
-                    evicted: run.evicted,
-                };
-                // Nothing live follows an ended run.
-                let unused = if run.ended {
-                    Some(sink)
-                } else {
-                    run.sink.replace(sink)
-                };
-                (Ok(attached), unused)
+            let attached = Attached {
+                frames: run.frames.iter().map(|(frame, _)| frame.clone()).collect(),
+                evicted: run.evicted,
+            };
+            // Nothing live follows an ended run.
+            let unused = if run.ended {
+                Some(sink)
             } else {
-                (Err(AttachError::SinkLost { delivered }), Some(sink))
-            }
+                run.sink.replace(sink)
+            };
+            (attached, unused)
         };
-        // The earlier or the failed sink, dropped outside the lock.
+        // Dropped outside the lock: a Tauri channel's drop sends its end
+        // message.
         drop(unused);
-        if answer.is_err() {
-            tracing::warn!("the window attaching to the kept run went away during the replay");
-        }
-        answer
+        Ok(attached)
     }
 
     fn slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<Mutex<Run>>>> {
@@ -222,6 +192,14 @@ fn lock_run(run: &Mutex<Run>) -> std::sync::MutexGuard<'_, Run> {
 }
 
 impl KeptRunWriter {
+    /// A run that is only sent to `sink`, never kept: a launch its caller
+    /// already gave up on, whose process is about to be stopped.
+    pub(crate) fn unkept(info: KeptRunInfo, sink: FrameSink) -> Self {
+        Self {
+            run: Run::new(info, sink, true),
+        }
+    }
+
     /// Keep `frame` and send it to the attached sink. A sink that fails is
     /// dropped; the run goes on being kept.
     pub(crate) fn push(&self, frame: HarnessFrame) {
@@ -258,6 +236,18 @@ impl Drop for KeptRunWriter {
 }
 
 impl Run {
+    fn new(info: KeptRunInfo, sink: FrameSink, replaced: bool) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            info,
+            frames: VecDeque::new(),
+            bytes: 0,
+            evicted: Evicted::default(),
+            ended: false,
+            replaced,
+            sink: Some(sink),
+        }))
+    }
+
     fn keep(&mut self, frame: HarnessFrame, size: usize) {
         if matches!(frame, HarnessFrame::State { .. }) {
             self.ended = true;
@@ -294,8 +284,8 @@ mod tests {
     use omnifrons_domain::outbox::RunId;
 
     use super::{
-        AttachError, Attached, Evicted, FrameSink, KeptRunInfo, KeptRuns, MAX_KEPT_BYTES,
-        MAX_KEPT_FRAMES,
+        Evicted, FrameSink, KeptRunInfo, KeptRunWriter, KeptRuns, MAX_KEPT_BYTES, MAX_KEPT_FRAMES,
+        NotKept,
     };
     use crate::ipc::dto::{AdapterEventDto, HarnessFrame, ProcessIdDto, ProcessTerminalStateDto};
 
@@ -358,6 +348,12 @@ mod tests {
         recorded.lock().expect("recorder").clone()
     }
 
+    /// Attaches `sink` to `run` and returns the `seq` of every kept frame.
+    fn attach(runs: &KeptRuns, run: &str, sink: FrameSink) -> Vec<u64> {
+        let attached = runs.attach(run, sink).expect("the kept run");
+        attached.frames.iter().map(seq_of).collect()
+    }
+
     fn bytes_of(frame: &HarnessFrame) -> usize {
         serde_json::to_vec(frame).expect("serializable").len()
     }
@@ -393,14 +389,16 @@ mod tests {
     }
 
     /// S14: a forwarder and an attachment racing on real threads: the
-    /// attached sink sees every frame once, in order, whenever it attached.
+    /// kept frames it gets and the live ones its sink is sent are, together,
+    /// every frame once and in order, whenever it attached.
     #[test]
     fn an_attachment_racing_the_forwarder_sees_every_frame_once_in_order() {
         const FRAMES: u64 = 400;
         for iteration in 0..200_u64 {
             let runs = Arc::new(KeptRuns::default());
             let writer = runs.begin(info("run-1-0-1", "p"), quiet());
-            let (attached, sink) = recorder();
+            let (live, sink) = recorder();
+            let mut kept = Vec::new();
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     for seq in 0..FRAMES {
@@ -414,11 +412,12 @@ mod tests {
                     for _ in 0..(iteration * 37) % 2_000 {
                         std::hint::spin_loop();
                     }
-                    runs.attach("run-1-0-1", sink).expect("the kept run");
+                    kept = attach(&runs, "run-1-0-1", sink);
                 });
             });
+            kept.extend(seen(&live));
             assert_eq!(
-                seen(&attached),
+                kept,
                 (0..FRAMES).collect::<Vec<_>>(),
                 "iteration {iteration}"
             );
@@ -441,20 +440,16 @@ mod tests {
 
         writer.push(event(MAX_KEPT_FRAMES as u64, 0, "x"));
 
-        let (replayed, sink) = recorder();
-        let attached = runs.attach("run-1-0-1", sink).expect("kept");
+        let attached = runs.attach("run-1-0-1", quiet()).expect("kept");
         assert_eq!(
-            attached,
-            Attached {
-                replayed: MAX_KEPT_FRAMES,
-                evicted: Evicted {
-                    frames: 1,
-                    drops: 0
-                }
+            attached.evicted,
+            Evicted {
+                frames: 1,
+                drops: 0
             }
         );
         assert_eq!(
-            seen(&replayed),
+            attached.frames.iter().map(seq_of).collect::<Vec<_>>(),
             (1..=MAX_KEPT_FRAMES as u64).collect::<Vec<_>>()
         );
     }
@@ -523,9 +518,7 @@ mod tests {
             (summary.kept, summary.evicted.frames),
             (MAX_KEPT_FRAMES, 501)
         );
-        let (replayed, sink) = recorder();
-        runs.attach("run-1-0-1", sink).expect("kept");
-        assert_eq!(seen(&replayed).last(), Some(&2_500));
+        assert_eq!(attach(&runs, "run-1-0-1", quiet()).last(), Some(&2_500));
     }
 
     /// A run whose forwarder ended without a terminal frame reads as ended
@@ -570,15 +563,15 @@ mod tests {
         let writer = runs.begin(info("run-1-0-1", "p"), launch_sink);
         writer.push(event(0, 0, "x"));
         let (first, first_sink) = recorder();
-        runs.attach("run-1-0-1", first_sink).expect("kept");
+        assert_eq!(attach(&runs, "run-1-0-1", first_sink), vec![0]);
         let (second, second_sink) = recorder();
-        runs.attach("run-1-0-1", second_sink).expect("kept");
+        assert_eq!(attach(&runs, "run-1-0-1", second_sink), vec![0]);
 
         writer.push(event(1, 0, "x"));
 
         assert_eq!(seen(&launch), vec![0]);
-        assert_eq!(seen(&first), vec![0]);
-        assert_eq!(seen(&second), vec![0, 1]);
+        assert!(seen(&first).is_empty());
+        assert_eq!(seen(&second), vec![1], "only what came after it");
     }
 
     /// A sink that fails is dropped and never called again; the run goes on
@@ -604,9 +597,7 @@ mod tests {
             1,
             "called once, then dropped"
         );
-        let (replayed, sink) = recorder();
-        runs.attach("run-1-0-1", sink).expect("kept");
-        assert_eq!(seen(&replayed), vec![0, 1, 2, 3, 4]);
+        assert_eq!(attach(&runs, "run-1-0-1", quiet()), vec![0, 1, 2, 3, 4]);
     }
 
     /// S14: a run id that was never kept, or that a newer launch replaced,
@@ -615,14 +606,14 @@ mod tests {
     fn an_unknown_or_replaced_run_id_is_refused() {
         let runs = KeptRuns::default();
         let (nothing, sink) = recorder();
-        assert_eq!(runs.attach("run-1-0-1", sink), Err(AttachError::NotKept));
+        assert_eq!(runs.attach("run-1-0-1", sink), Err(NotKept));
         let old = runs.begin(info("run-1-0-1", "p"), quiet());
         old.push(event(0, 0, "x"));
         let (unknown, sink) = recorder();
-        assert_eq!(runs.attach("run-9-9-9", sink), Err(AttachError::NotKept));
+        assert_eq!(runs.attach("run-9-9-9", sink), Err(NotKept));
         let _new = runs.begin(info("run-1-0-2", "q"), quiet());
         let (replaced, sink) = recorder();
-        assert_eq!(runs.attach("run-1-0-1", sink), Err(AttachError::NotKept));
+        assert_eq!(runs.attach("run-1-0-1", sink), Err(NotKept));
 
         assert!(seen(&nothing).is_empty() && seen(&unknown).is_empty());
         assert!(seen(&replaced).is_empty());
@@ -691,37 +682,41 @@ mod tests {
         text
     }
 
-    /// S14: a window lost partway through the replay is an error, never an
-    /// attachment; the window attached before keeps the live frames, and a
-    /// retry gets everything.
+    /// A launch its caller gave up on serves its own window and leaves the
+    /// earlier run kept (S13).
     #[test]
-    fn a_sink_that_fails_partway_through_the_replay_is_not_attached() {
+    fn an_unkept_run_reaches_its_window_and_leaves_the_earlier_run_kept() {
         let runs = KeptRuns::default();
-        let earlier = Arc::new(Mutex::new(0));
-        let count = Arc::clone(&earlier);
-        let writer = runs.begin(
-            info("run-1-0-1", "p"),
-            Box::new(move |_| {
-                *count.lock().expect("count") += 1;
-                true
-            }),
-        );
-        for seq in 0..3 {
-            writer.push(event(seq, 0, "x"));
-        }
-        let mut taken = 0;
-        let failing = Box::new(move |_| {
-            taken += 1;
-            taken <= 2
-        });
-        assert_eq!(
-            runs.attach("run-1-0-1", failing),
-            Err(AttachError::SinkLost { delivered: 2 })
-        );
-        writer.push(event(3, 0, "x"));
-        assert_eq!(*earlier.lock().expect("count"), 4, "still attached");
-        let retried = runs.attach("run-1-0-1", Box::new(|_| true));
-        assert_eq!(retried.map(|attached| attached.replayed), Ok(4));
+        let earlier = runs.begin(info("run-1-0-1", "p"), quiet());
+        earlier.push(event(0, 0, "x"));
+        let (window, sink) = recorder();
+        let late = KeptRunWriter::unkept(info("run-1-0-2", "q"), sink);
+        late.push(event(0, 0, "x"));
+        late.push(state(1));
+        assert_eq!(seen(&window), vec![0, 1]);
+        assert!(super::lock_run(&late.run).frames.is_empty());
+        assert_eq!(attach(&runs, "run-1-0-1", quiet()), vec![0]);
+    }
+
+    /// The byte cap is exact, and a replaced run keeps nothing, then or
+    /// later, and is freed once its forwarder ends.
+    #[test]
+    fn the_byte_cap_is_exact_and_a_replaced_run_is_released() {
+        let runs = KeptRuns::default();
+        let writer = runs.begin(info("run-1-0-1", "one"), quiet());
+        let first = event(0, 7, "é");
+        let rest = 8 * 1024 * 1024 - bytes_of(&first) - bytes_of(&event(1, 2, ""));
+        writer.push(first);
+        writer.push(event(1, 2, &"x".repeat(rest)));
+        let full = runs.summary().expect("kept");
+        assert_eq!((full.kept, full.kept_bytes), (2, 8 * 1024 * 1024));
+        let old = Arc::downgrade(&writer.run);
+        let _next = runs.begin(info("run-1-0-2", "two"), quiet());
+        assert!(super::lock_run(&writer.run).frames.is_empty());
+        writer.push(state(2));
+        assert!(super::lock_run(&writer.run).frames.is_empty());
+        drop(writer);
+        assert!(old.upgrade().is_none());
     }
 
     /// A sink holding a clone of `alive`, so its drop can be seen.
@@ -743,7 +738,7 @@ mod tests {
         drop(writer);
         assert_eq!(Arc::strong_count(&alive), 1, "released at the end");
         let attached = runs.attach("run-1-0-1", counted_sink(&alive));
-        assert_eq!(attached.map(|attached| attached.replayed), Ok(2));
+        assert_eq!(attached.map(|attached| attached.frames.len()), Ok(2));
         assert_eq!(Arc::strong_count(&alive), 1, "nothing live will follow");
     }
 
@@ -780,10 +775,7 @@ mod tests {
             let writer = runs.begin(info("run-1-0-1", "PROMPT-MARKER"), Box::new(|_| false));
             writer.push(event(0, 3, "FRAME-MARKER"));
             writer.push(state(1));
-            assert_eq!(
-                runs.attach("run-1-0-1", Box::new(|_| false)),
-                Err(AttachError::SinkLost { delivered: 0 })
-            );
+            assert_eq!(attach(&runs, "run-1-0-1", quiet()), vec![0, 1]);
             let _ = runs.summary();
         });
         assert!(log.contains("WARN"), "the dead sink was logged: {log}");

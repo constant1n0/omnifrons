@@ -434,12 +434,12 @@ pub struct KeptRunDto {
     pub evicted_drops: u64,
 }
 
-/// `harness_attach`'s answer (RM-4): how many kept frames it replayed, and
-/// the evictions as in [`KeptRunDto`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// `harness_attach`'s answer (RM-4): every kept frame, in order, and the
+/// evictions as in [`KeptRunDto`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachedRunDto {
-    pub replayed: usize,
+    pub frames: Vec<HarnessFrame>,
     pub evicted_frames: u64,
     pub evicted_drops: u64,
 }
@@ -2316,9 +2316,6 @@ pub enum ShellErrorCode {
     /// adapter run was kept under it, or a newer launch replaced it (RM-4).
     /// Nothing was attached.
     RunNotKept,
-    /// `harness_attach`'s window stopped taking frames before the replay
-    /// ended (RM-4). It was not attached; attaching again starts over.
-    ReplayInterrupted,
     /// `switch_prepare` found no live run to stop and no finished run of
     /// this app instance to switch from (checkpoint-and-restart
     /// switching). Nothing was stopped or saved.

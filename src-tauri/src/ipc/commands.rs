@@ -65,7 +65,7 @@ use crate::ipc::dto::{
     WorkAreaStateTag, WorkspaceDto,
 };
 use crate::ipc::switch::{SlotClaim, slot_refused};
-use crate::kept_run::{AttachError, FrameSink, KeptRunInfo, KeptRunWriter, KeptRuns};
+use crate::kept_run::{FrameSink, KeptRunInfo, KeptRunWriter, KeptRuns};
 use crate::outbox_state::{MAX_PROPOSED_ENTRIES, OutboxState, RunRecord, RunTable};
 use crate::publication_state::PublicationState;
 use omnifrons_app::work_area::WorkAreaRoot;
@@ -543,6 +543,22 @@ fn keep_and_send(kept: &KeptRunWriter) -> impl FnMut(HarnessFrame) -> bool + '_ 
     move |frame| {
         kept.push(frame);
         true
+    }
+}
+
+/// Keeps a launched run, unless its caller was already told the launch timed
+/// out: its process is then about to be stopped, the panel has put the
+/// earlier run back, and that run stays the kept one.
+fn keep_run(
+    runs: &KeptRuns,
+    progress: &LaunchProgress,
+    info: KeptRunInfo,
+    sink: FrameSink,
+) -> KeptRunWriter {
+    if progress.is_abandoned() {
+        KeptRunWriter::unkept(info, sink)
+    } else {
+        runs.begin(info, sink)
     }
 }
 
@@ -1919,7 +1935,9 @@ async fn spawn_adapter_harness(
     // Kept from here, before the forwarder can send its first frame, so a
     // window restarted at once still finds the run; a launch refused above
     // leaves the previous run kept.
-    let kept = app.state::<KeptRuns>().begin(
+    let kept = keep_run(
+        &app.state::<KeptRuns>(),
+        progress,
         KeptRunInfo {
             process: ProcessIdDto::from(id),
             run_id: minted_run_id.clone(),
@@ -2765,15 +2783,14 @@ pub async fn harness_kept_run(app: AppHandle) -> Result<Option<KeptRunDto>, Shel
     .await
 }
 
-/// `harness_attach` (RM-4): send every kept frame of `run_id` to
-/// `on_frame`, in order, then the run's live frames. The window attached
-/// before, if any, is sent nothing more.
+/// `harness_attach` (RM-4): every kept frame of `run_id`, in order, as the
+/// answer, and the run's live frames after them on `on_frame`. A live frame
+/// can reach the page before the answer does. The window attached before,
+/// if any, is sent nothing more.
 ///
 /// # Errors
 ///
 /// [`ShellErrorCode::RunNotKept`] when `run_id` is not the kept run's;
-/// [`ShellErrorCode::ReplayInterrupted`] when the window went away during
-/// the replay;
 /// [`ShellErrorCode::LaunchPanicked`] when the attachment panicked.
 #[tauri::command]
 pub async fn harness_attach(
@@ -2811,18 +2828,14 @@ fn attach_kept_run(
     run_id: &str,
     sink: FrameSink,
 ) -> Result<AttachedRunDto, ShellError> {
-    let attached = runs.attach(run_id, sink).map_err(|error| match error {
-        AttachError::NotKept => ShellError::new(
+    let attached = runs.attach(run_id, sink).map_err(|_| {
+        ShellError::new(
             ShellErrorCode::RunNotKept,
             "no kept run has that id; a newer launch may have replaced it",
-        ),
-        AttachError::SinkLost { .. } => ShellError::new(
-            ShellErrorCode::ReplayInterrupted,
-            "the window stopped taking frames before the replay ended",
-        ),
+        )
     })?;
     Ok(AttachedRunDto {
-        replayed: attached.replayed,
+        frames: attached.frames,
         evicted_frames: attached.evicted.frames,
         evicted_drops: attached.evicted.drops,
     })
@@ -2928,6 +2941,11 @@ impl LaunchProgress {
     /// Marks the launch as given up on by its caller.
     fn abandon(&self) {
         self.marker().abandoned = true;
+    }
+
+    /// Whether the caller was already answered with a timeout.
+    fn is_abandoned(&self) -> bool {
+        self.marker().abandoned
     }
 
     /// Hands out the recorded child once, only if the caller gave up.
@@ -6952,6 +6970,35 @@ mod tests {
         (seen, sink)
     }
 
+    /// The kept frames an attachment to `run` gets, as JSON.
+    fn replayed(runs: &crate::kept_run::KeptRuns, run: &str) -> Vec<String> {
+        let attached = runs.attach(run, Box::new(|_| true)).expect("kept");
+        attached
+            .frames
+            .iter()
+            .map(|frame| serde_json::to_string(frame).expect("serializes"))
+            .collect()
+    }
+
+    /// A launch that ends after its caller was told it timed out leaves the
+    /// earlier run kept; one that ends in time replaces it.
+    #[test]
+    fn a_launch_that_timed_out_does_not_replace_the_kept_run() {
+        let runs = crate::kept_run::KeptRuns::default();
+        let kept = || runs.summary().expect("kept").run_id;
+        let progress = super::LaunchProgress::new();
+        let info = || kept_info("run-9-000000000-1");
+        let _first = super::keep_run(&runs, &progress, info(), Box::new(|_| true));
+        assert_eq!(kept(), "run-9-000000000-1");
+
+        progress.abandon();
+        let (window, sink) = json_sink();
+        let late = super::keep_run(&runs, &progress, kept_info("run-9-000000000-2"), sink);
+        relay_a_claude_code_run(&mut super::keep_and_send(&late));
+        assert!(!window.lock().expect("sink").is_empty());
+        assert_eq!(kept(), "run-9-000000000-1");
+    }
+
     /// A normal launch's window receives, through the kept run, the very
     /// bytes it received before the run was kept; a later attachment
     /// replays the same bytes.
@@ -6970,9 +7017,7 @@ mod tests {
 
         assert!(direct.len() >= 5, "{direct:?}");
         assert_eq!(*window.lock().expect("sink"), direct);
-        let (replay, sink) = json_sink();
-        runs.attach("run-9-000000000-7", sink).expect("kept");
-        assert_eq!(*replay.lock().expect("sink"), direct);
+        assert_eq!(replayed(&runs, "run-9-000000000-7"), direct);
     }
 
     /// A window that goes away mid-run costs only its sink: the relay goes
@@ -6991,9 +7036,7 @@ mod tests {
 
         relay_a_claude_code_run(&mut super::keep_and_send(&writer));
 
-        let (replay, sink) = json_sink();
-        runs.attach("run-9-000000000-8", sink).expect("kept");
-        let replay = replay.lock().expect("sink").clone();
+        let replay = replayed(&runs, "run-9-000000000-8");
         let mut direct = Vec::new();
         relay_a_claude_code_run(&mut |frame| {
             direct.push(serde_json::to_string(&frame).expect("serializes"));
@@ -7008,7 +7051,8 @@ mod tests {
     /// previous run kept), and before the forwarder that sends its frames.
     #[test]
     fn a_run_is_kept_only_after_its_launch_started_and_before_its_forwarder() {
-        let source = include_str!("commands.rs");
+        // A Windows checkout may end its lines with `\r\n`.
+        let source = include_str!("commands.rs").replace("\r\n", "\n");
         let start = source
             .find("async fn spawn_adapter_harness(")
             .expect("the adapter launch");
@@ -7017,10 +7061,10 @@ mod tests {
         let subscribed = body
             .find("supervisor.subscribe(")
             .expect("the subscribe step");
-        let kept = body.find("KeptRuns>().begin(").expect("the kept run");
+        let kept = body.find("keep_run(").expect("the kept run");
         let forwarded = body.find("forward_adapter_output(").expect("the forwarder");
         assert!(subscribed < kept && kept < forwarded);
-        assert_eq!(body.matches(".begin(").count(), 1);
+        assert_eq!(body.matches("keep_run(").count(), 1);
         assert_eq!(
             body[kept..].matches('?').count(),
             0,
@@ -7065,15 +7109,18 @@ mod tests {
         );
         let (_, sink) = json_sink();
         let attached = super::attach_kept_run(&runs, "run-9-000000000-9", sink).expect("kept");
+        let answer = serde_json::to_value(attached).expect("serializes");
+        assert_eq!(answer["frames"].as_array().map(Vec::len), Some(2000));
         assert_eq!(
-            serde_json::to_value(attached).expect("serializes"),
-            serde_json::json!({"replayed": 2000, "evictedFrames": 1, "evictedDrops": 3})
+            answer["frames"][0],
+            serde_json::json!({"stream": "event", "body": {
+                "id": 7, "seq": 1, "droppedBefore": 0,
+                "kind": "diagnostic", "payload": {"text": "d"}
+            }})
         );
-        let interrupted = super::attach_kept_run(&runs, "run-9-000000000-9", Box::new(|_| false))
-            .expect_err("the window took nothing");
         assert_eq!(
-            serde_json::to_value(&interrupted).expect("serializes")["code"],
-            "replay-interrupted"
+            (&answer["evictedFrames"], &answer["evictedDrops"]),
+            (&serde_json::json!(1), &serde_json::json!(3))
         );
     }
 }
