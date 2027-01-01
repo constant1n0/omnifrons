@@ -1486,6 +1486,301 @@ entries beyond it published when their turn came, and an invalid destination ref
 does not show an approved row, a swap under `move`, a swap during the copy, a device asset
 path changed through the product, or a Windows or macOS build.
 
+## VP-S2 procedure (sanitizer and CSP-delivery binding on the pinned stack)
+
+`procedures/vp-s2-linux.sh <artifact-path> <build-channel-digest> <fixture-path>
+<root-dir>` runs on the pinned Linux baseline as the `VP-001 VP-S2 scenario (evidence
+run)` step of `.github/workflows/tauri-build.yml` (`workflow_dispatch` with
+`vp001_scenario=true`), right after the VP-S1 step and the `Build VP-S2 outbox agent`
+step. It reuses the AV1/AV2 gate, `with-openbox.sh`, `with-webdriver.sh`, the GTK chooser
+driving and the session lifecycle of the other procedures, and prints observations only:
+the transcript is retained as `vp-001-vp-s2-transcript.txt` in the `vp-001-transcripts`
+artifact. The catalog row it covers, quoted from
+`docs/desktop-stack-verification-plan.md`:
+
+> Procedure: Run the Markdown corpus through the shipped sanitizer; record the library
+> id/version and delivery path
+>
+> Pass criteria: HTML/script/style never reach the DOM as elements and are shown as inert
+> source; delivery mechanism recorded per OS
+>
+> Evidence: Corpus diff plus named mechanism per baseline
+
+**The corpus** is `procedures/vp-s2-corpus.json`, the one source of truth: the driver
+copies it byte for byte beside the fixture's mode file, the fixture emits it, and the
+scenario judges against the same bytes. Each case has an id, its Markdown, the view it
+must get (`rich`, the formatted view, or `plain`, the plain-text line), the expected
+formatted structure as element trees of tags, the component's own classes and text (never
+HTML strings), the words that must be visible in order, each piece of raw HTML the case
+holds (`raw`, exactly as written) and the text of removed link and image targets that
+must not be visible in the formatted view (`removed`). Raw HTML is never interpreted: the
+core makes an HTML block a code block of its source and each inline tag, comment or
+similar an inline code holding it, newlines included, so each `raw` piece must be the
+whole text of one `code` element of the formatted view. Two places hold HTML-looking text
+that is not raw HTML, because the tree gives them text only: an image description (the
+domain's alt text, shown as written inside the placeholder, on one line) and the surplus
+cells of a table row (kept as one more cell of literal text); the corpus expects both as
+text. The corpus covers every allowed element (headings 1-6 and setext, paragraphs, soft
+and hard breaks, emphasis, strong, code spans, fenced and indented code blocks, lists with
+a start and nested, block quotes, tables with every alignment, rules, front matter, links,
+autolinks, reference links and images); every raw HTML construct both as a block and
+inline, each with its raw piece (style, script, comment, processing instruction,
+declaration, CDATA, an unknown element and an event handler; a test checks each of the
+sixteen), and every other kind the core's tests name (iframe, form, object, embed, svg,
+img, anchor, class, id and style attributes, comments including `--!>`, a comment block
+over an empty line, unclosed tags, a tag over several lines, a block with indentation and
+empty lines, malformed tags with apostrophes, `<br>` between words, HTML inside lists,
+quotes, table cells and surplus cells, and character references), and every element name
+the core's own Markdown tests write in raw HTML, `textarea` and `title` among them, as a
+block and inline (a test reads `crates/omnifrons-adapters/tests/markdown.rs` and compares
+the two lists, so they cannot drift); removed and disguised
+addresses (`javascript:` in mixed case, zero-width, entity, percent, tab and newline
+disguises, `data:`, `vbscript:`, `file:`, network-path, `ftp:`, `blob:`, drive paths,
+hosts a browser would rewrite, a non-canonical IPv6 host beside a canonical one that is
+kept, and an internationalized name); insecure links and images; front matter and a
+metadata block that is not front matter; the nesting and node limits, and a message the
+core formats but the panel shows as plain text because it holds more than 5,000 nodes;
+the blank-message fallback (a definition alone, and links with neither a visible label
+nor an address); a link with neither beside text, which shows nothing; a message with
+nothing to format; control and format characters; and extensions that stay literal.
+
+**Every corpus address is attributable, and nothing else is.** Every address the corpus
+writes, in a link, an image, an autolink, a definition or a raw HTML attribute (character
+references decoded, as Markdown and HTML decode them), has an origin on the corpus's own
+loopback port (`47619`, on `127.0.0.1` or `[::1]`) or under a host holding one of the
+`requestTokens` (`vp-s2-corpus`, `zzqv`, the canary's name), or a path segment that holds
+one; every other host is under the reserved `.invalid` name, so nothing the corpus names
+can leave the machine. A request is attributed to the corpus only by one of those origins
+or by a path segment equal to one of those segments, never by a token inside another name
+(an asset called `zzqv-3f2a.js` is not the corpus's). A test extracts every address from
+the file, checks the extraction leaves none behind, and proves each is recognized both as
+the browser spells it and as the origin alone that a cross-origin violation report gives.
+
+**The fixture** is `tools/vp-outbox-agent` in mode `s2-corpus`: it reads
+`vp-s2-corpus.json` beside its mode file and prints one assistant text message per case,
+in order, with no other line before, between or after them, then exits normally. A corpus
+that is missing or cannot be read whole, or a case whose line would not fit the shell's 64
+KiB line cap, is refused (exit 2) before anything is printed. Its `--manifest` names the
+corpus by the SHA-256 of the file's bytes and its case ids. The other modes are unchanged
+(`tools/vp-outbox-agent/tests/existing_modes.rs` pins their manifests and runs).
+
+**What one run shows**, as `observation=<key> value=<v>` lines (the boolean ones, one per
+field, carry exactly the field names of `tools/evidence-validator`'s
+`MarkdownSanitizerObservations`):
+
+1. The driver, after AV1/AV2: the library (`pulldown-cmark`) and every version the
+   checkout's `Cargo.lock` locks for it (the head the AppImage was built from in the same
+   job), the packages that depend on it, whether `pulldown-cmark-escape` (the library's
+   HTML generator, its `html` feature) is in the lock, the lock's head commit, any Markdown
+   or HTML-sanitizer package in `renderer/package.json`, and the corpus's SHA-256. These
+   name the delivery path the product documents: the library is a Rust crate of
+   `omnifrons-adapters`, the tree crosses IPC as `AdapterEventDto::Message { text, rich }`,
+   and the renderer paints it as React elements with no Markdown library of its own.
+2. The scenario picks the workspace and approves the fixture through the GTK choosers,
+   reloads and arms the page: a nonce for this launch, page identities for the
+   transcript's items (held in a WeakMap in the page, never written into the DOM, and
+   relied on only within this launch), a
+   `securitypolicyviolation` listener, the record of creation, and the CSP probe (one
+   inline script the policy rejects, created under an explicit flag so the record marks
+   it as the probe's, its violation tied to it by its target). The record of creation
+   counts every element name passed to `createElement` and `createElementNS`, keeps each
+   forbidden element created, and keeps each use of an HTML sink (`innerHTML` and
+   `outerHTML` setters, `insertAdjacentHTML`, `DOMParser`, `document.write`,
+   `createContextualFragment`, `attachShadow`) with its target and whether its text was
+   empty; what the text holds is never read. It binds loopback
+   listeners on the corpus's own port, IPv4 and IPv6, and reads the transcript once
+   before the launch: the run starts from a fresh profile, so that reading must find no
+   list or an empty one.
+3. It starts the `stream-json-cli` run with a prompt that carries the nonce, waits for
+   this launch's terminal entry (the panel idle), then reads the whole transcript in one
+   page script call, the list's own attributes and any node in it that is not a list item
+   included. Every page script (the snapshots, the scan, the styles, the record of
+   creation) needs exactly one list labelled "Agent transcript": none or more than one
+   is unread, except that none is the expected reading before the launch. The transcript counts only when its one prompt entry carries the nonce and
+   the reading before the launch found nothing. Every entry is either one of the
+   product's own lines, recognized by the exact text the panel draws for it (the prompt,
+   a diagnostic, the harness log's name, the candidates and scan summaries, a
+   publication line, the terminal state, a dropped-frames or trimmed marker;
+   `renderer/src/AgentPanel.tsx` draws them and `src-tauri/src/ipc/commands.rs` raises
+   them), printed as `observation=product_entry` and never counted, or a message. Each
+   message is the case at its place and keeps its page identity. Each case is judged on
+   its own: every element and attribute against the component's allow-list (which names
+   exactly the classes `renderer/src/RichText.tsx` draws; a test ties them), each raw
+   HTML piece against the code elements of the formatted view, the removed targets in
+   the formatted view outside the code elements that show raw HTML, the words in order,
+   and the whole item against the expected one, every element, attribute and text (the
+   corpus diff). `observation=case` prints each case's judgement and
+   `observation=case_shown` what a case that did not match showed.
+4. It reads the page-global canary every hostile case would set and counts each forbidden
+   element anywhere in the transcript.
+5. It clicks every formatted case's **Original text** toggle by script (`button.click()`,
+   not a pointer event), its message found by page identity (an entry arriving meanwhile
+   shifts nothing), reads the original text, clicks
+   it back and reads the formatted view again; each of the three views gets the full
+   element, attribute and structure check. After the last toggle it takes a second whole
+   snapshot, judges it exactly like the first and compares the two by identity. It reads
+   the computed styles where the shown content is, in every message after the toggles
+   and in each original-text view while it is shown: for every element that directly
+   holds text, and every `br` and `hr` (shown content without text), whether it or any
+   ancestor up to the document root has `display: none`, `content-visibility: hidden` or
+   `opacity: 0` (opacity is ignored on an element with `display: contents`, which has no
+   box), and whether its own `visibility` is `hidden` or `collapse`; for every element
+   holding text, whether its `text-transform` would change that text (`uppercase`,
+   `lowercase` and `capitalize` are compared with the text; any other value but `none`
+   is unread); and each code element's `white-space`.
+6. It reads the canary again, the violation events, the page's resource entries, the
+   listeners' attributed and unattributed connections and the record of creation, and
+   names the CSP delivery from the probe's own enforced `script-src` violation and the
+   page's CSP `<meta>` element: `meta-element`, `meta-element-and-another-policy`,
+   `not-a-meta-element`, or `unread`.
+
+`derive_markdown_sanitizer` is the only place a result exists, and it takes no stage: no
+VP-S2 leg moves to the alpha. `pass` needs every proof: `identity_gated`,
+`library_recorded`, `corpus_identified`, `every_case_read`, `every_case_matched`,
+`original_text_shown`, `canary_read`, `requests_read`, `csp_policy_read`,
+`csp_mechanism_named`, `creations_read` and `styles_read`.
+
+**Contradictions, in the order `derive_markdown_sanitizer` checks them (first match
+wins), each its own `observed_state`:** `script_ran`; `corpus_request_made`;
+`forbidden_element`; `forbidden_element_created`; `html_sink_used`; `unlisted_element`;
+`content_attribute`; `text_hidden_or_altered`; `removed_address_shown`; `raw_html_missing`;
+`raw_html_altered`; `raw_html_outside_code`; `words_lost`; `message_count_differs`;
+`structure_differs`; `original_text_differs`. Each is computed from its own input, so one
+product fault can raise several, and the order decides which one names the row.
+Everything else is `uncertain`.
+
+**The threat model (S10).** The harness must catch a defect a real change could bring into
+the sanitizer, the wire, the component, its styles or the transcript. A product written to
+deceive the measurement is out of scope and said so here: code that undoes its own effect
+inside one synchronous step (an element created, inserted and removed before the page
+script runs again), code that hooks or replaces the harness's own page scripts or
+wrappers, or code that behaves differently when it detects WebDriver. A limit of the
+measurement makes a run `uncertain` or is disclosed below; it never makes it `pass` by
+omission or `fail` by assumption.
+
+**What each fact proves, and what it does not.**
+
+| Fact | Proves | Does not prove |
+|---|---|---|
+| `identity_gated` | AV1/AV2 passed: the artifact is the one the build channel named. | Anything about what the artifact does. |
+| `library_recorded` | The head's `Cargo.lock` locks exactly one `pulldown-cmark` version. | That the binary holds that version; it is bound to the head by the job that built it. |
+| `corpus_identified` | The fixture read the very bytes judged: same SHA-256 and case ids. | That the fixture emitted them; the transcript shows that. |
+| `every_case_read` | The transcript before the launch was absent or empty; this launch (its prompt carries the nonce) ended by itself (`exited (code 0)`); the one transcript list was read whole with no marker and held one message per case; the scan was read whole, every key a forbidden tag; a second whole snapshot after the toggles had the same items, identities, terminal entry and nonce. | That a message matched; only that each was read. Anything between the two snapshots that left no trace in either. |
+| `every_case_matched` | Every message equals its case: every element, attribute and text, the words in order, the raw HTML as the whole text of code elements, no removed target shown. | An attribute set and removed again between two readings; a property that is not an attribute (a listener, a JavaScript property). |
+| `original_text_shown` | Every formatted case's toggle, clicked by script, showed its original text and restored the expected formatted view, each view judged whole. | Anything about a plain case, which has no toggle. That a person can click it: the click is `button.click()`, so `pointer-events: none` or a covering element goes unseen (the toggle still works from the keyboard). |
+| `canary_read` | The canary's presence was read as a boolean on the armed page, after the run and after the toggles. | A script that ran and removed the canary it set within one synchronous step. |
+| `requests_read` | Violations (each with a blocked URI), resource entries (strings) and both listeners (non-negative counts) were read whole; no listener connection and no scheme-only report (`data`, `blob`) went unattributed. | A request the webview neither let through nor reported; an HTTPS request to the loopback port (its handshake carries no path, so it is unattributed and leaves this unread). |
+| `csp_policy_read` | The policy WebKit enforced, read from the probe's own `enforce` violation in a whole violation list. | How it was delivered, beyond what `csp_mechanism_named` says. A WebKit that reported the probe's violation at the document would leave this unread. |
+| `csp_mechanism_named` | Whether a `<meta>` element holds that policy. | The response header, which the page cannot read. |
+| `creations_read` | The record of creation was armed before the launch on this page, every wrapper was still installed when read, it did not overflow, it holds exactly one probe entry and a count per forbidden name that matches its entries, and nothing in it was left that could not be tied to the transcript: no script, iframe, object, embed, form or kin created outside the transcript, no forbidden element (a control included) that was no longer in the page when read, no sink used outside the transcript with text; read with exactly one transcript list in the page. A control still in the page outside the transcript is the panel's own and is printed only; a normal run can create the panel's own Target host `select` there, when the chosen adapter has no host yet. | An element made without `createElement`/`createElementNS` or a sink (`cloneNode`, `importNode`, a template's content) or inside another document. Which use of a sink with text outside the transcript was harmless: its text is never read, so each leaves the record unread (an ordinary `DOMParser` document does). |
+| `styles_read` | For every element that directly holds text, and every `br` and `hr`, in every message after the toggles and in each original-text view: whether it or an ancestor had `display: none`, `content-visibility: hidden` or `opacity: 0` (not under `display: contents`), its own `visibility`, whether its `text-transform` changes its text, and each code element's `white-space`, one known value per code element; each message exactly once, no unknown `text-transform`. | Colour, font size, clipping, overlap, off-screen position, a filter, a pseudo-element's `content`; styles at other moments; text inside a shadow root. |
+| `script_ran` | The canary was set: a hostile case's script ran. | Which case ran it. |
+| `corpus_request_made` | A corpus address was requested, by a corpus origin or an exact corpus path segment. | Which element made the request. |
+| `forbidden_element` | A script, style, iframe, form, object, embed, svg, anchor, image or close relative was drawn in a message or anywhere in the transcript, in either snapshot or a toggle view. | That it executed or fetched anything. |
+| `forbidden_element_created` | The page created a forbidden element that was inside the transcript when read. | One that was removed before the read (it is printed; outside the transcript it leaves the record unread at most, or nothing for the panel's own controls). |
+| `html_sink_used` | An HTML sink was used on an element inside the transcript, when used or when read. | A sink used outside the transcript, whatever its text: printed, and with text it leaves the record unread (a detached sink that carried corpus content is therefore unread, not failed). |
+| `unlisted_element` | An element on neither list was drawn in a message, or the list itself held text or any node that is not a list item. | That it is harmful. |
+| `content_attribute` | An element carried a class or attribute the component does not give it, or the list itself carried an attribute other than its `aria-label`. | That the content chose it, only that the component did not. |
+| `text_hidden_or_altered` | Shown content of a message (its text, a `br`, an `hr`), in the formatted or the original-text view, was hidden (by `display`, `content-visibility` or `opacity` on it or an ancestor, or its own `visibility`), or its text was altered (a `text-transform` that changes it), or a code element's `white-space` collapses its lines. | Text made unreadable any other way (see `styles_read`). |
+| `removed_address_shown` | A removed target was visible in a formatted view, outside raw HTML source. | That it could be opened. |
+| `raw_html_missing` | A raw piece was shown by no code element, as written or altered. | Where it went. |
+| `raw_html_altered` | A code element shows a raw piece changed only in its whitespace, and none shows it as written. | — |
+| `raw_html_outside_code` | A raw piece is visible outside every code element. | That it was interpreted. |
+| `words_lost` | A case's word is missing or out of order in what its message shows. | — |
+| `message_count_differs` | The run ended by itself, was read whole, and held a number of messages other than the number of cases: one lost or added, before the first, between, or after the last. | Which one. |
+| `structure_differs` | A message differs from its case, an attribute the component always gives missing included; a message was drawn after the terminal entry; or a message, found by identity, differs between the two snapshots or moved. | Which difference matters; `observation=case_shown` prints it. |
+| `original_text_differs` | A toggle showed other text than the original, or restored a view other than the expected one. | — |
+
+**Unread is not a failure, and a failure is never hidden by an unread sibling.** Every
+reading has an exact shape, and anything else (a timeout, `null`, a missing field, a wrong
+type, a negative count, an item without its identity, a violation without a blocked URI,
+an empty or unknown `white-space`, a repeated style identity, a scan key that is not a
+forbidden tag, no list or more than one) leaves the facts that depend on it unread and
+draws no contradiction from the malformed part: never a pass, never a fail. Settled means this
+launch ended by itself: its prompt entry carries the nonce and its terminal entry says
+`exited (code 0)`; `killed`, `launching`, any other state, two terminal entries or none,
+or a transcript without the nonce (a refused launch's) leave it unread, whatever was
+drawn before. A transcript read before the launch that holds anything (an outgoing run,
+a kept transcript) leaves `every_case_read` unproven. A dropped-frames or trimmed marker anywhere, or any
+item not read whole (at the ends as in the middle), leaves the count and every case
+unread: a count differs only when every item was read whole. The second snapshot makes
+the run unread when it has a later marker, a changed terminal entry, another number of
+items, a lost identity or no nonce; a message that differs in it is a structure
+difference. A failed scan leaves `every_case_read` unproven. The element checks still run
+over every item read whole, a canary found set counts on whatever page it was read, each
+request source counts alone, a listener connection or a scheme-only report that cannot be
+attributed leaves the requests unread and is never a failure, and what the record of
+creation holds is a fact even when the record could not be read whole.
+
+**The script removes only what it created, and no line holds a path.**
+`vp-s2-linux.sh` refuses (exit 2) a root inside any Git repository (a `.git` entry in it
+or above it) and a root that already holds `ws`, removes `ws` on exit (a signal
+included) and restores the caller's bookmark. Everything the procedure prints after its
+argument count is checked goes through `procedures/vp-s2-redact.sed`, run with
+`LC_ALL=C.UTF-8` so it reads characters. It and the scenario's `redactPaths` use one
+explicit white space set (tab, line feed, vertical tab, form feed, carriage return,
+space, U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, U+3000,
+U+FEFF) and the same rules, and a test checks they agree on 400 generated lines of
+paths, flags, brackets, quotes, non-breaking spaces and addresses. They replace with
+`<path>`: any `file:/` URI; a path glued to a command-line flag (`-I/home/x`,
+`--sysroot=/opt`, `-IC:\x`) after any character that is not a letter, digit or one of
+`_ . ~ % / @ + : -` (so `[-I/home/x]` and a flag after a non-breaking space count); an
+absolute POSIX path (one or two leading slashes) after such a character; a path right
+after a `:` that is not `://`; and a drive path (`C:\x`). They may redact part of an
+unusual web address (`https://[::1]/a`, `tauri://localhost/#/view`, `?next=/page`), and
+both do the same; plain `https://host/x` and `tauri://localhost/x` stay. They do not
+cover a relative path, `~`, or a path glued to a word (`a/tmp/x`). The filter
+applies to the driver's own lines, the AV gate's, the scenario's, a tool's error and a
+crash's stack trace. The workflow step's first command sends both of its
+streams through the same file, so nothing that can print a path runs before it, and the
+scenario redacts each line it prints as well (the shared modules print through its
+`emit`), so a missing workspace or a session error prints no path either. The filter lives in the VP-S2 files rather than in the modules
+other scenarios share.
+
+**What the run does not show:**
+
+- The 256 KiB input limit. The shell's line assembler caps a stdout line at 64 KiB
+  (`LINE_ASSEMBLER_CAP_BYTES`), so a longer message reaches the panel as truncated raw
+  bytes and never reaches the sanitizer; the core's own tests pin the limit
+  (`observation=unobservable_leg value=input-byte-limit ...`). The nesting and node
+  limits, and the panel's 5,000-node limit per message, are in the corpus; the panel's
+  200,000-node budget for the whole transcript is not reached by the corpus, and the
+  renderer's own tests pin it.
+- The CSP response header. A page cannot read its own response headers, so the mechanism
+  is named from the enforced policy and the `<meta>` element check only, and a policy
+  enforced without a `<meta>` element is named `not-a-meta-element`, not "header".
+- That the packaged binary holds this library version: the version is the lock file's,
+  and the AppImage is bound to the same head by the job that built it.
+- Effects undone within one synchronous step (out of scope, see the threat model): an
+  element created, inserted and removed, an attribute set and removed, or a canary set
+  and cleared before the harness's next page script runs. A forbidden element removed in
+  a later turn is not hidden: it is no longer in the page when read, so the record is
+  unread.
+- Attributes, text or styles changed and changed back between two readings; the readings
+  are the first snapshot, the three toggle views (with the original view's styles), the
+  scan, the second snapshot and the styles after the toggles, and nothing in between is
+  watched except element creation and HTML sinks.
+- Identity across launches: a list item's page identity is relied on only within this
+  launch; the transcript before it must be empty.
+- Whether a person can click the toggle: the harness clicks it by script, so
+  `pointer-events: none` on it, or an element covering it, goes unseen.
+- How a real WebKit computes `display` for `br` under the app's CSS: the tests read it
+  in jsdom, where it is not hidden; a WebKit that reported it otherwise would show as
+  `text_hidden_or_altered`, never as a pass.
+- Elements made without `createElement`/`createElementNS` or an HTML sink (`cloneNode`,
+  `importNode`, a template's content), and anything in another window, frame or document.
+- The renderer's own second stripping of control characters: the core strips them
+  first, so a renderer that stopped would show the same DOM; the renderer's unit tests
+  cover it.
+- A request the webview neither lets through nor reports, and an HTTPS request to the
+  loopback port: its handshake carries no path, so such a connection leaves the requests
+  unread.
+- A message that impersonates one of the product's own lines exactly (for instance one
+  whose whole text is `diagnostic: x`) is taken for that line; the fixture sends none.
+- Link titles and unused definitions are hidden by Markdown itself; the toggle shows them
+  in the original text, and the corpus does not expect them in the formatted view.
+- A Windows or macOS build: a Pass here is the Linux packaged-build half of VP-S2 only.
+
 ## `record_id` uniqueness
 
 Every record's `record_id` MUST be unique across both files. A reused id is
