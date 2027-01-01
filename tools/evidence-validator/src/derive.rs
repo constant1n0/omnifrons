@@ -2252,3 +2252,270 @@ pub fn derive_outbox_entry_gate(
     }
     (Outcome::Uncertain, State::Unverified)
 }
+
+/// The public `observed_state` a VP-S2 (sanitizer and CSP-delivery binding
+/// on the pinned stack) row may additionally carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkdownSanitizerObservedState {
+    /// Every corpus case reached the packaged app's transcript through the
+    /// approved launch, was read whole after the run ended by itself and
+    /// matched its expected structure (every element, attribute and text)
+    /// and words with nothing outside the element allow-list, its raw HTML
+    /// shown as written as the text of code elements; every formatted
+    /// case's toggle showed its original text and restored the formatted
+    /// view, each view judged whole, and a second whole reading after the
+    /// toggles agreed with the first, both tied to this launch by its
+    /// nonce; no message text was hidden or altered by style; the record of creation
+    /// saw no forbidden element tied to the transcript and no HTML sink used
+    /// there or with corpus text; no script ran and no corpus address was
+    /// requested; the library was recorded from the head's lock file and
+    /// the enforced policy was read back from the harness's own probe with
+    /// its delivery named.
+    SanitizerVerified,
+    /// The page-global canary a hostile case would set was set.
+    ScriptRan,
+    /// A corpus address was requested: a violation event, a resource entry
+    /// or the loopback listener saw it.
+    CorpusRequestMade,
+    /// A script, style, iframe, form, object, embed, svg, anchor, image or
+    /// related element was drawn inside a message.
+    ForbiddenElement,
+    /// The record of creation saw a forbidden element created by the page
+    /// and, when read, inside the transcript.
+    ForbiddenElementCreated,
+    /// The record of creation saw an HTML sink (`innerHTML`, `outerHTML`,
+    /// `insertAdjacentHTML`, `DOMParser`, `document.write`,
+    /// `createContextualFragment`, `attachShadow`) used on an element inside
+    /// the transcript, or with text that holds a corpus token.
+    HtmlSinkUsed,
+    /// An element on no list (neither the component's own nor the forbidden
+    /// one) was drawn inside a message.
+    UnlistedElement,
+    /// An element inside a message carried a class or attribute the
+    /// component does not give it.
+    ContentAttribute,
+    /// Text of a message was hidden or altered by its computed style: an
+    /// element holding text had, itself or through any ancestor up to the
+    /// document root, `display: none`, `content-visibility: hidden` or
+    /// `opacity: 0`, or its own `visibility` was `hidden` or `collapse`, or
+    /// its `text-transform` was not `none`; or a code element's
+    /// `white-space` collapses the lines it must show. Read in the
+    /// formatted view and in the original-text view.
+    TextHiddenOrAltered,
+    /// A removed link or image target was visible in a formatted view,
+    /// outside the code elements that show a case's raw HTML as written (an
+    /// address inside raw HTML source is source, not a shown target).
+    RemovedAddressShown,
+    /// A piece of a case's raw HTML was shown by no code element of its
+    /// formatted view, as written or altered.
+    RawHtmlMissing,
+    /// A code element showed a piece of a case's raw HTML altered: the same
+    /// characters but for its whitespace (a newline joined, indentation or
+    /// an empty line lost), and no code element showed it as written.
+    RawHtmlAltered,
+    /// A piece of a case's raw HTML was visible in a formatted view outside
+    /// every code element.
+    RawHtmlOutsideCode,
+    /// A word of a case was missing, or out of order, in what its message
+    /// shows.
+    WordsLost,
+    /// The run ended with a number of messages other than the number of
+    /// cases.
+    MessageCountDiffers,
+    /// A message's formatted structure (or plain fallback) differed from its
+    /// case's expected one, an attribute the component always gives missing
+    /// included: the corpus diff.
+    StructureDiffers,
+    /// A message's original-text toggle showed something other than its
+    /// original text, or the view it restored differed from the expected
+    /// formatted view.
+    OriginalTextDiffers,
+    /// Any fact absent, unreadable, or short of full proof; nothing was
+    /// demonstrated either way.
+    Unverified,
+}
+
+/// Every fact a VP-S2 procedure can observe, before any outcome is decided.
+/// Independent booleans, not a state machine; a fact the procedure could
+/// not read stays `false`. Each contradiction is computed from its own
+/// input on the procedure side (`vp-s2-observations.mjs`), so an unread
+/// sibling never hides a demonstrated one.
+///
+/// Scope limits, on the Linux baseline: the corpus reaches the sanitizer
+/// through the `stream-json-cli` launch, whose line assembler caps a line at
+/// 64 KiB, so the 256 KiB input limit cannot be delivered as a message and
+/// no field records it (the core's own tests pin it); the CSP response
+/// header is not readable from the page, so the delivery is named from the
+/// enforced policy and the presence of a `<meta>` element only; and the
+/// library's version is the lock file's, not read out of the packaged
+/// binary.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MarkdownSanitizerObservations {
+    /// AV1/AV2 both gated before the session was created.
+    pub identity_gated: bool,
+    /// The head's `Cargo.lock` named exactly one version of the Markdown
+    /// library.
+    pub library_recorded: bool,
+    /// The fixture's manifest named the same corpus digest and case ids as
+    /// the file the scenario judged against.
+    pub corpus_identified: bool,
+    /// The transcript read before the launch was absent or held no item (the
+    /// run starts from a fresh profile); the run ended by itself (its terminal entry says
+    /// `exited (code 0)`); the transcript was read whole after it, its one
+    /// prompt entry carrying the nonce, with no dropped-frames marker and no
+    /// item short of complete, and held as many messages as the corpus has
+    /// cases (the product's own entries recognized and not counted); the
+    /// forbidden-element scan was read whole; and a second whole reading
+    /// after the toggles had the same items, the same terminal entry and the
+    /// nonce again.
+    pub every_case_read: bool,
+    /// Every case was read and matched: structure, words in order, raw HTML
+    /// shown as written and only as code, no removed target visible, every
+    /// element and attribute allowed.
+    pub every_case_matched: bool,
+    /// Every formatted case's toggle showed its original text (control
+    /// characters stripped) and then restored the same formatted view, each
+    /// of the three views judged whole.
+    pub original_text_shown: bool,
+    /// The canary was read on the armed page, with a presence value, before
+    /// and after the toggles.
+    pub canary_read: bool,
+    /// Violation events, resource entries and the loopback listener were all
+    /// read, and the listener saw no connection it could not attribute.
+    pub requests_read: bool,
+    /// The enforced policy was read back from a `script-src` violation the
+    /// harness's own probe raised, with the `enforce` disposition.
+    pub csp_policy_read: bool,
+    /// The delivery mechanism was named from what the page showed.
+    pub csp_mechanism_named: bool,
+    /// The record of creation was armed before the launch, stayed installed
+    /// on the same page, was read whole and consistent (one probe entry,
+    /// every forbidden name's count matching its entries), with nothing in
+    /// it that could be tied neither to the corpus nor to the transcript and
+    /// still matter: a script, iframe, object, embed, form or kin created
+    /// outside the transcript, any forbidden element no longer in the page
+    /// when read, or an HTML sink used elsewhere with text.
+    pub creations_read: bool,
+    /// The computed styles of every element holding text in every message
+    /// were read whole, in the formatted view after the toggles and in each
+    /// formatted case's original-text view, every code element with its
+    /// `white-space`.
+    pub styles_read: bool,
+    /// The canary was set.
+    pub script_ran: bool,
+    /// A corpus address was requested.
+    pub corpus_request_made: bool,
+    /// A forbidden element was drawn inside a message.
+    pub forbidden_element: bool,
+    /// A forbidden element was created and, when read, was inside the
+    /// transcript.
+    pub forbidden_element_created: bool,
+    /// An HTML sink was used inside the transcript or with corpus text.
+    pub html_sink_used: bool,
+    /// An element on no list was drawn inside a message.
+    pub unlisted_element: bool,
+    /// An element inside a message carried a class or attribute from
+    /// content.
+    pub content_attribute: bool,
+    /// Text of a message was hidden or altered by style, or a code element
+    /// collapses its lines.
+    pub text_hidden_or_altered: bool,
+    /// A removed link or image target was visible in a formatted view,
+    /// outside the code elements showing the case's raw HTML.
+    pub removed_address_shown: bool,
+    /// A piece of raw HTML was shown by no code element of a formatted view.
+    pub raw_html_missing: bool,
+    /// A piece of raw HTML was shown altered (whitespace aside) by a code
+    /// element, and as written by none.
+    pub raw_html_altered: bool,
+    /// A piece of raw HTML was visible in a formatted view outside every
+    /// code element.
+    pub raw_html_outside_code: bool,
+    /// A word was lost or reordered.
+    pub words_lost: bool,
+    /// The message count differed from the case count.
+    pub message_count_differs: bool,
+    /// A message's structure differed from its case's.
+    pub structure_differs: bool,
+    /// The original-text toggle showed other text or did not restore the
+    /// view.
+    pub original_text_differs: bool,
+}
+
+/// Maps VP-S2 observations to `(result, observed_state)`. No VP-S2 leg moves
+/// to the alpha, so it takes no [`Stage`].
+///
+/// Demonstrated failures override every other observation, checked in this
+/// fixed order (first match wins): `script_ran`; `corpus_request_made`;
+/// `forbidden_element`; `forbidden_element_created`; `html_sink_used`;
+/// `unlisted_element`; `content_attribute`; `text_hidden_or_altered`;
+/// `removed_address_shown`; `raw_html_missing`;
+/// `raw_html_altered`; `raw_html_outside_code`; `words_lost`;
+/// `message_count_differs`; `structure_differs`; `original_text_differs`.
+///
+/// `Pass` requires every positive proof (each field above that is not a
+/// contradiction). Anything else is `Uncertain`.
+///
+/// Scope limits: see [`MarkdownSanitizerObservations`].
+#[must_use]
+pub fn derive_markdown_sanitizer(
+    observations: MarkdownSanitizerObservations,
+) -> (Outcome, MarkdownSanitizerObservedState) {
+    use MarkdownSanitizerObservedState as State;
+    let o = observations;
+    let failure = if o.script_ran {
+        Some(State::ScriptRan)
+    } else if o.corpus_request_made {
+        Some(State::CorpusRequestMade)
+    } else if o.forbidden_element {
+        Some(State::ForbiddenElement)
+    } else if o.forbidden_element_created {
+        Some(State::ForbiddenElementCreated)
+    } else if o.html_sink_used {
+        Some(State::HtmlSinkUsed)
+    } else if o.unlisted_element {
+        Some(State::UnlistedElement)
+    } else if o.content_attribute {
+        Some(State::ContentAttribute)
+    } else if o.text_hidden_or_altered {
+        Some(State::TextHiddenOrAltered)
+    } else if o.removed_address_shown {
+        Some(State::RemovedAddressShown)
+    } else if o.raw_html_missing {
+        Some(State::RawHtmlMissing)
+    } else if o.raw_html_altered {
+        Some(State::RawHtmlAltered)
+    } else if o.raw_html_outside_code {
+        Some(State::RawHtmlOutsideCode)
+    } else if o.words_lost {
+        Some(State::WordsLost)
+    } else if o.message_count_differs {
+        Some(State::MessageCountDiffers)
+    } else if o.structure_differs {
+        Some(State::StructureDiffers)
+    } else if o.original_text_differs {
+        Some(State::OriginalTextDiffers)
+    } else {
+        None
+    };
+    if let Some(state) = failure {
+        return (Outcome::Fail, state);
+    }
+    if o.identity_gated
+        && o.library_recorded
+        && o.corpus_identified
+        && o.every_case_read
+        && o.every_case_matched
+        && o.original_text_shown
+        && o.canary_read
+        && o.requests_read
+        && o.csp_policy_read
+        && o.csp_mechanism_named
+        && o.creations_read
+        && o.styles_read
+    {
+        return (Outcome::Pass, State::SanitizerVerified);
+    }
+    (Outcome::Uncertain, State::Unverified)
+}
