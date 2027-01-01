@@ -138,18 +138,24 @@ impl KeptRuns {
 
     /// The kept run, or `None` before the first accepted launch.
     pub(crate) fn summary(&self) -> Option<KeptRunSummary> {
-        let run = self.current()?;
-        let run = lock_run(&run);
-        Some(KeptRunSummary {
-            process: run.info.process,
-            run_id: run.info.run_id.as_str().to_string(),
-            adapter: run.info.adapter.as_str().to_string(),
-            prompt: run.info.prompt.as_str().to_string(),
-            ended: run.ended,
-            kept: run.frames.len(),
-            kept_bytes: run.bytes,
-            evicted: run.evicted,
-        })
+        loop {
+            let current = self.current()?;
+            let run = lock_run(&current);
+            // A launch replaced the run since the slot was read.
+            if run.replaced {
+                continue;
+            }
+            return Some(KeptRunSummary {
+                process: run.info.process,
+                run_id: run.info.run_id.as_str().to_string(),
+                adapter: run.info.adapter.as_str().to_string(),
+                prompt: run.info.prompt.as_str().to_string(),
+                ended: run.ended,
+                kept: run.frames.len(),
+                kept_bytes: run.bytes,
+                evicted: run.evicted,
+            });
+        }
     }
 
     /// Send every kept frame of `run_id` to `sink`, in order, then attach
@@ -183,7 +189,13 @@ impl KeptRuns {
                     replayed,
                     evicted: run.evicted,
                 };
-                (Ok(attached), run.sink.replace(sink))
+                // Nothing live follows an ended run.
+                let unused = if run.ended {
+                    Some(sink)
+                } else {
+                    run.sink.replace(sink)
+                };
+                (Ok(attached), unused)
             } else {
                 (Err(AttachError::SinkLost { delivered }), Some(sink))
             }
@@ -236,7 +248,12 @@ impl KeptRunWriter {
 
 impl Drop for KeptRunWriter {
     fn drop(&mut self) {
-        lock_run(&self.run).ended = true;
+        let released = {
+            let mut run = lock_run(&self.run);
+            run.ended = true;
+            run.sink.take()
+        };
+        drop(released);
     }
 }
 
@@ -705,6 +722,53 @@ mod tests {
         assert_eq!(*earlier.lock().expect("count"), 4, "still attached");
         let retried = runs.attach("run-1-0-1", Box::new(|_| true));
         assert_eq!(retried.map(|attached| attached.replayed), Ok(4));
+    }
+
+    /// A sink holding a clone of `alive`, so its drop can be seen.
+    fn counted_sink(alive: &Arc<()>) -> FrameSink {
+        let held = Arc::clone(alive);
+        Box::new(move |_| Arc::strong_count(&held) > 0)
+    }
+
+    /// The window's channel is released when the run's forwarder ends, as
+    /// before the run was kept, and an attachment to an ended run gets its
+    /// frames and is released too.
+    #[test]
+    fn a_finished_run_holds_no_window() {
+        let runs = KeptRuns::default();
+        let alive = Arc::new(());
+        let writer = runs.begin(info("run-1-0-1", "p"), counted_sink(&alive));
+        writer.push(event(0, 0, "x"));
+        writer.push(state(1));
+        drop(writer);
+        assert_eq!(Arc::strong_count(&alive), 1, "released at the end");
+        let attached = runs.attach("run-1-0-1", counted_sink(&alive));
+        assert_eq!(attached.map(|attached| attached.replayed), Ok(2));
+        assert_eq!(Arc::strong_count(&alive), 1, "nothing live will follow");
+    }
+
+    /// A summary read while launches replace the run is always one run's
+    /// own: a run that kept a frame is never seen with none.
+    #[test]
+    fn a_summary_never_shows_a_replaced_run_emptied() {
+        let runs = KeptRuns::default();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let launch = |n: u64| {
+            let writer = runs.begin(info(&format!("run-1-0-{n}"), "p"), Box::new(|_| true));
+            writer.push(event(0, 0, "x"));
+            drop(writer);
+        };
+        launch(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                (1..20_000).for_each(launch);
+                done.store(true, std::sync::atomic::Ordering::Release);
+            });
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                let summary = runs.summary().expect("kept");
+                assert!(!summary.ended || summary.kept == 1, "{summary:?}");
+            }
+        });
     }
 
     /// S13: neither the prompt nor a frame is ever logged, including when a
