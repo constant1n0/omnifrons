@@ -263,7 +263,8 @@ async function startRun(ctx, prompt) {
  * after a second. Each wait looks for the toggle's own pressed state; a
  * reading that never got there, or that failed, is unread (`null`). Once
  * the first click may have registered, the formatted view is put back
- * whatever failed after it, and `restored` says whether that was confirmed.
+ * whatever failed after it, and `restored` says whether that was confirmed:
+ * never when a click's own response failed, since it may register later.
  */
 export async function toggleCase(ctx, id) {
   const readItem = () => ctx.script(READ_ITEM_SCRIPT, [id, MAX_ITEM_NODES]);
@@ -273,7 +274,16 @@ export async function toggleCase(ctx, id) {
     return pressedIs(reading, value) ? reading : null;
   }, ctx.timeouts.toggle);
   const first = await readItem();
-  if ((await ctx.script(CLICK_TOGGLE_SCRIPT, [id])) !== 'clicked') return { first, toggled: null, back: null, styles: null, restored: true };
+  let unanswered = false;
+  const click = async () => {
+    try {
+      return await ctx.script(CLICK_TOGGLE_SCRIPT, [id]);
+    } catch {
+      unanswered = true;
+      return null;
+    }
+  };
+  if ((await click()) !== 'clicked' && !unanswered) return { first, toggled: null, back: null, styles: null, restored: true };
   let toggled = null;
   let styles = null;
   try {
@@ -291,12 +301,12 @@ export async function toggleCase(ctx, id) {
       if (state === 'false') back = now;
       // No toggle state to read: nothing can confirm a click, so none is tried.
       else if (state !== 'true') break;
-      else if ((await ctx.script(CLICK_TOGGLE_SCRIPT, [id])) === 'clicked') back = await waitFor('false');
+      else if ((await click()) === 'clicked') back = await waitFor('false');
     } catch {
       back = null;
     }
   }
-  return { first, toggled, back, styles, restored: back !== null };
+  return { first, toggled, back, styles, restored: back !== null && !unanswered };
 }
 
 /** Whether every toggled case was put back: a reading that failed before its first click toggled nothing. */

@@ -574,6 +574,23 @@ test('a toggle whose original-view style read fails is still put back, and the n
   assert.equal(allRestored({ a: first, b: second, c: null }), true);
 });
 
+test('a click whose response fails may still have registered: the view is put back, and the second snapshot is unread', async () => {
+  const { toggleCase, allRestored } = await import('./vp-s2-scenario.mjs');
+  for (const failing of [1, 2]) {
+    const page = togglePage();
+    let clicks = 0;
+    const script = async (source, args) => {
+      const answer = await page.script(source, args);
+      if (source.includes('button.click()') && (clicks += 1) === failing) throw new Error('script deadline');
+      return answer;
+    };
+    const result = await toggleCase({ script, timeouts: { toggle: 300 } }, 1);
+    assert.equal(page.pressed.get(1), false, `click ${failing}: put back`);
+    assert.equal(result.restored, false, `click ${failing}: not confirmed`);
+    assert.equal(allRestored({ a: result }), false);
+  }
+});
+
 test('a toggle whose restoration is never confirmed leaves the second snapshot unread', async () => {
   const { toggleCase, allRestored } = await import('./vp-s2-scenario.mjs');
   // The first click registers; no click after it does.
