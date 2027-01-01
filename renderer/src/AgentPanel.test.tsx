@@ -61,7 +61,6 @@ vi.mock('./RichText', async (importOriginal) => {
     richMessageRenders.count += 1
     return <actual.RichMessage {...props} />
   }
-  // The transcript's node budget reads the component's own count.
   return { ...actual, RichMessage: CountedRichMessage }
 })
 
@@ -17592,6 +17591,24 @@ describe('AgentPanel rich messages (ADR-0002 remediation RM-1)', () => {
     // The new entry painted itself; the crossing one went to plain text;
     // no other rich message was painted again.
     expect(richMessageRenders.count - before).toBe(1)
+  }, 60_000)
+
+  it('keeps every entry older than the first that does not fit as plain text, a small one that would fit included', async () => {
+    const channel = await startAndCaptureChannel()
+    act(() => {
+      channel.onmessage(sizedMessage(0, 1))
+      channel.onmessage(sizedMessage(1, 4_999))
+      for (let seq = 2; seq < 41; seq += 1) channel.onmessage(sizedMessage(seq, 5_000))
+    })
+    const transcript = screen.getByLabelText('Agent transcript')
+    expect(entryModes(transcript)).toEqual(Array<string>(41).fill('formatted'))
+
+    // Two nodes more: the 4,999 no longer fit, and the one node before
+    // them, which would, stays plain too.
+    act(() => {
+      channel.onmessage(sizedMessage(41, 2))
+    })
+    expect(entryModes(transcript)).toEqual(['m0', 'm1', ...Array<string>(40).fill('formatted')])
   }, 60_000)
 
   it('shows a message of 5,001 nodes as plain text, and it spends none of the budget', async () => {
