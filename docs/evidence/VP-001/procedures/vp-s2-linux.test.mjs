@@ -531,6 +531,16 @@ test('the driver\'s path filter and redactPaths agree on 400 generated lines, qu
   });
 });
 
+test('a workspace that cannot be created says why, with no path, and not that one appeared', LINUX_ONLY, () => {
+  const result = run({
+    prepare: (c) => writeFileSync(join(dirname(c.script), 'vp-s6-linux.sh'), `#!/usr/bin/env bash\nmv '${c.root}' '${c.root}.gone'\necho gate=av-stub-pass\n`, { mode: 0o755 }),
+  });
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /could not create ws: mkdir: \S/u);
+  assert.doesNotMatch(result.stderr, /appeared|\/tmp\//u);
+  assert.doesNotMatch(result.stdout, /stub=scenario-ran/u);
+});
+
 test('a workspace that appears while the AV gate runs is refused, and nothing in it is deleted', LINUX_ONLY, () => {
   const result = run({
     prepare: (c) => writeFileSync(join(dirname(c.script), 'vp-s6-linux.sh'), `#!/usr/bin/env bash\nmkdir -p '${c.root}/ws'\necho keep > '${c.root}/ws/sentinel'\necho gate=av-stub-pass\n`, { mode: 0o755 }),
@@ -574,6 +584,26 @@ test('a toggle whose original-view style read fails is still put back, and the n
   assert.equal(allRestored({ a: first, b: second, c: null }), true);
 });
 
+test('a view that came back by itself is formatted again, but shows no round trip', async () => {
+  const { toggleCase } = await import('./vp-s2-scenario.mjs');
+  const { judgeToggles, parseCorpus } = await import('./vp-s2-observations.mjs');
+  const page = togglePage();
+  let clicks = 0;
+  // A rerender resets the pressed state during the original view's style read.
+  const script = async (source, args) => {
+    if (source.includes('button.click()')) clicks += 1;
+    const answer = await page.script(source, args);
+    if (source.includes('whiteSpace')) page.pressed.set(1, false);
+    return answer;
+  };
+  const result = await toggleCase({ script, timeouts: { toggle: 300 } }, 1);
+  assert.equal(clicks, 1, 'no second click was made');
+  assert.deepEqual([result.toggled !== null, result.back, result.restored], [true, null, true]);
+  const corpus = parseCorpus(readFileSync(join(HERE, 'vp-s2-corpus.json'), 'utf8'));
+  const judged = judgeToggles(corpus, { [corpus.cases[0].id]: result });
+  assert.deepEqual([judged.results[0].read, judged.results[0].shown], [false, false]);
+});
+
 test('a click whose response fails may still have registered: the view is put back, and the second snapshot is unread', async () => {
   const { toggleCase, allRestored } = await import('./vp-s2-scenario.mjs');
   for (const failing of [1, 2]) {
@@ -600,6 +630,18 @@ test('a toggle whose restoration is never confirmed leaves the second snapshot u
   assert.equal(page.pressed.get(1), true);
   assert.equal(result.restored, false);
   assert.equal(allRestored({ a: result }), false);
+});
+
+test('a completed run prints one line per toggle and then the aggregate', async () => {
+  const { runToggles } = await import('./vp-s2-scenario.mjs');
+  const { parseCorpus } = await import('./vp-s2-observations.mjs');
+  const corpus = parseCorpus(readFileSync(join(HERE, 'vp-s2-corpus.json'), 'utf8'));
+  const rich = corpus.cases.filter((caseDef) => caseDef.view === 'rich');
+  const [lines, totals] = [[], []];
+  await runToggles({ corpus, transcript: { messageIds: corpus.cases.map((_, index) => index + 1), countDiffers: false }, ctx: {}, parts: { canary: [] }, attempt: (label, read) => read(), toggle: async () => null, print: (line) => lines.push(line), printAll: (value) => totals.push(value) });
+  assert.equal(lines.length, rich.length);
+  assert.equal(totals.length, 1);
+  assert.deepEqual(JSON.parse(totals[0]), rich.map((caseDef) => ({ id: caseDef.id, read: false, shown: false, differs: false })));
 });
 
 test('each toggle judgment reaches the folded facts as it is made, so an interruption keeps a mismatch already seen', async () => {

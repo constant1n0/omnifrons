@@ -265,6 +265,8 @@ async function startRun(ctx, prompt) {
  * the first click may have registered, the formatted view is put back
  * whatever failed after it, and `restored` says whether that was confirmed:
  * never when a click's own response failed, since it may register later.
+ * `back` is only what the second click brought back: a view that returned
+ * by itself shows no round trip, and leaves the toggle unread.
  */
 export async function toggleCase(ctx, id) {
   const readItem = () => ctx.script(READ_ITEM_SCRIPT, [id, MAX_ITEM_NODES]);
@@ -294,19 +296,21 @@ export async function toggleCase(ctx, id) {
     // Whatever failed, the view is put back below.
   }
   let back = null;
-  for (let attempt = 0; attempt < 2 && back === null; attempt += 1) {
-    try {
-      const now = await readItem();
-      const state = now?.complete === true ? messageView(now.node).pressed : null;
-      if (state === 'false') back = now;
-      // No toggle state to read: nothing can confirm a click, so none is tried.
-      else if (state !== 'true') break;
-      else if ((await click()) === 'clicked') back = await waitFor('false');
-    } catch {
-      back = null;
+  let formatted = false;
+  try {
+    const now = await readItem();
+    if (pressedIs(now, 'true')) {
+      // One click only: a second could undo one that registers late.
+      if ((await click()) === 'clicked') back = await waitFor('false');
+      formatted = back !== null;
+    } else {
+      // It came back by itself: formatted, with no round trip to judge.
+      formatted = toggled !== null && pressedIs(now, 'false');
     }
+  } catch {
+    // Not confirmed: the second snapshot is not compared.
   }
-  return { first, toggled, back, styles, restored: back !== null && !unanswered };
+  return { first, toggled, back, styles, restored: formatted && !unanswered };
 }
 
 /** Whether every toggled case was put back: a reading that failed before its first click toggled nothing. */
@@ -403,10 +407,12 @@ const truncate = (text) => (text.length > MAX_DETAIL_CHARS ? `${text.slice(0, MA
  * after another, its message found by identity. After each, the toggle
  * judgments and the original-view styles are folded into `parts` and one
  * line is printed for that case, so a signal or the deadline keeps every
- * judgment already made. Returns the readings by case id.
+ * judgment already made; a completed run prints them all once more, as
+ * `toggles`. Returns the readings by case id.
  */
-export async function runToggles({ corpus, transcript, ctx, parts, attempt, toggle = toggleCase, print = (line) => emitObservation('toggle', line) }) {
+export async function runToggles({ corpus, transcript, ctx, parts, attempt, toggle = toggleCase, print = (line) => emitObservation('toggle', line), printAll = (value) => emitObservation('toggles', value) }) {
   const readings = {};
+  const all = [];
   const fold = () => {
     parts.toggles = judgeToggles(corpus, readings);
     parts.toggledStyles = judgeOriginalViewStyles(corpus, transcript.messageIds, readings);
@@ -417,8 +423,10 @@ export async function runToggles({ corpus, transcript, ctx, parts, attempt, togg
     readings[caseDef.id] = await attempt(`toggle-${caseDef.id}`, () => toggle(ctx, transcript.messageIds[at]));
     fold();
     const result = judgeToggle(caseDef, readings[caseDef.id]);
+    all.push({ id: caseDef.id, read: result.read, shown: result.shown, differs: result.differs });
     print(`index=${at} id=${caseDef.id} ${asciiJson({ read: result.read, shown: result.shown, differs: result.differs, restored: readings[caseDef.id]?.restored ?? null })}`);
   }
+  printAll(asciiJson(all));
   return readings;
 }
 

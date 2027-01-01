@@ -229,29 +229,32 @@ struct Corpus {
     cases: Vec<(String, String)>,
 }
 
+/// Why a corpus text is refused: it is not one, or it cannot fit one line.
+const NO_TEXT: &str = "has no Markdown text";
+const TOO_LONG: &str = "does not fit one line";
+
 /// A corpus text: a string, or `{repeat, times, before?, after?}` standing
-/// for `before + repeat * times + after`; `None` for anything else,
-/// including a text that could not fit one line ([`LINE_CAP_BYTES`]), whose
-/// size is counted before it is built.
-fn expand_text(value: &serde_json::Value) -> Option<String> {
+/// for `before + repeat * times + after`. Anything else is [`NO_TEXT`]; a
+/// repeat that could not fit one line ([`LINE_CAP_BYTES`]) is [`TOO_LONG`],
+/// its size counted before it is built.
+fn expand_text(value: &serde_json::Value) -> Result<String, &'static str> {
     if let Some(text) = value.as_str() {
-        return Some(text.to_string());
+        return Ok(text.to_string());
     }
-    let object = value.as_object()?;
-    let repeat = object.get("repeat")?.as_str()?;
-    let times = usize::try_from(object.get("times")?.as_u64()?).ok()?;
-    let part = |key: &str| match object.get(key) {
-        None => Some(""),
-        Some(value) => value.as_str(),
-    };
+    let field = |key: &str| value.get(key).ok_or(NO_TEXT);
+    let text = |value: &'_ serde_json::Value| value.as_str().map(str::to_string).ok_or(NO_TEXT);
+    let part = |key: &str| value.get(key).map_or_else(|| Ok(String::new()), text);
+    let repeat = text(field("repeat")?)?;
+    let times = field("times")?.as_u64().ok_or(NO_TEXT)?;
     let (before, after) = (part("before")?, part("after")?);
+    let times = usize::try_from(times).map_err(|_| TOO_LONG)?;
     repeat
         .len()
-        .checked_mul(times)?
-        .checked_add(before.len())?
-        .checked_add(after.len())
-        .filter(|&bytes| bytes < LINE_CAP_BYTES)?;
-    Some(format!("{before}{}{after}", repeat.repeat(times)))
+        .checked_mul(times)
+        .and_then(|bytes| bytes.checked_add(before.len())?.checked_add(after.len()))
+        .filter(|&bytes| bytes < LINE_CAP_BYTES)
+        .ok_or(TOO_LONG)?;
+    Ok(format!("{before}{}{after}", repeat.repeat(times)))
 }
 
 /// One assistant text message, as one stream-json line.
@@ -287,11 +290,12 @@ fn parse_corpus(bytes: &[u8]) -> Result<Corpus, String> {
         }
         let markdown = case
             .get("markdown")
+            .ok_or(NO_TEXT)
             .and_then(expand_text)
-            .ok_or_else(|| format!("case {index} has no Markdown text that fits one line"))?;
+            .map_err(|reason| format!("case {index} {reason}"))?;
         let line = message_line(&markdown);
         if line.len() >= LINE_CAP_BYTES {
-            return Err(format!("case {index} does not fit one line"));
+            return Err(format!("case {index} {TOO_LONG}"));
         }
         parsed.push((id.to_string(), line));
     }
@@ -737,30 +741,35 @@ mod tests {
 
     #[test]
     fn a_corpus_text_is_a_string_or_a_bounded_repeat() {
-        use super::expand_text;
-        assert_eq!(expand_text(&serde_json::json!("a")), Some("a".to_string()));
+        use super::{NO_TEXT, TOO_LONG, expand_text};
+        assert_eq!(expand_text(&serde_json::json!("a")), Ok("a".to_string()));
         assert_eq!(
             expand_text(&serde_json::json!({"repeat": "ab", "times": 2, "after": "!"})),
-            Some("abab!".to_string())
+            Ok("abab!".to_string())
         );
-        assert_eq!(
-            expand_text(&serde_json::json!({"repeat": "a", "times": 1_000_001})),
-            None
-        );
-        assert_eq!(
-            expand_text(&serde_json::json!({"repeat": "a", "times": 1, "after": 3})),
-            None
-        );
-        assert_eq!(expand_text(&serde_json::json!(3)), None);
+        for malformed in [
+            serde_json::json!(3),
+            serde_json::json!({"repeat": "a", "times": -1}),
+            serde_json::json!({"repeat": "a", "times": 1, "after": 3}),
+        ] {
+            assert_eq!(expand_text(&malformed), Err(NO_TEXT), "{malformed}");
+        }
         // Refused by its size, counted before anything is allocated.
         let long = "x".repeat(1_000);
+        for times in [66, u64::MAX] {
+            assert_eq!(
+                expand_text(&serde_json::json!({"repeat": long, "times": times})),
+                Err(TOO_LONG)
+            );
+        }
+        let error = |markdown: &str| {
+            super::parse_corpus(format!(r#"{{"cases": [{{"id": "a"{markdown}}}]}}"#).as_bytes())
+                .unwrap_err()
+        };
+        assert_eq!(error(""), "case 0 has no Markdown text");
         assert_eq!(
-            expand_text(&serde_json::json!({"repeat": long.clone(), "times": 66})),
-            None
-        );
-        assert_eq!(
-            expand_text(&serde_json::json!({"repeat": long, "times": u64::MAX})),
-            None
+            error(r#", "markdown": {"repeat": "x", "times": 70000}"#),
+            "case 0 does not fit one line"
         );
     }
 

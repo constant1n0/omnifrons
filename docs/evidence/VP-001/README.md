@@ -1621,7 +1621,8 @@ field, carry exactly the field names of `tools/evidence-validator`'s
    element, attribute and structure check. Once the first click may have registered, the
    formatted view is put back whatever fails afterwards, and each case's judgment is
    folded into the facts and printed (`observation=toggle`) as soon as it is made, so a
-   signal or the deadline keeps it. After the last toggle it takes a second whole
+   signal or the deadline keeps it, and a completed run prints them all once more
+   (`observation=toggles`). After the last toggle it takes a second whole
    snapshot, judges it exactly like the first and compares the two by identity. It reads
    the computed styles where the shown content is, in every message after the toggles
    and in each original-text view while it is shown: for every element that directly

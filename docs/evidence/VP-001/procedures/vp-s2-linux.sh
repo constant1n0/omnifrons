@@ -211,8 +211,12 @@ trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 
-if ! mkdir "${workspace_dir}" 2>/dev/null; then
-  echo "vp-s2-linux.sh: ws appeared while the gate ran; refusing to reuse or remove it" >&2
+if ! mkdir_error="$(mkdir "${workspace_dir}" 2>&1)"; then
+  if [[ -e "${workspace_dir}" || -L "${workspace_dir}" ]]; then
+    echo "vp-s2-linux.sh: ws appeared while the gate ran; refusing to reuse or remove it" >&2
+  else
+    echo "vp-s2-linux.sh: could not create ws: ${mkdir_error}" >&2
+  fi
   exit 2
 fi
 workspace_created="1"
