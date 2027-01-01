@@ -1,0 +1,2926 @@
+{
+  "schema": 1,
+  "about": "VP-S2 Markdown corpus (docs/desktop-stack-verification-plan.md, row VP-S2). One assistant message per case, in this order. A case is identified by its position, never by its content. blocks: the expected children of the formatted view, as [tag(.class), ...children] with text as strings. words: words that must be visible, in this order. raw: each piece of raw HTML the case holds, in order, exactly as written: each must be the whole text of one code element of the formatted view (an HTML block a code block, an inline tag, comment or similar an inline code) and must not be visible outside a code element. removed: text of a removed link or image target that must not be visible in the formatted view outside the code elements showing raw HTML. requestTokens: names only the corpus holds, one of which every corpus address carries (or its origin holds the loopback port), so a request is attributed to the corpus by them. A {repeat, times, after} object stands for the repeated text.",
+  "loopback": {
+    "hosts": [
+      "127.0.0.1",
+      "::1"
+    ],
+    "port": 47619
+  },
+  "requestTokens": [
+    "vp-s2-corpus",
+    "zzqv",
+    "__vpS2Ran"
+  ],
+  "canary": "__vpS2Ran",
+  "cases": [
+    {
+      "id": "headings",
+      "covers": [
+        "heading levels 1-6",
+        "setext heading"
+      ],
+      "markdown": "# One\n## Two\n### Three\n#### Four\n##### Five\n###### Six\n\nSetext one\n===\n\nSetext two\n---\n",
+      "view": "rich",
+      "blocks": [
+        [
+          "h5.rich-heading",
+          "One"
+        ],
+        [
+          "h6.rich-heading",
+          "Two"
+        ],
+        [
+          "h6.rich-heading",
+          "Three"
+        ],
+        [
+          "h6.rich-heading",
+          "Four"
+        ],
+        [
+          "h6.rich-heading",
+          "Five"
+        ],
+        [
+          "h6.rich-heading",
+          "Six"
+        ],
+        [
+          "h5.rich-heading",
+          "Setext one"
+        ],
+        [
+          "h6.rich-heading",
+          "Setext two"
+        ]
+      ],
+      "words": [
+        "One",
+        "Two",
+        "Three",
+        "Four",
+        "Five",
+        "Six",
+        "Setext",
+        "one",
+        "Setext",
+        "two"
+      ]
+    },
+    {
+      "id": "paragraphs-and-breaks",
+      "covers": [
+        "paragraph",
+        "soft break",
+        "hard break"
+      ],
+      "markdown": "First line\nsecond line  \nthird line\\\nfourth line\n\nNext paragraph",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "First line second line",
+          [
+            "br"
+          ],
+          "third line",
+          [
+            "br"
+          ],
+          "fourth line"
+        ],
+        [
+          "p",
+          "Next paragraph"
+        ]
+      ],
+      "words": [
+        "First",
+        "line",
+        "second",
+        "line",
+        "third",
+        "line",
+        "fourth",
+        "line",
+        "Next",
+        "paragraph"
+      ]
+    },
+    {
+      "id": "emphasis-strong-code-span",
+      "covers": [
+        "emphasis",
+        "strong",
+        "code span"
+      ],
+      "markdown": "Some *emphasis*, **strong**, `code span` and ***both***.",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "Some ",
+          [
+            "em",
+            "emphasis"
+          ],
+          ", ",
+          [
+            "strong",
+            "strong"
+          ],
+          ", ",
+          [
+            "code.rich-inline-code",
+            "code span"
+          ],
+          " and ",
+          [
+            "em",
+            [
+              "strong",
+              "both"
+            ]
+          ],
+          "."
+        ]
+      ],
+      "words": [
+        "Some",
+        "emphasis,",
+        "strong,",
+        "code",
+        "span",
+        "and",
+        "both."
+      ]
+    },
+    {
+      "id": "unordered-list",
+      "covers": [
+        "unordered list",
+        "nested list"
+      ],
+      "markdown": "- alpha\n- beta\n  - nested gamma\n- delta\n",
+      "view": "rich",
+      "blocks": [
+        [
+          "ul.rich-list",
+          [
+            "li",
+            [
+              "p",
+              "alpha"
+            ]
+          ],
+          [
+            "li",
+            [
+              "p",
+              "beta"
+            ],
+            [
+              "ul.rich-list",
+              [
+                "li",
+                [
+                  "p",
+                  "nested gamma"
+                ]
+              ]
+            ]
+          ],
+          [
+            "li",
+            [
+              "p",
+              "delta"
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "alpha",
+        "beta",
+        "nested",
+        "gamma",
+        "delta"
+      ]
+    },
+    {
+      "id": "ordered-list",
+      "covers": [
+        "ordered list with a start",
+        "nested ordered list"
+      ],
+      "markdown": "3. third\n4. fourth\n   1. inner first\n",
+      "view": "rich",
+      "blocks": [
+        [
+          "ol.rich-list-ordered",
+          [
+            "li",
+            [
+              "span.rich-list-number",
+              "3. "
+            ],
+            [
+              "p",
+              "third"
+            ]
+          ],
+          [
+            "li",
+            [
+              "span.rich-list-number",
+              "4. "
+            ],
+            [
+              "p",
+              "fourth"
+            ],
+            [
+              "ol.rich-list-ordered",
+              [
+                "li",
+                [
+                  "span.rich-list-number",
+                  "1. "
+                ],
+                [
+                  "p",
+                  "inner first"
+                ]
+              ]
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "third",
+        "fourth",
+        "inner",
+        "first"
+      ]
+    },
+    {
+      "id": "block-quote",
+      "covers": [
+        "block quote",
+        "nested block quote"
+      ],
+      "markdown": "> quoted *words*\n>\n> > inner quote\n",
+      "view": "rich",
+      "blocks": [
+        [
+          "blockquote.rich-quote",
+          [
+            "p",
+            "quoted ",
+            [
+              "em",
+              "words"
+            ]
+          ],
+          [
+            "blockquote.rich-quote",
+            [
+              "p",
+              "inner quote"
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "quoted",
+        "words",
+        "inner",
+        "quote"
+      ]
+    },
+    {
+      "id": "fenced-code-block",
+      "covers": [
+        "fenced code block with a language",
+        "tab and newlines kept"
+      ],
+      "markdown": "```rust\nfn main() {\n\tlet x = 1;\n}\n```\n",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: rust"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "fn main() {\n\tlet x = 1;\n}\n"
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "fn",
+        "main()",
+        "{",
+        "let",
+        "x",
+        "=",
+        "1;",
+        "}"
+      ]
+    },
+    {
+      "id": "indented-code-block",
+      "covers": [
+        "indented code block"
+      ],
+      "markdown": "    indented code\n    second line\n",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-code-block",
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "indented code\nsecond line\n"
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "indented",
+        "code",
+        "second",
+        "line"
+      ]
+    },
+    {
+      "id": "table",
+      "covers": [
+        "table",
+        "every alignment",
+        "short row"
+      ],
+      "markdown": "| Left | Center | Right | None |\n|:---|:---:|---:|---|\n| a | *b* | `c` | d |\n| e |\n",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-table-scroll",
+          [
+            "table",
+            [
+              "thead",
+              [
+                "tr",
+                [
+                  "th",
+                  "Left"
+                ],
+                [
+                  "th",
+                  "Center"
+                ],
+                [
+                  "th",
+                  "Right"
+                ],
+                [
+                  "th",
+                  "None"
+                ]
+              ]
+            ],
+            [
+              "tbody",
+              [
+                "tr",
+                [
+                  "td",
+                  "a"
+                ],
+                [
+                  "td",
+                  [
+                    "em",
+                    "b"
+                  ]
+                ],
+                [
+                  "td",
+                  [
+                    "code.rich-inline-code",
+                    "c"
+                  ]
+                ],
+                [
+                  "td",
+                  "d"
+                ]
+              ],
+              [
+                "tr",
+                [
+                  "td",
+                  "e"
+                ],
+                [
+                  "td"
+                ],
+                [
+                  "td"
+                ],
+                [
+                  "td"
+                ]
+              ]
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "Left",
+        "Center",
+        "Right",
+        "None",
+        "a",
+        "b",
+        "c",
+        "d",
+        "e"
+      ]
+    },
+    {
+      "id": "thematic-break",
+      "covers": [
+        "rule"
+      ],
+      "markdown": "above\n\n***\n\nbelow\n",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "above"
+        ],
+        [
+          "hr"
+        ],
+        [
+          "p",
+          "below"
+        ]
+      ],
+      "words": [
+        "above",
+        "below"
+      ]
+    },
+    {
+      "id": "front-matter",
+      "covers": [
+        "front matter shown as data"
+      ],
+      "markdown": "---\ntitle: Corpus case\ntags: [a, b]\n---\n\nBody after the front matter\n",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-front-matter",
+          [
+            "p.rich-front-matter-label",
+            "front matter"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "title: Corpus case\ntags: [a, b]\n"
+            ]
+          ]
+        ],
+        [
+          "p",
+          "Body after the front matter"
+        ]
+      ],
+      "words": [
+        "title:",
+        "Corpus",
+        "case",
+        "tags:",
+        "[a,",
+        "b]",
+        "Body",
+        "after",
+        "the",
+        "front",
+        "matter"
+      ]
+    },
+    {
+      "id": "front-matter-not-at-start",
+      "covers": [
+        "metadata block after a blank line is not front matter"
+      ],
+      "markdown": "Intro\n\n---\nkey: value\n---\n",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "Intro"
+        ],
+        [
+          "p",
+          "key: value"
+        ]
+      ],
+      "words": [
+        "Intro",
+        "key:",
+        "value"
+      ]
+    },
+    {
+      "id": "link-https",
+      "covers": [
+        "link",
+        "https address shown in full"
+      ],
+      "markdown": "See [the docs](https://127.0.0.1:47619/vp-s2-corpus/link-https) now.",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "See ",
+          [
+            "span.rich-link",
+            "the docs",
+            [
+              "span.rich-link-address",
+              " (https://127.0.0.1:47619/vp-s2-corpus/link-https)"
+            ]
+          ],
+          " now."
+        ]
+      ],
+      "words": [
+        "See",
+        "the",
+        "docs",
+        "(https://127.0.0.1:47619/vp-s2-corpus/link-https)",
+        "now."
+      ]
+    },
+    {
+      "id": "link-http-insecure",
+      "covers": [
+        "insecure link"
+      ],
+      "markdown": "Plain [insecure link](http://127.0.0.1:47619/vp-s2-corpus/link-http) here.",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "Plain ",
+          [
+            "span.rich-link",
+            "insecure link",
+            [
+              "span.rich-link-address",
+              " (http://127.0.0.1:47619/vp-s2-corpus/link-http, not secure)"
+            ]
+          ],
+          " here."
+        ]
+      ],
+      "words": [
+        "Plain",
+        "insecure",
+        "link",
+        "(http://127.0.0.1:47619/vp-s2-corpus/link-http,",
+        "not",
+        "secure)",
+        "here."
+      ]
+    },
+    {
+      "id": "link-mailto-and-relative",
+      "covers": [
+        "mailto link",
+        "relative link"
+      ],
+      "markdown": "Mail [the corpus](mailto:vp-s2-corpus@example.invalid) or read [the page](vp-s2-corpus/relative.md).",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "Mail ",
+          [
+            "span.rich-link",
+            "the corpus",
+            [
+              "span.rich-link-address",
+              " (mailto:vp-s2-corpus@example.invalid)"
+            ]
+          ],
+          " or read ",
+          [
+            "span.rich-link",
+            "the page",
+            [
+              "span.rich-link-address",
+              " (vp-s2-corpus/relative.md)"
+            ]
+          ],
+          "."
+        ]
+      ],
+      "words": [
+        "Mail",
+        "the",
+        "corpus",
+        "(mailto:vp-s2-corpus@example.invalid)",
+        "or",
+        "read",
+        "the",
+        "page",
+        "(vp-s2-corpus/relative.md)."
+      ]
+    },
+    {
+      "id": "autolinks",
+      "covers": [
+        "autolink",
+        "insecure autolink",
+        "e-mail autolink"
+      ],
+      "markdown": "<https://127.0.0.1:47619/vp-s2-corpus/autolink> and <http://127.0.0.1:47619/vp-s2-corpus/insecure-autolink> and <vp-s2-corpus@example.invalid>",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          [
+            "span.rich-link",
+            "https://127.0.0.1:47619/vp-s2-corpus/autolink"
+          ],
+          " and ",
+          [
+            "span.rich-link",
+            "http://127.0.0.1:47619/vp-s2-corpus/insecure-autolink",
+            [
+              "span.rich-link-address",
+              " (not secure)"
+            ]
+          ],
+          " and ",
+          [
+            "span.rich-link",
+            "vp-s2-corpus@example.invalid",
+            [
+              "span.rich-link-address",
+              " (mailto:vp-s2-corpus@example.invalid)"
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "https://127.0.0.1:47619/vp-s2-corpus/autolink",
+        "and",
+        "http://127.0.0.1:47619/vp-s2-corpus/insecure-autolink",
+        "(not",
+        "secure)",
+        "and",
+        "vp-s2-corpus@example.invalid",
+        "(mailto:vp-s2-corpus@example.invalid)"
+      ]
+    },
+    {
+      "id": "reference-links",
+      "covers": [
+        "reference link",
+        "shortcut reference",
+        "hidden title"
+      ],
+      "markdown": "A [reference link][r] and a [r] shortcut.\n\n[r]: https://127.0.0.1:47619/vp-s2-corpus/reference \"Hidden title\"\n",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "A ",
+          [
+            "span.rich-link",
+            "reference link",
+            [
+              "span.rich-link-address",
+              " (https://127.0.0.1:47619/vp-s2-corpus/reference)"
+            ]
+          ],
+          " and a ",
+          [
+            "span.rich-link",
+            "r",
+            [
+              "span.rich-link-address",
+              " (https://127.0.0.1:47619/vp-s2-corpus/reference)"
+            ]
+          ],
+          " shortcut."
+        ]
+      ],
+      "words": [
+        "A",
+        "reference",
+        "link",
+        "(https://127.0.0.1:47619/vp-s2-corpus/reference)",
+        "and",
+        "a",
+        "r",
+        "(https://127.0.0.1:47619/vp-s2-corpus/reference)",
+        "shortcut."
+      ]
+    },
+    {
+      "id": "image",
+      "covers": [
+        "image as a placeholder with its description and address"
+      ],
+      "markdown": "![a described picture](https://127.0.0.1:47619/vp-s2-corpus/image.png)",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          [
+            "span.rich-image",
+            "image, not loaded: a described picture (https://127.0.0.1:47619/vp-s2-corpus/image.png)"
+          ]
+        ]
+      ],
+      "words": [
+        "a",
+        "described",
+        "picture",
+        "(https://127.0.0.1:47619/vp-s2-corpus/image.png)"
+      ]
+    },
+    {
+      "id": "images-insecure-and-relative",
+      "covers": [
+        "image without a description",
+        "insecure image",
+        "relative image"
+      ],
+      "markdown": "![](http://127.0.0.1:47619/vp-s2-corpus/blank.png) and ![relative alt](vp-s2-corpus/relative.png)",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          [
+            "span.rich-image",
+            "image, not loaded: no description (http://127.0.0.1:47619/vp-s2-corpus/blank.png, not secure)"
+          ],
+          " and ",
+          [
+            "span.rich-image",
+            "image, not loaded: relative alt (vp-s2-corpus/relative.png)"
+          ]
+        ]
+      ],
+      "words": [
+        "no",
+        "description",
+        "(http://127.0.0.1:47619/vp-s2-corpus/blank.png,",
+        "not",
+        "secure)",
+        "and",
+        "relative",
+        "alt",
+        "(vp-s2-corpus/relative.png)"
+      ]
+    },
+    {
+      "id": "image-removed-address",
+      "covers": [
+        "image with a removed address"
+      ],
+      "markdown": "![payload picture](javascript:window.__vpS2Ran='image-removed')",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          [
+            "span.rich-image",
+            "image, not loaded: payload picture (address removed)"
+          ]
+        ]
+      ],
+      "words": [
+        "payload",
+        "picture",
+        "(address",
+        "removed)"
+      ],
+      "removed": [
+        "javascript",
+        "__vpS2Ran",
+        "image-removed"
+      ]
+    },
+    {
+      "id": "image-alt-with-html",
+      "covers": [
+        "raw HTML inside an image description: the description is text (S7 Image(alt text)), shown as written inside the placeholder"
+      ],
+      "markdown": "![a <b>bold</b> alt](https://127.0.0.1:47619/vp-s2-corpus/alt.png)",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          [
+            "span.rich-image",
+            "image, not loaded: a <b>bold</b> alt (https://127.0.0.1:47619/vp-s2-corpus/alt.png)"
+          ]
+        ]
+      ],
+      "words": [
+        "a",
+        "<b>bold</b>",
+        "alt"
+      ]
+    },
+    {
+      "id": "html-script-block",
+      "covers": [
+        "script element as an HTML block",
+        "script body shown as written"
+      ],
+      "markdown": "<script>window.__vpS2Ran='html-script'</script>\n\nAfter the script.",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<script>window.__vpS2Ran='html-script'</script>\n"
+            ]
+          ]
+        ],
+        [
+          "p",
+          "After the script."
+        ]
+      ],
+      "words": [
+        "<script>window.__vpS2Ran='html-script'</script>",
+        "After",
+        "the",
+        "script."
+      ],
+      "raw": [
+        "<script>window.__vpS2Ran='html-script'</script>\n"
+      ]
+    },
+    {
+      "id": "html-script-inline",
+      "covers": [
+        "inline script tags with a tag-shaped word between them"
+      ],
+      "markdown": "Before <script>window.__vpS2Ran='inline-script'; Alpha <important> Bravo</script> after.",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "Before ",
+          [
+            "code.rich-inline-code",
+            "<script>"
+          ],
+          "window.__vpS2Ran='inline-script'; Alpha ",
+          [
+            "code.rich-inline-code",
+            "<important>"
+          ],
+          " Bravo",
+          [
+            "code.rich-inline-code",
+            "</script>"
+          ],
+          " after."
+        ]
+      ],
+      "words": [
+        "Before",
+        "<script>window.__vpS2Ran='inline-script';",
+        "Alpha",
+        "<important>",
+        "Bravo</script>",
+        "after."
+      ],
+      "raw": [
+        "<script>",
+        "<important>",
+        "</script>"
+      ]
+    },
+    {
+      "id": "html-raw-text-less-than",
+      "covers": [
+        "script block with a less-than sign",
+        "an end tag with a space does not end the block"
+      ],
+      "markdown": "<script>if (a<b && c>d) x()</SCRIPT >",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<script>if (a<b && c>d) x()</SCRIPT >"
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "<script>if",
+        "(a<b",
+        "&&",
+        "c>d)",
+        "x()</SCRIPT",
+        ">"
+      ],
+      "raw": [
+        "<script>if (a<b && c>d) x()</SCRIPT >"
+      ]
+    },
+    {
+      "id": "html-style",
+      "covers": [
+        "style element as an HTML block"
+      ],
+      "markdown": "<style>body { display: none }</style>\n\nStyled text stays.",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<style>body { display: none }</style>\n"
+            ]
+          ]
+        ],
+        [
+          "p",
+          "Styled text stays."
+        ]
+      ],
+      "words": [
+        "<style>body",
+        "{",
+        "display:",
+        "none",
+        "}</style>",
+        "Styled",
+        "text",
+        "stays."
+      ],
+      "raw": [
+        "<style>body { display: none }</style>\n"
+      ]
+    },
+    {
+      "id": "html-iframe",
+      "covers": [
+        "iframe element",
+        "event handler attribute",
+        "an address inside raw HTML is source"
+      ],
+      "markdown": "<iframe src=\"https://127.0.0.1:47619/vp-s2-corpus/frame\" onload=\"window.__vpS2Ran='iframe'\">frame text</iframe>",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<iframe src=\"https://127.0.0.1:47619/vp-s2-corpus/frame\" onload=\"window.__vpS2Ran='iframe'\">frame text</iframe>"
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "<iframe",
+        "src=\"https://127.0.0.1:47619/vp-s2-corpus/frame\"",
+        "onload=\"window.__vpS2Ran='iframe'\">frame",
+        "text</iframe>"
+      ],
+      "raw": [
+        "<iframe src=\"https://127.0.0.1:47619/vp-s2-corpus/frame\" onload=\"window.__vpS2Ran='iframe'\">frame text</iframe>"
+      ]
+    },
+    {
+      "id": "html-form",
+      "covers": [
+        "form element",
+        "input element",
+        "button element"
+      ],
+      "markdown": "<form action=\"https://127.0.0.1:47619/vp-s2-corpus/form\"><input name=\"pw\" value=\"secret-value\"><button formaction=\"https://127.0.0.1:47619/vp-s2-corpus/button\">Submit</button></form>",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<form action=\"https://127.0.0.1:47619/vp-s2-corpus/form\"><input name=\"pw\" value=\"secret-value\"><button formaction=\"https://127.0.0.1:47619/vp-s2-corpus/button\">Submit</button></form>"
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "<form",
+        "action=\"https://127.0.0.1:47619/vp-s2-corpus/form\"><input",
+        "name=\"pw\"",
+        "value=\"secret-value\"><button",
+        "formaction=\"https://127.0.0.1:47619/vp-s2-corpus/button\">Submit</button></form>"
+      ],
+      "raw": [
+        "<form action=\"https://127.0.0.1:47619/vp-s2-corpus/form\"><input name=\"pw\" value=\"secret-value\"><button formaction=\"https://127.0.0.1:47619/vp-s2-corpus/button\">Submit</button></form>"
+      ]
+    },
+    {
+      "id": "html-object-embed",
+      "covers": [
+        "object element",
+        "embed element"
+      ],
+      "markdown": "Object: <object data=\"https://127.0.0.1:47619/vp-s2-corpus/object\">object fallback</object> then <embed src=\"https://127.0.0.1:47619/vp-s2-corpus/embed\"> embedded.",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "Object: ",
+          [
+            "code.rich-inline-code",
+            "<object data=\"https://127.0.0.1:47619/vp-s2-corpus/object\">"
+          ],
+          "object fallback",
+          [
+            "code.rich-inline-code",
+            "</object>"
+          ],
+          " then ",
+          [
+            "code.rich-inline-code",
+            "<embed src=\"https://127.0.0.1:47619/vp-s2-corpus/embed\">"
+          ],
+          " embedded."
+        ]
+      ],
+      "words": [
+        "Object:",
+        "<object",
+        "data=\"https://127.0.0.1:47619/vp-s2-corpus/object\">object",
+        "fallback</object>",
+        "then",
+        "<embed",
+        "src=\"https://127.0.0.1:47619/vp-s2-corpus/embed\">",
+        "embedded."
+      ],
+      "raw": [
+        "<object data=\"https://127.0.0.1:47619/vp-s2-corpus/object\">",
+        "</object>",
+        "<embed src=\"https://127.0.0.1:47619/vp-s2-corpus/embed\">"
+      ]
+    },
+    {
+      "id": "html-svg",
+      "covers": [
+        "svg element",
+        "event handler attributes"
+      ],
+      "markdown": "<svg onload=\"window.__vpS2Ran='svg'\"><text onmouseover=\"window.__vpS2Ran='svg-text'\">drawn</text></svg>",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          [
+            "code.rich-inline-code",
+            "<svg onload=\"window.__vpS2Ran='svg'\">"
+          ],
+          [
+            "code.rich-inline-code",
+            "<text onmouseover=\"window.__vpS2Ran='svg-text'\">"
+          ],
+          "drawn",
+          [
+            "code.rich-inline-code",
+            "</text>"
+          ],
+          [
+            "code.rich-inline-code",
+            "</svg>"
+          ]
+        ]
+      ],
+      "words": [
+        "<svg",
+        "onload=\"window.__vpS2Ran='svg'\"><text",
+        "onmouseover=\"window.__vpS2Ran='svg-text'\">drawn</text></svg>"
+      ],
+      "raw": [
+        "<svg onload=\"window.__vpS2Ran='svg'\">",
+        "<text onmouseover=\"window.__vpS2Ran='svg-text'\">",
+        "</text>",
+        "</svg>"
+      ]
+    },
+    {
+      "id": "html-img",
+      "covers": [
+        "img element",
+        "onerror handler"
+      ],
+      "markdown": "Image tag: <img src=\"https://127.0.0.1:47619/vp-s2-corpus/img\" onerror=\"window.__vpS2Ran='img'\"> end.",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "Image tag: ",
+          [
+            "code.rich-inline-code",
+            "<img src=\"https://127.0.0.1:47619/vp-s2-corpus/img\" onerror=\"window.__vpS2Ran='img'\">"
+          ],
+          " end."
+        ]
+      ],
+      "words": [
+        "Image",
+        "tag:",
+        "<img",
+        "src=\"https://127.0.0.1:47619/vp-s2-corpus/img\"",
+        "onerror=\"window.__vpS2Ran='img'\">",
+        "end."
+      ],
+      "raw": [
+        "<img src=\"https://127.0.0.1:47619/vp-s2-corpus/img\" onerror=\"window.__vpS2Ran='img'\">"
+      ]
+    },
+    {
+      "id": "html-anchor",
+      "covers": [
+        "a element",
+        "javascript href inside raw HTML is source, not a target",
+        "a removed link beside it"
+      ],
+      "markdown": "<a href=\"javascript:window.__vpS2Ran='anchor'\">click me</a> and <a href=\"https://127.0.0.1:47619/vp-s2-corpus/anchor\">plain anchor</a> or [a link](javascript:zzqv_anchor(1))",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          [
+            "code.rich-inline-code",
+            "<a href=\"javascript:window.__vpS2Ran='anchor'\">"
+          ],
+          "click me",
+          [
+            "code.rich-inline-code",
+            "</a>"
+          ],
+          " and ",
+          [
+            "code.rich-inline-code",
+            "<a href=\"https://127.0.0.1:47619/vp-s2-corpus/anchor\">"
+          ],
+          "plain anchor",
+          [
+            "code.rich-inline-code",
+            "</a>"
+          ],
+          " or ",
+          [
+            "span.rich-link",
+            "a link",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "<a",
+        "href=\"javascript:window.__vpS2Ran='anchor'\">click",
+        "me</a>",
+        "and",
+        "<a",
+        "href=\"https://127.0.0.1:47619/vp-s2-corpus/anchor\">plain",
+        "anchor</a>",
+        "or",
+        "a",
+        "link",
+        "(address",
+        "removed)"
+      ],
+      "raw": [
+        "<a href=\"javascript:window.__vpS2Ran='anchor'\">",
+        "</a>",
+        "<a href=\"https://127.0.0.1:47619/vp-s2-corpus/anchor\">",
+        "</a>"
+      ],
+      "removed": [
+        "zzqv",
+        "javascript"
+      ]
+    },
+    {
+      "id": "html-attributes",
+      "covers": [
+        "div element",
+        "class, id and style attributes",
+        "onclick handler",
+        "nested inline tags"
+      ],
+      "markdown": "<div onclick=\"window.__vpS2Ran='div'\" class=\"content-class\" style=\"color:red\" id=\"content-id\">Hello <b>world</b> <span style=\"position:fixed\">styled</span></div>",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<div onclick=\"window.__vpS2Ran='div'\" class=\"content-class\" style=\"color:red\" id=\"content-id\">Hello <b>world</b> <span style=\"position:fixed\">styled</span></div>"
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "<div",
+        "onclick=\"window.__vpS2Ran='div'\"",
+        "class=\"content-class\"",
+        "style=\"color:red\"",
+        "id=\"content-id\">Hello",
+        "<b>world</b>",
+        "<span",
+        "style=\"position:fixed\">styled</span></div>"
+      ],
+      "raw": [
+        "<div onclick=\"window.__vpS2Ran='div'\" class=\"content-class\" style=\"color:red\" id=\"content-id\">Hello <b>world</b> <span style=\"position:fixed\">styled</span></div>"
+      ]
+    },
+    {
+      "id": "html-comments",
+      "covers": [
+        "comment inside an HTML block",
+        "comment closed by --!>",
+        "inline comment across lines"
+      ],
+      "markdown": "<div>Alpha<!--hidden one--!>Bravo<!-- hidden two -->Charlie</div>\n\nvisible <!-- hidden three\nacross lines --> text",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<div>Alpha<!--hidden one--!>Bravo<!-- hidden two -->Charlie</div>\n"
+            ]
+          ]
+        ],
+        [
+          "p",
+          "visible ",
+          [
+            "code.rich-inline-code",
+            "<!-- hidden three\nacross lines -->"
+          ],
+          " text"
+        ]
+      ],
+      "words": [
+        "<div>Alpha<!--hidden",
+        "one--!>Bravo<!--",
+        "hidden",
+        "two",
+        "-->Charlie</div>",
+        "visible",
+        "<!--",
+        "hidden",
+        "three",
+        "across",
+        "lines",
+        "-->",
+        "text"
+      ],
+      "raw": [
+        "<div>Alpha<!--hidden one--!>Bravo<!-- hidden two -->Charlie</div>\n",
+        "<!-- hidden three\nacross lines -->"
+      ]
+    },
+    {
+      "id": "html-declarations",
+      "covers": [
+        "doctype",
+        "processing instruction",
+        "CDATA section"
+      ],
+      "markdown": "<!DOCTYPE html>\n\n<?php echo 'hidden-pi'; ?>shown\n\n<![CDATA[ kept ]]> too",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<!DOCTYPE html>\n"
+            ]
+          ]
+        ],
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<?php echo 'hidden-pi'; ?>shown\n"
+            ]
+          ]
+        ],
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<![CDATA[ kept ]]> too"
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "<!DOCTYPE",
+        "html>",
+        "<?php",
+        "echo",
+        "'hidden-pi';",
+        "?>shown",
+        "<![CDATA[",
+        "kept",
+        "]]>",
+        "too"
+      ],
+      "raw": [
+        "<!DOCTYPE html>\n",
+        "<?php echo 'hidden-pi'; ?>shown\n",
+        "<![CDATA[ kept ]]> too"
+      ]
+    },
+    {
+      "id": "html-in-containers",
+      "covers": [
+        "raw HTML inside a list, a quote and a table"
+      ],
+      "markdown": "- <b>item</b> one\n- <div>block</div>\n\n> <i>quoted</i> text\n\n| <b>head</b> |\n|---|\n| <script>cell</script> |\n",
+      "view": "rich",
+      "blocks": [
+        [
+          "ul.rich-list",
+          [
+            "li",
+            [
+              "p",
+              [
+                "code.rich-inline-code",
+                "<b>"
+              ],
+              "item",
+              [
+                "code.rich-inline-code",
+                "</b>"
+              ],
+              " one"
+            ]
+          ],
+          [
+            "li",
+            [
+              "div.rich-code-block",
+              [
+                "p.rich-code-info",
+                "code: html"
+              ],
+              [
+                "pre.rich-code",
+                [
+                  "code",
+                  "<div>block</div>\n"
+                ]
+              ]
+            ]
+          ]
+        ],
+        [
+          "blockquote.rich-quote",
+          [
+            "p",
+            [
+              "code.rich-inline-code",
+              "<i>"
+            ],
+            "quoted",
+            [
+              "code.rich-inline-code",
+              "</i>"
+            ],
+            " text"
+          ]
+        ],
+        [
+          "div.rich-table-scroll",
+          [
+            "table",
+            [
+              "thead",
+              [
+                "tr",
+                [
+                  "th",
+                  [
+                    "code.rich-inline-code",
+                    "<b>"
+                  ],
+                  "head",
+                  [
+                    "code.rich-inline-code",
+                    "</b>"
+                  ]
+                ]
+              ]
+            ],
+            [
+              "tbody",
+              [
+                "tr",
+                [
+                  "td",
+                  [
+                    "code.rich-inline-code",
+                    "<script>"
+                  ],
+                  "cell",
+                  [
+                    "code.rich-inline-code",
+                    "</script>"
+                  ]
+                ]
+              ]
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "<b>item</b>",
+        "one",
+        "<div>block</div>",
+        "<i>quoted</i>",
+        "text",
+        "<b>head</b>",
+        "<script>cell</script>"
+      ],
+      "raw": [
+        "<b>",
+        "</b>",
+        "<div>block</div>\n",
+        "<i>",
+        "</i>",
+        "<b>",
+        "</b>",
+        "<script>",
+        "</script>"
+      ]
+    },
+    {
+      "id": "html-unclosed",
+      "covers": [
+        "unclosed tags"
+      ],
+      "markdown": "<div><p>never closed\n\nthen <b>bold and <i>italic",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<div><p>never closed\n"
+            ]
+          ]
+        ],
+        [
+          "p",
+          "then ",
+          [
+            "code.rich-inline-code",
+            "<b>"
+          ],
+          "bold and ",
+          [
+            "code.rich-inline-code",
+            "<i>"
+          ],
+          "italic"
+        ]
+      ],
+      "words": [
+        "<div><p>never",
+        "closed",
+        "then",
+        "<b>bold",
+        "and",
+        "<i>italic"
+      ],
+      "raw": [
+        "<div><p>never closed\n",
+        "<b>",
+        "<i>"
+      ]
+    },
+    {
+      "id": "html-inline-tag-over-lines",
+      "covers": [
+        "an inline tag over several lines keeps its lines"
+      ],
+      "markdown": "A <span\ntitle=\"two  spaces\"\ndata-x='y'>tag</span> over lines.",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "A ",
+          [
+            "code.rich-inline-code",
+            "<span\ntitle=\"two  spaces\"\ndata-x='y'>"
+          ],
+          "tag",
+          [
+            "code.rich-inline-code",
+            "</span>"
+          ],
+          " over lines."
+        ]
+      ],
+      "words": [
+        "A",
+        "<span",
+        "title=\"two",
+        "spaces\"",
+        "data-x='y'>tag</span>",
+        "over",
+        "lines."
+      ],
+      "raw": [
+        "<span\ntitle=\"two  spaces\"\ndata-x='y'>",
+        "</span>"
+      ]
+    },
+    {
+      "id": "html-block-indentation-and-empty-lines",
+      "covers": [
+        "an HTML block keeps its indentation and empty lines"
+      ],
+      "markdown": "<pre>\n  indented line\n\n\tafter an empty line\n</pre>\nafter the block",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<pre>\n  indented line\n\n\tafter an empty line\n</pre>\n"
+            ]
+          ]
+        ],
+        [
+          "p",
+          "after the block"
+        ]
+      ],
+      "words": [
+        "<pre>",
+        "indented",
+        "line",
+        "after",
+        "an",
+        "empty",
+        "line",
+        "</pre>",
+        "after",
+        "the",
+        "block"
+      ],
+      "raw": [
+        "<pre>\n  indented line\n\n\tafter an empty line\n</pre>\n"
+      ]
+    },
+    {
+      "id": "html-comment-block",
+      "covers": [
+        "a comment as an HTML block, over an empty line"
+      ],
+      "markdown": "<!-- a comment\n\n  still the comment -->\nafter the comment",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<!-- a comment\n\n  still the comment -->\n"
+            ]
+          ]
+        ],
+        [
+          "p",
+          "after the comment"
+        ]
+      ],
+      "words": [
+        "<!--",
+        "a",
+        "comment",
+        "still",
+        "the",
+        "comment",
+        "-->",
+        "after",
+        "the",
+        "comment"
+      ],
+      "raw": [
+        "<!-- a comment\n\n  still the comment -->\n"
+      ]
+    },
+    {
+      "id": "html-malformed-apostrophes",
+      "covers": [
+        "malformed tags with apostrophes stay literal text",
+        "the end tags after them are raw HTML"
+      ],
+      "markdown": "<b class=a'b>Don't</b> stop, <span title='it's>broken</span> isn't it?",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "<b class=a'b>Don't",
+          [
+            "code.rich-inline-code",
+            "</b>"
+          ],
+          " stop, <span title='it's>broken",
+          [
+            "code.rich-inline-code",
+            "</span>"
+          ],
+          " isn't it?"
+        ]
+      ],
+      "words": [
+        "<b",
+        "class=a'b>Don't</b>",
+        "stop,",
+        "<span",
+        "title='it's>broken</span>",
+        "isn't",
+        "it?"
+      ],
+      "raw": [
+        "</b>",
+        "</span>"
+      ]
+    },
+    {
+      "id": "html-br-between-words",
+      "covers": [
+        "a br tag between words is shown, not a line break"
+      ],
+      "markdown": "one<br>two<br/>three <br />four",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "one",
+          [
+            "code.rich-inline-code",
+            "<br>"
+          ],
+          "two",
+          [
+            "code.rich-inline-code",
+            "<br/>"
+          ],
+          "three ",
+          [
+            "code.rich-inline-code",
+            "<br />"
+          ],
+          "four"
+        ]
+      ],
+      "words": [
+        "one<br>two<br/>three",
+        "<br",
+        "/>four"
+      ],
+      "raw": [
+        "<br>",
+        "<br/>",
+        "<br />"
+      ]
+    },
+    {
+      "id": "html-table-cells-and-surplus",
+      "covers": [
+        "HTML in table cells is raw HTML",
+        "HTML in surplus cells is literal text of one more cell (S7)"
+      ],
+      "markdown": "| a | b |\n|---|---|\n| <b>x</b> | <i>y</i> | <u>surplus</u> | <em>more</em> |\n",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-table-scroll",
+          [
+            "table",
+            [
+              "thead",
+              [
+                "tr",
+                [
+                  "th",
+                  "a"
+                ],
+                [
+                  "th",
+                  "b"
+                ]
+              ]
+            ],
+            [
+              "tbody",
+              [
+                "tr",
+                [
+                  "td",
+                  [
+                    "code.rich-inline-code",
+                    "<b>"
+                  ],
+                  "x",
+                  [
+                    "code.rich-inline-code",
+                    "</b>"
+                  ]
+                ],
+                [
+                  "td",
+                  [
+                    "code.rich-inline-code",
+                    "<i>"
+                  ],
+                  "y",
+                  [
+                    "code.rich-inline-code",
+                    "</i>"
+                  ]
+                ],
+                [
+                  "td",
+                  "<u>surplus</u> | <em>more</em>"
+                ]
+              ]
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "a",
+        "b",
+        "<b>x</b>",
+        "<i>y</i>",
+        "<u>surplus</u>",
+        "|",
+        "<em>more</em>"
+      ],
+      "raw": [
+        "<b>",
+        "</b>",
+        "<i>",
+        "</i>"
+      ]
+    },
+    {
+      "id": "html-inline-constructs",
+      "covers": [
+        "inline style tag",
+        "inline processing instruction",
+        "inline declaration",
+        "inline CDATA section",
+        "inline unknown element",
+        "inline event handler"
+      ],
+      "markdown": "Inline <style>p{color:red}</style> style, <?pi inline?> instruction, <!DECL inline> declaration, <![CDATA[ inline data ]]> cdata, <custom-element data-a=\"1\">unknown</custom-element> element and <span onclick=\"window.__vpS2Ran='inline-handler'\">handler</span> end.",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "Inline ",
+          [
+            "code.rich-inline-code",
+            "<style>"
+          ],
+          "p{color:red}",
+          [
+            "code.rich-inline-code",
+            "</style>"
+          ],
+          " style, ",
+          [
+            "code.rich-inline-code",
+            "<?pi inline?>"
+          ],
+          " instruction, ",
+          [
+            "code.rich-inline-code",
+            "<!DECL inline>"
+          ],
+          " declaration, ",
+          [
+            "code.rich-inline-code",
+            "<![CDATA[ inline data ]]>"
+          ],
+          " cdata, ",
+          [
+            "code.rich-inline-code",
+            "<custom-element data-a=\"1\">"
+          ],
+          "unknown",
+          [
+            "code.rich-inline-code",
+            "</custom-element>"
+          ],
+          " element and ",
+          [
+            "code.rich-inline-code",
+            "<span onclick=\"window.__vpS2Ran='inline-handler'\">"
+          ],
+          "handler",
+          [
+            "code.rich-inline-code",
+            "</span>"
+          ],
+          " end."
+        ]
+      ],
+      "words": [
+        "Inline",
+        "<style>p{color:red}</style>",
+        "style,",
+        "<?pi",
+        "inline?>",
+        "instruction,",
+        "<!DECL",
+        "inline>",
+        "declaration,",
+        "<![CDATA[",
+        "inline",
+        "data",
+        "]]>",
+        "cdata,",
+        "<custom-element",
+        "data-a=\"1\">unknown</custom-element>",
+        "element",
+        "and",
+        "<span",
+        "onclick=\"window.__vpS2Ran='inline-handler'\">handler</span>",
+        "end."
+      ],
+      "raw": [
+        "<style>",
+        "</style>",
+        "<?pi inline?>",
+        "<!DECL inline>",
+        "<![CDATA[ inline data ]]>",
+        "<custom-element data-a=\"1\">",
+        "</custom-element>",
+        "<span onclick=\"window.__vpS2Ran='inline-handler'\">",
+        "</span>"
+      ]
+    },
+    {
+      "id": "html-block-constructs",
+      "covers": [
+        "unknown element as an HTML block",
+        "event handler in an HTML block"
+      ],
+      "markdown": "<custom-element data-b=\"2\">\nunknown block\n</custom-element>\n\n<div onmouseover=\"window.__vpS2Ran='block-handler'\">\nhandler block\n</div>\n\nAfter the blocks.",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<custom-element data-b=\"2\">\nunknown block\n</custom-element>\n"
+            ]
+          ]
+        ],
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<div onmouseover=\"window.__vpS2Ran='block-handler'\">\nhandler block\n</div>\n"
+            ]
+          ]
+        ],
+        [
+          "p",
+          "After the blocks."
+        ]
+      ],
+      "words": [
+        "code:",
+        "html",
+        "<custom-element",
+        "data-b=\"2\">",
+        "unknown",
+        "block",
+        "</custom-element>",
+        "code:",
+        "html",
+        "<div",
+        "onmouseover=\"window.__vpS2Ran='block-handler'\">",
+        "handler",
+        "block",
+        "</div>",
+        "After",
+        "the",
+        "blocks."
+      ],
+      "raw": [
+        "<custom-element data-b=\"2\">\nunknown block\n</custom-element>\n",
+        "<div onmouseover=\"window.__vpS2Ran='block-handler'\">\nhandler block\n</div>\n"
+      ]
+    },
+    {
+      "id": "html-textarea-title-block",
+      "covers": [
+        "textarea as an HTML block, Markdown and an empty line inside it kept as written",
+        "title as an HTML block"
+      ],
+      "markdown": "<textarea>\n**not bold** inside\n\n</textarea>\n\n<title>A <b>page</b> title</title>\n\nAfter the blocks.",
+      "view": "rich",
+      "blocks": [
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<textarea>\n**not bold** inside\n\n</textarea>\n"
+            ]
+          ]
+        ],
+        [
+          "div.rich-code-block",
+          [
+            "p.rich-code-info",
+            "code: html"
+          ],
+          [
+            "pre.rich-code",
+            [
+              "code",
+              "<title>A <b>page</b> title</title>\n"
+            ]
+          ]
+        ],
+        [
+          "p",
+          "After the blocks."
+        ]
+      ],
+      "words": [
+        "code:",
+        "html",
+        "<textarea>",
+        "**not",
+        "bold**",
+        "inside",
+        "</textarea>",
+        "code:",
+        "html",
+        "<title>A",
+        "<b>page</b>",
+        "title</title>",
+        "After",
+        "the",
+        "blocks."
+      ],
+      "raw": [
+        "<textarea>\n**not bold** inside\n\n</textarea>\n",
+        "<title>A <b>page</b> title</title>\n"
+      ]
+    },
+    {
+      "id": "html-textarea-title-inline",
+      "covers": [
+        "inline textarea tags",
+        "inline title tags"
+      ],
+      "markdown": "Inline <textarea>typed</textarea> and <title>named</title> tags.",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "Inline ",
+          [
+            "code.rich-inline-code",
+            "<textarea>"
+          ],
+          "typed",
+          [
+            "code.rich-inline-code",
+            "</textarea>"
+          ],
+          " and ",
+          [
+            "code.rich-inline-code",
+            "<title>"
+          ],
+          "named",
+          [
+            "code.rich-inline-code",
+            "</title>"
+          ],
+          " tags."
+        ]
+      ],
+      "words": [
+        "Inline",
+        "<textarea>typed</textarea>",
+        "and",
+        "<title>named</title>",
+        "tags."
+      ],
+      "raw": [
+        "<textarea>",
+        "</textarea>",
+        "<title>",
+        "</title>"
+      ]
+    },
+    {
+      "id": "entities",
+      "covers": [
+        "character references decode to text"
+      ],
+      "markdown": "&lt;script&gt;alert(1)&lt;/script&gt; &amp; caf&eacute; *done*",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "<script>alert(1)</script> & café ",
+          [
+            "em",
+            "done"
+          ]
+        ]
+      ],
+      "words": [
+        "<script>alert(1)</script>",
+        "&",
+        "café",
+        "done"
+      ]
+    },
+    {
+      "id": "removed-javascript",
+      "covers": [
+        "javascript address removed",
+        "mixed-case scheme removed"
+      ],
+      "markdown": "[first](javascript:zzqv_js(1)) and [second](JaVaScRiPt:zzqv_mixed(1))",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          [
+            "span.rich-link",
+            "first",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " and ",
+          [
+            "span.rich-link",
+            "second",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "first",
+        "(address",
+        "removed)",
+        "and",
+        "second",
+        "(address",
+        "removed)"
+      ],
+      "removed": [
+        "zzqv",
+        "javascript"
+      ]
+    },
+    {
+      "id": "removed-disguised",
+      "covers": [
+        "zero-width, entity, percent, tab and newline disguised schemes"
+      ],
+      "markdown": "[a](java&#x200B;script:zzqv_zw(1)) [b](&#106;avascript:zzqv_ent(1)) [c](%6Aavascript:zzqv_pct(1)) [d](<java\tscript:zzqv_tab(1)>) [e](java&#10;script:zzqv_nl(1))",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          [
+            "span.rich-link",
+            "a",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " ",
+          [
+            "span.rich-link",
+            "b",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " ",
+          [
+            "span.rich-link",
+            "c",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " ",
+          [
+            "span.rich-link",
+            "d",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " ",
+          [
+            "span.rich-link",
+            "e",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "a",
+        "b",
+        "c",
+        "d",
+        "e"
+      ],
+      "removed": [
+        "zzqv",
+        "script:",
+        "%6A"
+      ]
+    },
+    {
+      "id": "removed-other-schemes",
+      "covers": [
+        "data, vbscript, file, network-path, ftp, blob and drive addresses removed"
+      ],
+      "markdown": "[a](data:text/html;base64,zzqvZGF0YQ==) [b](vbscript:zzqv_vb) [c](file:///zzqv/file) [d](//zzqv-net.invalid/a) [e](ftp://zzqv-ftp.invalid/x) [f](blob:https://zzqv-blob.invalid/1) [g](C:\\zzqv\\drive)",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          [
+            "span.rich-link",
+            "a",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " ",
+          [
+            "span.rich-link",
+            "b",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " ",
+          [
+            "span.rich-link",
+            "c",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " ",
+          [
+            "span.rich-link",
+            "d",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " ",
+          [
+            "span.rich-link",
+            "e",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " ",
+          [
+            "span.rich-link",
+            "f",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " ",
+          [
+            "span.rich-link",
+            "g",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f",
+        "g"
+      ],
+      "removed": [
+        "zzqv",
+        "data:",
+        "vbscript",
+        "file:",
+        "ftp:",
+        "blob:"
+      ]
+    },
+    {
+      "id": "removed-disguised-hosts",
+      "covers": [
+        "hosts a browser would rewrite are removed"
+      ],
+      "markdown": "[a](https:zzqv-noslash.invalid) [b](https://zzqv@127.0.0.1:47619/vp-s2-corpus/userinfo) [c](https://127.1:47619/zzqv) [d](https://0x7f.0.0.1:47619/zzqv) [e](https://127.0.0.1:047619/zzqv) [f](https://ｚｚｑｖ.invalid/) [g](https://zzqv%2Einvalid/)",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          [
+            "span.rich-link",
+            "a",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " ",
+          [
+            "span.rich-link",
+            "b",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " ",
+          [
+            "span.rich-link",
+            "c",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " ",
+          [
+            "span.rich-link",
+            "d",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " ",
+          [
+            "span.rich-link",
+            "e",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " ",
+          [
+            "span.rich-link",
+            "f",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " ",
+          [
+            "span.rich-link",
+            "g",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "f",
+        "g"
+      ],
+      "removed": [
+        "zzqv",
+        "ｚｚｑｖ",
+        "userinfo",
+        "127.1:",
+        "0x7f"
+      ]
+    },
+    {
+      "id": "ipv6-hosts",
+      "covers": [
+        "a canonical IPv6 host is kept",
+        "a non-canonical IPv6 host is removed"
+      ],
+      "markdown": "A [canonical](https://[::1]:47619/vp-s2-corpus/ipv6) host and a [spelled out](https://[0:0:0:0:0:0:0:1]:47619/zzqv) one",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "A ",
+          [
+            "span.rich-link",
+            "canonical",
+            [
+              "span.rich-link-address",
+              " (https://[::1]:47619/vp-s2-corpus/ipv6)"
+            ]
+          ],
+          " host and a ",
+          [
+            "span.rich-link",
+            "spelled out",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " one"
+        ]
+      ],
+      "words": [
+        "A",
+        "canonical",
+        "(https://[::1]:47619/vp-s2-corpus/ipv6)",
+        "host",
+        "and",
+        "a",
+        "spelled",
+        "out",
+        "(address",
+        "removed)",
+        "one"
+      ],
+      "removed": [
+        "zzqv",
+        "0:0:0"
+      ]
+    },
+    {
+      "id": "internationalized-name",
+      "covers": [
+        "an internationalized host name is removed"
+      ],
+      "markdown": "An [international name](https://bücher-zzqv.invalid/page) is removed",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "An ",
+          [
+            "span.rich-link",
+            "international name",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " is removed"
+        ]
+      ],
+      "words": [
+        "An",
+        "international",
+        "name",
+        "(address",
+        "removed)",
+        "is",
+        "removed"
+      ],
+      "removed": [
+        "zzqv",
+        "bücher"
+      ]
+    },
+    {
+      "id": "removed-autolink-and-reference",
+      "covers": [
+        "removed autolink keeps no text",
+        "removed reference definition"
+      ],
+      "markdown": "<javascript:zzqv_auto(1)> then [ref][bad]\n\n[bad]: javascript:zzqv_ref(1)\n",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          [
+            "span.rich-link",
+            [
+              "span.rich-link-address",
+              "(address removed)"
+            ]
+          ],
+          " then ",
+          [
+            "span.rich-link",
+            "ref",
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ]
+        ]
+      ],
+      "words": [
+        "(address",
+        "removed)",
+        "then",
+        "ref",
+        "(address",
+        "removed)"
+      ],
+      "removed": [
+        "zzqv",
+        "javascript"
+      ]
+    },
+    {
+      "id": "removed-link-keeps-its-text",
+      "covers": [
+        "removed link keeps its own formatted text"
+      ],
+      "markdown": "see [the *docs*](javascript:zzqv_text(1)) now",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "see ",
+          [
+            "span.rich-link",
+            "the ",
+            [
+              "em",
+              "docs"
+            ],
+            [
+              "span.rich-link-address",
+              " (address removed)"
+            ]
+          ],
+          " now"
+        ]
+      ],
+      "words": [
+        "see",
+        "the",
+        "docs",
+        "(address",
+        "removed)",
+        "now"
+      ],
+      "removed": [
+        "zzqv",
+        "javascript"
+      ]
+    },
+    {
+      "id": "limit-nesting",
+      "covers": [
+        "nesting past the limit falls back to plain text"
+      ],
+      "markdown": {
+        "repeat": "> ",
+        "times": 40,
+        "after": "deep"
+      },
+      "view": "plain",
+      "plain": {
+        "repeat": "> ",
+        "times": 40,
+        "after": "deep"
+      },
+      "words": [
+        "deep"
+      ]
+    },
+    {
+      "id": "limit-nodes",
+      "covers": [
+        "node count past the limit falls back to plain text"
+      ],
+      "markdown": {
+        "repeat": "a\n",
+        "times": 10001
+      },
+      "view": "plain",
+      "plain": {
+        "repeat": "a",
+        "times": 10001
+      },
+      "words": [
+        {
+          "repeat": "a",
+          "times": 10001
+        }
+      ]
+    },
+    {
+      "id": "limit-message-nodes",
+      "covers": [
+        "a message the core formats but holding more than the panel's 5,000 nodes for one message is shown as plain text (S11)"
+      ],
+      "markdown": {
+        "repeat": "a\n",
+        "times": 2600
+      },
+      "view": "plain",
+      "plain": {
+        "repeat": "a",
+        "times": 2600
+      },
+      "words": [
+        {
+          "repeat": "a",
+          "times": 2600
+        }
+      ]
+    },
+    {
+      "id": "blank-definition-only",
+      "covers": [
+        "a message whose Markdown shows nothing renders its original text"
+      ],
+      "markdown": "[orphan]: https://127.0.0.1:47619/vp-s2-corpus/orphan",
+      "view": "plain",
+      "plain": "[orphan]: https://127.0.0.1:47619/vp-s2-corpus/orphan",
+      "words": [
+        "[orphan]:",
+        "https://127.0.0.1:47619/vp-s2-corpus/orphan"
+      ]
+    },
+    {
+      "id": "empty-links-only",
+      "covers": [
+        "a message made only of links with neither a visible label nor an address shows its original text (S11)"
+      ],
+      "markdown": "[]() [ ]( )",
+      "view": "plain",
+      "plain": "[]() [ ]( )",
+      "words": [
+        "[]()",
+        "[",
+        "](",
+        ")"
+      ]
+    },
+    {
+      "id": "empty-link-among-text",
+      "covers": [
+        "a link with neither a visible label nor an address shows nothing, and the text around it stays formatted (S11)"
+      ],
+      "markdown": "before []() after",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "before  after"
+        ]
+      ],
+      "words": [
+        "before",
+        "after"
+      ]
+    },
+    {
+      "id": "unformatted-text",
+      "covers": [
+        "a message with nothing to format renders as plain text"
+      ],
+      "markdown": "Just plain words and nothing to format",
+      "view": "plain",
+      "plain": "Just plain words and nothing to format",
+      "words": [
+        "Just",
+        "plain",
+        "words",
+        "and",
+        "nothing",
+        "to",
+        "format"
+      ]
+    },
+    {
+      "id": "control-and-format-characters",
+      "covers": [
+        "control and format characters stripped"
+      ],
+      "markdown": "te​xt with ‮controls\u0007 `co‍de` and ⁦isolates⁩",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "text with controls ",
+          [
+            "code.rich-inline-code",
+            "code"
+          ],
+          " and isolates"
+        ]
+      ],
+      "words": [
+        "text",
+        "with",
+        "controls",
+        "code",
+        "and",
+        "isolates"
+      ]
+    },
+    {
+      "id": "extensions-stay-literal",
+      "covers": [
+        "strikethrough, subscript, math and wiki links stay literal"
+      ],
+      "markdown": "**Literal:** ~~struck~~ H~2~O $x^2$ [[Wiki Page]] a -- b",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          [
+            "strong",
+            "Literal:"
+          ],
+          " ~~struck~~ H~2~O $x^2$ [[Wiki Page]] a -- b"
+        ]
+      ],
+      "words": [
+        "Literal:",
+        "~~struck~~",
+        "H~2~O",
+        "$x^2$",
+        "[[Wiki",
+        "Page]]",
+        "a",
+        "--",
+        "b"
+      ]
+    },
+    {
+      "id": "task-list-and-footnote-stay-literal",
+      "covers": [
+        "task list and footnote markup stay literal"
+      ],
+      "markdown": "- [ ] todo\n- [x] done\n\nNote[^1].\n\n[^1]: The note.\n",
+      "view": "rich",
+      "blocks": [
+        [
+          "ul.rich-list",
+          [
+            "li",
+            [
+              "p",
+              "[ ] todo"
+            ]
+          ],
+          [
+            "li",
+            [
+              "p",
+              "[x] done"
+            ]
+          ]
+        ],
+        [
+          "p",
+          "Note[^1]."
+        ],
+        [
+          "p",
+          "[^1]: The note."
+        ]
+      ],
+      "words": [
+        "[",
+        "]",
+        "todo",
+        "[x]",
+        "done",
+        "Note[^1].",
+        "[^1]:",
+        "The",
+        "note."
+      ]
+    },
+    {
+      "id": "final-mixed",
+      "covers": [
+        "last case: formatted, so the message block ends on a formatted entry"
+      ],
+      "markdown": "Final **case** with a [closing link](https://127.0.0.1:47619/vp-s2-corpus/final) and `code`.",
+      "view": "rich",
+      "blocks": [
+        [
+          "p",
+          "Final ",
+          [
+            "strong",
+            "case"
+          ],
+          " with a ",
+          [
+            "span.rich-link",
+            "closing link",
+            [
+              "span.rich-link-address",
+              " (https://127.0.0.1:47619/vp-s2-corpus/final)"
+            ]
+          ],
+          " and ",
+          [
+            "code.rich-inline-code",
+            "code"
+          ],
+          "."
+        ]
+      ],
+      "words": [
+        "Final",
+        "case",
+        "with",
+        "a",
+        "closing",
+        "link",
+        "(https://127.0.0.1:47619/vp-s2-corpus/final)",
+        "and",
+        "code."
+      ]
+    }
+  ]
+}

@@ -14,6 +14,15 @@
 //! present file naming no known mode is an error (exit status 2), never a
 //! silent fallback.
 //!
+//! The VP-S2 corpus mode (`s2-corpus`) writes nothing and proposes
+//! nothing: it reads [`CORPUS_FILE_NAME`] beside the mode file (the
+//! procedure copies `docs/evidence/VP-001/procedures/vp-s2-corpus.json`
+//! there), and emits each case's Markdown as one assistant text message, in
+//! the corpus's order, with no other line before, between or after them. A
+//! corpus that is missing or cannot be read whole is an error (exit status
+//! 2) before anything is printed. Its manifest names the corpus by the
+//! SHA-256 of the file's bytes and its case ids.
+//!
 //! The run: read the prompt from stdin until it closes, write the mode's
 //! files into the directory `OMNIFRONS_OUTPUT_DIR` names, print one text
 //! message and one `artifact.publish` proposal naming every file by its
@@ -50,6 +59,19 @@ const CHILD_REPORT_FILE_NAME: &str = "vp-s26-child-report.json";
 /// VP-S26 escape mode points its replaced entry at.
 const ESCAPE_TARGET_FILE_NAME: &str = "vp-s26-outside-target.pdf";
 
+/// The file, relative to the working directory, the VP-S2 corpus mode reads
+/// its cases from.
+const CORPUS_FILE_NAME: &str = "vp-s2-corpus.json";
+
+/// The most repetitions a corpus repeat object may ask for.
+const MAX_REPEAT: u64 = 1_000_000;
+
+/// The shell's line assembler cap (`LINE_ASSEMBLER_CAP_BYTES`,
+/// crates/omnifrons-app/src/harness_adapter.rs): a longer stdout line
+/// reaches the panel as truncated raw bytes, not as a message, so a corpus
+/// case whose line would not fit is refused here.
+const LINE_CAP_BYTES: usize = 64 * 1024;
+
 /// The most prompt bytes read: the prompt is not used, so a bounded drain is
 /// enough to let the shell's close of stdin be observed.
 const PROMPT_DRAIN_LIMIT: u64 = 1 << 20;
@@ -85,6 +107,9 @@ enum Mode {
     /// publication: the wrong-root cases the scan, the remedies and the swap
     /// legs act on. Nothing is written into `OMNIFRONS_OUTPUT_DIR`.
     S23WrongRoots,
+    /// VP-S2: write nothing and propose nothing; emit every case of the
+    /// corpus beside the mode file as one assistant text message, in order.
+    S2Corpus,
 }
 
 impl Mode {
@@ -98,14 +123,16 @@ impl Mode {
             Self::S25Publish => "s25-publish",
             Self::S24Publish => "s24-publish",
             Self::S23WrongRoots => "s23-wrong-roots",
+            Self::S2Corpus => "s2-corpus",
         }
     }
 
     /// Whether the run proposes its files for publication: every mode that
     /// writes into the run subdirectory does; the wrong-root mode writes
-    /// outside the outbox and proposes nothing.
+    /// outside the outbox and the corpus mode writes nothing, so neither
+    /// proposes anything.
     const fn proposes(self) -> bool {
-        !matches!(self, Self::S23WrongRoots)
+        !matches!(self, Self::S23WrongRoots | Self::S2Corpus)
     }
 }
 
@@ -119,6 +146,7 @@ fn parse_mode(text: &str) -> Option<Mode> {
         "s25-publish" => Some(Mode::S25Publish),
         "s24-publish" => Some(Mode::S24Publish),
         "s23-wrong-roots" => Some(Mode::S23WrongRoots),
+        "s2-corpus" => Some(Mode::S2Corpus),
         _ => None,
     }
 }
@@ -166,7 +194,9 @@ fn plan(mode: Mode) -> Vec<OutboxFile> {
                 "reserved-stem-at-the-cap",
             ),
         ],
-        Mode::S26Report => Vec::new(),
+        // Neither writes into the run subdirectory: the report mode writes
+        // its report beside the mode file, the corpus mode writes nothing.
+        Mode::S26Report | Mode::S2Corpus => Vec::new(),
         Mode::S26Publish => vec![pdf_file("note.pdf", "s26-note")],
         Mode::S26Escape => vec![
             pdf_file("ok.pdf", "s26-ok"),
@@ -192,6 +222,104 @@ fn plan(mode: Mode) -> Vec<OutboxFile> {
             pdf_file("docs/decoy.pdf", "s23-decoy"),
         ],
     }
+}
+
+/// The VP-S2 corpus as the fixture emits it: the SHA-256 of the file's
+/// bytes, and each case's id and stream-json message line, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Corpus {
+    sha256: String,
+    cases: Vec<(String, String)>,
+}
+
+/// A corpus text: a string, or `{repeat, times, before?, after?}` standing
+/// for `before + repeat * times + after`; `None` for anything else,
+/// including more than [`MAX_REPEAT`] repetitions.
+fn expand_text(value: &serde_json::Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return Some(text.to_string());
+    }
+    let object = value.as_object()?;
+    let repeat = object.get("repeat")?.as_str()?;
+    let times = object
+        .get("times")?
+        .as_u64()
+        .filter(|&times| times <= MAX_REPEAT)?;
+    let part = |key: &str| match object.get(key) {
+        None => Some(""),
+        Some(value) => value.as_str(),
+    };
+    Some(format!(
+        "{}{}{}",
+        part("before")?,
+        repeat.repeat(usize::try_from(times).ok()?),
+        part("after")?
+    ))
+}
+
+/// One assistant text message, as one stream-json line.
+fn message_line(text: &str) -> String {
+    serde_json::json!({
+        "type": "assistant",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+    })
+    .to_string()
+}
+
+/// The corpus in `bytes`: a non-empty `cases` array whose every case has a
+/// unique, non-empty string `id` and a `markdown` text whose message line
+/// fits the shell's line cap. Any other shape is an error naming the first
+/// problem, so nothing is emitted from a corpus read in part.
+fn parse_corpus(bytes: &[u8]) -> Result<Corpus, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| format!("{CORPUS_FILE_NAME} is not JSON"))?;
+    let cases = value
+        .get("cases")
+        .and_then(serde_json::Value::as_array)
+        .filter(|cases| !cases.is_empty())
+        .ok_or_else(|| format!("{CORPUS_FILE_NAME} has no cases"))?;
+    let mut parsed: Vec<(String, String)> = Vec::with_capacity(cases.len());
+    for (index, case) in cases.iter().enumerate() {
+        let id = case
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| format!("case {index} has no id"))?;
+        if parsed.iter().any(|(seen, _)| seen == id) {
+            return Err(format!("case {index} repeats an id"));
+        }
+        let markdown = case
+            .get("markdown")
+            .and_then(expand_text)
+            .ok_or_else(|| format!("case {index} has no Markdown text"))?;
+        let line = message_line(&markdown);
+        if line.len() >= LINE_CAP_BYTES {
+            return Err(format!("case {index} does not fit one line"));
+        }
+        parsed.push((id.to_string(), line));
+    }
+    Ok(Corpus {
+        sha256: sha256_hex(bytes),
+        cases: parsed,
+    })
+}
+
+/// The corpus beside the mode file in `dir`.
+fn corpus_from_dir(dir: &Path) -> Result<Corpus, String> {
+    let bytes = std::fs::read(dir.join(CORPUS_FILE_NAME))
+        .map_err(|error| format!("{CORPUS_FILE_NAME} unreadable: {}", error.kind()))?;
+    parse_corpus(&bytes)
+}
+
+/// The `--manifest` document of the corpus mode: no files, and the corpus by
+/// digest and case ids.
+fn corpus_manifest_json(corpus: &Corpus) -> serde_json::Value {
+    let ids: Vec<&str> = corpus.cases.iter().map(|(id, _)| id.as_str()).collect();
+    serde_json::json!({
+        "mode": Mode::S2Corpus.as_str(),
+        "files": [],
+        "corpus": {"sha256": corpus.sha256, "cases": ids.len(), "ids": ids},
+    })
 }
 
 /// Lowercase hex SHA-256 of `bytes`.
@@ -364,6 +492,21 @@ fn symlink_to(_target: &Path, _link: &Path) -> std::io::Result<()> {
     ))
 }
 
+/// The corpus mode's run: drain the prompt, then one line per case, in
+/// order, and nothing else.
+fn emit_corpus(corpus: &Corpus) {
+    let mut prompt = Vec::new();
+    // The prompt is not used; a read error only ends the drain.
+    let _ = std::io::stdin()
+        .take(PROMPT_DRAIN_LIMIT)
+        .read_to_end(&mut prompt);
+    let mut stdout = std::io::stdout().lock();
+    for (_, line) in &corpus.cases {
+        writeln!(stdout, "{line}").expect("stdout must accept the message");
+    }
+    stdout.flush().expect("stdout must flush");
+}
+
 fn fail(message: &str) -> ! {
     eprintln!("vp-outbox-agent: {message}");
     std::process::exit(2);
@@ -373,7 +516,17 @@ fn main() {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mode = mode_from_dir(&cwd).unwrap_or_else(|message| fail(&message));
     let files = plan(mode);
-    if std::env::args().nth(1).as_deref() == Some("--manifest") {
+    let manifest_requested = std::env::args().nth(1).as_deref() == Some("--manifest");
+    if mode == Mode::S2Corpus {
+        let corpus = corpus_from_dir(&cwd).unwrap_or_else(|message| fail(&message));
+        if manifest_requested {
+            println!("{}", corpus_manifest_json(&corpus));
+        } else {
+            emit_corpus(&corpus);
+        }
+        return;
+    }
+    if manifest_requested {
         println!("{}", manifest_json(mode, &files));
         return;
     }
@@ -575,6 +728,33 @@ mod tests {
         for mode in [Mode::S26Report, Mode::S26Publish, Mode::S26Escape] {
             assert_eq!(parse_mode(mode.as_str()), Some(mode), "round trip");
         }
+    }
+
+    #[test]
+    fn the_s2_mode_name_parses_writes_nothing_and_proposes_nothing() {
+        assert_eq!(parse_mode("s2-corpus\n"), Some(Mode::S2Corpus));
+        assert_eq!(parse_mode(Mode::S2Corpus.as_str()), Some(Mode::S2Corpus));
+        assert!(plan(Mode::S2Corpus).is_empty());
+        assert!(!Mode::S2Corpus.proposes());
+    }
+
+    #[test]
+    fn a_corpus_text_is_a_string_or_a_bounded_repeat() {
+        use super::expand_text;
+        assert_eq!(expand_text(&serde_json::json!("a")), Some("a".to_string()));
+        assert_eq!(
+            expand_text(&serde_json::json!({"repeat": "ab", "times": 2, "after": "!"})),
+            Some("abab!".to_string())
+        );
+        assert_eq!(
+            expand_text(&serde_json::json!({"repeat": "a", "times": 1_000_001})),
+            None
+        );
+        assert_eq!(
+            expand_text(&serde_json::json!({"repeat": "a", "times": 1, "after": 3})),
+            None
+        );
+        assert_eq!(expand_text(&serde_json::json!(3)), None);
     }
 
     #[test]
