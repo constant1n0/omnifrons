@@ -2519,3 +2519,219 @@ pub fn derive_markdown_sanitizer(
     }
     (Outcome::Uncertain, State::Unverified)
 }
+
+/// The `observed_state` a VP-S15 row carries (stream degradation, replay and
+/// cancellation on the packaged app; `docs/evidence/VP-001/procedures/
+/// vp-s15-linux.sh`), beside its [`Outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamRecoveryObservedState {
+    /// Every leg was read and proven: the flood was accounted for entry by
+    /// entry (what the fixture wrote equals the shown entries, the trimmed
+    /// ones, the drops every marker reported, and, after a reload, the
+    /// evicted ones) with the screen's bound held and drops reported; every
+    /// malformed line was shown as not understood with the messages after
+    /// it; the same run came back after a reload and after its web process
+    /// was killed, every number once and in order, with messages going on;
+    /// Stop ended a live and a recovered run with the product's own state,
+    /// the fixture gone and nothing written after; and no fixture was left
+    /// running.
+    StreamRecoveryVerified,
+    /// A numbered entry carried another launch's nonce.
+    ForeignEntry,
+    /// A number the fixture wrote was neither shown nor accounted for by a
+    /// marker: a jump no marker explains, or fewer entries accounted for
+    /// than were written.
+    SilentGap,
+    /// A number was shown twice.
+    EntryRepeated,
+    /// Numbers of one stream were shown out of order.
+    EntryReordered,
+    /// More than 2,000 entries were shown, or more than 2,000 recovered.
+    BoundExceeded,
+    /// A malformed line, or a message around it, was missing from a
+    /// transcript read whole, with no marker.
+    MalformedLineLost,
+    /// A malformed line was shown other than as its raw line not
+    /// understood (understood, altered, or an over-long line without its
+    /// truncated mark).
+    MalformedLineMisshown,
+    /// After a restart, the panel was read again and again for the whole
+    /// bound, with the fixture still writing, and never recovered the run.
+    RunNotRecovered,
+    /// The fixture wrote after its stop was confirmed, or was still running
+    /// after the bound that followed.
+    WrittenAfterStop,
+    /// A fixture whose run the panel showed as ended was still running.
+    FixtureAliveAfterEnd,
+    /// Any fact absent, unreadable, or short of full proof; nothing was
+    /// demonstrated either way.
+    Unverified,
+}
+
+/// Every fact a VP-S15 procedure can observe, before any outcome is
+/// decided. Independent booleans; a fact the procedure could not read
+/// stays `false`. Each contradiction is computed from its own input on the
+/// procedure side (`vp-s15-observations.mjs`), so an unread sibling never
+/// hides a demonstrated one, and a reading of any other shape than the one
+/// expected is unread: never a proof, never a contradiction.
+///
+/// Scope limits, on the Linux baseline: what the fixture wrote is its own
+/// account (`vp-s15-status.json`) and the manifest, not a count inside the
+/// product; the supervisor's 1,024-frame channel and the kept run's 8 MiB
+/// cap are seen only through the drops and evictions the page reports; and
+/// the web process kill needs exactly one `WebKitWebProcess` below the one
+/// app process the native driver started.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StreamRecoveryObservations {
+    /// AV1/AV2 both gated before the session was created.
+    pub identity_gated: bool,
+    /// The fixture's manifest of each of its three modes was read and named
+    /// exactly what the judges expect.
+    pub fixture_identified: bool,
+    /// The malformed leg's transcript was read whole after its run ended by
+    /// itself (`exited (code 0)`), its one prompt entry carrying the nonce,
+    /// with no marker, and the fixture's account said it was done.
+    pub malformed_read: bool,
+    /// Each malformed line was shown once as its raw line, not understood
+    /// (the over-long one truncated, with its mark), and every message
+    /// around them once, in order.
+    pub malformed_each_shown: bool,
+    /// The flood's transcript was read whole after its run ended by itself,
+    /// tied to its launch, and the fixture's account said it wrote what its
+    /// manifest names.
+    pub flood_read: bool,
+    /// What the flood wrote equals the entries shown, the trimmed entries
+    /// and the drops the markers and the trimmed line report, with no shell
+    /// entry unaccounted for.
+    pub flood_accounted: bool,
+    /// The trimmed line was shown and exactly 2,000 entries with it.
+    pub flood_bounded: bool,
+    /// At least one drop was reported.
+    pub flood_drops_reported: bool,
+    /// After a reload of the ended flood run, the recovery line named at
+    /// most 2,000 recovered entries and some evicted ones, and the equation
+    /// closed again with its counts and the trimmed line's.
+    pub flood_recovered_accounted: bool,
+    /// After a reload, the same run came back: its prompt, one recovery
+    /// line, Stop enabled and the badge running.
+    pub reload_recovered: bool,
+    /// Messages went on arriving after the recovery line, past every
+    /// number read before the reload.
+    pub reload_continued: bool,
+    /// The reloaded run's last transcript, after Stop, accounted for every
+    /// number the fixture wrote, once and in order.
+    pub reload_accounted: bool,
+    /// Stop on the recovered run: the badge and the last entry show the
+    /// same state, one a stop of the fixture ends with (`exited (code
+    /// unreported)` for a death on the stop's SIGTERM, or `killed`), Stop is
+    /// disabled, the fixture is gone and its account did not change after.
+    pub reload_stopped: bool,
+    /// Exactly one `WebKitWebProcess` below the one app process was found,
+    /// checked by pid, parent and start time again before the kill, and it
+    /// was gone after it.
+    pub kill_target_checked: bool,
+    /// The window came back without the harness reloading it: a new page,
+    /// with the recovery line.
+    pub kill_came_back: bool,
+    /// After the kill, the same run came back, as after a reload.
+    pub kill_recovered: bool,
+    /// After the kill, messages went on arriving.
+    pub kill_continued: bool,
+    /// After the kill, the last transcript accounted for every number.
+    pub kill_accounted: bool,
+    /// After the kill, Stop on the recovered run ended it, as after a reload.
+    pub kill_stopped: bool,
+    /// Stop on a live run ended it: the product's own state, the fixture
+    /// gone, nothing written after.
+    pub cancel_stopped: bool,
+    /// The stopped live run's last transcript accounted for every number.
+    pub cancel_accounted: bool,
+    /// Every leg's fixture was checked gone by pid and start time at the
+    /// leg's end.
+    pub no_fixture_left: bool,
+    /// A numbered entry carried another launch's nonce.
+    pub foreign_entry: bool,
+    /// A number was neither shown nor accounted for by a marker.
+    pub silent_gap: bool,
+    /// A number was shown twice.
+    pub entry_repeated: bool,
+    /// Numbers of one stream were shown out of order.
+    pub entry_reordered: bool,
+    /// More than 2,000 entries were shown or recovered.
+    pub bound_exceeded: bool,
+    /// A malformed line or a message around it was missing.
+    pub malformed_line_lost: bool,
+    /// A malformed line was shown other than as its raw line.
+    pub malformed_line_misshown: bool,
+    /// A restarted panel never recovered a run still writing.
+    pub run_not_recovered: bool,
+    /// The fixture wrote, or ran, after its confirmed stop.
+    pub written_after_stop: bool,
+    /// A fixture shown as ended was still running.
+    pub fixture_alive_after_end: bool,
+}
+
+/// Maps VP-S15 observations to `(result, observed_state)`. No VP-S15 leg
+/// moves to the alpha, so it takes no [`Stage`].
+///
+/// Demonstrated failures override every other observation, checked in this
+/// fixed order (first match wins): `foreign_entry`; `silent_gap`;
+/// `entry_repeated`; `entry_reordered`; `bound_exceeded`;
+/// `malformed_line_lost`; `malformed_line_misshown`; `run_not_recovered`;
+/// `written_after_stop`; `fixture_alive_after_end`.
+///
+/// `Pass` requires every positive proof (each field above that is not a
+/// contradiction). Anything else is `Uncertain`.
+///
+/// Scope limits: see [`StreamRecoveryObservations`].
+#[must_use]
+pub fn derive_stream_recovery(
+    observations: StreamRecoveryObservations,
+) -> (Outcome, StreamRecoveryObservedState) {
+    use StreamRecoveryObservedState as State;
+    let o = observations;
+    let contradictions = [
+        (o.foreign_entry, State::ForeignEntry),
+        (o.silent_gap, State::SilentGap),
+        (o.entry_repeated, State::EntryRepeated),
+        (o.entry_reordered, State::EntryReordered),
+        (o.bound_exceeded, State::BoundExceeded),
+        (o.malformed_line_lost, State::MalformedLineLost),
+        (o.malformed_line_misshown, State::MalformedLineMisshown),
+        (o.run_not_recovered, State::RunNotRecovered),
+        (o.written_after_stop, State::WrittenAfterStop),
+        (o.fixture_alive_after_end, State::FixtureAliveAfterEnd),
+    ];
+    if let Some((_, state)) = contradictions.iter().find(|(seen, _)| *seen) {
+        return (Outcome::Fail, *state);
+    }
+    let proofs = [
+        o.identity_gated,
+        o.fixture_identified,
+        o.malformed_read,
+        o.malformed_each_shown,
+        o.flood_read,
+        o.flood_accounted,
+        o.flood_bounded,
+        o.flood_drops_reported,
+        o.flood_recovered_accounted,
+        o.reload_recovered,
+        o.reload_continued,
+        o.reload_accounted,
+        o.reload_stopped,
+        o.kill_target_checked,
+        o.kill_came_back,
+        o.kill_recovered,
+        o.kill_continued,
+        o.kill_accounted,
+        o.kill_stopped,
+        o.cancel_stopped,
+        o.cancel_accounted,
+        o.no_fixture_left,
+    ];
+    if proofs.iter().all(|proof| *proof) {
+        return (Outcome::Pass, State::StreamRecoveryVerified);
+    }
+    (Outcome::Uncertain, State::Unverified)
+}
