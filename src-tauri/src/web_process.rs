@@ -10,9 +10,17 @@
 //! with a native dialog, since the page that would show a message is gone.
 //! A termination asked for through `WebKit`'s own API is left alone.
 //!
-//! The signal handler does no blocking work and never lets a panic cross
-//! the FFI boundary. Its log line names the reason and the decision only:
-//! never a URL, a prompt or a frame.
+//! [`recovery`] is pure too: until a load has been committed once, a reload
+//! loads the address the window had when it was watched instead, since
+//! `WebKit` has no address to reload after a web process that died before
+//! its first commit (the window would stay blank). Commits are followed
+//! with the `load-changed` signal.
+//!
+//! The signal handler never lets a panic cross the FFI boundary. It acts
+//! first and then writes one short line to the device log, on the GTK main
+//! thread as every other main-thread log does, and waits for nothing else.
+//! The line names the reason and the action only: never a URL, a prompt or
+//! a frame.
 
 use std::time::{Duration, Instant};
 
@@ -23,8 +31,8 @@ pub(crate) const RELOAD_WINDOW: Duration = Duration::from_secs(60);
 
 /// The native message shown once when the window is not reloaded again.
 pub(crate) const GIVE_UP_MESSAGE: &str = "The Omnifrons window stopped responding several \
-times, so it will not be reloaded again. An agent that is running goes on until Omnifrons \
-is closed. To use the window again, close Omnifrons and open it again.";
+times, so it will not be reloaded again. An agent that is running goes on working. To use \
+the window again, close Omnifrons and open it again.";
 
 /// Why the web process ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,16 +72,6 @@ pub(crate) enum Decision {
     Reload,
     GiveUp,
     Leave,
-}
-
-impl Decision {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Reload => "reload",
-            Self::GiveUp => "give-up",
-            Self::Leave => "leave",
-        }
-    }
 }
 
 /// Reload or give up, given the reason and the times of the earlier
@@ -119,6 +117,38 @@ impl RestartGuard {
     }
 }
 
+/// How a decision is carried out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Action {
+    Reload,
+    /// Load the address the window had when it was watched.
+    LoadFirstAddress,
+    GiveUp,
+    Leave,
+}
+
+impl Action {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Reload => "reload",
+            Self::LoadFirstAddress => "load-first-address",
+            Self::GiveUp => "give-up",
+            Self::Leave => "leave",
+        }
+    }
+}
+
+/// Carries out `decision`, knowing whether a load was ever committed and
+/// whether the window's own address was known.
+pub(crate) fn recovery(decision: Decision, committed: bool, has_address: bool) -> Action {
+    match decision {
+        Decision::Reload if !committed && has_address => Action::LoadFirstAddress,
+        Decision::Reload => Action::Reload,
+        Decision::GiveUp => Action::GiveUp,
+        Decision::Leave => Action::Leave,
+    }
+}
+
 /// Watches the main window's web process. A missing window is logged and
 /// left alone.
 pub(crate) fn watch_main_window(app: &tauri::App) -> tauri::Result<()> {
@@ -130,20 +160,42 @@ pub(crate) fn watch_main_window(app: &tauri::App) -> tauri::Result<()> {
     let handle = app.handle().clone();
     window.with_webview(move |platform| {
         use webkit2gtk::WebViewExt as _;
+        let webview = platform.inner();
+        // While the first load is pending this already reads the app's own
+        // address (`tauri://localhost`).
+        let first_address = webview
+            .uri()
+            .map(|uri| uri.to_string())
+            .filter(|uri| !uri.is_empty());
+        let committed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = std::rc::Rc::clone(&committed);
+        webview.connect_load_changed(move |_, event| {
+            if event == webkit2gtk::LoadEvent::Committed {
+                seen.set(true);
+            }
+        });
         let guard = std::cell::RefCell::new(RestartGuard::default());
-        platform
-            .inner()
-            .connect_web_process_terminated(move |webview, reason| {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    on_terminated(&guard, webview, reason, &handle);
-                }));
-            });
+        webview.connect_web_process_terminated(move |webview, reason| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                on_terminated(
+                    &guard,
+                    committed.get(),
+                    first_address.as_deref(),
+                    webview,
+                    reason,
+                    &handle,
+                );
+            }));
+        });
     })
 }
 
-/// The signal handler's body, run on the GTK main thread: no blocking work.
+/// The signal handler's body, run on the GTK main thread: it acts, then
+/// writes one short log line, and waits for nothing else.
 fn on_terminated(
     guard: &std::cell::RefCell<RestartGuard>,
+    committed: bool,
+    first_address: Option<&str>,
     webview: &webkit2gtk::WebView,
     reason: webkit2gtk::WebProcessTerminationReason,
     handle: &tauri::AppHandle,
@@ -155,23 +207,26 @@ fn on_terminated(
         return;
     };
     let decision = guard.on_termination(termination, Instant::now());
+    // Released before acting: a reload can emit this signal again, nested.
     drop(guard);
-    tracing::warn!(
-        reason = termination.as_str(),
-        decision = decision.as_str(),
-        "the main window's web process ended"
-    );
-    match decision {
-        Decision::Reload => webview.reload(),
+    let action = recovery(decision, committed, first_address.is_some());
+    match (action, first_address) {
+        (Action::LoadFirstAddress, Some(address)) => webview.load_uri(address),
+        (Action::Reload | Action::LoadFirstAddress, _) => webview.reload(),
         // `show` posts to the event loop and waits on its own thread.
-        Decision::GiveUp => handle
+        (Action::GiveUp, _) => handle
             .dialog()
             .message(GIVE_UP_MESSAGE)
             .title("Omnifrons")
             .kind(tauri_plugin_dialog::MessageDialogKind::Warning)
             .show(|_| {}),
-        Decision::Leave => {}
+        (Action::Leave, _) => {}
     }
+    tracing::warn!(
+        reason = termination.as_str(),
+        decision = action.as_str(),
+        "the main window's web process ended"
+    );
 }
 
 #[cfg(test)]
@@ -288,11 +343,68 @@ mod tests {
     }
 
     #[test]
-    fn the_message_says_what_happened_what_goes_on_and_the_way_out() {
-        assert!(GIVE_UP_MESSAGE.contains("stopped responding several times"));
-        assert!(
-            GIVE_UP_MESSAGE.contains("An agent that is running goes on until Omnifrons is closed")
+    fn rolling_window_does_not_reset_the_whole_batch() {
+        let base = Instant::now();
+        let ns = |n: u64| base + Duration::from_nanos(n);
+        let mut guard = RestartGuard::default();
+        let steps = [
+            (Termination::Crashed, 0, Decision::Reload),
+            (Termination::ExceededMemory, 1, Decision::Reload),
+            (Termination::Unknown, 2, Decision::Reload),
+            (Termination::ByOurApi, 59_999_999_999, Decision::Leave),
+            (Termination::Unknown, 60_000_000_000, Decision::Reload),
+            (Termination::ByOurApi, 60_000_000_000, Decision::Leave),
+            (
+                Termination::ExceededMemory,
+                60_000_000_000,
+                Decision::GiveUp,
+            ),
+            (Termination::Crashed, 180_000_000_000, Decision::Leave),
+        ];
+        for (reason, at_ns, expected) in steps {
+            assert_eq!(guard.on_termination(reason, ns(at_ns)), expected, "{at_ns}");
+            assert!(guard.reloads.len() <= MAX_RELOADS_IN_WINDOW);
+        }
+    }
+
+    #[test]
+    fn before_the_first_commit_a_reload_loads_the_window_s_own_address() {
+        assert_eq!(
+            recovery(Decision::Reload, false, true),
+            Action::LoadFirstAddress
         );
-        assert!(GIVE_UP_MESSAGE.contains("close Omnifrons and open it again"));
+    }
+
+    #[test]
+    fn after_a_commit_or_without_an_address_a_reload_reloads() {
+        assert_eq!(recovery(Decision::Reload, true, true), Action::Reload);
+        assert_eq!(recovery(Decision::Reload, true, false), Action::Reload);
+        assert_eq!(recovery(Decision::Reload, false, false), Action::Reload);
+    }
+
+    #[test]
+    fn giving_up_and_leaving_do_not_depend_on_the_commit() {
+        for committed in [false, true] {
+            for has_address in [false, true] {
+                assert_eq!(
+                    recovery(Decision::GiveUp, committed, has_address),
+                    Action::GiveUp
+                );
+                assert_eq!(
+                    recovery(Decision::Leave, committed, has_address),
+                    Action::Leave
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_message_is_exactly_the_approved_text() {
+        assert_eq!(
+            GIVE_UP_MESSAGE,
+            "The Omnifrons window stopped responding several times, so it will not be \
+             reloaded again. An agent that is running goes on working. To use the window \
+             again, close Omnifrons and open it again."
+        );
     }
 }
