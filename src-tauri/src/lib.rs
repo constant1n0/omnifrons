@@ -360,9 +360,12 @@ impl close_guard::SupervisedRuns for ShellRuns {
         self.runs.wait_logged(timeout)
     }
 
-    /// The supervisor's shutdown: the last step of every exit.
+    /// The supervisor's shutdown, then the device log's final flush, at
+    /// most [`device_log::FINAL_FLUSH`]: the last step of every exit. No
+    /// step before it waits for the log (`crate::device_log`).
     fn shut_down(&self) {
         self.supervisor.shutdown();
+        device_log::flush_within(device_log::FINAL_FLUSH);
     }
 }
 
@@ -391,6 +394,8 @@ fn install_panic_hook() {
                     panic_message,
                     "panic"
                 );
+                // On disk before the panic unwinds, unless the file stalls.
+                device_log::flush_within(device_log::FINAL_FLUSH);
             },
             || previous(info),
         );
