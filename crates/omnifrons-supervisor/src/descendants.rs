@@ -548,6 +548,15 @@ impl Census {
         (Self::Snapshot(identities), incomplete)
     }
 
+    /// The `(pid, starttime)` pairs this census recorded; none when it is
+    /// unavailable.
+    pub(crate) fn identities(&self) -> &[Identity] {
+        match self {
+            Self::Snapshot(recorded) => recorded,
+            Self::Unavailable(_) => &[],
+        }
+    }
+
     /// Terminate whatever this census recorded that is still running, as
     /// [`Self::settle`] does, without the group check: `true` only when
     /// every recorded process is proven gone. For a stop that adopted
@@ -629,6 +638,41 @@ fn sweep_with(
         (None, true) => Ok(()),
         (None, false) => Err(Unproven::DescendantStillRunning),
     }
+}
+
+/// `SIGKILL` at once every process of `recorded` still running as recorded
+/// (same pid, same start time, not a zombie), re-read just before the
+/// signal, and wait for none of them: the supervisor's shutdown, which must
+/// end what is provably its own before the process exits, within its bound.
+/// Never a process-group signal, and nothing not recorded. Returns how
+/// many were signalled.
+pub(crate) fn kill_recorded(recorded: &[Identity]) -> usize {
+    kill_recorded_with(Path::new(PROC_ROOT), recorded, &mut |pid, signal| {
+        kill(pid, signal)
+    })
+}
+
+fn kill_recorded_with(
+    proc_root: &Path,
+    recorded: &[Identity],
+    send: &mut dyn FnMut(Pid, Signal) -> nix::Result<()>,
+) -> usize {
+    let Ok(survivors) = survivors_in(proc_root, recorded) else {
+        return 0;
+    };
+    let mut signalled = 0;
+    for identity in &survivors {
+        match send(identity.pid, Signal::SIGKILL) {
+            Ok(()) => signalled += 1,
+            Err(Errno::ESRCH) => {}
+            Err(errno) => tracing::warn!(
+                pid = identity.pid.as_raw(),
+                %errno,
+                "SIGKILL of a recorded descendant at shutdown failed"
+            ),
+        }
+    }
+    signalled
 }
 
 /// Poll until nothing recorded is running any more, or [`SWEEP_GRACE`]
