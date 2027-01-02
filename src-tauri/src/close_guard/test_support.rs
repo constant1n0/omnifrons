@@ -196,6 +196,9 @@ impl SupervisedRuns for TrackerGate {
             starting,
         }
     }
+    fn shut_gate(&self) {
+        self.0.shut_gate(|| 0);
+    }
     fn open_gate(&self) {
         self.0.open_gate();
     }

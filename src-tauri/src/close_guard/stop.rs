@@ -14,6 +14,12 @@ pub(crate) trait SupervisedRuns: Clone + Send + Sync + 'static {
     /// Shut the launch gate, so no launch can start, then read what is
     /// live: launches in flight before children. Cheap: main thread.
     fn close_gate(&self) -> Live;
+    /// Shut the launch gate without reading what is live, so a signal never
+    /// waits on the supervisor's tables; by default through
+    /// [`Self::close_gate`].
+    fn shut_gate(&self) {
+        let _ = self.close_gate();
+    }
     /// Open the launch gate again.
     fn open_gate(&self);
     /// The children still running, each checked.
@@ -127,7 +133,7 @@ const fn failure_kind(result: &Result<ProcessTerminalState, SupervisorError>) ->
 
 /// Close the launch gate, stop every live run as a user's Stop does for at
 /// most `budget`, then shut the supervisor down for what is left: the end
-/// of an exit that cannot ask (the runtime's own exit) and of
+/// of an exit that cannot ask (a signal, the runtime's own exit) and of
 /// every exit after a close.
 pub(crate) fn end_runs<S: SupervisedRuns>(runs: &S, budget: Duration) {
     runs.close_gate();
