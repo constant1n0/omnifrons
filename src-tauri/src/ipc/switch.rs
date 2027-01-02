@@ -193,12 +193,22 @@ pub(crate) fn slot_refused(claim: SlotClaim, refusal: SlotRefusal) -> ShellError
         (SlotRefusal::SwitchInProgress, SlotClaim::WorkspaceChange) => {
             "a model switch is in progress; pick a workspace once it has finished"
         }
+        (SlotRefusal::AppClosing, _) => return app_closing(),
         (SlotRefusal::LaunchInFlight, _) => "a run is being launched; switch once it has started",
         (SlotRefusal::WorkspaceChanging, _) => {
             "the active workspace is changing; switch once it is picked"
         }
     };
     ShellError::new(ShellErrorCode::RunActive, message)
+}
+
+/// The refusal of a launch while the application closes: its launch gate
+/// is shut (`RunTracker::shut_gate`). Nothing was started.
+pub(crate) fn app_closing() -> ShellError {
+    ShellError::new(
+        ShellErrorCode::AppClosing,
+        "Omnifrons is closing, so no agent can start now.",
+    )
 }
 
 /// Take the launch slot for one switch step.

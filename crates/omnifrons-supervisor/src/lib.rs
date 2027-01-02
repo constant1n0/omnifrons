@@ -19,6 +19,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use omnifrons_app::harness_adapter::{EnvPlan, LaunchPlan, TransportClass};
@@ -284,7 +285,10 @@ fn record_terminal_order(
 /// run with the same pid is replaced here, and its record must not stay to
 /// evict this run later. Takes `terminal_order` and then `children`, the
 /// documented order, holding the first across the insert so no eviction
-/// can run between the purge and the insert.
+/// can run between the purge and the insert. `finish_spawn` registers
+/// through [`TokioProcessSupervisor::register_or_refuse`], the same steps
+/// with its shutdown check; this one seeds entries for tests.
+#[cfg(all(test, unix))]
 fn insert_spawned(
     children: &Mutex<HashMap<ProcessId, Tracked>>,
     terminal_order: &Mutex<VecDeque<ProcessId>>,
@@ -811,7 +815,7 @@ impl SelfExitReaper {
         let exiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut census = take_census_blocking(self.id).await;
         // Each refresh shares the census it folds itself (`refresh_census`).
-        record_census(&self.recorded, &census);
+        record_census(&self.recorded, &census, self.pacing.census_bound);
         // No walk that started before this may be folded into `census` at
         // the exit: it may predate the census, or the child (`walk_how`).
         let mut census_from = std::time::Instant::now();
@@ -1007,7 +1011,12 @@ impl SelfExitReaper {
         reaped: ProcessTerminalState,
         walk_dropped: bool,
     ) {
-        let trusted = take_group_record(&self.exit_members, self.id);
+        // Read, not taken: kept until the verdict is recorded, so a shutdown
+        // while it is owed ends them (S18).
+        let trusted = lock_recovery::lock(&self.exit_members, "group_records")
+            .get(&self.id)
+            .cloned()
+            .unwrap_or_default();
         let lingering = self.readers_outlast_grace().await;
         let id = self.id;
         let settle_began = std::time::Instant::now();
@@ -1036,6 +1045,8 @@ impl SelfExitReaper {
             self.id,
             verdict,
         );
+        // The run has its verdict: the shutdown no longer reads them.
+        take_group_record(&self.exit_members, self.id);
     }
 
     /// `stop` (or `observe` taking over) reaped the child and records its
@@ -1411,6 +1422,51 @@ fn peek_exit(id: ProcessId) -> ExitCensus {
     ExitCensus::Unknown
 }
 
+/// What the shutdown does with one run's processes (S18, L121).
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownClass {
+    /// Running as `observe` says: its leader alive (or ended and not reaped
+    /// yet), or reaped with its verdict still owed. Everything proved of it
+    /// is ended.
+    Running,
+    /// A stop was asked for while it ran ([`Inner::asked_to_stop`]):
+    /// everything proved of it is ended, whatever its verdict.
+    AskedToStop,
+    /// It ended by itself and has its verdict: nothing of it is touched.
+    EndedByItself,
+}
+
+/// [`ShutdownClass`] from what `observe` answers from: whether the entry is
+/// still unreaped, how long a self-exit verdict has been owed (`observe`
+/// stops waiting for it at `settle_wait`), whether a stop is sweeping it,
+/// and whether a stop was asked for while it ran.
+#[cfg(target_os = "linux")]
+fn shutdown_class(
+    unreaped: bool,
+    settling_for: Option<Duration>,
+    sweeping: bool,
+    asked: bool,
+    settle_wait: Duration,
+) -> ShutdownClass {
+    if asked {
+        ShutdownClass::AskedToStop
+    } else if unreaped || sweeping || settling_for.is_some_and(|owed| owed < settle_wait) {
+        ShutdownClass::Running
+    } else {
+        ShutdownClass::EndedByItself
+    }
+}
+
+/// Whether `observe` defers to the self-exit reaper that holds `claim`: it
+/// has polled (or claimed) within `stall_grace`. The one rule `observe` and
+/// [`TokioProcessSupervisor::live_count`] share, so a close never counts a
+/// child that `observe` would find ended.
+fn reaper_defers(claim: Option<&output_capture::ReaperClaim>, stall_grace: Duration) -> bool {
+    claim
+        .is_some_and(|claim| claim.last_poll_at.unwrap_or(claim.claimed_at).elapsed() < stall_grace)
+}
+
 /// Fill an `Exited` census with the members of the child's process group,
 /// read while the zombie still holds the group's id
 /// (`descendants::exit_group_census`). Blocking: a procfs walk.
@@ -1601,8 +1657,16 @@ fn refresh_census(
     {
         match walks.walk_how(id, exiting, not_before).0 {
             Some(walk) => {
+                lock_recovery::lock(&recorded.known, "recorded_known").fold(
+                    &walk.walk,
+                    pid_of(id),
+                    bound,
+                );
                 let refreshed = census.refresh(&walk.walk, pid_of(id), bound);
-                record_census(recorded, &refreshed);
+                // Shared only: the fold above already kept what this walk
+                // proved, and the census may still name a descendant the
+                // walk shows a zombie.
+                share_census(recorded, &refreshed);
                 refreshed
             }
             None => census,
@@ -1617,8 +1681,19 @@ fn refresh_census(
 }
 
 /// Share `census` with a Stop that lands before the child's reap
+/// ([`RecordedCensus`]), and keep what it sighted among the descendants
+/// proved for the shutdown ([`Recorded::known`]).
+fn record_census(recorded: &RecordedCensus, census: &Census, bound: usize) {
+    #[cfg(target_os = "linux")]
+    lock_recovery::lock(&recorded.known, "recorded_known").add(census, bound);
+    #[cfg(not(target_os = "linux"))]
+    let _ = bound;
+    share_census(recorded, census);
+}
+
+/// Share `census` with a Stop that lands before the child's reap
 /// ([`RecordedCensus`]).
-fn record_census(recorded: &RecordedCensus, census: &Census) {
+fn share_census(recorded: &RecordedCensus, census: &Census) {
     *lock_recovery::lock(&recorded.census, "recorded_census") = Some(census.clone());
 }
 
@@ -2553,6 +2628,10 @@ struct Recorded {
     /// mark, never one another stop's delivered kill left.
     kill_marks: std::sync::atomic::AtomicUsize,
     census: Mutex<Option<Census>>,
+    /// Every descendant a walk of this child once proved, kept apart from
+    /// the census's verdict, for the shutdown alone ([`descendants::Known`]).
+    #[cfg(target_os = "linux")]
+    known: Mutex<descendants::Known>,
     /// How many refreshes of this child are in flight ([`Refreshing`]).
     refreshing: Mutex<usize>,
     /// Notified whenever a refresh ends, however it ends.
@@ -2946,9 +3025,29 @@ struct Inner {
     lingering: LingeringGroups,
     /// The group members read while a child that exited on its own was
     /// still an unreaped zombie ([`reap_after_exit_census`]), kept from its
-    /// reap until the self-exit reaper settles the run and moves the
-    /// relevant ones into `lingering`. Bounded like it.
+    /// reap until the self-exit reaper has recorded the run's verdict (and
+    /// moved the relevant ones into `lingering`), so a shutdown while that
+    /// verdict is owed ends them (S18). Bounded like `lingering`.
     exit_members: LingeringGroups,
+    /// The census of every child, kept from its registration for as long as
+    /// its entry is in `children` (pruned like `lingering`), through the reap
+    /// that replaces a `Tracked::Running` entry: the descendants it proved,
+    /// detached or reparented ones included ([`descendants::Known`]), which
+    /// the shutdown ends by identity while the run is running as `observe`
+    /// says, or once it was asked to stop, however and by whom the child was
+    /// reaped; never once it ended by itself with its verdict
+    /// ([`ShutdownClass`]).
+    #[cfg(target_os = "linux")]
+    child_censuses: Arc<Mutex<HashMap<ProcessId, RecordedCensus>>>,
+    /// The runs a `stop` was asked for while `observe` called them running
+    /// (S18, L121): the user's Stop, "Stop and close", and the stop an exit
+    /// or a signal starts. Marked when the stop begins and kept whatever it
+    /// answered, so the shutdown ends everything proved of them; a Stop of
+    /// a run that had already ended by itself never marks it. Pruned like
+    /// `lingering` and cleared for a new run on the same pid. Nested only
+    /// under `children`.
+    #[cfg(target_os = "linux")]
+    asked_to_stop: Mutex<HashSet<ProcessId>>,
     /// The self-exit reaper's cadence; only tests use anything but the default.
     reap_pacing: ReapPacing,
     /// The `/proc` walks every child's census refresh shares.
@@ -2980,17 +3079,39 @@ struct Inner {
     /// path lives, fixed at construction (`docs/spike-log.md` § IPC
     /// contract).
     demo_launcher: Option<PathBuf>,
+    /// Set once, by the first [`Inner::shut_down`]; from then on
+    /// `finish_spawn` refuses before it forks.
+    closed: AtomicBool,
+    /// Held for the whole of [`Inner::shut_down`], and `true` once it has
+    /// run: a call made while another runs waits for it to end.
+    shut_down_done: Mutex<bool>,
+    /// Tests only: hold a spawn between its fork and its registration,
+    /// telling the pid and waiting for the go.
+    /// [`SHUTDOWN_FORK_WAIT`]; only tests use another bound.
+    shutdown_fork_wait: Duration,
+    /// Tests only: hold a spawn after its admission, before its fork.
+    #[cfg(test)]
+    hold_fork: Mutex<Option<(std::sync::mpsc::Sender<u32>, std::sync::mpsc::Receiver<()>)>>,
+    #[cfg(test)]
+    hold_registration: Mutex<Option<(std::sync::mpsc::Sender<u32>, std::sync::mpsc::Receiver<()>)>>,
     /// Sending on this tells the driver thread's `block_on` to return.
-    /// `None` after `Drop` has already taken it. Never touched outside
-    /// construction and `Drop`, so this needs no lock of its own: by the
-    /// time `Drop::drop` runs, this `Inner` -- the last surviving
-    /// `Arc<Inner>` having just been dropped -- is uniquely owned again.
-    driver_shutdown: Option<oneshot::Sender<()>>,
-    /// Joined in `Drop`, after signalling shutdown, so the driver thread's
-    /// own `Arc<Runtime>` clone is guaranteed dropped before this `Inner`'s
-    /// other fields (including its own `runtime` clone) are.
-    driver_thread: Option<std::thread::JoinHandle<()>>,
+    /// `None` once [`Inner::shut_down`] has taken it. Touched only there
+    /// and at construction; the lock is for a shutdown called through a
+    /// shared handle ([`TokioProcessSupervisor::shutdown`]).
+    driver_shutdown: Mutex<Option<oneshot::Sender<()>>>,
+    /// Joined in `shut_down`, after signalling shutdown, so the driver
+    /// thread's own `Arc<Runtime>` clone is guaranteed dropped before this
+    /// `Inner`'s other fields (including its own `runtime` clone) are.
+    driver_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
+
+/// How long [`Inner::shut_down`] waits for a fork in progress to register
+/// or end its child (it holds [`SPAWN_LOCK`] until then), and how often it
+/// looks.
+const SHUTDOWN_FORK_WAIT: Duration = Duration::from_secs(2);
+const SHUTDOWN_FORK_POLL: Duration = Duration::from_millis(5);
+/// How long [`Inner::shut_down`] waits for the runtime's driver thread.
+const DRIVER_JOIN_WAIT: Duration = Duration::from_secs(1);
 
 impl Default for TokioProcessSupervisor {
     fn default() -> Self {
@@ -3067,6 +3188,10 @@ impl TokioProcessSupervisor {
                 censuses: Mutex::new(HashMap::new()),
                 settling: Arc::new(Mutex::new(HashMap::new())),
                 lingering: Arc::new(Mutex::new(HashMap::new())),
+                #[cfg(target_os = "linux")]
+                child_censuses: Arc::default(),
+                #[cfg(target_os = "linux")]
+                asked_to_stop: Mutex::new(HashSet::new()),
                 exit_members: Arc::new(Mutex::new(HashMap::new())),
                 reap_pacing,
                 census_walks: Arc::default(),
@@ -3074,8 +3199,15 @@ impl TokioProcessSupervisor {
                 #[cfg(unix)]
                 terminals: Mutex::new(HashMap::new()),
                 demo_launcher,
-                driver_shutdown: Some(driver_shutdown),
-                driver_thread: Some(driver_thread),
+                closed: AtomicBool::new(false),
+                shut_down_done: Mutex::new(false),
+                shutdown_fork_wait: SHUTDOWN_FORK_WAIT,
+                #[cfg(test)]
+                hold_fork: Mutex::new(None),
+                #[cfg(test)]
+                hold_registration: Mutex::new(None),
+                driver_shutdown: Mutex::new(Some(driver_shutdown)),
+                driver_thread: Mutex::new(Some(driver_thread)),
             }),
         }
     }
@@ -3238,6 +3370,171 @@ impl TokioProcessSupervisor {
             .collect()
     }
 
+    /// How many children [`ProcessSupervisor::observe`] would call running
+    /// right now, read from this supervisor's bookkeeping as it stands, with
+    /// no reap check and no `/proc` walk (unlike [`Self::running_ids`]), so
+    /// the shell can ask it on its main thread before a close (S18): every
+    /// child still `Running` (one that exited but is not reaped yet too),
+    /// and every reaped child whose descendant sweep a `stop` is still
+    /// doing, or whose self-exit verdict is still owed within the settle
+    /// wait, as when its leader ended while its workers hold the output.
+    #[must_use]
+    pub fn live_count(&self) -> usize {
+        // `children`, then `settling`, then (after it) `sweeping`: the
+        // nestings `observe` uses.
+        let children = lock_recovery::lock(&self.inner.children, "children");
+        let mut running = Vec::new();
+        let mut reaped = Vec::new();
+        for (id, tracked) in children.iter() {
+            match tracked {
+                Tracked::Running(..) => running.push(*id),
+                Tracked::Terminal(_) => reaped.push(*id),
+            }
+        }
+        drop(children);
+        // A running child counts while `observe` would defer to its reaper
+        // ([`reaper_defers`]); past that, only if it has not exited, as
+        // `observe` would then find by reaping it. The exit is peeked
+        // without reaping (`waitid` with `WNOWAIT`), never a `/proc` walk;
+        // where it cannot be peeked the child counts.
+        let stall_grace = self.inner.reap_pacing.stall_grace;
+        let mut live = running
+            .iter()
+            .filter(|id| {
+                let claim = output_capture::reaper_claim(&self.inner.outputs, **id);
+                reaper_defers(claim.as_ref(), stall_grace)
+                    || !matches!(peek_exit(**id), ExitCensus::Exited(_))
+            })
+            .count();
+        let children = lock_recovery::lock(&self.inner.children, "children");
+        reaped.retain(|id| matches!(children.get(id), Some(Tracked::Terminal(_))));
+        let settle_wait = self.inner.reap_pacing.settle_wait;
+        let settling = lock_recovery::lock(&self.inner.settling, "settling");
+        reaped.retain(|id| {
+            let owed = settling
+                .get(id)
+                .is_some_and(|since| since.elapsed() < settle_wait);
+            live += usize::from(owed);
+            !owed
+        });
+        drop(settling);
+        let sweeping = lock_recovery::lock(&self.inner.sweeping, "sweeping");
+        live += reaped
+            .iter()
+            .filter(|id| sweeping.get(id) == Some(&SweepPhase::Sweeping))
+            .count();
+        drop(sweeping);
+        drop(children);
+        live
+    }
+
+    /// What the last handle's `Drop` does, done now through any handle:
+    /// refuse every later fork, wait (at most 2 s) for a fork in progress
+    /// to register its child, end every child still `Running`
+    /// (its process group `SIGKILL`ed and reaped within 200 ms each on
+    /// unix, then marked ended; its job terminated on Windows), then stop
+    /// the runtime's driver thread (waited for at most 1 s), in that order
+    /// ([`Inner`]'s `Drop`). So it takes at most 2 s, plus 200 ms per
+    /// running child on unix, plus 1 s. On Linux it also ends, by
+    /// identity, what it proved of every run still running as `observe`
+    /// says or asked to stop, and never touches what a run that ended by
+    /// itself, with its verdict, left running (S18, L121). Once: a call made
+    /// while it runs returns when it has ended, and a later call, or the
+    /// `Drop`, does nothing. The shell calls it on every exit,
+    /// since Tauri ends the process without dropping managed state.
+    ///
+    /// No terminal `State` frame is sent for the children it ends, and no
+    /// output is read afterwards; a caller that wants a run's end recorded
+    /// stops it first ([`ProcessSupervisor::stop`]). The handles stay
+    /// usable for `observe`, but nothing drives their runtime any more.
+    pub fn shutdown(&self) {
+        self.inner.shut_down();
+    }
+
+    /// `finish_spawn`'s early refusals: once [`Self::shutdown`] has begun,
+    /// then the running cap ([`Self::ensure_running_capacity`]). Its last
+    /// check is [`Self::lock_for_fork`].
+    fn admit(&self) -> Result<(), SupervisorError> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(shut_down_refusal());
+        }
+        self.ensure_running_capacity()
+    }
+
+    /// [`SPAWN_LOCK`] for one fork, refused once a shutdown has begun. The
+    /// spawn keeps it until its child is registered or ended
+    /// ([`Self::register_or_refuse`]) and `shut_down` takes it after setting
+    /// the flag, so no fork is ever half done behind a shutdown: a spawn
+    /// that locks after the flag never forks, and one that locked before
+    /// is in `children` by the time the kill pass runs.
+    fn lock_for_fork(&self) -> Result<MutexGuard<'static, ()>, SupervisorError> {
+        #[cfg(test)]
+        if let Some((reached, resume)) = &*lock_recovery::lock(&self.inner.hold_fork, "hold") {
+            let _ = reached.send(0);
+            let _ = resume.recv();
+        }
+        let guard = spawn_lock();
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(shut_down_refusal());
+        }
+        Ok(guard)
+    }
+
+    /// Record the child `finish_spawn` just started, still under
+    /// [`SPAWN_LOCK`], unless a shutdown has begun: then it kills and reaps
+    /// the child itself and refuses. That happens only to a fork that
+    /// outlasted the shutdown's wait (an exec stuck on a hung file system);
+    /// the flag is read under `children`, which the kill pass holds after
+    /// setting it, so the child is in the table that pass walks or ended
+    /// here, if the process still runs.
+    fn register_or_refuse(&self, id: ProcessId, tracked: Tracked) -> Result<(), SupervisorError> {
+        #[cfg(test)]
+        if let Some((reached, resume)) =
+            &*lock_recovery::lock(&self.inner.hold_registration, "hold")
+        {
+            let _ = reached.send(id.0);
+            let _ = resume.recv();
+        }
+        let mut order = lock_recovery::lock(&self.inner.terminal_order, "terminal_order");
+        let mut children = lock_recovery::lock(&self.inner.children, "children");
+        if !self.inner.closed.load(Ordering::SeqCst) {
+            order.retain(|queued| *queued != id);
+            // The census is kept beside the entry from here, so a reap that
+            // replaces the entry does not take what it recorded with it.
+            #[cfg(target_os = "linux")]
+            let census = match &tracked {
+                Tracked::Running(_, _, census, ..) => Some(Arc::clone(census)),
+                Tracked::Terminal(_) => None,
+            };
+            children.insert(id, tracked);
+            // A new run on a pid an earlier one had inherits nothing the
+            // shutdown reads (`Inner::end_proved`).
+            #[cfg(target_os = "linux")]
+            {
+                lock_recovery::lock(&self.inner.asked_to_stop, "asked_to_stop").remove(&id);
+                take_group_record(&self.inner.exit_members, id);
+                take_group_record(&self.inner.lingering, id);
+            }
+            // `children`, then `child_censuses`: pruned like `lingering`.
+            #[cfg(target_os = "linux")]
+            if let Some(census) = census {
+                let mut kept = lock_recovery::lock(&self.inner.child_censuses, "child_censuses");
+                kept.retain(|kept, _| children.contains_key(kept));
+                kept.insert(id, census);
+            }
+            return Ok(());
+        }
+        drop((children, order));
+        #[cfg(unix)]
+        if let Tracked::Running(mut child, ..) = tracked {
+            kill_and_reap(id, &mut child);
+        }
+        // On Windows dropping the entry closes its job, which ends the child.
+        #[cfg(not(unix))]
+        drop(tracked);
+        Err(shut_down_refusal())
+    }
+
     /// Refuse now, with [`SupervisorError::TooManyProcesses`], if
     /// [`MAX_RUNNING_CHILDREN`] children are already `Running`.
     ///
@@ -3314,7 +3611,7 @@ impl TokioProcessSupervisor {
         apply_env(&mut command, env);
         let wiring = configure_stdio(&mut command, stdio)?;
 
-        self.ensure_running_capacity()?;
+        self.admit()?;
 
         // Taken before the spawn, so a failure leaves nothing running.
         #[cfg(unix)]
@@ -3340,8 +3637,9 @@ impl TokioProcessSupervisor {
         // -- see `Drop`'s own doc comment.
         command.kill_on_drop(true);
 
-        // `SPAWN_LOCK` covers the fork and `inheritable_fd`'s flag.
-        let guard = spawn_lock();
+        // `SPAWN_LOCK` covers the fork, `inheritable_fd`'s flag and the
+        // registration: it is released when this returns.
+        let _guard = self.lock_for_fork()?;
 
         #[cfg(target_os = "linux")]
         if let Some(file) = inheritable_fd {
@@ -3379,7 +3677,6 @@ impl TokioProcessSupervisor {
             .as_mut()
             .ok()
             .map(|child| windows::contain(child, &contained));
-        drop(guard);
 
         let mut child = spawned.map_err(|error| {
             let program = program_log_name(program_label);
@@ -3436,9 +3733,7 @@ impl TokioProcessSupervisor {
         drop(command);
 
         let recorded = RecordedCensus::default();
-        insert_spawned(
-            &self.inner.children,
-            &self.inner.terminal_order,
+        self.register_or_refuse(
             id,
             Tracked::Running(
                 Box::new(child),
@@ -3447,7 +3742,7 @@ impl TokioProcessSupervisor {
                 kept_master,
                 contained,
             ),
-        );
+        )?;
 
         // From spawn, not from the readers' end: a descendant that inherited
         // the output can keep the readers running long after the child has
@@ -3765,6 +4060,8 @@ impl ProcessSupervisor for TokioProcessSupervisor {
     ) -> Result<ProcessTerminalState, SupervisorError> {
         let _guard = self.inner.runtime.enter();
         let stopping = StoppingGuard::new(&self.inner.stopping, id);
+        #[cfg(target_os = "linux")]
+        self.inner.mark_asked_to_stop(id);
         // With the guard registered no new self-exit reap can start, so a
         // settle in flight is the only one there will be: wait for its
         // verdict instead of reporting (and recording) the bare reap.
@@ -3855,12 +4152,7 @@ impl ProcessSupervisor for TokioProcessSupervisor {
         // (5 s).
         let claim = output_capture::reaper_claim(&self.inner.outputs, id);
         let reaper_active = match &claim {
-            Some(claim)
-                if claim.last_poll_at.unwrap_or(claim.claimed_at).elapsed()
-                    < self.inner.reap_pacing.stall_grace =>
-            {
-                true
-            }
+            claim if reaper_defers(claim.as_ref(), self.inner.reap_pacing.stall_grace) => true,
             Some(claim) => {
                 if output_capture::note_deferral_expired(&self.inner.outputs, id) {
                     tracing::warn!(
@@ -3988,6 +4280,47 @@ impl ProcessOutput for TokioProcessSupervisor {
     }
 }
 
+/// `SIGKILL` the process group of `id` and reap `child` within
+/// [`DROP_REAP_BUDGET`]: the shutdown's kill pass, and a spawn that
+/// registers after the shutdown began ([`TokioProcessSupervisor::register_or_refuse`]).
+///
+/// Returns whether the child was reaped.
+#[cfg(unix)]
+fn kill_and_reap(id: ProcessId, child: &mut Child) -> bool {
+    let Ok(raw_pid) = i32::try_from(id.0) else {
+        return false;
+    };
+    let pid = nix::unistd::Pid::from_raw(raw_pid);
+    if let Err(error) = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL) {
+        tracing::warn!(pid = id.0, %error, "best-effort SIGKILL on supervisor drop failed");
+    }
+    // Bounded best-effort reap: a killed child normally dies within
+    // milliseconds, so give it a short window rather than blocking drop
+    // indefinitely. Through the `Child` itself, never a raw `waitpid` behind
+    // its back: a `Child` that does not know it was reaped still sends
+    // `SIGKILL` to that pid when it is dropped (`kill_on_drop`), and by then
+    // the OS may have given the pid to something else.
+    match unix::reap_within(DROP_REAP_BUDGET, DROP_REAP_POLL, || child.try_wait()) {
+        unix::BoundedReap::Reaped => return true,
+        unix::BoundedReap::GaveUp => tracing::warn!(
+            pid = id.0,
+            budget = ?DROP_REAP_BUDGET,
+            "child not reapable within the drop window; left un-reaped"
+        ),
+        unix::BoundedReap::Failed(kind) => tracing::warn!(
+            pid = id.0,
+            ?kind,
+            "reaping a child on supervisor drop failed; left un-reaped"
+        ),
+    }
+    false
+}
+
+/// The refusal of a spawn once a shutdown has begun.
+fn shut_down_refusal() -> SupervisorError {
+    SupervisorError::Spawn("the process supervisor has shut down".to_string())
+}
+
 /// How long [`Inner`]'s `Drop` gives each killed child to become reapable.
 #[cfg(unix)]
 const DROP_REAP_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
@@ -4057,59 +4390,207 @@ impl Drop for Inner {
     /// already ended while something else still holds its master open,
     /// nothing drains it, and the bounded reap below can still give up on
     /// macOS. Best effort, not containment.
+    ///
+    /// The work itself is [`Inner::shut_down`], which
+    /// [`TokioProcessSupervisor::shutdown`] also runs through a live handle;
+    /// whichever comes first does it, once.
     fn drop(&mut self) {
+        self.shut_down();
+    }
+}
+
+impl Inner {
+    /// Mark `id` asked to stop ([`Inner::asked_to_stop`]) if `observe`
+    /// calls it running now; a run that already ended by itself, with its
+    /// verdict, is left unmarked whatever the stop then does.
+    #[cfg(target_os = "linux")]
+    fn mark_asked_to_stop(&self, id: ProcessId) {
+        let children = lock_recovery::lock(&self.children, "children");
+        if self.class_of(&children, id) == Some(ShutdownClass::Running) {
+            let mut asked = lock_recovery::lock(&self.asked_to_stop, "asked_to_stop");
+            asked.retain(|kept| children.contains_key(kept));
+            asked.insert(id);
+        }
+    }
+
+    /// What the shutdown does with `id`'s processes, read from the tables
+    /// `observe` answers from, `children` held by the caller: `settling`,
+    /// then `sweeping`, then `asked_to_stop`, each alone under it.
+    #[cfg(target_os = "linux")]
+    fn class_of(
+        &self,
+        children: &HashMap<ProcessId, Tracked>,
+        id: ProcessId,
+    ) -> Option<ShutdownClass> {
+        let unreaped = matches!(children.get(&id)?, Tracked::Running(..));
+        let settling_for = lock_recovery::lock(&self.settling, "settling")
+            .get(&id)
+            .map(std::time::Instant::elapsed);
+        let sweeping =
+            lock_recovery::lock(&self.sweeping, "sweeping").get(&id) == Some(&SweepPhase::Sweeping);
+        let asked = lock_recovery::lock(&self.asked_to_stop, "asked_to_stop").contains(&id);
+        Some(shutdown_class(
+            unreaped,
+            settling_for,
+            sweeping,
+            asked,
+            self.reap_pacing.settle_wait,
+        ))
+    }
+
+    /// The shutdown's one decision (S18, L121), `children` held by the
+    /// caller for the whole of it: which runs it ends (running as
+    /// `observe` says, or asked to stop) and every identity proved of them
+    /// that these tables hold -- what their census walks proved
+    /// ([`Inner::child_censuses`]), the group members read at their exit
+    /// ([`Inner::exit_members`]) and those a verdict kept lingering. A
+    /// verdict recorded after this returns changes nothing: the run was
+    /// running when decided, and is ended. A run that ended by itself and
+    /// has its verdict is not read at all.
+    #[cfg(target_os = "linux")]
+    fn proved_of_runs_to_end(
+        &self,
+        children: &HashMap<ProcessId, Tracked>,
+    ) -> (Vec<ProcessId>, Vec<descendants::Identity>) {
+        let ids: Vec<ProcessId> = children
+            .keys()
+            .copied()
+            .filter(|id| {
+                matches!(
+                    self.class_of(children, *id),
+                    Some(ShutdownClass::Running | ShutdownClass::AskedToStop)
+                )
+            })
+            .collect();
+        let mut proved = Vec::new();
+        let kept = lock_recovery::lock(&self.child_censuses, "child_censuses");
+        for id in &ids {
+            if let Some(census) = kept.get(id) {
+                proved.extend_from_slice(
+                    lock_recovery::lock(&census.known, "recorded_known").identities(),
+                );
+            }
+        }
+        drop(kept);
+        for records in [&self.exit_members, &self.lingering] {
+            let records = lock_recovery::lock(records, "group_records");
+            for id in &ids {
+                proved.extend(records.get(id).into_iter().flatten().copied());
+            }
+        }
+        (ids, proved)
+    }
+
+    /// `SIGKILL` what [`Self::proved_of_runs_to_end`] found, with the census
+    /// of each `stop` of those runs still in flight (`censuses`, taken alone
+    /// once `children` is released), by identity: pid and start time, each
+    /// re-read right before its own signal, never by a group number. What no
+    /// walk proved is not reached.
+    #[cfg(target_os = "linux")]
+    fn end_proved(&self, (ids, mut proved): (Vec<ProcessId>, Vec<descendants::Identity>)) {
+        let censuses = lock_recovery::lock(&self.censuses, "censuses");
+        for id in &ids {
+            for census in censuses.get(id).into_iter().flatten() {
+                proved.extend_from_slice(census.1.identities());
+            }
+        }
+        drop(censuses);
+        let mut unique: Vec<descendants::Identity> = Vec::with_capacity(proved.len());
+        for identity in proved {
+            if !unique.contains(&identity) {
+                unique.push(identity);
+            }
+        }
+        let signalled = descendants::kill_recorded(&unique);
+        if signalled > 0 {
+            tracing::warn!(
+                signalled,
+                "shutdown killed proved descendants still running"
+            );
+        }
+    }
+
+    /// [`Inner`]'s `Drop`, callable through a shared handle: first refuse
+    /// every later fork and wait, bounded by `shutdown_fork_wait`, for a
+    /// fork in progress to register its child, then the kill-and-reap, then
+    /// the driver thread. Once: a call made while it runs returns only when it has
+    /// ended, and a later one does nothing.
+    fn shut_down(&self) {
+        let mut done = lock_recovery::lock(&self.shut_down_done, "shut_down_done");
+        if *done {
+            return;
+        }
+        self.closed.store(true, Ordering::SeqCst);
+        // A fork holds `SPAWN_LOCK` until its child is registered or ended
+        // (`TokioProcessSupervisor::lock_for_fork`); once this takes it, no
+        // fork is half done and every later one is refused.
+        let waited = std::time::Instant::now();
+        loop {
+            match SPAWN_LOCK.try_lock() {
+                Ok(_) | Err(std::sync::TryLockError::Poisoned(_)) => break,
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            if waited.elapsed() >= self.shutdown_fork_wait {
+                tracing::error!(
+                    waited = ?self.shutdown_fork_wait,
+                    "a fork is still in progress after the shutdown's wait; if the process \
+                     exits before it registers, its child may outlive it"
+                );
+                break;
+            }
+            std::thread::sleep(SHUTDOWN_FORK_POLL);
+        }
+
         #[cfg(unix)]
         {
             let mut children = lock_recovery::lock(&self.children, "children");
+            // Decided once, under `children`, before anything is killed.
+            #[cfg(target_os = "linux")]
+            let proved = self.proved_of_runs_to_end(&children);
             for (id, tracked) in children.iter_mut() {
-                let Tracked::Running(child, ..) = tracked else {
-                    continue;
-                };
-                let Ok(raw_pid) = i32::try_from(id.0) else {
-                    continue;
-                };
-                let pid = nix::unistd::Pid::from_raw(raw_pid);
-                if let Err(error) = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL)
+                // A reaped child is marked ended, so `live_count` stops
+                // counting it; one left un-reaped stays `Running`.
+                if let Tracked::Running(child, ..) = tracked
+                    && kill_and_reap(*id, child)
                 {
-                    tracing::warn!(
-                        pid = id.0,
-                        %error,
-                        "best-effort SIGKILL on supervisor drop failed"
-                    );
-                }
-                // Bounded best-effort reap: a killed child normally dies
-                // within milliseconds, so give it a short window rather than
-                // blocking drop indefinitely. Through the `Child` itself,
-                // never a raw `waitpid` behind its back: a `Child` that does
-                // not know it was reaped still sends `SIGKILL` to that pid
-                // when it is dropped (`kill_on_drop`), and by then the OS may
-                // have given the pid to something else.
-                match unix::reap_within(DROP_REAP_BUDGET, DROP_REAP_POLL, || child.try_wait()) {
-                    unix::BoundedReap::Reaped => {}
-                    unix::BoundedReap::GaveUp => tracing::warn!(
-                        pid = id.0,
-                        budget = ?DROP_REAP_BUDGET,
-                        "child not reapable within the drop window; left un-reaped"
-                    ),
-                    unix::BoundedReap::Failed(kind) => tracing::warn!(
-                        pid = id.0,
-                        ?kind,
-                        "reaping a child on supervisor drop failed; left un-reaped"
-                    ),
+                    *tracked = Tracked::Terminal(ProcessTerminalState::Killed);
                 }
             }
+            drop(children);
+            #[cfg(target_os = "linux")]
+            self.end_proved(proved);
         }
 
         #[cfg(windows)]
         windows::terminate_all(&self.children);
 
-        if let Some(shutdown) = self.driver_shutdown.take() {
+        if let Some(shutdown) = lock_recovery::lock(&self.driver_shutdown, "driver_shutdown").take()
+        {
             // The driver thread's receiver can only already be gone if the
             // driver thread itself already exited (e.g. it panicked); a
             // send error here is not actionable beyond skipping the join.
             let _ = shutdown.send(());
         }
-        if let Some(driver_thread) = self.driver_thread.take()
+        // Joined within `DRIVER_JOIN_WAIT`: a driver stuck in a task that
+        // never yields is left running rather than holding up the exit.
+        let driver_thread = lock_recovery::lock(&self.driver_thread, "driver_thread").take();
+        let waited = std::time::Instant::now();
+        while driver_thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+            && waited.elapsed() < DRIVER_JOIN_WAIT
+        {
+            std::thread::sleep(SHUTDOWN_FORK_POLL);
+        }
+        if driver_thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+        {
+            tracing::error!(
+                waited = ?DRIVER_JOIN_WAIT,
+                "the process supervisor's runtime driver thread did not stop; left running"
+            );
+        } else if let Some(driver_thread) = driver_thread
             && let Err(panic_payload) = driver_thread.join()
         {
             // `Box<dyn Any + Send>` has no `Debug` impl; a panic payload is
@@ -4126,6 +4607,7 @@ impl Drop for Inner {
                 "the process supervisor's runtime driver thread panicked"
             );
         }
+        *done = true;
     }
 }
 
@@ -8240,6 +8722,28 @@ mod self_exit_tests {
         in_flight_wait: super::IN_FLIGHT_REFRESH_WAIT,
     };
 
+    /// S18: past the limit after which `observe` stops deferring to a
+    /// stalled reaper, `live_count` agrees with it: a child that exited is
+    /// not live, though nothing reaped it yet. Off Linux the exit cannot be
+    /// peeked without reaping it, so the child still counts as running.
+    #[test]
+    fn live_count_stops_deferring_to_a_stalled_reaper_as_observe_does() {
+        let mut supervisor = TokioProcessSupervisor::build_with(None, NEVER_POLLS);
+        let id = supervisor
+            .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", "exec 1>&- 2>&-; exec sleep 2"]))
+            .expect("spawn");
+        std::thread::sleep(Duration::from_secs(3));
+        let live = supervisor.live_count();
+        assert_eq!(
+            supervisor.observe(id),
+            Some(ProcessStatus::Terminal(ProcessTerminalState::Exited {
+                code: Some(0)
+            }))
+        );
+        let unpeekable = usize::from(!cfg!(target_os = "linux"));
+        assert_eq!(live, unpeekable, "live as observe says, where it can");
+    }
+
     #[test]
     fn observe_stops_deferring_to_a_reaper_that_never_polls() {
         let mut supervisor = TokioProcessSupervisor::build_with(None, NEVER_POLLS);
@@ -9567,6 +10071,342 @@ mod stop_killed_tests {
         assert_eq!(
             drain_states(&frames),
             vec![ProcessTerminalState::Exited { code: None }]
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod shutdown_registration_tests {
+    //! A spawn held between its fork and its registration while a shutdown
+    //! runs: its child never outlives the spawn, in time or late.
+
+    use super::TokioProcessSupervisor;
+    use omnifrons_app::{ProcessSpec, ProcessSupervisor as _, SupervisorError};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Whether `pid` runs (a zombie does not).
+    fn runs(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(')')
+                    .map(|(_, rest)| rest.trim_start().to_string())
+            })
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|state| state != 'Z' && state != 'X')
+    }
+
+    /// Starts a spawn that stops between fork and registration; returns
+    /// the child's pid, the go, and the spawn's answer.
+    fn held_spawn(
+        supervisor: &TokioProcessSupervisor,
+    ) -> (
+        u32,
+        mpsc::Sender<()>,
+        std::thread::JoinHandle<Result<omnifrons_app::ProcessId, SupervisorError>>,
+    ) {
+        let (reached_tx, reached) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        *supervisor.inner.hold_registration.lock().expect("hold") = Some((reached_tx, resume_rx));
+        let mut spawner = supervisor.clone();
+        let spawn =
+            std::thread::spawn(move || spawner.spawn(ProcessSpec::new("sleep").with_args(["30"])));
+        let pid = reached
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the spawn forked");
+        assert!(runs(pid), "the held child runs");
+        (pid, resume, spawn)
+    }
+
+    /// The verifier's case: a spawn admitted before the shutdown and held
+    /// before its fork (as by another fork holding the spawn lock) until the
+    /// shutdown has returned never forks.
+    #[test]
+    fn a_delayed_fork_cannot_start_after_shutdown() {
+        let supervisor = TokioProcessSupervisor::new();
+        let (reached_tx, reached) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        *supervisor.inner.hold_fork.lock().expect("hold") = Some((reached_tx, resume_rx));
+        let mut spawner = supervisor.clone();
+        let spawn =
+            std::thread::spawn(move || spawner.spawn(ProcessSpec::new("sleep").with_args(["30"])));
+        reached
+            .recv_timeout(Duration::from_secs(10))
+            .expect("admitted");
+        supervisor.shutdown();
+        resume.send(()).expect("resume");
+        let answer = spawn.join().expect("spawn");
+        assert!(
+            matches!(answer, Err(SupervisorError::Spawn(_))),
+            "{answer:?}"
+        );
+        assert!(
+            supervisor.inner.outputs.lock().expect("outputs").is_empty(),
+            "nothing was forked"
+        );
+    }
+
+    /// Forked before the shutdown began and registered while it waits: the
+    /// child is gone when the shutdown returns, and the spawn is refused.
+    #[test]
+    fn a_spawn_registering_during_the_shutdown_ends_its_child() {
+        let supervisor = TokioProcessSupervisor::new();
+        let (pid, resume, spawn) = held_spawn(&supervisor);
+        let shutting = supervisor.clone();
+        let shutdown = std::thread::spawn(move || shutting.shutdown());
+        std::thread::sleep(Duration::from_millis(200));
+        resume.send(()).expect("resume");
+        shutdown.join().expect("shutdown");
+        assert!(!runs(pid), "child {pid} outlived the shutdown");
+        assert!(matches!(
+            spawn.join().expect("spawn"),
+            Err(SupervisorError::Spawn(_))
+        ));
+    }
+
+    /// Registered after the shutdown returned past its wait, the remainder
+    /// the docs name (an exec stuck past the bound): the spawn ends its own
+    /// child and is refused, provided the process still runs.
+    #[test]
+    fn a_spawn_registering_after_the_shutdown_ends_its_child() {
+        let mut supervisor = TokioProcessSupervisor::new();
+        std::sync::Arc::get_mut(&mut supervisor.inner)
+            .expect("the only handle")
+            .shutdown_fork_wait = Duration::from_millis(300);
+        let (pid, resume, spawn) = held_spawn(&supervisor);
+        supervisor.shutdown();
+        assert!(
+            runs(pid),
+            "still held: forked, not registered, when the shutdown returns"
+        );
+        resume.send(()).expect("resume");
+        let answer = spawn.join().expect("spawn");
+        assert!(
+            matches!(answer, Err(SupervisorError::Spawn(_))),
+            "{answer:?}"
+        );
+        assert!(!runs(pid), "child {pid} outlived its refused spawn");
+        supervisor.shutdown();
+    }
+
+    /// A new run that takes a pid an earlier run of this supervisor had
+    /// starts with nothing of it: not asked to stop, and none of the group
+    /// members its exit read or its verdict kept, so a shutdown never ends
+    /// what an earlier run left by treating it as this one's (L121).
+    #[test]
+    fn a_new_run_on_a_reused_pid_inherits_nothing_the_shutdown_reads() {
+        let supervisor = TokioProcessSupervisor::new();
+        let (pid, resume, spawn) = held_spawn(&supervisor);
+        let id = omnifrons_app::ProcessId(pid);
+        let stale = Vec::new();
+        supervisor
+            .inner
+            .asked_to_stop
+            .lock()
+            .expect("asked")
+            .insert(id);
+        supervisor
+            .inner
+            .exit_members
+            .lock()
+            .expect("exit")
+            .insert(id, stale.clone());
+        supervisor
+            .inner
+            .lingering
+            .lock()
+            .expect("lingering")
+            .insert(id, stale);
+        resume.send(()).expect("resume");
+        let id = spawn.join().expect("spawn").expect("started");
+        let inherited = (
+            supervisor
+                .inner
+                .asked_to_stop
+                .lock()
+                .expect("asked")
+                .contains(&id),
+            supervisor
+                .inner
+                .exit_members
+                .lock()
+                .expect("exit")
+                .contains_key(&id),
+            supervisor
+                .inner
+                .lingering
+                .lock()
+                .expect("lingering")
+                .contains_key(&id),
+        );
+        supervisor.shutdown();
+        assert_eq!(inherited, (false, false, false));
+    }
+}
+
+/// What the shutdown reads of each run (S18, L121), over its tables.
+#[cfg(all(test, target_os = "linux"))]
+mod shutdown_reach_tests {
+    use super::descendants::{self, Census, Identity};
+    use super::{RecordedCensus, TokioProcessSupervisor, Tracked};
+    use omnifrons_app::{ProcessId, ProcessTerminalState};
+    use std::time::{Duration, Instant};
+
+    /// A `sleep 60` of this test's own, with its identity.
+    fn sleeper() -> (std::process::Child, Identity) {
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("sleep");
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("pid"));
+        (child, descendants::identity_of(pid))
+    }
+
+    /// Whether `child` is still running after at most 2 s.
+    fn still_runs(child: &mut std::process::Child) -> bool {
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_secs(2) {
+            if child.try_wait().expect("try_wait").is_some() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// Records, for the run `id`, one process in each table the shutdown
+    /// may read: what its census walks proved, the census of a stop in
+    /// flight, the group members read at its exit, and those its verdict
+    /// kept lingering.
+    fn record(supervisor: &TokioProcessSupervisor, id: ProcessId, proved: &[Identity; 4]) {
+        let inner = &supervisor.inner;
+        inner.children.lock().expect("children").insert(
+            id,
+            Tracked::Terminal(ProcessTerminalState::Exited { code: Some(0) }),
+        );
+        let census = RecordedCensus::default();
+        census
+            .known
+            .lock()
+            .expect("known")
+            .add(&Census::Snapshot(vec![proved[0]]), 4096);
+        inner
+            .child_censuses
+            .lock()
+            .expect("censuses")
+            .insert(id, census);
+        inner
+            .censuses
+            .lock()
+            .expect("stops")
+            .insert(id, vec![(0, Census::Snapshot(vec![proved[1]]), false)]);
+        inner
+            .exit_members
+            .lock()
+            .expect("exit")
+            .insert(id, vec![proved[2]]);
+        inner
+            .lingering
+            .lock()
+            .expect("lingering")
+            .insert(id, vec![proved[3]]);
+    }
+
+    /// The shutdown ends, by identity, everything the tables hold of a run
+    /// asked to stop whose verdict is recorded, and touches none of it for
+    /// a run that ended by itself with its verdict.
+    #[test]
+    fn the_shutdown_ends_all_proved_of_a_run_asked_to_stop_and_nothing_of_a_self_ended_one() {
+        let supervisor = TokioProcessSupervisor::new();
+        let (asked, ended) = (ProcessId(u32::MAX - 1), ProcessId(u32::MAX - 2));
+        let mut asked_procs: Vec<_> = (0..4).map(|_| sleeper()).collect();
+        let mut ended_procs: Vec<_> = (0..4).map(|_| sleeper()).collect();
+        let ids = |procs: &[(std::process::Child, Identity)]| {
+            [procs[0].1, procs[1].1, procs[2].1, procs[3].1]
+        };
+        record(&supervisor, asked, &ids(&asked_procs));
+        record(&supervisor, ended, &ids(&ended_procs));
+        supervisor
+            .inner
+            .asked_to_stop
+            .lock()
+            .expect("asked")
+            .insert(asked);
+        supervisor.shutdown();
+        let asked_left: Vec<bool> = asked_procs.iter_mut().map(|(c, _)| still_runs(c)).collect();
+        let ended_left: Vec<bool> = ended_procs
+            .iter_mut()
+            .map(|(c, _)| c.try_wait().expect("try_wait").is_none())
+            .collect();
+        for (child, _) in asked_procs.iter_mut().chain(ended_procs.iter_mut()) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert_eq!(
+            asked_left, [false; 4],
+            "asked to stop: which outlived the shutdown"
+        );
+        assert_eq!(
+            ended_left, [true; 4],
+            "ended by itself: which the shutdown ended"
+        );
+    }
+}
+
+/// The shutdown's one decision per run (S18, L121), pure.
+#[cfg(all(test, target_os = "linux"))]
+mod shutdown_class_tests {
+    use super::{ShutdownClass, shutdown_class};
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// An entry still `Running` (its leader alive, or ended and not yet
+    /// reaped) is running, asked to stop or not.
+    #[test]
+    fn an_unreaped_run_is_running() {
+        assert_eq!(
+            shutdown_class(true, None, false, false, WAIT),
+            ShutdownClass::Running
+        );
+        assert_eq!(
+            shutdown_class(true, None, false, true, WAIT),
+            ShutdownClass::AskedToStop
+        );
+    }
+
+    /// A reaped run whose verdict is owed is running while `observe` says
+    /// so: within the settle wait, or while a stop sweeps it; past the
+    /// wait `observe` reports the reap and it has ended by itself.
+    #[test]
+    fn a_reaped_run_is_running_only_while_observe_says_so() {
+        let just = Some(Duration::from_millis(1));
+        assert_eq!(
+            shutdown_class(false, just, false, false, WAIT),
+            ShutdownClass::Running
+        );
+        assert_eq!(
+            shutdown_class(false, None, true, false, WAIT),
+            ShutdownClass::Running
+        );
+        assert_eq!(
+            shutdown_class(false, Some(WAIT), false, false, WAIT),
+            ShutdownClass::EndedByItself
+        );
+    }
+
+    /// A run with its verdict is asked to stop if a stop was asked while
+    /// it ran, and otherwise ended by itself, whatever the verdict.
+    #[test]
+    fn a_run_with_its_verdict_is_asked_to_stop_or_ended_by_itself() {
+        assert_eq!(
+            shutdown_class(false, None, false, true, WAIT),
+            ShutdownClass::AskedToStop
+        );
+        assert_eq!(
+            shutdown_class(false, None, false, false, WAIT),
+            ShutdownClass::EndedByItself
         );
     }
 }

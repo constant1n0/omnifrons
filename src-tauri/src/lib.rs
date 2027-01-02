@@ -6,6 +6,7 @@
 //! (docs/repository-layout.md § Crate map).
 
 mod adapter_state;
+mod close_guard;
 mod device_log;
 mod executable_state;
 mod handoff_state;
@@ -103,9 +104,12 @@ fn shell_health() -> ShellHealth {
 #[allow(clippy::too_many_lines)] // the managed state and one handler listing every command
 pub fn run() {
     install_panic_hook();
+    let close_guard = close_guard::CloseGuard::<tauri::Wry>::native();
+    #[cfg(unix)]
+    let signal_guard = close_guard.clone();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             // No program path or argument vector for a harness request
             // ever crosses IPC (docs/spike-log.md § IPC contract): this is
             // the one place a real path lives, resolved once here and
@@ -204,6 +208,15 @@ pub fn run() {
             // process dies, a bounded number of times (`crate::web_process`).
             #[cfg(target_os = "linux")]
             web_process::watch_main_window(app)?;
+
+            // SIGTERM, SIGHUP and SIGINT end the app in order, once the
+            // supervisor is managed (`crate::close_guard`).
+            #[cfg(unix)]
+            {
+                let handle = app.handle().clone();
+                signal_guard.watch_signals(move || ShellRuns::from_app(&handle));
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -288,8 +301,77 @@ pub fn run() {
             vault_status,
             vault_check,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running the Omnifrons Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running the Omnifrons Tauri application")
+        // Tauri exits the process without dropping managed state, so the
+        // supervisor's children are ended here: a close with a live run
+        // asks first, and every exit shuts the supervisor down (S18).
+        .run(move |app, event| close_guard.on_run_event(app, &event, || ShellRuns::from_app(app)));
+}
+
+/// The supervised runs as the close path sees them (`crate::close_guard`):
+/// the supervisor's children, and the adapter runs with their launch slot
+/// and logs.
+#[derive(Clone)]
+struct ShellRuns {
+    supervisor: TokioProcessSupervisor,
+    runs: adapter_state::RunTracker,
+}
+
+impl ShellRuns {
+    /// `None` until setup has managed both.
+    fn from_app<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<Self> {
+        Some(Self {
+            supervisor: app.try_state::<TokioProcessSupervisor>()?.inner().clone(),
+            runs: app.try_state::<AdapterState>()?.runs.clone(),
+        })
+    }
+}
+
+impl close_guard::SupervisedRuns for ShellRuns {
+    fn close_gate(&self) -> close_guard::Live {
+        let (starting, running) = self.runs.shut_gate(|| self.supervisor.live_count());
+        close_guard::Live { running, starting }
+    }
+
+    #[cfg(unix)]
+    fn shut_gate(&self) {
+        self.runs.shut_gate(|| 0);
+    }
+
+    fn open_gate(&self) {
+        self.runs.open_gate();
+    }
+
+    fn running(&self) -> Vec<omnifrons_app::ProcessId> {
+        self.supervisor.running_ids()
+    }
+
+    fn stop(
+        &self,
+        id: omnifrons_app::ProcessId,
+        deadline: std::time::Duration,
+    ) -> Result<omnifrons_app::ProcessTerminalState, omnifrons_app::SupervisorError> {
+        omnifrons_app::ProcessSupervisor::stop(&mut self.supervisor.clone(), id, deadline)
+    }
+
+    fn launching(&self) -> usize {
+        self.runs.launching()
+    }
+
+    /// Each adapter run's forwarder writes its log's state line and then
+    /// records the run finished (`ipc::commands::forward_adapter_output`).
+    fn wait_logged(&self, timeout: std::time::Duration) -> bool {
+        self.runs.wait_logged(timeout)
+    }
+
+    /// The supervisor's shutdown, then the device log's final flush, at
+    /// most [`device_log::FINAL_FLUSH`]: the last step of every exit. No
+    /// step before it waits for the log (`crate::device_log`).
+    fn shut_down(&self) {
+        self.supervisor.shutdown();
+        device_log::flush_within(device_log::FINAL_FLUSH);
+    }
 }
 
 /// Installs a process-wide panic hook that logs every panic through
@@ -317,6 +399,8 @@ fn install_panic_hook() {
                     panic_message,
                     "panic"
                 );
+                // On disk before the panic unwinds, unless the file stalls.
+                device_log::flush_within(device_log::FINAL_FLUSH);
             },
             || previous(info),
         );
