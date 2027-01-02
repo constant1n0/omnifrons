@@ -698,3 +698,9 @@ test('each toggle judgment reaches the folded facts as it is made, so an interru
   assert.equal(lines.length, 1);
   assert.match(lines[0], new RegExp(`id=${rich[0].id} .*"differs":true`, 'u'));
 });
+
+test('the driver\'s path filter redacts a path after any number of leading slashes, and leaves a web address', LINUX_ONLY, () => {
+  const input = 'bad ///tmp/owned/file\nx ////a/b and reason:///tmp/x and cc -I///tmp/y\nhttps://127.0.0.1:4444/x and tauri://localhost/x\n';
+  const result = spawnSync('sed', ['-E', '-f', join(HERE, 'vp-s2-redact.sed')], { input, encoding: 'utf8', env: { ...process.env, LC_ALL: 'C.UTF-8' } });
+  assert.equal(result.stdout, 'bad <path>\nx <path> and reason:<path> and cc -I<path>\nhttps://127.0.0.1:4444/x and tauri://localhost/x\n');
+});

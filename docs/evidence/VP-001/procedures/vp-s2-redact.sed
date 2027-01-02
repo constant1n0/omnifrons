@@ -10,19 +10,23 @@
 # matching one, spaces included; any `file:/` URI; a
 # path glued to a command-line flag (`-I/home/x`, `--sysroot=/opt`,
 # `-IC:\x`) after any character that is not a letter, digit or one of
-# `_ . ~ % / @ + : -`; an absolute POSIX path (one or two leading slashes)
-# after such a character; a path right after a `:` that is not `://`; a
+# `_ . ~ % / @ + : -`; an absolute POSIX path (any number of leading
+# slashes) after such a character; a path right after a `:` and one slash,
+# or three or more (never `://`, a web address); a
 # drive path (`C:\x`). It may redact part of an unusual web address
 # (`https://[::1]/a`, `tauri://localhost/#/view`, `?next=/page`); plain
 # `https://host/x` and `tauri://localhost/x` stay. Not covered: a relative
 # path, `~`, a path glued to a word (`a/tmp/x`). The same rules, in the same
-# order, as `redactPaths`; a test checks both agree on generated lines.
+# order, as `redactPaths`, except that these also take a path after three or
+# more leading slashes, which `redactPaths` leaves (VP-S15's `redactLine`
+# adds it); a test checks both agree on generated lines, and another that
+# this file redacts any number of leading slashes.
 s#"([Ff][Ii][Ll][Ee]:/|/|[A-Za-z]:\\)[^"]*#"<path>#g
 s#'([Ff][Ii][Ll][Ee]:/|/|[A-Za-z]:\\)[^']*#'<path>#g
 s#`([Ff][Ii][Ll][Ee]:/|/|[A-Za-z]:\\)[^`]*#`<path>#g
 s#[Ff][Ii][Ll][Ee]:/[^]\t\n\v\f\r                  　﻿"'()<>{}`[]*#<path>#g
-s#(^|[^A-Za-z0-9_.~%/@+:-])(-{1,2}[A-Za-z][A-Za-z0-9-]*=?)//?[^]/\t\n\v\f\r                  　﻿"'()<>{}`[][^]\t\n\v\f\r                  　﻿"'()<>{}`[]*#\1\2<path>#g
+s#(^|[^A-Za-z0-9_.~%/@+:-])(-{1,2}[A-Za-z][A-Za-z0-9-]*=?)/+[^]/\t\n\v\f\r                  　﻿"'()<>{}`[][^]\t\n\v\f\r                  　﻿"'()<>{}`[]*#\1\2<path>#g
 s#(^|[^A-Za-z0-9_.~%/@+:-])(-{1,2}[A-Za-z][A-Za-z0-9-]*=?)[A-Za-z]:\\[^]\t\n\v\f\r                  　﻿"'()<>{}`[]*#\1\2<path>#g
-s#(^|[^A-Za-z0-9_.~%/@+:-])//?[^]/\t\n\v\f\r                  　﻿"'()<>{}`[][^]\t\n\v\f\r                  　﻿"'()<>{}`[]*#\1<path>#g
-s#:/[^]/\t\n\v\f\r                  　﻿"'()<>{}`[][^]\t\n\v\f\r                  　﻿"'()<>{}`[]*#:<path>#g
+s#(^|[^A-Za-z0-9_.~%/@+:-])/+[^]/\t\n\v\f\r                  　﻿"'()<>{}`[][^]\t\n\v\f\r                  　﻿"'()<>{}`[]*#\1<path>#g
+s#:(/|///+)[^]/\t\n\v\f\r                  　﻿"'()<>{}`[][^]\t\n\v\f\r                  　﻿"'()<>{}`[]*#:<path>#g
 s#(^|[^A-Za-z0-9_.~%/@+-])[A-Za-z]:\\[^]\t\n\v\f\r                  　﻿"'()<>{}`[]*#\1<path>#g
