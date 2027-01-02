@@ -18,7 +18,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { FACT_NAMES } from './vp-s15-observations.mjs';
-import { readAfterRestart, runLegs, switchToOnlyWindow } from './vp-s15-scenario.mjs';
+import { describeCallFailure, endLeftoverFixtures, endLeftoverFixturesNow, killByText, runLegs, switchToOnlyWindow } from './vp-s15-scenario.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DIGEST = 'c'.repeat(64);
@@ -194,66 +194,97 @@ test('a SIGTERM to the whole step still removes the workspace and restores the b
 
 // -- The scenario's pieces. --
 
-test('after a dead web process, the same session is tried first, then the one window, and the way is kept', async () => {
+test('the one window is switched to only when there is exactly one handle', async () => {
   const calls = [];
   const request = async (baseUrl, method, segments, body) => {
     calls.push(`${method} ${segments.slice(2).join('/')}${body ? ` ${body.handle}` : ''}`);
     return method === 'GET' ? ['w1'] : null;
   };
-  let failing = true;
-  const ctx = { baseUrl: 'http://x', sessionId: 's', request, script: async () => {
-    if (failing) throw new Error('no such window');
-    return 'read';
-  } };
-  const route = {};
-  await assert.rejects(readAfterRestart({ ...ctx, script: async () => {
-    throw new Error('no such window');
-  } }, route, 'x'));
-  assert.equal(route.way, 'switched-window');
+  assert.equal(await switchToOnlyWindow('http://x', 's', request), true);
   assert.deepEqual(calls, ['GET window/handles', 'POST window w1']);
-  failing = false;
-  assert.equal(await readAfterRestart(ctx, route, 'x'), 'read');
-  const same = {};
-  assert.equal(await readAfterRestart(ctx, same, 'x'), 'read');
-  assert.equal(same.way, 'same-session');
+  for (const handles of [[], ['a', 'b'], null, [3]]) assert.equal(await switchToOnlyWindow('http://x', 's', async () => handles), false, JSON.stringify(handles));
 });
 
-test('no window to switch to leaves the way unknown, so the next reading tries the session again', async () => {
-  for (const handles of [[], ['a', 'b'], null]) {
-    const route = {};
-    const ctx = { baseUrl: 'http://x', sessionId: 's', request: async () => handles, script: async () => {
-      throw new Error('gone');
-    } };
-    await assert.rejects(readAfterRestart(ctx, route, 'x'), /no-window|gone/u);
-    assert.equal(route.way, undefined, JSON.stringify(handles));
-    assert.equal(await switchToOnlyWindow('http://x', 's', async () => handles), false);
+test('a failed call says why and how long, never with an empty reason', async () => {
+  const { WebDriverProtocolError } = await import('./webdriver-session.mjs');
+  const empty = new WebDriverProtocolError('', { status: 404, error: 'no such window' });
+  assert.equal(describeCallFailure(empty, 31.6), 'name=no such window status=404 message="(empty)" ms=32');
+  const pathy = new WebDriverProtocolError('could not read /tmp/secret/x.json\nsecond line', { status: 500, error: 'unknown error' });
+  assert.equal(describeCallFailure(pathy, 5), 'name=unknown error status=500 message="could not read <path>" ms=5');
+  const refused = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
+  assert.equal(describeCallFailure(refused, 0), 'name=TypeError code=ECONNREFUSED status=none message="fetch failed" ms=0');
+  assert.equal(describeCallFailure(new Error('script exceeded 30000 ms'), 30_000), 'name=Error status=none message="script exceeded 30000 ms" ms=30000');
+  for (const thrown of [null, undefined, '', 'x', { message: '' }]) {
+    const line = describeCallFailure(thrown, 1);
+    assert.match(line, /^name=\S+.* status=\S+ message="[^"]+" ms=1$/u, JSON.stringify(thrown));
   }
 });
 
-test('the legs run in order and stop at the first blocker, every part already judged kept', async () => {
+test('every fixture still running at the end is ended by its checked pid, and only that one', async () => {
+  const alive = new Map([[10, '7'], [11, '8']]);
+  const signals = [];
+  const stat = (pid) => (alive.has(pid) ? `${pid} (vp-outbox-agent) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${alive.get(pid)} 1 1` : null);
+  const kill = (pid, signal) => {
+    signals.push(`${pid} ${signal}`);
+    if (signal === 'SIGKILL' || pid === 10) alive.delete(pid);
+  };
+  const fixtures = [{ leg: 'kill', pid: 10, starttime: '7' }, { leg: 'cancel', pid: 11, starttime: '8' }, { leg: 'flood', pid: 12, starttime: '9' }, { leg: 'reload', pid: 11, starttime: '99' }];
+  // 11 ignores SIGTERM; 12 is gone; the second 11 is another process by its start time.
+  alive.set(11, '8');
+  const ended = await endLeftoverFixtures(fixtures, { stat, kill, pause: async () => undefined });
+  assert.deepEqual(ended, [{ leg: 'kill', pid: 10, signal: 'SIGTERM', state: 'gone' }, { leg: 'cancel', pid: 11, signal: 'SIGKILL', state: 'gone' }]);
+  assert.deepEqual(signals, ['10 SIGTERM', '11 SIGTERM', '11 SIGKILL']);
+  alive.set(13, '1');
+  assert.deepEqual(endLeftoverFixturesNow([{ leg: 'kill', pid: 13, starttime: '1' }, { leg: 'x', pid: 13, starttime: '2' }], { stat, kill }), [{ leg: 'kill', pid: 13, signal: 'SIGKILL', state: 'gone' }]);
+  assert.deepEqual(await endLeftoverFixtures([], { stat, kill }), []);
+});
+
+test('the page\'s text is read through one viewable window of the app, copied twice, and Stop clicked where it was measured', LINUX_ONLY, async () => {
+  const { promptFor } = await import('./vp-s15-observations.mjs');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'vp-s15-text-')));
+  try {
+    const nonce = '0123abcd-4567-89ef-0123-456789abcdef';
+    const prompt = promptFor('kill', nonce);
+    const starttime = readFileSync(`/proc/${process.pid}/stat`, 'utf8').split(') ')[1].split(' ')[19];
+    writeFileSync(join(dir, 'vp-s15-status.json'), JSON.stringify({ mode: 's15-steady', nonce, pid: process.pid, starttime, stdout: 30, stderr: 0, pending: false, done: false }));
+    const lines = (upTo) => ['State: idle', 'State: running', `you: ${prompt}`, ...Array.from({ length: 20 }, (_, n) => `vp-s15 run=${nonce} out=${n}`), 'Omnifrons recovered 20 entries of this run after the window restarted.', ...Array.from({ length: upTo - 20 }, (_, at) => `vp-s15 run=${nonce} out=${20 + at}`), 'Candidates'].join('\n');
+    const calls = [];
+    let copies = 0;
+    const exec = (command, args) => {
+      calls.push([command, ...args].join(' '));
+      if (command === 'xdotool' && args[0] === 'search') return '101\n102\n';
+      if (command === 'xwininfo') return args[1] === '101' ? '  Map State: IsViewable\n' : '  Map State: IsUnMapped\n';
+      if (command === 'xclip') return lines(25 + 5 * (copies += 1));
+      return '';
+    };
+    const parts = { ends: {}, kill: { kill: { checked: true } } };
+    const before = { page: 'p1', nonce, timeOrigin: 1, start: false, stop: true, badge: 'running', items: [[['#text', 'you: '], ['span', prompt, 0, 0]], ...Array.from({ length: 20 }, (_, n) => [['span', `vp-s15 run=${nonce} out=${n}`, 0, 0]])] };
+    const rect = { x: 40, y: 30, width: 800, height: 600, scrollX: 0, scrollY: 0, ratio: 1 };
+    await killByText({ workspaceDir: dir, exec }, parts, { prompt, nonce }, { kill: { found: { app: { pid: 4242 } } }, rect, before });
+    assert.deepEqual(calls.filter((call) => call.startsWith('xdotool mousemove')), ['xdotool mousemove --window 101 40 30 click 1']);
+    assert.equal(calls.filter((call) => call === 'xdotool key --clearmodifiers ctrl+a ctrl+c').length, 3);
+    assert.ok(calls.every((call) => !call.includes('102') || call.startsWith('xwininfo')), 'the unmapped window is never driven');
+    assert.deepEqual([parts.kill.text.cameBack, parts.kill.text.continued, parts.kill.text.recovered], [true, true, false], 'this process does not end: the click is not proven by its effect');
+    assert.equal(parts.ends.kill, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the legs run in order, the kill last, and stop at the first blocker, every part already judged kept', async () => {
   const order = [];
   const parts = {};
-  const legs = {
-    malformedLeg: async (ctx, p) => {
-      order.push('malformed');
-      p.malformed = { read: true };
-      return null;
-    },
-    floodLeg: async () => {
-      order.push('flood');
-      return null;
-    },
-    restartLeg: async (ctx, p, leg) => {
-      order.push(leg);
-      return leg === 'kill' ? 'kill-not-recovered' : null;
-    },
-    cancelLeg: async () => {
-      order.push('cancel');
-      return null;
-    },
+  const leg = (name, blocker = null) => async (ctx, p) => {
+    order.push(name);
+    if (name === 'malformed') p.malformed = { read: true };
+    return blocker;
   };
-  assert.equal(await runLegs({}, parts, legs), 'kill-not-recovered');
-  assert.deepEqual(order, ['malformed', 'flood', 'reload', 'kill']);
+  const legs = { malformedLeg: leg('malformed'), floodLeg: leg('flood'), reloadLeg: leg('reload'), cancelLeg: leg('cancel'), killLeg: leg('kill') };
+  assert.equal(await runLegs({}, parts, legs), null);
+  assert.deepEqual(order, ['malformed', 'flood', 'reload', 'cancel', 'kill']);
+  order.length = 0;
+  assert.equal(await runLegs({}, parts, { ...legs, reloadLeg: leg('reload', 'reload-not-recovered') }), 'reload-not-recovered');
+  assert.deepEqual(order, ['malformed', 'flood', 'reload']);
   assert.deepEqual(parts.malformed, { read: true });
 });
 
@@ -297,6 +328,7 @@ test('a SIGTERM mid-session folds every fact, unproven, and closes the session',
     for (const name of FACT_NAMES.filter((name) => name !== 'identity_gated')) assert.equal(facts[name], 'false', name);
     assert.match(stdout, /observation=fixture_manifests value=\{"s15-flood":false,"s15-malformed":false,"s15-steady":false\}/u);
     assert.match(stdout, /blocker=terminated: SIGTERM/u);
+    assert.match(stdout, /observation=harness_ended_fixtures value=\[\]/u, 'printed apart, whatever happened');
     assert.ok(seen.includes('DELETE /session/fake-session'));
     assert.ok(!stdout.includes(dir));
     assert.deepEqual(leakedPaths(stdout), []);
@@ -348,4 +380,9 @@ test('the workflow step is gated like the other evidence steps, runs the driver 
   assert.match(joined, /\| tee "\$\{transcript\}"/u);
   const upload = workflow().slice(workflow().indexOf('- name: Upload VP-001 transcripts'));
   assert.ok(upload.includes('${{ runner.temp }}/vp-001-vp-s15-transcript.txt'));
+});
+
+test('the workflow installs the clipboard reader the kill leg\'s text way needs', () => {
+  const packages = /extra-apt-packages: (.+)\n/u.exec(workflow())[1].split(' ');
+  for (const name of ['xdotool', 'x11-utils', 'xclip']) assert.ok(packages.includes(name), name);
 });

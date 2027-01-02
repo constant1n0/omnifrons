@@ -1842,14 +1842,22 @@ equal, and every earlier mode's output is pinned byte for byte.
 | Malformed | Runs `s15-malformed` to its own end and reads the whole transcript. | Each line not understood is shown once, as its raw line (the over-long one cut at 64 KiB with its `(truncated)` mark), in its place, and every message after it still arrives. |
 | Flood | Runs `s15-flood` to its own end and reads the whole transcript; then reloads the window and reads the recovered transcript. | Every line the fixture wrote is shown or counted by a marker (the equation below), numbers jump only where a marker says so, the screen holds exactly 2,000 entries under the trimmed line, drops are reported at all (the supervisor's queue is bounded), and, recovered, the kept run holds at most 2,000 frames and the equation closes again with the recovery line's counts. |
 | Reload | Runs `s15-steady`, reads the transcript once 20 messages are shown, reloads the window, waits for the recovery line and 20 more messages, reads, clicks Stop and reads the last transcript. | The same run comes back (its prompt, one recovery line, the badge `running`, Stop enabled), messages go on past every number read before, every number from the first kept one on is there once and in order, and Stop works on the recovered run. |
-| Kill | As Reload, but the restart is a `SIGKILL` to the one `WebKitWebProcess` below the one app process the native driver started, and the harness never reloads. | The same facts; and the window came back by itself: a new page (the harness's mark gone, a later time origin) with the recovery line. |
 | Cancel | Runs `s15-steady`, clicks Stop once 20 messages are shown, reads the last transcript. | Stop on a live run ends it with the product's own state, the fixture's process is gone, and nothing is written after. |
+| Kill (last) | As Reload, but the restart is a `SIGKILL` to the one `WebKitWebProcess` below the one app process the native driver started, and the harness never reloads; then the ways below. | The same facts; and the window came back by itself: a new page (the harness's mark gone, a later time origin) with the recovery line. |
 
-Every leg ends with its fixture stopped, by itself or by Stop, and its pid checked gone
-by its start time, so no session ends with a live child (closing the app with one still
+The kill leg runs last, so a session it loses costs no other leg. Every leg ends with its
+fixture stopped, by itself or by Stop, and its pid checked gone by its start time; at the
+very end, whatever happened (a signal included), every fixture the scenario launched that
+still runs is ended by its checked pid (SIGTERM, then SIGKILL), and that is printed as its
+own line, `harness_ended_fixtures`, apart from `no_fixture_left`, which it never makes
+true. So no session ends with a live child (closing the app with one still
 running is being changed to ask first, S18). A stop of the fixture ends, on Linux, as
 `exited (code unreported)` when it dies on the stop's SIGTERM, or `killed` when the stop
-had to escalate; the badge and the run's last entry must show the same one. After Stop is
+had to escalate; the badge and the run's last entry must show the same one. The wait for
+that end asks for Stop disabled, the badge and the terminal entry last, not for Start
+enabled: after a reload no approval is chosen, so Start stays disabled at the end of a
+recovered run (the first diagnostic run waited for Start and missed the reload leg's
+stop). After Stop is
 confirmed the account is read twice, a second apart, and must not change; a fixture that
 wrote or still ran after that is a failure.
 
@@ -1893,11 +1901,26 @@ process named `omnifrons-shell` with a `WebKitWebDriver` above it, and exactly o
 `WebKitWebProcess` (its name as the kernel truncates it) below that app, through any
 sandbox process between them; none or more than one of either, and nothing is killed.
 Right before the signal, the table is read again and the same pid must have the same
-start time below the same app. WebDriver may lose its page with the web process: each
-reading after the restart is tried on the same session, then after W3C "Get Window
-Handles" and "Switch To Window" on the one window; which one worked is printed
-(`webdriver_after_restart`), and when neither did, that leg's facts stay unread and the
-run is blocked.
+start time below the same app. WebDriver may lose its page with the web process; the ways
+the scenario then tries are below.
+
+**After the kill, the ways to read the page**, tried in this order, each printed with
+whether it answered (`kill_way`), every failed call with its WebDriver error name, HTTP
+status, the first line of its message (paths redacted, `(empty)` for none) and how long
+it took:
+
+| Way | What it may prove |
+| --- | --- |
+| The same session, polled for 30 s, then once more after 20 s | Everything a page reading proves, as in the Reload leg. |
+| W3C "Get Window Handles" and "Switch To Window" on the one window | The same. |
+| The page's text: the app's one viewable window (found by the app's pid, checked viewable by `xwininfo`) activated, a real Ctrl+A and Ctrl+C (`xdotool`), the clipboard read (`xclip`, which the workflow installs for this), twice; then a real click where Stop was measured before the kill, and a last copy | That the window came back by itself (this launch's prompt and one recovery line, no reload sent); that it recovered (the badge line `running`, and the click on Stop ended the fixture, so Stop was there and enabled); that messages went on; that the last copy accounts for every number, ended with a stop's state the badge line shows too. Never the stop itself: that Stop is disabled afterwards is not in the text. What the copies contradict is printed, not folded into the facts: the channel is new. |
+| A WebDriver refresh | Nothing: it reloads the page itself, so it is a diagnostic only, tried last because it would spoil every way after it; with the fixture still running, the page's own Stop ends it. |
+
+Whatever no way reads stays unread. Without the page, the scenario still prints
+(`kill_without_page`) the product's own device-log lines about its web process (reason
+and decision, read from the log named by the app's pid), whether a new `WebKitWebProcess`
+runs below the app, and whether the fixture went on writing; none of them is a fact for
+the derive.
 
 **Threat model.** The harness must catch what a real change could bring into the
 supervisor's framing and drop count, the shell's wire mapping and sequence, the kept run
@@ -1931,6 +1954,8 @@ with `redactPaths`.
 | A line not understood that looks like a message | The panel draws a line it cannot parse as its raw text with no mark; a non-JSON line is told apart only by its raw form. |
 | A stop that had to escalate to `SIGKILL` | The fixture dies on the stop's SIGTERM; `killed` is accepted but not provoked. |
 | An exact count when a stop lands while a line is being written | The fixture's account then says a line is pending, and that leg's equation stays unproven. |
+| The stop of a recovered run after the kill, when only the page's text can be read | A copy does not show whether Stop is disabled; the leg then stays unproven. |
+| That the copied text is the whole page | A select-all and copy gives what WebKit puts on the clipboard; a lost line can leave the copy's equation short, which is why its contradictions are not facts. |
 | Windows or macOS | A Pass here is the Linux packaged-build half of VP-S15 only. |
 
 ## `record_id` uniqueness

@@ -71,8 +71,12 @@ jobs:
           # under a headless Xvfb in CI. x11-apps carries xwd, used only by
           # the VP-S6 scenario step's own final chooser-failure diagnostics
           # (vp-s6-xdotool.mjs's captureScreenshot) to capture the display's
-          # real on-screen state alongside the transcript.
-          extra-apt-packages: patchelf xvfb webkit2gtk-driver xdotool x11-utils openbox x11-apps
+          # real on-screen state alongside the transcript. xclip reads the
+          # clipboard for the VP-S15 kill leg, whose page WebDriver may no
+          # longer reach once its web process was killed: a real select-all
+          # and copy in the app's window, then the text read back
+          # (vp-s15-scenario.mjs's killByText).
+          extra-apt-packages: patchelf xvfb webkit2gtk-driver xdotool x11-utils openbox x11-apps xclip
 
       - name: cargo fmt
         if: hashFiles('rust-toolchain.toml') != ''
