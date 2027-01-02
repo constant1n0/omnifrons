@@ -236,13 +236,58 @@ export const READ_SCRIPT = `
   return { complete: true, page: state ? state.page : null, nonce: state ? state.nonce : null, timeOrigin: performance.timeOrigin, start: named('Start') ? !named('Start').disabled : null, stop: named('Stop') ? !named('Stop').disabled : null, badge: badges.length === 1 ? badges[0].lastChild.textContent : null, lists: lists.length, list };
 `;
 
-/** A light reading for the waits only, never judged: the page token, the controls, the item count, the last item's text, and whether a recovery line is there. */
+/**
+ * A light reading for the waits only, never judged: the page token, the
+ * controls, the item count, the last item's text, the terminal text when
+ * the last item ends with a `state: ` line (a degraded marker may precede
+ * it), and whether a recovery line is there.
+ */
 export const PROGRESS_SCRIPT = `
   ${CONTROLS_SOURCE}
   const items = lists.length === 1 ? Array.from(lists[0].children) : [];
-  const last = items.length > 0 ? items[items.length - 1].textContent : null;
-  return { page: state ? state.page : null, start: named('Start') ? !named('Start').disabled : null, stop: named('Stop') ? !named('Stop').disabled : null, badge: badges.length === 1 ? badges[0].lastChild.textContent : null, items: items.length, last, recovery: items.some((item) => item.firstElementChild && item.firstElementChild.localName === 'mark' && item.firstElementChild.textContent.startsWith('Omnifrons recovered ')) };
+  const lastItem = items.length > 0 ? items[items.length - 1] : null;
+  const last = lastItem ? lastItem.textContent : null;
+  const lastSpan = lastItem ? lastItem.lastElementChild : null;
+  const terminal = lastSpan && lastSpan.localName === 'span' && lastSpan.textContent.startsWith('state: ') ? lastSpan.textContent : null;
+  return { page: state ? state.page : null, start: named('Start') ? !named('Start').disabled : null, stop: named('Stop') ? !named('Stop').disabled : null, badge: badges.length === 1 ? badges[0].lastChild.textContent : null, items: items.length, last, terminal, recovery: items.some((item) => item.firstElementChild && item.firstElementChild.localName === 'mark' && item.firstElementChild.textContent.startsWith('Omnifrons recovered ')) };
 `;
+
+/**
+ * Whether a progress reading shows a run's end: Stop disabled, a badge that
+ * is neither missing nor `running`, and a terminal entry last. Start is not
+ * asked for: after a reload the panel has no approval chosen, so Start
+ * stays disabled at the end of a recovered run.
+ */
+export function progressEnded(progress) {
+  return isPlainObject(progress) && progress.stop === false && isString(progress.badge) && progress.badge !== 'running' && isString(progress.terminal) && progress.terminal === `state: ${progress.badge}`;
+}
+
+/**
+ * The one Stop button of the Agent section, measured before a kill so a
+ * real click can reach it when WebDriver no longer can: its centre in
+ * document coordinates, the viewport's size and scroll, and the pixel
+ * ratio; `null` with none or more than one.
+ */
+export const STOP_RECT_SCRIPT = `
+  ${CONTROLS_SOURCE}
+  const stop = named('Stop');
+  if (!stop) { return null; }
+  const rect = stop.getBoundingClientRect();
+  return { x: rect.left + rect.width / 2 + window.scrollX, y: rect.top + rect.height / 2 + window.scrollY, width: window.innerWidth, height: window.innerHeight, scrollX: window.scrollX, scrollY: window.scrollY, ratio: window.devicePixelRatio };
+`;
+
+/**
+ * Where a real click on Stop lands after a reload (the page then at the
+ * top): window coordinates in device pixels, or `null` when the
+ * measurement has another shape or the button lies outside the viewport.
+ */
+export function stopClickPoint(rect) {
+  if (!isPlainObject(rect)) return null;
+  const numbers = ['x', 'y', 'width', 'height', 'scrollX', 'scrollY', 'ratio'].map((key) => rect[key]);
+  if (!numbers.every((value) => typeof value === 'number' && Number.isFinite(value)) || rect.ratio <= 0) return null;
+  if (rect.x < 0 || rect.y < 0 || rect.x >= rect.width || rect.y >= rect.height) return null;
+  return { x: Math.round(rect.x * rect.ratio), y: Math.round(rect.y * rect.ratio) };
+}
 
 /** Clicks the one enabled Agent-section button named `arguments[0]`: 'clicked', 'none' or 'disabled'. */
 export const CLICK_SCRIPT = `
@@ -679,6 +724,94 @@ export function judgeKill({ found, held, sent, gone, reloadSent, before, after }
   return { checked, cameBack };
 }
 
+// -- The kill leg without WebDriver. --
+
+const DROP_PREFIX_RE = /^([1-9][0-9]{0,15} frames dropped before this entry — degraded, restart to replay)(.+)$/u;
+
+/** One copied line as the children READ_SCRIPT would have read, as far as text can tell. */
+function textParts(line) {
+  if (TRIMMED_RE.test(line) || RECOVERY_RE.test(line)) return [['mark', line, 0, 0]];
+  const marked = DROP_PREFIX_RE.exec(line);
+  return marked === null ? [['span', line, 0, 0]] : [['mark', marked[1], 0, 0], ['span', marked[2], 0, 0]];
+}
+
+/**
+ * The page's text as a real select-all and copy put it on the clipboard,
+ * read as a transcript of the launch whose prompt was `prompt`: the one
+ * line `you: <prompt>`, then each following line that is an entry of a
+ * known shape, up to the first that is not (the next section, or a blank
+ * line); the badge is the nearest `State: ` line above the prompt, the
+ * Agent panel's own. A reading-like object whose page token, time origin
+ * and buttons are `null` (text cannot show them), or `null` with no such
+ * prompt line or two of them. Text cannot tell a mark from a span, so a
+ * message written exactly like a product line would be read as one; the
+ * fixture writes none.
+ */
+export function parseTextReading(text, { prompt }) {
+  if (!isString(text) || !isString(prompt)) return null;
+  const lines = text.replace(/\r\n?/gu, '\n').split('\n').map((line) => line.replace(/[ \t]+$/u, ''));
+  const at = lines.map((line, index) => (line === `you: ${prompt}` ? index : -1)).filter((index) => index >= 0);
+  if (at.length !== 1) return null;
+  const badges = lines.slice(0, at[0]).map((line) => /^State: (\S.*)$/u.exec(line)).filter((match) => match !== null);
+  const items = [[['#text', 'you: '], ['span', prompt, 0, 0]]];
+  for (const line of lines.slice(at[0] + 1)) {
+    const parts = textParts(line);
+    if (['other', 'text', 'prompt', 'trimmed'].includes(classifyItem(parts).kind)) break;
+    items.push(parts);
+  }
+  return { page: null, nonce: null, timeOrigin: null, start: null, stop: null, badge: badges.length > 0 ? badges[badges.length - 1][1] : null, items, via: 'text' };
+}
+
+const WEB_PROCESS_LINE = /the main window's web process ended\b.*\breason="?(crashed|exceeded-memory-limit|terminated-by-api|unknown)"?\s+decision="?(reload|load-first-address|give-up|leave)"?\s*$/u;
+
+/**
+ * The product's own device log lines about its web process
+ * (src-tauri/src/web_process.rs): `[{ reason, decision }]` in order, or
+ * `null` for anything that is not text. A line of another shape is not
+ * one of them.
+ */
+export function parseWebProcessLog(text) {
+  if (!isString(text)) return null;
+  return text.replace(/\r\n?/gu, '\n').split('\n').map((line) => WEB_PROCESS_LINE.exec(line)).filter((match) => match !== null).map((match) => ({ reason: match[1], decision: match[2] }));
+}
+
+/**
+ * The kill leg read through copies of the page's text, when WebDriver no
+ * longer reads it. It may prove only what text and effects show:
+ * - `cameBack`: the kill was checked, the harness sent no reload, and the
+ *   first copy holds this launch's prompt and exactly one recovery line
+ *   (only a fresh page recovers a run), nothing trimmed and no end;
+ * - `recovered`: that, the badge line `running`, and a real click on Stop
+ *   that ended the fixture (so Stop was there, enabled, for this run);
+ * - `continued`: a second copy with a number after the recovery line past
+ *   every number read before the kill;
+ * - `accounted`: a last copy, after that click, accounted for against the
+ *   fixture's account (not pending), ended with a stop's state that the
+ *   badge line shows too.
+ * Stop being disabled afterwards is not in the text, so the stop itself
+ * is never proven this way. The contradictions of the copies are returned
+ * apart (`seen`) and are not facts: this channel is new and may lose lines.
+ */
+export function judgeKillText({ checked, reloadSent, before, first, second, final, prompt, nonce, status, clickEnded }) {
+  const opts = { prompt, nonce };
+  const beforeMax = account(before, opts).max?.out ?? -1;
+  const firstAcc = account(first, opts);
+  const secondAcc = account(second, opts);
+  const written = status !== null && status !== undefined && !status.pending ? { out: status.stdout, err: status.stderr } : null;
+  const finalAcc = account(final, { ...opts, written });
+  const cameBack = checked === true && reloadSent === false && first?.via === 'text' && firstAcc.read && firstAcc.recovered && firstAcc.trimmed === 0 && firstAcc.terminals.length === 0;
+  const recovered = cameBack && first.badge === 'running' && clickEnded === true;
+  let continued = false;
+  if (cameBack && second?.via === 'text' && secondAcc.read && secondAcc.recovered) {
+    const entries = second.items.map(classifyItem);
+    const at = entries.findIndex((entry) => entry.kind === 'recovery');
+    continued = entries.slice(at + 1).some((entry) => entry.kind === 'numbered' && entry.stream === 'out' && entry.nonce === nonce && entry.n > beforeMax);
+  }
+  const accounted = recovered && final?.via === 'text' && finalAcc.read && finalAcc.recovered && finalAcc.accounted && endedWith(finalAcc, STOP_TOKENS) && final.badge === finalAcc.terminals[0];
+  const seen = [firstAcc, secondAcc, finalAcc].map(contradictionsOf).reduce((all, flags) => ({ foreign: all.foreign || flags.foreign, gap: all.gap || flags.gap, repeated: all.repeated || flags.repeated, reordered: all.reordered || flags.reordered }), { foreign: false, gap: false, repeated: false, reordered: false });
+  return { cameBack, recovered, continued, accounted, seen, equation: finalAcc.equation ?? null };
+}
+
 // -- The facts. --
 
 /** The fields of `StreamRecoveryObservations`, in its order. */
@@ -719,10 +852,10 @@ export function buildFacts(parts) {
     reload_accounted: p.reload?.restart?.accounted === true,
     reload_stopped: p.reload?.stop?.stopped === true,
     kill_target_checked: p.kill?.kill?.checked === true,
-    kill_came_back: p.kill?.kill?.cameBack === true,
-    kill_recovered: p.kill?.restart?.recovered === true,
-    kill_continued: p.kill?.restart?.continued === true,
-    kill_accounted: p.kill?.restart?.accounted === true,
+    kill_came_back: p.kill?.kill?.cameBack === true || p.kill?.text?.cameBack === true,
+    kill_recovered: p.kill?.restart?.recovered === true || p.kill?.text?.recovered === true,
+    kill_continued: p.kill?.restart?.continued === true || p.kill?.text?.continued === true,
+    kill_accounted: p.kill?.restart?.accounted === true || p.kill?.text?.accounted === true,
     kill_stopped: p.kill?.stop?.stopped === true,
     cancel_stopped: p.cancel?.stop?.stopped === true,
     cancel_accounted: p.cancel?.run?.accounted === true,

@@ -39,7 +39,13 @@ import {
   parseProcStat,
   parseReading,
   parseStatus,
+  parseTextReading,
+  parseWebProcessLog,
   pidState,
+  progressEnded,
+  stopClickPoint,
+  judgeKillText,
+  STOP_RECT_SCRIPT,
   promptFor,
   targetStillHolds,
 } from './vp-s15-observations.mjs';
@@ -637,7 +643,11 @@ test('READ_SCRIPT reads no control it cannot tell apart, and a second transcript
 test('PROGRESS_SCRIPT and CLICK_SCRIPT see and press only the one named button', () => {
   const { dom, run } = page({ items: [I.prompt(), I.recovery(1)], stopDisabled: false, badge: 'running' });
   run(ARM_SCRIPT, [NONCE, 'p3']);
-  assert.deepEqual(run(PROGRESS_SCRIPT), { page: 'p3', start: true, stop: true, badge: 'running', items: 2, last: 'Omnifrons recovered 1 entry of this run after the window restarted.', recovery: true });
+  assert.deepEqual(run(PROGRESS_SCRIPT), { page: 'p3', start: true, stop: true, badge: 'running', items: 2, last: 'Omnifrons recovered 1 entry of this run after the window restarted.', terminal: null, recovery: true });
+  const ended = page({ items: [I.prompt(), I.end('exited (code unreported)', 2)], badge: 'exited (code unreported)', startDisabled: true });
+  const progress = ended.run(PROGRESS_SCRIPT);
+  assert.equal(progress.terminal, 'state: exited (code unreported)', 'read past the degraded marker');
+  assert.equal(progressEnded(progress), true, 'Start disabled after a reload does not hide the end');
   let clicks = 0;
   dom.window.document.querySelectorAll('button')[1].addEventListener('click', () => {
     clicks += 1;
@@ -672,4 +682,84 @@ test('the words the judges parse are the panel\'s own', () => {
   assert.ok(panel.includes('<ul aria-label="Agent transcript">'));
   assert.ok(panel.includes("return state.code === null ? 'exited (code unreported)' : `exited (code ${state.code})`"));
   assert.match(source('renderer', 'src', 'PlainTextLine.tsx'), /return <span>\{stripControlCharacters\(text\)\}<\/span>/u);
+});
+
+// -- The kill leg without WebDriver. --
+
+test('a run has ended for the wait only with Stop disabled, a badge that is not running and the same state last', () => {
+  const done = { stop: false, badge: 'killed', terminal: 'state: killed' };
+  assert.equal(progressEnded(done), true);
+  for (const broken of [{ ...done, stop: true }, { ...done, stop: null }, { ...done, badge: null }, { ...done, badge: 'running', terminal: 'state: running' }, { ...done, terminal: null }, { ...done, terminal: 'state: exited (code 0)' }, null]) {
+    assert.equal(progressEnded(broken), false, JSON.stringify(broken));
+  }
+});
+
+test('the real click lands on Stop only when the measurement has its shape and the button is in view', () => {
+  const rect = { x: 100.4, y: 50.6, width: 800, height: 600, scrollX: 0, scrollY: 0, ratio: 1 };
+  assert.deepEqual(stopClickPoint(rect), { x: 100, y: 51 });
+  assert.deepEqual(stopClickPoint({ ...rect, ratio: 2 }), { x: 201, y: 101 });
+  for (const broken of [{ ...rect, y: 700 }, { ...rect, x: -1 }, { ...rect, ratio: 0 }, { ...rect, width: 'x' }, (({ ratio, ...rest }) => rest)(rect), null]) {
+    assert.equal(stopClickPoint(broken), null, JSON.stringify(broken));
+  }
+  const { run, dom } = page({ stopDisabled: false });
+  dom.window.Element.prototype.getBoundingClientRect = () => ({ left: 10, top: 20, width: 40, height: 10 });
+  const measured = run(STOP_RECT_SCRIPT);
+  assert.deepEqual([measured.x, measured.y], [30, 25]);
+  assert.equal(page({ extra: '<button>Stop</button>' }).run(STOP_RECT_SCRIPT), null);
+});
+
+/** The page's text as a copy gives it: other panels, the Agent badge, the transcript list, the next section. */
+const copied = (lines, { badge = 'running' } = {}) => ['Harness', 'State: idle', 'Agent', 'Start Stop', `State: ${badge}`, ...lines, 'Candidates', ''].join('\n');
+const recoveredLines = (upTo, end = null) => [`you: ${PROMPT}`, 'harness log: harness-logs/run-1-000000000-0.jsonl', ...Array.from({ length: 20 }, (_, n) => `vp-s15 run=${NONCE} out=${n}`), 'Omnifrons recovered 21 entries of this run after the window restarted.', ...Array.from({ length: upTo - 20 }, (_, at) => `vp-s15 run=${NONCE} out=${20 + at}`), ...(end === null ? [] : [`state: ${end}`])];
+
+test('a copied page is read as this launch\'s transcript, line by line, with the nearest badge above it', () => {
+  const reading = parseTextReading(copied(recoveredLines(25)), { prompt: PROMPT });
+  assert.deepEqual([reading.via, reading.badge, reading.stop, reading.page], ['text', 'running', null, null]);
+  assert.equal(reading.items.length, 2 + 20 + 1 + 5);
+  const entries = reading.items.map(classifyItem);
+  assert.deepEqual(entries.map((entry) => entry.kind).slice(0, 3), ['prompt', 'shell', 'numbered']);
+  assert.equal(entries[22].kind, 'recovery');
+  const marked = parseTextReading(copied([`you: ${PROMPT}`, `3 frames dropped before this entry — degraded, restart to replay${`vp-s15 run=${NONCE} out=4`}`]), { prompt: PROMPT });
+  assert.deepEqual(classifyItem(marked.items[1]), { kind: 'numbered', stream: 'out', nonce: NONCE, n: 4, drops: 3, truncated: false });
+  assert.equal(parseTextReading(copied(['you: another prompt']), { prompt: PROMPT }), null);
+  assert.equal(parseTextReading(copied([`you: ${PROMPT}`, `you: ${PROMPT}`]), { prompt: PROMPT }), null);
+  assert.equal(parseTextReading(null, { prompt: PROMPT }), null);
+  assert.equal(parseTextReading(`you: ${PROMPT}\r\nvp-s15 run=${NONCE} out=0\r\n`, { prompt: PROMPT }).items.length, 2, 'CRLF');
+});
+
+test('the product\'s own log lines about its web process are read in their exact shape only', () => {
+  const log = [
+    "2027-01-02T12:40:00.1Z  WARN omnifrons_shell::web_process: the main window's web process ended reason=\"crashed\" decision=\"reload\"",
+    "2027-01-02T12:40:01.1Z  WARN omnifrons_shell::web_process: the main window's web process ended reason=crashed decision=give-up",
+    "2027-01-02T12:40:02.1Z  WARN omnifrons_shell::web_process: the main window's web process ended reason=\"lost\" decision=\"reload\"",
+    '2027-01-02T12:40:03.1Z  WARN other: something else',
+  ].join('\r\n');
+  assert.deepEqual(parseWebProcessLog(log), [{ reason: 'crashed', decision: 'reload' }, { reason: 'crashed', decision: 'give-up' }]);
+  assert.deepEqual(parseWebProcessLog(''), []);
+  assert.equal(parseWebProcessLog(null), null);
+});
+
+test('text copies prove the window came back, recovered, went on and was accounted for, and never the stop itself', () => {
+  const text = (lines, badge) => parseTextReading(copied(lines, { badge }), { prompt: PROMPT });
+  const base = { checked: true, reloadSent: false, before: reading([I.prompt(), I.log(), ...outs(0, 20)], { page: 'p1', badge: 'running', stop: true }), first: text(recoveredLines(25), 'running'), second: text(recoveredLines(45), 'running'), final: text(recoveredLines(60, 'exited (code unreported)'), 'exited (code unreported)'), ...CTX, status: status({ stdout: 60 }), clickEnded: true };
+  const proven = judgeKillText(base);
+  assert.deepEqual([proven.cameBack, proven.recovered, proven.continued, proven.accounted], [true, true, true, true]);
+  assert.deepEqual(proven.seen, { foreign: false, gap: false, repeated: false, reordered: false });
+  assert.deepEqual([judgeKillText({ ...base, reloadSent: true }).cameBack, judgeKillText({ ...base, checked: false }).cameBack], [false, false]);
+  const noRecovery = judgeKillText({ ...base, first: text(recoveredLines(25).filter((line) => !line.startsWith('Omnifrons recovered')), 'running') });
+  assert.equal(noRecovery.cameBack, false, 'no recovery line, no proof the page came back');
+  const noClick = judgeKillText({ ...base, clickEnded: false });
+  assert.deepEqual([noClick.cameBack, noClick.recovered, noClick.accounted], [true, false, false], 'Stop enabled is shown only by its effect');
+  assert.equal(judgeKillText({ ...base, second: text(recoveredLines(20), 'running') }).continued, false, 'nothing after the recovery line');
+  const longBefore = reading([I.prompt(), I.log(), ...outs(0, 50)], { page: 'p1', badge: 'running', stop: true });
+  assert.equal(judgeKillText({ ...base, before: longBefore }).continued, false, 'numbers after the recovery line, none past what was read before');
+  assert.equal(judgeKillText({ ...base, status: status({ stdout: 61 }) }).accounted, false);
+  assert.equal(judgeKillText({ ...base, status: status({ stdout: 61 }) }).seen.gap, true, 'seen, but not a fact');
+  assert.equal(judgeKillText({ ...base, final: text(recoveredLines(60, 'exited (code unreported)'), 'running') }).accounted, false, 'badge and end disagree');
+  assert.equal(judgeKillText({ ...base, first: parseReading(null) }).cameBack, false);
+});
+
+test('the text path reaches the kill facts, and its contradictions do not', () => {
+  const facts = buildFacts({ kill: { kill: { checked: true, cameBack: false }, text: { cameBack: true, recovered: true, continued: true, accounted: true, seen: { gap: true } } } });
+  assert.deepEqual([facts.kill_came_back, facts.kill_recovered, facts.kill_continued, facts.kill_accounted, facts.kill_stopped, facts.silent_gap], [true, true, true, true, false, false]);
 });
