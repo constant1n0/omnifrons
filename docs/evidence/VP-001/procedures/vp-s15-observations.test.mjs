@@ -45,6 +45,8 @@ import {
   progressEnded,
   stopClickPoint,
   judgeKillText,
+  findApp,
+  parseGeometry,
   STOP_RECT_SCRIPT,
   promptFor,
   targetStillHolds,
@@ -190,6 +192,20 @@ test('the target is killed only if it still holds right before: same pid, start 
   assert.equal(targetStillHolds(TABLE, { status: 'no-app' }), false);
 });
 
+test('the app under test is the one omnifrons-shell below the native driver', () => {
+  assert.deepEqual(findApp(TABLE), { status: 'one', app: { pid: 12, starttime: '7' } });
+  assert.equal(findApp(TABLE.filter((row) => row.pid !== 12)).status, 'no-app');
+  assert.equal(findApp([...TABLE, { pid: 40, ppid: 11, comm: 'omnifrons-shell', starttime: '9' }]).status, 'many-apps');
+  assert.equal(findApp(null).status, 'unread');
+});
+
+test('a window\'s size is read from xwininfo only in its exact shape', () => {
+  const info = 'xwininfo: Window id: 0x1 "Omnifrons"\n\n  Absolute upper-left X:  0\n  Width: 1280\n  Height: 1900\n  Depth: 24\n';
+  assert.deepEqual(parseGeometry(info), { width: 1280, height: 1900 });
+  assert.deepEqual(parseGeometry(info.replace(/\n/gu, '\r\n')), { width: 1280, height: 1900 });
+  for (const broken of [info.replace('Width: 1280', 'Width: x'), info.replace('  Height: 1900\n', ''), `${info}  Width: 10\n`, '', null]) assert.equal(parseGeometry(broken), null, JSON.stringify(broken));
+});
+
 // -- One entry. --
 
 test('each entry the panel draws is told by its exact shape', () => {
@@ -264,6 +280,17 @@ test('a number shown twice is repeated; one below an earlier one, or after the e
   assert.equal(account(reading([I.prompt(), I.out(0), I.out(2, 1), I.out(1)]), CTX).reordered, true);
   assert.equal(account(reading([I.prompt(), I.out(0), I.end(), I.out(1)]), CTX).reordered, true);
   assert.equal(account(reading([I.prompt(), I.err(1), I.out(0)]), CTX).reordered, false, 'each stream has its own order');
+});
+
+test('each contradiction is located: its kind, its stream and the number where it shows', () => {
+  const result = account(reading([I.prompt(), I.out(0), I.out(3), I.out(3), I.err(5), I.err(2), I.out(4, 0, OTHER)]), CTX);
+  assert.deepEqual(result.violations, [
+    { kind: 'gap', stream: 'out', n: 3 },
+    { kind: 'repeated', stream: 'out', n: 3 },
+    { kind: 'reordered', stream: 'err', n: 2 },
+    { kind: 'foreign', stream: 'out', n: 4 },
+  ]);
+  assert.deepEqual(account(reading([I.prompt(), ...outs(0, 3)]), CTX).violations, []);
 });
 
 test('a jump is explained only by the markers up to it, on any entry between', () => {
@@ -523,17 +550,13 @@ test('a restarted panel that never recovered is told only from exact readings ov
   assert.equal(judgeNotRecovered({ readings: [], accounts: writing, polls: 0 }), false);
 });
 
-test('the kill: checked target, no reload by the harness, a new page with the recovery line', () => {
+test('the kill is checked when the one target still held, was signalled and was gone', () => {
   const found = findKillTarget(TABLE);
-  const next = reading([I.prompt(), I.log(), I.recovery(2)], { page: null, nonce: null, timeOrigin: 20 });
-  const base = { found, held: true, sent: true, gone: true, reloadSent: false, before, after: next };
-  assert.deepEqual(judgeKill(base), { checked: true, cameBack: true });
-  assert.deepEqual(judgeKill({ ...base, reloadSent: true }), { checked: true, cameBack: false });
-  assert.deepEqual(judgeKill({ ...base, after: { ...next, page: 'p1' } }), { checked: true, cameBack: false }, 'the old page');
-  assert.deepEqual(judgeKill({ ...base, after: { ...next, timeOrigin: 10 } }), { checked: true, cameBack: false }, 'not a new page');
-  assert.deepEqual(judgeKill({ ...base, after: { ...next, items: [I.prompt()] } }), { checked: true, cameBack: false }, 'nothing recovered');
-  for (const key of ['held', 'sent', 'gone']) assert.deepEqual(judgeKill({ ...base, [key]: false }), { checked: false, cameBack: false }, key);
-  assert.deepEqual(judgeKill({ ...base, found: { status: 'many-web-processes' } }), { checked: false, cameBack: false });
+  const base = { found, held: true, sent: true, gone: true };
+  assert.deepEqual(judgeKill(base), { checked: true });
+  for (const key of ['held', 'sent', 'gone']) assert.deepEqual(judgeKill({ ...base, [key]: false }), { checked: false }, key);
+  assert.deepEqual(judgeKill({ ...base, found: { status: 'many-web-processes' } }), { checked: false });
+  assert.deepEqual(judgeKill({}), { checked: false });
 });
 
 // -- The facts. --
@@ -545,7 +568,7 @@ const PROVEN = {
   flood: { read: true, accounted: true, bounded: true, dropsReported: true },
   floodRecovered: { read: true, accounted: true },
   reload: { restart: { recovered: true, continued: true, accounted: true }, stop: { stopped: true } },
-  kill: { restart: { recovered: true, continued: true, accounted: true }, stop: { stopped: true }, kill: { checked: true, cameBack: true } },
+  kill: { kill: { checked: true }, text: { cameBack: true, recovered: true, continued: true, accounted: true, stopped: true, writtenAfter: false, contradictions: { foreign: false, gap: false, repeated: false, reordered: false } } },
   cancel: { run: { accounted: true }, stop: { stopped: true } },
   ends: Object.fromEntries(LEGS.map((leg) => [leg, 'gone'])),
 };
@@ -570,14 +593,15 @@ test('each contradiction reaches its fact from any leg that saw it', () => {
   const cases = [
     ['foreign_entry', { flood: { foreign: true } }],
     ['foreign_entry', { malformed: { foreign: true } }],
-    ['silent_gap', { kill: { restart: { gap: true } } }],
+    ['silent_gap', { kill: { text: { contradictions: { gap: true } } } }],
+    ['entry_repeated', { kill: { text: { contradictions: { repeated: true } } } }],
+    ['written_after_stop', { kill: { text: { writtenAfter: true } } }],
     ['silent_gap', { floodRecovered: { gap: true } }],
     ['entry_repeated', { cancel: { run: { repeated: true } } }],
     ['entry_reordered', { reload: { restart: { reordered: true } } }],
     ['bound_exceeded', { flood: { exceeded: true } }],
     ['malformed_line_lost', { malformed: { lost: true } }],
     ['malformed_line_misshown', { malformed: { misshown: true } }],
-    ['run_not_recovered', { kill: { notRecovered: true } }],
     ['run_not_recovered', { reload: { notRecovered: true } }],
     ['written_after_stop', { cancel: { stop: { writtenAfter: true } } }],
     ['fixture_alive_after_end', { ends: { flood: 'alive' } }],
@@ -739,27 +763,82 @@ test('the product\'s own log lines about its web process are read in their exact
   assert.equal(parseWebProcessLog(null), null);
 });
 
-test('text copies prove the window came back, recovered, went on and was accounted for, and never the stop itself', () => {
-  const text = (lines, badge) => parseTextReading(copied(lines, { badge }), { prompt: PROMPT });
-  const base = { checked: true, reloadSent: false, before: reading([I.prompt(), I.log(), ...outs(0, 20)], { page: 'p1', badge: 'running', stop: true }), first: text(recoveredLines(25), 'running'), second: text(recoveredLines(45), 'running'), final: text(recoveredLines(60, 'exited (code unreported)'), 'exited (code unreported)'), ...CTX, status: status({ stdout: 60 }), clickEnded: true };
-  const proven = judgeKillText(base);
-  assert.deepEqual([proven.cameBack, proven.recovered, proven.continued, proven.accounted], [true, true, true, true]);
-  assert.deepEqual(proven.seen, { foreign: false, gap: false, repeated: false, reordered: false });
-  assert.deepEqual([judgeKillText({ ...base, reloadSent: true }).cameBack, judgeKillText({ ...base, checked: false }).cameBack], [false, false]);
-  const noRecovery = judgeKillText({ ...base, first: text(recoveredLines(25).filter((line) => !line.startsWith('Omnifrons recovered')), 'running') });
-  assert.equal(noRecovery.cameBack, false, 'no recovery line, no proof the page came back');
-  const noClick = judgeKillText({ ...base, clickEnded: false });
-  assert.deepEqual([noClick.cameBack, noClick.recovered, noClick.accounted], [true, false, false], 'Stop enabled is shown only by its effect');
-  assert.equal(judgeKillText({ ...base, second: text(recoveredLines(20), 'running') }).continued, false, 'nothing after the recovery line');
+const textOf = (lines, badge) => parseTextReading(copied(lines, { badge }), { prompt: PROMPT });
+const END = 'exited (code unreported)';
+const KILL_TEXT = {
+  checked: true,
+  before: reading([I.prompt(), I.log(), ...outs(0, 20)], { page: 'p1', badge: 'running', stop: true }),
+  first: textOf(recoveredLines(25), 'running'),
+  second: textOf(recoveredLines(45), 'running'),
+  finals: [textOf(recoveredLines(60, END), END), textOf(recoveredLines(60, END), END)],
+  ...CTX,
+  accounts: [status({ stdout: 60 }), status({ stdout: 60 })],
+  click: { sent: true, aliveBefore: true, goneAfter: true },
+  pidAfter: 'gone',
+};
+
+test('text copies prove the window came back, recovered, went on, was accounted for and stopped', () => {
+  const proven = judgeKillText(KILL_TEXT);
+  assert.deepEqual([proven.cameBack, proven.recovered, proven.continued, proven.accounted, proven.stopped, proven.writtenAfter], [true, true, true, true, true, false]);
+  assert.deepEqual(proven.contradictions, { foreign: false, gap: false, repeated: false, reordered: false });
+  assert.equal(judgeKillText({ ...KILL_TEXT, checked: false }).cameBack, false);
+  assert.equal(judgeKillText({ ...KILL_TEXT, first: textOf(recoveredLines(25).filter((line) => !line.startsWith('Omnifrons recovered')), 'running') }).cameBack, false, 'no recovery line, no proof the page came back');
+  assert.equal(judgeKillText({ ...KILL_TEXT, first: null }).cameBack, false);
+  assert.equal(judgeKillText({ ...KILL_TEXT, second: textOf(recoveredLines(20), 'running') }).continued, false, 'nothing after the recovery line');
   const longBefore = reading([I.prompt(), I.log(), ...outs(0, 50)], { page: 'p1', badge: 'running', stop: true });
-  assert.equal(judgeKillText({ ...base, before: longBefore }).continued, false, 'numbers after the recovery line, none past what was read before');
-  assert.equal(judgeKillText({ ...base, status: status({ stdout: 61 }) }).accounted, false);
-  assert.equal(judgeKillText({ ...base, status: status({ stdout: 61 }) }).seen.gap, true, 'seen, but not a fact');
-  assert.equal(judgeKillText({ ...base, final: text(recoveredLines(60, 'exited (code unreported)'), 'running') }).accounted, false, 'badge and end disagree');
-  assert.equal(judgeKillText({ ...base, first: parseReading(null) }).cameBack, false);
+  assert.equal(judgeKillText({ ...KILL_TEXT, before: longBefore }).continued, false, 'none past what was read before');
 });
 
-test('the text path reaches the kill facts, and its contradictions do not', () => {
-  const facts = buildFacts({ kill: { kill: { checked: true, cameBack: false }, text: { cameBack: true, recovered: true, continued: true, accounted: true, seen: { gap: true } } } });
-  assert.deepEqual([facts.kill_came_back, facts.kill_recovered, facts.kill_continued, facts.kill_accounted, facts.kill_stopped, facts.silent_gap], [true, true, true, true, false, false]);
+test('after the kill, Stop is proved only by all of it: one click, the fixture gone, two equal ended copies, a still account, the equation', () => {
+  const stoppedWith = (over) => judgeKillText({ ...KILL_TEXT, ...over }).stopped;
+  assert.equal(stoppedWith({}), true);
+  for (const click of [{ sent: false, aliveBefore: true, goneAfter: true }, { sent: true, aliveBefore: false, goneAfter: true }, { sent: true, aliveBefore: true, goneAfter: false }, null]) {
+    const judged = judgeKillText({ ...KILL_TEXT, click });
+    assert.deepEqual([judged.recovered, judged.stopped], [false, false], JSON.stringify(click));
+  }
+  assert.equal(stoppedWith({ finals: [KILL_TEXT.finals[0], textOf(recoveredLines(61, END), END)] }), false, 'two copies that differ');
+  assert.equal(stoppedWith({ finals: [KILL_TEXT.finals[0], null] }), false, 'one copy');
+  assert.equal(stoppedWith({ finals: [textOf(recoveredLines(60, END), 'running'), textOf(recoveredLines(60, END), 'running')] }), false, 'badge and end disagree');
+  assert.equal(stoppedWith({ finals: [textOf(recoveredLines(60), 'running'), textOf(recoveredLines(60), 'running')] }), false, 'no end');
+  assert.equal(stoppedWith({ finals: [textOf(recoveredLines(60, 'exited (code 0)'), 'exited (code 0)'), textOf(recoveredLines(60, 'exited (code 0)'), 'exited (code 0)')] }), false, 'not a stop\'s end');
+  assert.equal(stoppedWith({ accounts: [status({ stdout: 60 }), null] }), false, 'the account read once');
+  assert.equal(stoppedWith({ accounts: [status({ stdout: 60, pending: true }), status({ stdout: 60, pending: true })] }), false);
+  const short = judgeKillText({ ...KILL_TEXT, accounts: [status({ stdout: 61 }), status({ stdout: 61 })] });
+  assert.deepEqual([short.accounted, short.stopped], [false, false], 'the equation open');
+  const moving = judgeKillText({ ...KILL_TEXT, accounts: [status({ stdout: 59 }), status({ stdout: 60 })] });
+  assert.deepEqual([moving.accounted, moving.stopped, moving.writtenAfter], [true, false, true], 'the account still moving after the end');
+  const idle = judgeKillText({ ...KILL_TEXT, first: textOf(recoveredLines(25), 'idle') });
+  assert.deepEqual([idle.cameBack, idle.recovered, idle.stopped], [true, false, false], 'the badge line not running');
+});
+
+test('written after the stop: both copies show the end, and the account changed or the fixture still runs', () => {
+  assert.equal(judgeKillText({ ...KILL_TEXT, accounts: [status({ stdout: 60 }), status({ stdout: 61 })] }).writtenAfter, true);
+  assert.equal(judgeKillText({ ...KILL_TEXT, pidAfter: 'alive', click: { sent: true, aliveBefore: true, goneAfter: false } }).writtenAfter, true);
+  assert.equal(judgeKillText({ ...KILL_TEXT, pidAfter: 'unread' }).writtenAfter, false);
+  const noEnd = [textOf(recoveredLines(60), 'running'), textOf(recoveredLines(60), 'running')];
+  assert.equal(judgeKillText({ ...KILL_TEXT, finals: noEnd, pidAfter: 'alive', accounts: [status({ stdout: 60 }), status({ stdout: 61 })] }).writtenAfter, false, 'no end shown: the fixture may rightly still write');
+});
+
+test('a contradiction in the copies counts when two copies show it at the same place, and is unread in one', () => {
+  const withGap = (upTo, end) => recoveredLines(upTo, end).filter((line) => line !== `vp-s15 run=${NONCE} out=23`);
+  const once = judgeKillText({ ...KILL_TEXT, first: textOf(withGap(25), 'running') });
+  assert.deepEqual([once.contradictions.gap, once.single.gap], [false, true]);
+  const twice = judgeKillText({ ...KILL_TEXT, first: textOf(withGap(25), 'running'), second: textOf(withGap(45), 'running') });
+  assert.deepEqual([twice.contradictions.gap, twice.cameBack], [true, true]);
+  const elsewhere = judgeKillText({ ...KILL_TEXT, first: textOf(withGap(25), 'running'), second: textOf(recoveredLines(45).filter((line) => line !== `vp-s15 run=${NONCE} out=30`), 'running') });
+  assert.equal(elsewhere.contradictions.gap, false, 'two gaps at two places are two single sightings');
+  const repeated = [...recoveredLines(60, END).slice(0, 30), `vp-s15 run=${NONCE} out=27`, ...recoveredLines(60, END).slice(30)];
+  assert.equal(judgeKillText({ ...KILL_TEXT, finals: [textOf(repeated, END), textOf(repeated, END)] }).contradictions.repeated, true);
+  const short = judgeKillText({ ...KILL_TEXT, accounts: [status({ stdout: 62 }), status({ stdout: 62 })] });
+  assert.equal(short.contradictions.gap, true, 'the same open equation in both last copies');
+  const oneShort = judgeKillText({ ...KILL_TEXT, finals: [textOf(recoveredLines(60, END).filter((line) => line !== `vp-s15 run=${NONCE} out=59`), END), KILL_TEXT.finals[1]] });
+  assert.deepEqual([oneShort.contradictions.gap, oneShort.single.gap], [false, true], 'an open equation in one last copy only');
+});
+
+test('the text path is the kill leg\'s: its proofs and its contradictions seen twice reach the facts', () => {
+  const facts = buildFacts({ kill: { kill: { checked: true }, text: { cameBack: true, recovered: true, continued: true, accounted: true, stopped: true, contradictions: { gap: false }, single: { gap: true } } } });
+  assert.deepEqual([facts.kill_target_checked, facts.kill_came_back, facts.kill_recovered, facts.kill_continued, facts.kill_accounted, facts.kill_stopped, facts.silent_gap], [true, true, true, true, true, true, false]);
+  assert.equal(buildFacts({ kill: { text: { contradictions: { reordered: true } } } }).entry_reordered, true);
+  const accountedOnly = buildFacts({ kill: { text: { accounted: true, stopped: false } } });
+  assert.deepEqual([accountedOnly.kill_accounted, accountedOnly.kill_stopped], [true, false]);
 });

@@ -169,17 +169,40 @@ function hasAncestorNamed(byPid, pid, comm) {
 }
 
 /**
- * The web process to kill, from a process table (`[{ pid, ppid, comm,
- * starttime }]`): exactly one app process (by `comms.app`) below the native
- * driver, and exactly one web process (by `comms.web`) below that app.
- * `{ status: 'one', app, target }`, or another status and no target.
+ * The app under test, from a process table (`[{ pid, ppid, comm,
+ * starttime }]`): exactly one process named `comms.app` below the native
+ * driver. `{ status: 'one', app }`, or another status and no app.
  */
-export function findKillTarget(rows, comms = COMMS) {
+export function findApp(rows, comms = COMMS) {
   if (!Array.isArray(rows)) return { status: 'unread' };
   const byPid = new Map(rows.map((row) => [row.pid, row]));
   const apps = rows.filter((row) => row.comm === comms.app && hasAncestorNamed(byPid, row.pid, comms.driver));
   if (apps.length !== 1) return { status: apps.length === 0 ? 'no-app' : 'many-apps' };
-  const app = apps[0];
+  return { status: 'one', app: { pid: apps[0].pid, starttime: apps[0].starttime } };
+}
+
+/** A window's size from `xwininfo`: exactly one `Width:` and one `Height:` line, or `null`. */
+export function parseGeometry(text) {
+  if (!isString(text)) return null;
+  const lines = text.replace(/\r\n?/gu, '\n').split('\n');
+  const one = (name) => {
+    const found = lines.map((line) => new RegExp(`^\\s*${name}: ([0-9]{1,6})$`, 'u').exec(line)).filter((match) => match !== null);
+    return found.length === 1 ? Number(found[0][1]) : null;
+  };
+  const [width, height] = [one('Width'), one('Height')];
+  return width === null || height === null ? null : { width, height };
+}
+
+/**
+ * The web process to kill, from a process table: the one app (`findApp`)
+ * and exactly one web process (by `comms.web`) below it. `{ status: 'one',
+ * app, target }`, or another status and no target.
+ */
+export function findKillTarget(rows, comms = COMMS) {
+  const found = findApp(rows, comms);
+  if (found.status !== 'one') return { status: found.status };
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
+  const app = byPid.get(found.app.pid);
   const webs = rows.filter((row) => row.comm === comms.web && descends(byPid, row.pid, app.pid));
   if (webs.length !== 1) return { status: webs.length === 0 ? 'no-web-process' : 'many-web-processes', app: { pid: app.pid, starttime: app.starttime } };
   return { status: 'one', app: { pid: app.pid, starttime: app.starttime }, target: { pid: webs[0].pid, starttime: webs[0].starttime } };
@@ -443,7 +466,7 @@ export function account(reading, { prompt, nonce, written = null } = {}) {
   const launched = prompts.length === 1 ? shown[0].text === prompt : numbered.length > 0 && numbered.every((entry) => entry.nonce === nonce);
   if (!launched) return none;
   const recovery = recoveries[0] ?? { replayed: 0, evictedFrames: 0, evictedDrops: 0 };
-  const result = { ...none, read: true, shown: shown.length, trimmed: trimmed.count, trimmedDrops: trimmed.drops, recovered: recoveries.length === 1, recovery, numbered: { out: 0, err: 0 }, max: { out: -1, err: -1 }, drops: 0, texts: 0, terminals: [] };
+  const result = { ...none, read: true, violations: [], shown: shown.length, trimmed: trimmed.count, trimmedDrops: trimmed.drops, recovered: recoveries.length === 1, recovery, numbered: { out: 0, err: 0 }, max: { out: -1, err: -1 }, drops: 0, texts: 0, terminals: [] };
   let announced = 0;
   let skipped = 0;
   let endedAt = -1;
@@ -457,16 +480,28 @@ export function account(reading, { prompt, nonce, written = null } = {}) {
     }
     if (entry.kind === 'text') result.texts += 1;
     if (entry.kind !== 'numbered') return;
+    const { stream, n } = entry;
+    const violate = (kind) => result.violations.push({ kind, stream, n });
     if (entry.nonce !== nonce) {
       result.foreign = true;
+      violate('foreign');
       return;
     }
-    const { stream, n } = entry;
-    if (endedAt >= 0) result.reordered = true;
-    if (seen[stream].has(n)) result.repeated = true;
-    else if (last[stream] !== null && n < last[stream]) result.reordered = true;
-    else if (last[stream] !== null) skipped += n - last[stream] - 1;
-    if (skipped > announced) result.unmarkedJump = true;
+    if (endedAt >= 0) {
+      result.reordered = true;
+      violate('reordered');
+    }
+    if (seen[stream].has(n)) {
+      result.repeated = true;
+      violate('repeated');
+    } else if (last[stream] !== null && n < last[stream]) {
+      result.reordered = true;
+      violate('reordered');
+    } else if (last[stream] !== null) skipped += n - last[stream] - 1;
+    if (skipped > announced && !result.unmarkedJump) {
+      result.unmarkedJump = true;
+      violate('gap');
+    }
     seen[stream].add(n);
     last[stream] = Math.max(last[stream] ?? n, n);
     result.max[stream] = Math.max(result.max[stream], n);
@@ -717,11 +752,8 @@ export function judgeNotRecovered({ readings, accounts, polls }) {
  * a new page (no token, a later time origin than `before`) whose transcript
  * has the recovery line.
  */
-export function judgeKill({ found, held, sent, gone, reloadSent, before, after }) {
-  const checked = found?.status === 'one' && held === true && sent === true && gone === true;
-  const entries = after === null || !Array.isArray(after?.items) ? [] : after.items.map(classifyItem);
-  const cameBack = checked && reloadSent === false && before !== null && after !== null && after.page === null && after.timeOrigin > before.timeOrigin && entries.some((entry) => entry.kind === 'recovery');
-  return { checked, cameBack };
+export function judgeKill({ found, held, sent, gone } = {}) {
+  return { checked: found?.status === 'one' && held === true && sent === true && gone === true };
 }
 
 // -- The kill leg without WebDriver. --
@@ -776,40 +808,69 @@ export function parseWebProcessLog(text) {
 }
 
 /**
- * The kill leg read through copies of the page's text, when WebDriver no
- * longer reads it. It may prove only what text and effects show:
- * - `cameBack`: the kill was checked, the harness sent no reload, and the
- *   first copy holds this launch's prompt and exactly one recovery line
- *   (only a fresh page recovers a run), nothing trimmed and no end;
- * - `recovered`: that, the badge line `running`, and a real click on Stop
- *   that ended the fixture (so Stop was there, enabled, for this run);
+ * The kill leg, read through copies of the page's text: WebDriver deletes
+ * its session when the page crashes, so this is the leg's way. A copy may
+ * prove only what text and effects show:
+ * - `cameBack`: the kill was checked and the first copy holds this
+ *   launch's prompt and exactly one recovery line (only a fresh page
+ *   recovers a run), nothing trimmed and no end;
+ * - `recovered`: that, the badge line `running`, and the click on Stop
+ *   ended the fixture (so Stop was there, enabled, for this run);
  * - `continued`: a second copy with a number after the recovery line past
  *   every number read before the kill;
- * - `accounted`: a last copy, after that click, accounted for against the
- *   fixture's account (not pending), ended with a stop's state that the
- *   badge line shows too.
- * Stop being disabled afterwards is not in the text, so the stop itself
- * is never proven this way. The contradictions of the copies are returned
- * apart (`seen`) and are not facts: this channel is new and may lose lines.
+ * - `accounted` and `stopped` (the rule of L95, what S17 asks, not the
+ *   button's state): one real click at the measured place (`click.sent`),
+ *   the fixture alive right before it and gone after it by its checked pid
+ *   and start time; two equal copies afterwards (`finals`), each with the
+ *   badge line and the last entry showing the same stop's end; the
+ *   fixture's account read twice after that (`accounts`), the same and not
+ *   pending; and the equation closed in them. `accounted` needs all but
+ *   the still account; `stopped` needs all.
+ * `writtenAfter`: both last copies show the end, and the account changed
+ * or the fixture still runs with its start time (`pidAfter`).
+ * `contradictions`: a gap, repeat, reorder or foreign entry seen at the
+ * same place (kind, stream, number) in two copies, or the same open
+ * equation in both last copies; one seen in a single copy is in `single`
+ * and decides nothing.
  */
-export function judgeKillText({ checked, reloadSent, before, first, second, final, prompt, nonce, status, clickEnded }) {
+export function judgeKillText({ checked, before, first, second, finals, prompt, nonce, accounts, click, pidAfter }) {
   const opts = { prompt, nonce };
   const beforeMax = account(before, opts).max?.out ?? -1;
-  const firstAcc = account(first, opts);
-  const secondAcc = account(second, opts);
-  const written = status !== null && status !== undefined && !status.pending ? { out: status.stdout, err: status.stderr } : null;
-  const finalAcc = account(final, { ...opts, written });
-  const cameBack = checked === true && reloadSent === false && first?.via === 'text' && firstAcc.read && firstAcc.recovered && firstAcc.trimmed === 0 && firstAcc.terminals.length === 0;
-  const recovered = cameBack && first.badge === 'running' && clickEnded === true;
+  const [accountA, accountB] = Array.isArray(accounts) && accounts.length === 2 ? accounts : [null, null];
+  const written = accountB !== null && accountB !== undefined && !accountB.pending ? { out: accountB.stdout, err: accountB.stderr } : null;
+  const [finalA, finalB] = Array.isArray(finals) && finals.length === 2 ? finals : [null, null];
+  const copies = [first, second, finalA, finalB].map((copy, at) => (copy?.via === 'text' ? account(copy, at >= 2 ? { ...opts, written } : opts) : account(null, opts)));
+  const [firstAcc, secondAcc, finalAcc, finalAccB] = copies;
+  const cameBack = checked === true && firstAcc.read && firstAcc.recovered && firstAcc.trimmed === 0 && firstAcc.terminals.length === 0;
+  const clickEnded = click?.sent === true && click.aliveBefore === true && click.goneAfter === true;
+  const recovered = cameBack && first.badge === 'running' && clickEnded;
   let continued = false;
-  if (cameBack && second?.via === 'text' && secondAcc.read && secondAcc.recovered) {
+  if (cameBack && secondAcc.read && secondAcc.recovered) {
     const entries = second.items.map(classifyItem);
     const at = entries.findIndex((entry) => entry.kind === 'recovery');
     continued = entries.slice(at + 1).some((entry) => entry.kind === 'numbered' && entry.stream === 'out' && entry.nonce === nonce && entry.n > beforeMax);
   }
-  const accounted = recovered && final?.via === 'text' && finalAcc.read && finalAcc.recovered && finalAcc.accounted && endedWith(finalAcc, STOP_TOKENS) && final.badge === finalAcc.terminals[0];
-  const seen = [firstAcc, secondAcc, finalAcc].map(contradictionsOf).reduce((all, flags) => ({ foreign: all.foreign || flags.foreign, gap: all.gap || flags.gap, repeated: all.repeated || flags.repeated, reordered: all.reordered || flags.reordered }), { foreign: false, gap: false, repeated: false, reordered: false });
-  return { cameBack, recovered, continued, accounted, seen, equation: finalAcc.equation ?? null };
+  const finalsEqual = finalAcc.read && finalAccB.read && sameJson([finalA.badge, finalA.items], [finalB.badge, finalB.items]);
+  const endShown = (copy, acc) => endedWith(acc, STOP_TOKENS) && copy.badge === acc.terminals[0];
+  // The two copies are equal, so the first shows what both show.
+  const endsShown = finalsEqual && endShown(finalA, finalAcc);
+  const accounted = recovered && endsShown && finalAcc.recovered && finalAcc.accounted;
+  const stillAccount = accountA !== null && accountA !== undefined && accountB !== null && accountB !== undefined && sameJson(accountA, accountB);
+  const stopped = accounted && stillAccount;
+  const accountsRead = accountA !== null && accountA !== undefined && accountB !== null && accountB !== undefined;
+  const writtenAfter = endsShown && ((accountsRead && !sameJson(accountA, accountB)) || pidAfter === 'alive');
+  // A contradiction counts when two copies show it at the same place.
+  const sightings = new Map();
+  copies.forEach((acc, at) => {
+    if (!acc.read) return;
+    for (const key of new Set(acc.violations.map((violation) => `${violation.kind}:${violation.stream}:${violation.n}`))) sightings.set(key, [...(sightings.get(key) ?? []), at]);
+  });
+  const kinds = ['foreign', 'gap', 'repeated', 'reordered'];
+  const contradictions = Object.fromEntries(kinds.map((kind) => [kind, [...sightings].some(([key, seen]) => key.startsWith(`${kind}:`) && seen.length >= 2)]));
+  const sameDeficit = finalsEqual && finalAcc.deficit && finalAccB.deficit && sameJson(finalAcc.equation, finalAccB.equation);
+  contradictions.gap ||= sameDeficit;
+  const single = Object.fromEntries(kinds.map((kind) => [kind, !contradictions[kind] && ([...sightings].some(([key]) => key.startsWith(`${kind}:`)) || (kind === 'gap' && (finalAcc.deficit || finalAccB.deficit)))]));
+  return { cameBack, recovered, continued, accounted, stopped, writtenAfter, contradictions, single, equation: finalAcc.equation ?? null };
 }
 
 // -- The facts. --
@@ -832,8 +893,8 @@ export const LEGS = Object.freeze(['malformed', 'flood', 'reload', 'kill', 'canc
  */
 export function buildFacts(parts) {
   const p = isPlainObject(parts) ? parts : {};
-  const judged = [p.malformed, p.flood, p.floodRecovered, p.reload?.restart, p.kill?.restart, p.cancel?.run].filter(isPlainObject);
-  const stops = [p.reload?.stop, p.kill?.stop, p.cancel?.stop].filter(isPlainObject);
+  const judged = [p.malformed, p.flood, p.floodRecovered, p.reload?.restart, p.kill?.text?.contradictions, p.cancel?.run].filter(isPlainObject);
+  const stops = [p.reload?.stop, p.kill?.text, p.cancel?.stop].filter(isPlainObject);
   const anyOf = (key) => judged.some((part) => part[key] === true);
   const ends = isPlainObject(p.ends) ? p.ends : {};
   const manifests = isPlainObject(p.manifests) ? p.manifests : {};
@@ -852,11 +913,11 @@ export function buildFacts(parts) {
     reload_accounted: p.reload?.restart?.accounted === true,
     reload_stopped: p.reload?.stop?.stopped === true,
     kill_target_checked: p.kill?.kill?.checked === true,
-    kill_came_back: p.kill?.kill?.cameBack === true || p.kill?.text?.cameBack === true,
-    kill_recovered: p.kill?.restart?.recovered === true || p.kill?.text?.recovered === true,
-    kill_continued: p.kill?.restart?.continued === true || p.kill?.text?.continued === true,
-    kill_accounted: p.kill?.restart?.accounted === true || p.kill?.text?.accounted === true,
-    kill_stopped: p.kill?.stop?.stopped === true,
+    kill_came_back: p.kill?.text?.cameBack === true,
+    kill_recovered: p.kill?.text?.recovered === true,
+    kill_continued: p.kill?.text?.continued === true,
+    kill_accounted: p.kill?.text?.accounted === true,
+    kill_stopped: p.kill?.text?.stopped === true,
     cancel_stopped: p.cancel?.stop?.stopped === true,
     cancel_accounted: p.cancel?.run?.accounted === true,
     no_fixture_left: LEGS.every((leg) => ends[leg] === 'gone'),
@@ -867,7 +928,7 @@ export function buildFacts(parts) {
     bound_exceeded: anyOf('exceeded'),
     malformed_line_lost: p.malformed?.lost === true,
     malformed_line_misshown: p.malformed?.misshown === true,
-    run_not_recovered: p.reload?.notRecovered === true || p.kill?.notRecovered === true,
+    run_not_recovered: p.reload?.notRecovered === true,
     written_after_stop: stops.some((stop) => stop.writtenAfter === true),
     fixture_alive_after_end: LEGS.some((leg) => ends[leg] === 'alive'),
   };
