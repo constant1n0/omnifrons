@@ -457,3 +457,80 @@ fn the_shutdown_ends_a_sighted_worker_reparented_before_the_stop() {
         "(detached, ms) whose worker outlived the shutdown: {outlived:?}"
     );
 }
+
+/// A process whose command name is not UTF-8, which makes every `/proc`
+/// walk that reads it fail, for as long as it lives. Ended on drop
+/// (our own child, by its pid).
+#[cfg(target_os = "linux")]
+struct UnreadableName(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl UnreadableName {
+    fn start(scratch: &Scratch) -> Self {
+        use std::os::unix::ffi::OsStrExt as _;
+        let name = scratch.0.join(std::ffi::OsStr::from_bytes(b"\xffsleep"));
+        std::fs::copy("/bin/sleep", &name).expect("a copy of sleep");
+        let child = std::process::Command::new(&name)
+            .arg("30")
+            .spawn()
+            .expect("the unreadable name");
+        Self(child)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for UnreadableName {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// S18 (L117): what a walk once proved stays known. A worker the census
+/// sighted while its parent lived, reparented when that parent ended, is
+/// still ended by a shutdown after a walk failed in between (an unrelated
+/// process with a non-UTF-8 name) and good walks followed, in the child's
+/// group and detached.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_shutdown_ends_a_sighted_worker_after_a_failed_walk() {
+    use omnifrons_app::ProcessSpec;
+    let mut outlived = Vec::new();
+    for detached in [false, true] {
+        let scratch = Scratch::new(&format!("failed-walk-{detached}"));
+        let mut supervisor = TokioProcessSupervisor::new();
+        let start = if detached { "setsid " } else { "" };
+        let intermediate = format!(
+            r#"{start}sh -c 'trap "" TERM; exec sleep 60' & echo $! > "$1/worker"; sleep 0.9"#
+        );
+        let script = format!(
+            r#"sh -c '{}' sh "$1" & exec sleep 60"#,
+            intermediate.replace('\'', r"'\''")
+        );
+        let id = supervisor
+            .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", &script, "sh", &scratch.arg()]))
+            .expect("spawn");
+        let worker = pids_in(&scratch.0, &["worker"])[0];
+        // Sighted while its parent lives; the parent ends at 0.9 s.
+        std::thread::sleep(Duration::from_millis(1_100));
+        // At least one census walk (every 250 ms) fails, then good ones.
+        let unreadable = UnreadableName::start(&scratch);
+        std::thread::sleep(Duration::from_millis(700));
+        drop(unreadable);
+        std::thread::sleep(Duration::from_millis(700));
+        let mut stopper = supervisor.clone();
+        let stop = std::thread::spawn(move || stopper.stop(id, Duration::from_secs(2)));
+        std::thread::sleep(Duration::from_millis(80));
+        supervisor.shutdown();
+        let left = still_runs_after(worker, Duration::from_millis(100));
+        let _ = stop.join();
+        end_if_left(worker);
+        if left {
+            outlived.push(detached);
+        }
+    }
+    assert!(
+        outlived.is_empty(),
+        "detached variants whose worker outlived the shutdown: {outlived:?}"
+    );
+}

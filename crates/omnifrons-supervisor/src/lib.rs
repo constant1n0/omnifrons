@@ -815,7 +815,7 @@ impl SelfExitReaper {
         let exiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut census = take_census_blocking(self.id).await;
         // Each refresh shares the census it folds itself (`refresh_census`).
-        record_census(&self.recorded, &census);
+        record_census(&self.recorded, &census, self.pacing.census_bound);
         // No walk that started before this may be folded into `census` at
         // the exit: it may predate the census, or the child (`walk_how`).
         let mut census_from = std::time::Instant::now();
@@ -1614,8 +1614,13 @@ fn refresh_census(
     {
         match walks.walk_how(id, exiting, not_before).0 {
             Some(walk) => {
+                lock_recovery::lock(&recorded.known, "recorded_known").fold(
+                    &walk.walk,
+                    pid_of(id),
+                    bound,
+                );
                 let refreshed = census.refresh(&walk.walk, pid_of(id), bound);
-                record_census(recorded, &refreshed);
+                record_census(recorded, &refreshed, bound);
                 refreshed
             }
             None => census,
@@ -1630,8 +1635,13 @@ fn refresh_census(
 }
 
 /// Share `census` with a Stop that lands before the child's reap
-/// ([`RecordedCensus`]).
-fn record_census(recorded: &RecordedCensus, census: &Census) {
+/// ([`RecordedCensus`]), and keep what it sighted among the descendants
+/// proved for the shutdown ([`Recorded::known`]).
+fn record_census(recorded: &RecordedCensus, census: &Census, bound: usize) {
+    #[cfg(target_os = "linux")]
+    lock_recovery::lock(&recorded.known, "recorded_known").add(census, bound);
+    #[cfg(not(target_os = "linux"))]
+    let _ = bound;
     *lock_recovery::lock(&recorded.census, "recorded_census") = Some(census.clone());
 }
 
@@ -2566,6 +2576,10 @@ struct Recorded {
     /// mark, never one another stop's delivered kill left.
     kill_marks: std::sync::atomic::AtomicUsize,
     census: Mutex<Option<Census>>,
+    /// Every descendant a walk of this child once proved, kept apart from
+    /// the census's verdict, for the shutdown alone ([`descendants::Known`]).
+    #[cfg(target_os = "linux")]
+    known: Mutex<descendants::Known>,
     /// How many refreshes of this child are in flight ([`Refreshing`]).
     refreshing: Mutex<usize>,
     /// Notified whenever a refresh ends, however it ends.
@@ -4324,9 +4338,9 @@ impl Inner {
             recorded.extend_from_slice(census.1.identities());
         }
         for census in lock_recovery::lock(&self.child_censuses, "child_censuses").values() {
-            if let Some(census) = &*lock_recovery::lock(&census.census, "recorded_census") {
-                recorded.extend_from_slice(census.identities());
-            }
+            recorded.extend_from_slice(
+                lock_recovery::lock(&census.known, "recorded_known").identities(),
+            );
         }
         for members in lock_recovery::lock(&self.exit_members, "exit_members").values() {
             recorded.extend_from_slice(members);

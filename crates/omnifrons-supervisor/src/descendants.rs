@@ -270,6 +270,64 @@ pub(crate) struct Leftovers {
     pub(crate) members: Vec<Identity>,
 }
 
+/// Every descendant of a child that a walk once proved, with the identity it
+/// was proved with, kept apart from the census's verdict (L117): a failed
+/// walk makes the verdict unproven ([`Census::merge`]) but never erases
+/// these, and a later good walk drops only those it shows gone, zombie, or
+/// replaced (the same pid with another start time), and adds what it sights.
+/// Only the supervisor's shutdown reads them; no verdict, `stop` or
+/// `observe` does.
+///
+/// Bounded like the census's sightings: once `bound` are known, a
+/// descendant first proved later is not kept (the census is then unproven
+/// already, [`Unproven::TooManySightings`]); every one already kept stays
+/// until a good walk shows it gone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Known(Vec<Identity>);
+
+impl Known {
+    /// The identities kept.
+    pub(crate) fn identities(&self) -> &[Identity] {
+        &self.0
+    }
+
+    /// Keep what `census` sighted, when it is a snapshot; an unavailable
+    /// census adds nothing and erases nothing.
+    pub(crate) fn add(&mut self, census: &Census, bound: usize) {
+        for identity in census.identities() {
+            self.keep(*identity, bound);
+        }
+    }
+
+    /// Fold a walk of `child`'s descendants: a failed walk changes nothing;
+    /// a good one drops what it shows gone, zombie or replaced, then keeps
+    /// what it sights.
+    pub(crate) fn fold(&mut self, walk: &Walk, child: Pid, bound: usize) {
+        let Ok(table) = &walk.0 else {
+            return;
+        };
+        self.0.retain(|identity| {
+            table.get(&identity.pid).is_some_and(|stat| {
+                stat.starttime == identity.starttime && stat.state != ZOMBIE_STATE
+            })
+        });
+        for identity in descendants_of(table, child) {
+            if table
+                .get(&identity.pid)
+                .is_some_and(|stat| stat.state != ZOMBIE_STATE)
+            {
+                self.keep(identity, bound);
+            }
+        }
+    }
+
+    fn keep(&mut self, identity: Identity, bound: usize) {
+        if !self.0.contains(&identity) && self.0.len() < bound {
+            self.0.push(identity);
+        }
+    }
+}
+
 /// What was recorded about a child's descendants before it was signalled.
 #[derive(Clone)]
 pub(crate) enum Census {
@@ -1744,5 +1802,122 @@ mod tests {
             },
         );
         assert_eq!(sent, [pid(41)]);
+    }
+
+    /// Each identity is judged and signalled alone: an unreadable one, a
+    /// zombie, a replaced pid and one that answers `ESRCH` are each skipped
+    /// without stopping the others, and only the signals delivered count.
+    #[test]
+    fn each_identity_is_judged_and_signalled_alone() {
+        let root = ProcRoot::new("mixed-batch");
+        root.entry(41, 'S', 1, 41, 9)
+            .entry(42, 'S', 1, 42, 10)
+            .unreadable_entry(40)
+            .entry(44, 'Z', 1, 44, 12)
+            .entry(45, 'S', 1, 45, 13)
+            .entry(46, 'S', 1, 46, 99)
+            .entry(47, 'S', 1, 47, 15)
+            .entry(48, 'S', 1, 48, 16);
+        let mut sent = vec![];
+        let recorded: Vec<Identity> = (40..48_u32)
+            .map(|p| identity(i32::try_from(p).expect("small"), u64::from(p) - 32))
+            .collect();
+        let signalled = super::kill_recorded_with(root.path(), &recorded, &mut |process, _| {
+            sent.push(process);
+            if process == pid(41) {
+                root.entry(42, 'S', 1, 42, 100);
+                return Err(nix::errno::Errno::ESRCH);
+            }
+            Ok(())
+        });
+        assert_eq!((sent, signalled), (vec![pid(41), pid(45), pid(47)], 2));
+    }
+
+    /// The verifier's case (L117): a worker proved while its parent lived,
+    /// reparented and detached when that parent ends, then one walk fails
+    /// (an unrelated process unreadable, or its name not UTF-8) and a good
+    /// walk follows. The census's verdict turns unproven, as before, and the
+    /// worker stays known, so the shutdown signals it and nothing else.
+    #[test]
+    fn what_a_walk_proved_stays_known_through_a_failed_walk() {
+        for unreadable in [false, true] {
+            let root = ProcRoot::new(if unreadable {
+                "known-unreadable"
+            } else {
+                "known-name"
+            });
+            root.entry(21, 'S', 1, 21, 2)
+                .entry(22, 'S', 21, 21, 3)
+                .entry(23, 'S', 22, 23, 4);
+            let mut census = Census::take_in(root.path(), pid(21));
+            let mut known = super::Known::default();
+            known.add(&census, 4096);
+            assert!(known.identities().contains(&identity(23, 4)));
+            root.entry(22, 'Z', 21, 21, 3).entry(23, 'S', 1, 23, 4);
+            if unreadable {
+                root.unreadable_entry(30);
+            } else {
+                let mut stat = stat_line(30, 'S', 1, 30, 7).into_bytes();
+                stat[4] = 0xff;
+                root.entry(30, 'S', 1, 30, 7);
+                std::fs::write(root.path().join("30/stat"), stat).expect("stat");
+            }
+            let failed = super::Walk::take_in(root.path());
+            known.fold(&failed, pid(21), 4096);
+            census = census.refresh(&failed, pid(21), 4096);
+            assert!(
+                matches!(census, Census::Unavailable(_)),
+                "the verdict is unproven"
+            );
+            if unreadable {
+                std::fs::remove_dir(root.path().join("30/stat")).expect("readable again");
+            }
+            root.entry(30, 'S', 1, 30, 7);
+            let good = super::Walk::take_in(root.path());
+            known.fold(&good, pid(21), 4096);
+            let mut sent = vec![];
+            super::kill_recorded_with(root.path(), known.identities(), &mut |process, _| {
+                sent.push(process);
+                Ok(())
+            });
+            assert_eq!(sent, [pid(23)], "unreadable {unreadable}");
+        }
+    }
+
+    /// A good walk drops only what it shows gone, zombie or replaced, and
+    /// keeps what it newly sights.
+    #[test]
+    fn a_good_walk_drops_only_what_it_shows_gone_or_replaced() {
+        let root = ProcRoot::new("known-fold");
+        root.entry(21, 'S', 1, 21, 2)
+            .entry(22, 'S', 21, 21, 3)
+            .entry(23, 'S', 21, 21, 4)
+            .entry(24, 'S', 21, 21, 5);
+        let mut known = super::Known::default();
+        known.fold(&super::Walk::take_in(root.path()), pid(21), 4096);
+        root.entry(22, 'Z', 21, 21, 3)
+            .entry(23, 'S', 21, 21, 40)
+            .entry(25, 'S', 21, 21, 6);
+        known.fold(&super::Walk::take_in(root.path()), pid(21), 4096);
+        let mut kept = known.identities().to_vec();
+        kept.sort_by_key(|identity| identity.pid.as_raw());
+        assert_eq!(
+            kept,
+            [identity(23, 40), identity(24, 5), identity(25, 6)],
+            "22 a zombie and the replaced 23 are dropped; 24 stays; the new 23 and 25 are kept"
+        );
+    }
+
+    /// At the bound, a descendant first proved later is not kept; those
+    /// already kept stay.
+    #[test]
+    fn at_its_bound_what_is_known_stays_and_a_newcomer_is_not_kept() {
+        let root = ProcRoot::new("known-bound");
+        root.entry(21, 'S', 1, 21, 2).entry(22, 'S', 21, 21, 3);
+        let mut known = super::Known::default();
+        known.fold(&super::Walk::take_in(root.path()), pid(21), 1);
+        root.entry(23, 'S', 21, 21, 4);
+        known.fold(&super::Walk::take_in(root.path()), pid(21), 1);
+        assert_eq!(known.identities(), [identity(22, 3)]);
     }
 }

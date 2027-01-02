@@ -1137,6 +1137,15 @@ mod tests {
     /// tauri-apps/tauri #13419 and #13954), so the `test` feature is a
     /// dev-dependency only off Windows. The rules these check are held by
     /// the pure tests above wherever a test needs no runtime.
+    ///
+    /// Not tested by any of them: the wiring of the application's exit
+    /// request, that its code reaches [`super::Source::exit`] and that a
+    /// request held is vetoed with `prevent_exit`. Tauri's mock runtime
+    /// leaves `request_exit` unimplemented, so it never emits an exit
+    /// request with a code, and `RunEvent::ExitRequested` cannot be built
+    /// in a test (its `ExitRequestApi` has no public constructor); only the
+    /// stand-in probe exercises it. The rule itself, the code deciding
+    /// whether the exit can ask, is `Source::exit`, tested above.
     #[cfg(not(windows))]
     mod runtime {
         use super::super::test_support::{Fake, KILLED, logged, running};

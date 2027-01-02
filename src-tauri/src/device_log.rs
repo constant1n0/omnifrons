@@ -1482,4 +1482,24 @@ mod tests {
         assert!(flush_within(Duration::from_secs(10)));
         assert_eq!(out.text(), "first\nsecond\nthird\nfourth\n");
     }
+
+    /// A drop count settles only its own debt to the flush: a line queued
+    /// after it is still waited for.
+    #[test]
+    fn a_drop_count_settles_only_its_own_debt() {
+        let out = Stalled::default();
+        out.release();
+        let queue = queue_over(Box::new(out.clone()));
+        std::thread::sleep(Duration::from_millis(100));
+        queue.push(vec![0; MAX_PENDING_BYTES + 1]);
+        assert!(
+            queue.flush_until(std::time::Instant::now() + Duration::from_secs(10)),
+            "the idle writer was woken and wrote the count"
+        );
+        out.0.0.lock().expect("state").0 = false;
+        queue.push(b"must wait".to_vec());
+        let flushed = queue.flush_until(std::time::Instant::now() + Duration::from_millis(100));
+        out.release();
+        assert!(!flushed, "an earlier drop paid for a later line");
+    }
 }

@@ -55,8 +55,10 @@ impl<R: Runtime> CloseGuard<R> {
     /// most [`EXIT_STOP_BUDGET`], then the supervisor shuts down, then
     /// `std::process::exit` with [`signal_exit_status`]. While that runs a
     /// second SIGINT cuts the stop short, shuts the supervisor down at once
-    /// and exits: each child's process group is killed, but a descendant
-    /// that left it is swept only by the stop. Any other signal is ignored.
+    /// and exits: each child's process group is killed, and every
+    /// descendant a census walk proved, detached or reparented ones
+    /// included, is killed by its identity; one no walk ever sighted is
+    /// not reached. Any other signal is ignored.
     /// Registered synchronously, so a signal after this returns is handled;
     /// one before it still ends the app at once, as it always did. A child
     /// does not inherit the catching: `exec` resets a caught signal to its
@@ -151,6 +153,55 @@ pub(crate) const fn signal_exit_status(signal: i32) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    /// The launch gate is shut under the decision lock, without reading the
+    /// supervisor's tables, and only a second SIGINT cuts the shutdown
+    /// short.
+    #[test]
+    fn a_signal_shuts_the_gate_under_the_decision_lock_without_reading_the_tables() {
+        use crate::close_guard::test_support::NoScreen;
+        use crate::close_guard::{CloseGuard, Live, Step, SupervisedRuns};
+        use omnifrons_app::{ProcessId, ProcessTerminalState, SupervisorError};
+        use std::time::Duration;
+
+        /// Fails the test if it reads the tables, or shuts the gate with
+        /// the decision lock free.
+        #[derive(Clone)]
+        struct Probe(CloseGuard<tauri::Wry>);
+        impl SupervisedRuns for Probe {
+            fn close_gate(&self) -> Live {
+                panic!("a signal read the supervisor's tables");
+            }
+            fn shut_gate(&self) {
+                assert!(
+                    self.0.decision.try_lock().is_err(),
+                    "the decision lock is free"
+                );
+            }
+            fn open_gate(&self) {}
+            fn running(&self) -> Vec<ProcessId> {
+                Vec::new()
+            }
+            fn stop(
+                &self,
+                _: ProcessId,
+                _: Duration,
+            ) -> Result<ProcessTerminalState, SupervisorError> {
+                Err(SupervisorError::UnknownProcess)
+            }
+            fn launching(&self) -> usize {
+                0
+            }
+            fn wait_logged(&self, _: Duration) -> bool {
+                true
+            }
+            fn shut_down(&self) {}
+        }
+        let guard = CloseGuard::<tauri::Wry>::with_presenter(std::sync::Arc::new(NoScreen));
+        let probe = Probe(guard.clone());
+        assert_eq!(guard.signal_step(1, Some(&probe)), Step::ShutDown);
+        assert_eq!(guard.signal_step(2, Some(&probe)), Step::ShutDownNow);
+    }
+
     /// S18: a signal shuts the launch gate in the same decision step that
     /// publishes it, as a close does: no launch is admitted once the
     /// decision says the app is ending, and the step reads no supervisor
@@ -463,12 +514,13 @@ mod signal_process_tests {
         }
 
         // A second SIGINT during a stop the child resists: the stop is cut
-        // short, but the child is killed before the process exits. Its
-        // detached descendant is swept only by the stop that was cut short.
+        // short, but the child is killed before the process exits, and its
+        // detached descendant, which the census sighted, by its identity.
         let dir = scratch("second-int");
         std::fs::write(dir.join("stubborn"), "").expect("stubborn");
         let mut child = start(&dir, false);
         let pid = pid_in(&dir, "child");
+        let descendant = pid_in(&dir, "descendant");
         signal(&child, "INT");
         std::thread::sleep(Duration::from_millis(300));
         let resisted = runs(pid);
@@ -477,8 +529,13 @@ mod signal_process_tests {
         let code = exit_within(&mut child, Duration::from_secs(10));
         let took = begun.elapsed();
         let left = runs(pid);
+        let descendant_left = runs(descendant);
         clean(&dir, child);
         assert!(resisted, "the child resists the first stop");
+        assert!(
+            !descendant_left,
+            "second SIGINT: the detached descendant is left running"
+        );
         assert_eq!(code, Some(130), "second SIGINT: status");
         assert!(
             took < Duration::from_millis(1500),
