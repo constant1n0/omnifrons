@@ -359,6 +359,54 @@ jobs:
             | LC_ALL=C.UTF-8 sed -u -E -f docs/evidence/VP-001/procedures/vp-s2-redact.sed \
             | tee "${transcript}"
 
+      - name: VP-001 VP-S15 scenario (evidence run)
+        # desktop-stack-verification-plan.md, catalog row VP-S15 (stream
+        # degradation, replay and cancellation). Five legs on the packaged
+        # app, one fixture run each (tools/vp-outbox-agent, built by the VP-S2
+        # build step above, in its s15-* modes): a flood on stdout and
+        # stderr, malformed lines, a reload and a killed web process during a
+        # steady run, and Stop on a live run (vp-s15-linux.sh header). The
+        # fixture approval and the workspace pick go through native GTK
+        # choosers, so this step wraps with-webdriver.sh in with-openbox.sh,
+        # as the VP-S2 step does. The root is a fresh directory under the
+        # runner's temp directory, outside the checkout.
+        # derive_stream_recovery (tools/evidence-validator) is the only place
+        # a result is decided; an `uncertain` or `fail` observation still
+        # exits 0. The step's first command sends both of its streams through
+        # vp-s2-redact.sed, so no line it prints afterwards holds an absolute
+        # path or a file URI; the driver filters its own output the same way.
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.vp001_scenario && hashFiles('rust-toolchain.toml') != '' && hashFiles('src-tauri/tauri.conf.json') != ''
+        timeout-minutes: 25
+        env:
+          VP001_DIGEST_PATHS: ${{ steps.digest.outputs.paths }}
+          VP001_DIGEST_FILE: ${{ runner.temp }}/vp-001-artifact-digest.txt
+        run: |
+          set -euo pipefail
+          exec > >(LC_ALL=C.UTF-8 sed -u -E -f docs/evidence/VP-001/procedures/vp-s2-redact.sed) 2> >(LC_ALL=C.UTF-8 sed -u -E -f docs/evidence/VP-001/procedures/vp-s2-redact.sed >&2)
+          transcript="${RUNNER_TEMP}/vp-001-vp-s15-transcript.txt"
+          artifact_path="$(printf '%s\n' "${VP001_DIGEST_PATHS}" | grep -m1 '\.AppImage$' || true)"
+          if [[ -z "${artifact_path}" ]]; then
+            echo "gate=artifact-not-found" | tee "${transcript}"
+            exit 1
+          fi
+          build_channel_digest="$(
+            awk -v name="$(basename "${artifact_path}")" '$2 == name { print $1 }' "${VP001_DIGEST_FILE}"
+          )"
+          if [[ -z "${build_channel_digest}" ]]; then
+            echo "gate=digest-lookup-failed artifact=$(basename "${artifact_path}")" | tee "${transcript}"
+            exit 1
+          fi
+          vp15_root="$(mktemp -d "${RUNNER_TEMP}/vp-s15-root.XXXXXX")"
+          # with-webdriver.sh owns tauri-driver (start, /status wait, stop);
+          # a driver that never answers or exits early fails this step.
+          xvfb-run --auto-servernum -- bash -c '
+            set -euo pipefail
+            docs/evidence/VP-001/procedures/with-openbox.sh docs/evidence/VP-001/procedures/with-webdriver.sh docs/evidence/VP-001/procedures/vp-s15-linux.sh "$1" "$2" "$3" "$4"
+          ' vp-s15-scenario "${artifact_path}" "${build_channel_digest}" \
+            "${GITHUB_WORKSPACE}/target/release/vp-outbox-agent" "${vp15_root}" \
+            | LC_ALL=C.UTF-8 sed -u -E -f docs/evidence/VP-001/procedures/vp-s2-redact.sed \
+            | tee "${transcript}"
+
       - name: VP-001 VP-S3 scenario (evidence run)
         # desktop-stack-verification-plan.md:124. Same shape and same
         # condition as the VP-S1 step, so it only runs after the earlier
@@ -1129,6 +1177,7 @@ jobs:
             ${{ runner.temp }}/vp-001-vp-s6-chooser-failure.xwd
             ${{ runner.temp }}/vp-001-vp-s1-transcript.txt
             ${{ runner.temp }}/vp-001-vp-s2-transcript.txt
+            ${{ runner.temp }}/vp-001-vp-s15-transcript.txt
             ${{ runner.temp }}/vp-001-vp-s3-transcript.txt
             ${{ runner.temp }}/vp-001-vp-s13-transcript.txt
             ${{ runner.temp }}/vp-001-vp-s14-transcript.txt

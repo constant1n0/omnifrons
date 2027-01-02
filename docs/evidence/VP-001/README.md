@@ -1795,6 +1795,144 @@ other scenarios share.
   in the original text, and the corpus does not expect them in the formatted view.
 - A Windows or macOS build: a Pass here is the Linux packaged-build half of VP-S2 only.
 
+## VP-S15 procedure (stream degradation, replay and cancellation)
+
+`procedures/vp-s15-linux.sh <artifact-path> <build-channel-digest> <fixture-path>
+<root-dir>` runs on the pinned Linux baseline as the `VP-001 VP-S15 scenario (evidence
+run)` step of `.github/workflows/tauri-build.yml` (`workflow_dispatch` with
+`vp001_scenario=true`), after the VP-S2 step, whose build step also builds the fixture.
+It reuses the AV1/AV2 gate, `with-openbox.sh`, `with-webdriver.sh`, the GTK chooser
+driving, the session lifecycle and the VP-S2 path filter, and prints observations only;
+`derive_stream_recovery` (`tools/evidence-validator/src/derive.rs`) alone decides. The
+transcript is kept as `vp-001-vp-s15-transcript.txt` in the `vp-001-transcripts`
+artifact. The catalog row it covers, quoted from `docs/desktop-stack-verification-plan.md`:
+
+> Procedure: Drive high-rate stdout/stderr, kill/restart the renderer, inject malformed
+> events, cancel mid-run
+>
+> Pass criteria: Bounded queues; degraded-with-replay rather than a silent gap;
+> cancellation observed
+>
+> Evidence: Stream metrics plus state transitions
+
+**The fixture** is `tools/vp-outbox-agent` in three modes, each named by
+`vp-outbox-agent.mode`, which the scenario writes before each launch. Each reads the
+launch's nonce from its prompt (`run=` and a lowercase UUID; a prompt without one is
+refused before anything is written) and writes it into every line, with a number counted
+from 0 per stream: `vp-s15 run=<nonce> out=<n>` is an assistant message's text on stdout,
+`vp-s15 run=<nonce> err=<n>` a line on stderr. `s15-flood` writes 18,000 messages and
+3,600 stderr lines in six bursts 250 ms apart, each burst as fast as two threads can
+write. `s15-malformed` writes six messages with a line the shell cannot understand
+between each two: not JSON, cut JSON, a text block whose text is a number, a line of
+70,000 bytes (past the shell's 64 KiB line cap) and bytes that are not UTF-8.
+`s15-steady` writes one message every 50 ms until it is stopped (or after 12,000, a bound
+that keeps a failed run from leaving it going for ever). Each keeps its own account in
+`vp-s15-status.json`, in its working directory, where the app does not read: its mode,
+the nonce, its pid and `/proc` start time, how many lines it wrote to each stream, whether
+a stdout line is being written, and whether it is done, replaced whole (written beside
+and renamed) before its first line and as it goes. `--manifest` states exactly what each
+mode writes, and the judges hold the same; a test reads the fixture's source to keep them
+equal, and every earlier mode's output is pinned byte for byte.
+
+**The legs**, one fixture run each, in one session, each launch through the approved
+`stream-json-cli` launch:
+
+| Leg | What the scenario does | What it shows |
+| --- | --- | --- |
+| Malformed | Runs `s15-malformed` to its own end and reads the whole transcript. | Each line not understood is shown once, as its raw line (the over-long one cut at 64 KiB with its `(truncated)` mark), in its place, and every message after it still arrives. |
+| Flood | Runs `s15-flood` to its own end and reads the whole transcript; then reloads the window and reads the recovered transcript. | Every line the fixture wrote is shown or counted by a marker (the equation below), numbers jump only where a marker says so, the screen holds exactly 2,000 entries under the trimmed line, drops are reported at all (the supervisor's queue is bounded), and, recovered, the kept run holds at most 2,000 frames and the equation closes again with the recovery line's counts. |
+| Reload | Runs `s15-steady`, reads the transcript once 20 messages are shown, reloads the window, waits for the recovery line and 20 more messages, reads, clicks Stop and reads the last transcript. | The same run comes back (its prompt, one recovery line, the badge `running`, Stop enabled), messages go on past every number read before, every number from the first kept one on is there once and in order, and Stop works on the recovered run. |
+| Kill | As Reload, but the restart is a `SIGKILL` to the one `WebKitWebProcess` below the one app process the native driver started, and the harness never reloads. | The same facts; and the window came back by itself: a new page (the harness's mark gone, a later time origin) with the recovery line. |
+| Cancel | Runs `s15-steady`, clicks Stop once 20 messages are shown, reads the last transcript. | Stop on a live run ends it with the product's own state, the fixture's process is gone, and nothing is written after. |
+
+Every leg ends with its fixture stopped, by itself or by Stop, and its pid checked gone
+by its start time, so no session ends with a live child (closing the app with one still
+running is being changed to ask first, S18). A stop of the fixture ends, on Linux, as
+`exited (code unreported)` when it dies on the stop's SIGTERM, or `killed` when the stop
+had to escalate; the badge and the run's last entry must show the same one. After Stop is
+confirmed the account is read twice, a second apart, and must not change; a fixture that
+wrote or still ran after that is a failure.
+
+**The equation, in plain words.** Every line the fixture writes is one frame of the
+supervisor, which either delivers it or drops it when its 1,024-frame queue is full, and
+then says so on the next frame that gets through. So every line must be in one of these
+places on the page: a numbered entry on screen; the count in the degraded marker of an
+entry on screen ("N frames dropped before this entry"); one of the earlier entries the
+trimmed line says are not shown, or one of the drops it says they had reported; one of
+the older entries the recovery line says are no longer kept, or one of the drops it says
+those had reported. Those hidden entries also hold two of the product's own: the echoed
+prompt, always the first entry, and the run's opening line (the harness log's name), the
+shell's first frame. Adding everything up must give exactly what the fixture's account
+says it wrote. Fewer, once the run's last entry (its end) is on screen, is a line lost
+with no marker: a silent gap, a failure. More, or an entry the judges cannot name, can be
+a diagnostic of the shell hidden among the trimmed entries, so it proves nothing and
+contradicts nothing. Along the way, between two numbers shown in one stream, the numbers
+skipped may not outnumber the drops announced up to the second one; stdout and stderr
+are read by two readers, so only each stream's own order counts, and one marker may
+count drops of both.
+
+**Every reading has an exact shape.** The page script reads the one transcript list
+(its label and nothing else in it), each item as its children's names and text, the
+one Start and the one Stop button of the Agent section and the badge; an entry is
+prompt, numbered line, product line, diagnostic, line not understood, terminal state,
+degraded marker, trimmed line or recovery line only in exactly the markup and words
+`AgentPanel.tsx` draws (a test reads them from its source), and anything else (another
+attribute, a child element, a second list, a count written otherwise, a singular where
+the product writes a plural) leaves the reading unread: never a proof, never a
+contradiction. The fixture's account is read only with this launch's mode and nonce.
+A transcript is tied to its launch by its prompt, or, once the prompt is trimmed, by the
+nonce every numbered entry carries; an entry with another launch's nonce is a failure.
+A reading taken after a page change (a launch, Stop, a reload, a kill) waits for that
+change's effect first, and the page carries a token the harness set, so the readings
+before and after a restart are tied to their own page, and one of the wrong page is
+unread. Each judged reading is folded into the facts as soon as it is
+made: a signal, a timeout or a blocker prints every fact read so far, the rest unproven.
+
+**The kill touches no other process.** The target comes from `/proc` alone: exactly one
+process named `omnifrons-shell` with a `WebKitWebDriver` above it, and exactly one
+`WebKitWebProcess` (its name as the kernel truncates it) below that app, through any
+sandbox process between them; none or more than one of either, and nothing is killed.
+Right before the signal, the table is read again and the same pid must have the same
+start time below the same app. WebDriver may lose its page with the web process: each
+reading after the restart is tried on the same session, then after W3C "Get Window
+Handles" and "Switch To Window" on the one window; which one worked is printed
+(`webdriver_after_restart`), and when neither did, that leg's facts stay unread and the
+run is blocked.
+
+**Threat model.** The harness must catch what a real change could bring into the
+supervisor's framing and drop count, the shell's wire mapping and sequence, the kept run
+and its eviction counts, the attachment, or the panel's transcript, markers and recovery
+(30 product changes of those kinds were checked against it in a scratch copy, none
+ending as Pass). Not in scope: a product written to deceive the measurement, for example
+one that recognizes the fixture's lines, rewrites its own counts to match, or hooks the
+page scripts. A limit of the measurement leaves a leg unproven or is disclosed below; it
+never makes a run pass by omission or fail by assumption.
+
+**The script removes only what it created, and no line holds a path.** As
+`vp-s2-linux.sh`: a root inside any Git repository or already holding `ws` is refused
+(exit 2), `ws` is created after the AV gate with an exclusive `mkdir` and removed on exit
+only then, the caller's GTK bookmark is restored, and everything printed after the
+argument count goes through `procedures/vp-s2-redact.sed`; the workflow step's first
+command sends both of its streams through it too, and the scenario redacts every line
+with `redactPaths`.
+
+**What the run does not prove:**
+
+| Not proven | Why |
+| --- | --- |
+| That the supervisor's queue holds 1,024 frames, or the kept run 8 MiB | The page shows only that drops happen and what the markers count; the flood's lines are small, so the kept run's 2,000-frame bound binds before its byte bound. The crates' own tests pin both. |
+| That a person saw every marker | A marker on an entry later trimmed lives on only as the trimmed line's count; the harness reads the page after the run, not each entry as it is drawn. |
+| Which of a dropped frame's bytes were a message or a diagnostic | A marker counts frames of both streams; the equation adds both. |
+| A shell diagnostic hidden among trimmed or evicted entries | It makes the count exceed what was written, so such a run is unproven, not failed. |
+| Live frames a dead page never got | They are in the kept run and come back on attachment; what a dead page held before it died is not read. |
+| A page that keeps dying, and the give-up dialog | The kill leg kills once, after the page is ready; the bounded reloads and the dialog are the shell's own tests' (S16), and a death before the first page load is another fix. |
+| The recovery after a window closed, or after the app restarted | Nothing is kept on disk (S12); closing the app with an agent at work is S18. |
+| A `pty-cli` run's terminal text | Only the `stream-json-cli` line path is driven. |
+| A line not understood that looks like a message | The panel draws a line it cannot parse as its raw text with no mark; a non-JSON line is told apart only by its raw form. |
+| A stop that had to escalate to `SIGKILL` | The fixture dies on the stop's SIGTERM; `killed` is accepted but not provoked. |
+| An exact count when a stop lands while a line is being written | The fixture's account then says a line is pending, and that leg's equation stays unproven. |
+| Windows or macOS | A Pass here is the Linux packaged-build half of VP-S15 only. |
+
 ## `record_id` uniqueness
 
 Every record's `record_id` MUST be unique across both files. A reused id is
