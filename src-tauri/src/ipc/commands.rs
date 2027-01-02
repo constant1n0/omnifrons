@@ -555,10 +555,10 @@ fn keep_run(
     info: KeptRunInfo,
     sink: FrameSink,
 ) -> KeptRunWriter {
-    if progress.is_abandoned() {
-        KeptRunWriter::unkept(info, sink)
-    } else {
+    if progress.accept() {
         runs.begin(info, sink)
+    } else {
+        KeptRunWriter::unkept(info, sink)
     }
 }
 
@@ -2886,6 +2886,10 @@ struct LaunchMarker {
     /// Set once the caller was answered with a timeout: from then on the
     /// launch task stops whatever child it holds when it ends.
     abandoned: bool,
+    /// Set once the launch started its run and nobody had given up on it:
+    /// from then on the caller waits for its result. Never set together
+    /// with `abandoned`, except by a launch that hangs after it.
+    accepted: bool,
 }
 
 /// The step a launch has reached and the process it has forked, updated
@@ -2901,6 +2905,7 @@ impl LaunchProgress {
             step: "request",
             process: None,
             abandoned: false,
+            accepted: false,
         })))
     }
 
@@ -2938,14 +2943,25 @@ impl LaunchProgress {
         self.marker().process.take()
     }
 
-    /// Marks the launch as given up on by its caller.
-    fn abandon(&self) {
+    /// Gives up on the launch, unless it was accepted first. Returns
+    /// whether it was given up.
+    fn abandon(&self) -> bool {
+        let mut marker = self.marker();
+        marker.abandoned = !marker.accepted;
+        marker.abandoned
+    }
+
+    /// Gives up on a launch that was accepted and then never answered.
+    fn abandon_accepted(&self) {
         self.marker().abandoned = true;
     }
 
-    /// Whether the caller was already answered with a timeout.
-    fn is_abandoned(&self) -> bool {
-        self.marker().abandoned
+    /// Accepts the launch, unless its caller gave up on it first. Returns
+    /// whether it is accepted.
+    fn accept(&self) -> bool {
+        let mut marker = self.marker();
+        marker.accepted = !marker.abandoned;
+        marker.accepted
     }
 
     /// Hands out the recorded child once, only if the caller gave up.
@@ -3013,7 +3029,9 @@ impl<S: Fn(ProcessId)> Drop for TaskExitGuard<S> {
 /// A panicked (or cancelled) task answers [`ShellErrorCode::LaunchPanicked`]
 /// and an elapsed budget [`ShellErrorCode::LaunchTimedOut`], each naming the
 /// last step `progress` recorded; every other result passes through
-/// unchanged. The task is not aborted on timeout -- it may already hold a
+/// unchanged. Timing out and accepting a started run are one decision
+/// ([`LaunchProgress::accept`]): a run accepted before the budget elapsed is
+/// waited for, one more budget at most. The task is not aborted on timeout -- it may already hold a
 /// forked process -- so a launch that completes after its caller was
 /// answered hands its outcome to `on_late`.
 ///
@@ -3052,12 +3070,21 @@ where
             // A failed send means the caller already gave up: the receiver
             // was closed after the budget elapsed, so the outcome is late
             // and the child it forked belongs to nobody.
-            if let Err(outcome) = sender.send(launch.await) {
+            let outcome = launch.await;
+            if outcome.is_ok() && !progress.accept() {
+                on_late(outcome);
+            } else if let Err(outcome) = sender.send(outcome) {
                 on_late(outcome);
             }
         })
     };
-    match tokio::time::timeout(budget, &mut receiver).await {
+    let mut answer = tokio::time::timeout(budget, &mut receiver).await;
+    if answer.is_err() && !progress.abandon() {
+        // The run started in time and only its answer is missing: one more
+        // budget, so a launch that hangs here is still answered.
+        answer = tokio::time::timeout(budget, &mut receiver).await;
+    }
+    match answer {
         Ok(Ok(outcome)) => answer_caller(outcome, &progress, &*stop),
         // The sender dropped without sending: the task panicked or was
         // cancelled before it finished.
@@ -3084,7 +3111,7 @@ where
                 // From here the task stops its own child as it ends; the
                 // child forked so far is stopped now, and a sweep catches
                 // one recorded by a task that keeps running.
-                progress.abandon();
+                progress.abandon_accepted();
                 if let Some(id) = progress.take_process() {
                     stop(id);
                 }
@@ -6991,12 +7018,40 @@ mod tests {
         let _first = super::keep_run(&runs, &progress, info(), Box::new(|_| true));
         assert_eq!(kept(), "run-9-000000000-1");
 
-        progress.abandon();
+        let progress = super::LaunchProgress::new();
+        assert!(progress.abandon(), "given up before its run started");
         let (window, sink) = json_sink();
         let late = super::keep_run(&runs, &progress, kept_info("run-9-000000000-2"), sink);
         relay_a_claude_code_run(&mut super::keep_and_send(&late));
         assert!(!window.lock().expect("sink").is_empty());
         assert_eq!(kept(), "run-9-000000000-1");
+    }
+
+    /// Keeping a run and timing its launch out are one decision: a launch
+    /// that kept its run before the budget elapsed is answered with its
+    /// result, so the kept run is always the one the panel shows.
+    #[test]
+    fn a_launch_that_kept_its_run_is_never_answered_with_a_timeout() {
+        let runs = std::sync::Arc::new(crate::kept_run::KeptRuns::default());
+        let _earlier = runs.begin(kept_info("run-9-000000000-1"), Box::new(|_| true));
+        let progress = super::LaunchProgress::new();
+        let (launch_runs, launch_progress) = (std::sync::Arc::clone(&runs), progress.clone());
+        let answer = watchdog(
+            std::time::Duration::from_millis(50),
+            progress,
+            async move {
+                let info = kept_info("run-9-000000000-2");
+                let kept =
+                    super::keep_run(&launch_runs, &launch_progress, info, Box::new(|_| true));
+                tokio::time::sleep(std::time::Duration::from_millis(70)).await;
+                drop(kept);
+                Ok(7_u32)
+            },
+            |_| panic!("not late"),
+            |_| panic!("nothing is stopped"),
+        );
+        assert_eq!(answer.expect("the accepted launch is answered"), 7);
+        assert_eq!(runs.summary().expect("kept").run_id, "run-9-000000000-2");
     }
 
     /// A normal launch's window receives, through the kept run, the very
