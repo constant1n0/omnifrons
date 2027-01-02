@@ -42,19 +42,28 @@
 //!
 //! # Failures
 //!
-//! Each line is written straight to the file, with no buffer for a crash to
-//! lose, so the panic hook's report (`crate::install_panic_hook`) is on disk
-//! before the panic unwinds. A log that cannot be created leaves the app
+//! No thread that logs ever waits for the file: each scrubbed line is queued
+//! and one writer thread per log writes them, in the order they were queued
+//! (S18: a stalled disk must not hold up a stop, a shutdown or an exit).
+//! The queue holds at most [`MAX_PENDING_BYTES`] of lines; a line that would
+//! pass it is dropped, and the writer says how many were dropped before the
+//! next line it writes ([`DROPPED_LINES`]). The panic hook
+//! (`crate::install_panic_hook`) and the supervisor's shutdown at the exit
+//! wait for the queue to reach the file for at most [`FINAL_FLUSH`]
+//! ([`flush_within`]). So a line can be lost when the file stalls: past the
+//! queue's bound, still queued when that wait ends and the process exits,
+//! or queued when the process is killed. A log that cannot be created leaves the app
 //! running without one ([`install`] returns the reason); one refused
 //! because another subscriber was installed first removes its file, so no
 //! empty log is left behind. A `log` bridge that cannot be installed leaves
 //! the log on, with a warning in it, and a failed write or delete is
 //! dropped: logging never stops the app.
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
-use std::time::SystemTime;
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant, SystemTime};
 
 use omnifrons_domain::redaction::scrub_secrets;
 use tracing::level_filters::LevelFilter;
@@ -75,6 +84,15 @@ pub const DEFAULT_LEVEL: LevelFilter = LevelFilter::WARN;
 /// The last line of a log that reached [`MAX_LOG_BYTES`].
 pub const TRUNCATION_MARKER: &str =
     "omnifrons: this log reached its size cap; later events are not written\n";
+/// The most bytes of scrubbed lines queued for a log's writer thread.
+pub const MAX_PENDING_BYTES: usize = 1024 * 1024;
+/// The most the panic hook and the shutdown at the exit wait for the queue
+/// to reach the file.
+pub const FINAL_FLUSH: Duration = Duration::from_millis(500);
+/// Written before the next line after some were dropped at the queue's
+/// bound: `omnifrons: <n> log lines were dropped while the log could not
+/// keep up`.
+pub const DROPPED_LINES: &str = "log lines were dropped while the log could not keep up";
 /// A log file name is `omnifrons-<seconds>-<nanoseconds>-<pid>.log`.
 const NAME_PREFIX: &str = "omnifrons-";
 const NAME_SUFFIX: &str = ".log";
@@ -232,27 +250,163 @@ fn order_key(file_name: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(key)
 }
 
-/// The dispatcher that formats events up to `level` and writes each
-/// scrubbed line to `out`, within `cap` bytes.
+/// The dispatcher that formats events up to `level` and queues each
+/// scrubbed line for a writer thread that writes it to `out`, within `cap`
+/// bytes.
 fn dispatch_over(out: Box<dyn Write + Send>, level: LevelFilter, cap: u64) -> tracing::Dispatch {
-    let writer = LineWriter {
-        sink: Mutex::new(Sink {
-            out,
-            written: 0,
-            cap,
-            truncated: false,
-        }),
+    let shared = Arc::new(Shared::default());
+    let sink = Sink {
+        out,
+        written: 0,
+        cap,
+        truncated: false,
     };
+    let writer = Arc::clone(&shared);
+    let spawned = std::thread::Builder::new()
+        .name("omnifrons-device-log".to_string())
+        .spawn(move || write_queued(&writer, sink));
+    if spawned.is_ok() {
+        lock(&LOGS).push(Arc::downgrade(&shared));
+    } else {
+        // No writer: every line is dropped rather than ever waiting.
+        lock(&shared.queue).closed = true;
+    }
     tracing::Dispatch::new(
         tracing_subscriber::fmt()
             .with_max_level(level)
             .with_ansi(false)
-            .with_writer(writer)
+            .with_writer(LineWriter { shared })
             .finish(),
     )
 }
 
-/// The file and how much of the cap it used.
+/// Every log whose writer thread runs, for [`flush_within`].
+static LOGS: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+
+/// A lock, as a panicking holder left it.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The queue between the threads that log and a log's writer thread.
+#[derive(Default)]
+struct Shared {
+    queue: Mutex<Queue>,
+    /// Notified when a line is queued or the log closes.
+    queued: Condvar,
+    /// Notified when the writer wrote what it took.
+    written: Condvar,
+}
+
+#[derive(Default)]
+struct Queue {
+    lines: VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// Lines dropped at the bound since the writer last took the queue.
+    dropped: u64,
+    /// Lines queued (a pending drop count counts as one), and lines the
+    /// writer has written (or failed to), ever.
+    pushed: u64,
+    done: u64,
+    /// The dispatcher is gone: the writer ends once the queue is empty.
+    closed: bool,
+}
+
+impl Shared {
+    /// Queue `line`, or drop it when the queue would pass its bound or has
+    /// no writer. Never waits for the file.
+    /// A dropped line wakes the writer, and the count it owes is one more
+    /// line for [`flush_within`] to wait for, so the count reaches the file
+    /// by itself, within the final flush.
+    fn push(&self, line: Vec<u8>) {
+        let mut queue = lock(&self.queue);
+        if queue.closed {
+            return;
+        }
+        if queue.bytes + line.len() > MAX_PENDING_BYTES {
+            if queue.dropped == 0 {
+                queue.pushed += 1;
+            }
+            queue.dropped += 1;
+            drop(queue);
+            self.queued.notify_one();
+            return;
+        }
+        queue.bytes += line.len();
+        queue.pushed += 1;
+        queue.lines.push_back(line);
+        drop(queue);
+        self.queued.notify_one();
+    }
+
+    /// Wait until every line queued before this call is written, until
+    /// `deadline` at the latest; whether it was.
+    fn flush_until(&self, deadline: Instant) -> bool {
+        let mut queue = lock(&self.queue);
+        let target = queue.pushed;
+        while queue.done < target {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            queue = self
+                .written
+                .wait_timeout(queue, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+}
+
+/// The writer thread: take what is queued, in order, and write it; first
+/// the count of lines dropped since the last take, if any.
+fn write_queued(shared: &Shared, mut sink: Sink) {
+    loop {
+        let (lines, dropped) = {
+            let mut queue = lock(&shared.queue);
+            while queue.lines.is_empty() && queue.dropped == 0 && !queue.closed {
+                queue = shared
+                    .queued
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if queue.lines.is_empty() && queue.dropped == 0 && queue.closed {
+                return;
+            }
+            queue.bytes = 0;
+            (
+                std::mem::take(&mut queue.lines),
+                std::mem::take(&mut queue.dropped),
+            )
+        };
+        if dropped > 0 {
+            sink.commit(format!("omnifrons: {dropped} {DROPPED_LINES}\n").as_bytes());
+        }
+        let taken = lines.len() as u64 + u64::from(dropped > 0);
+        for line in lines {
+            sink.commit(&line);
+        }
+        lock(&shared.queue).done += taken;
+        shared.written.notify_all();
+    }
+}
+
+/// Wait for every open log's queue to reach its file, for at most
+/// `timeout` in all; whether every one did. The panic hook and the
+/// shutdown at the exit call it with [`FINAL_FLUSH`]; nothing else waits
+/// for the file.
+pub fn flush_within(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let logs: Vec<Arc<Shared>> = {
+        let mut logs = lock(&LOGS);
+        logs.retain(|log| log.strong_count() > 0);
+        logs.iter().filter_map(Weak::upgrade).collect()
+    };
+    logs.iter().all(|log| log.flush_until(deadline))
+}
+
+/// The file and how much of the cap it used: the writer thread's own.
 struct Sink {
     out: Box<dyn Write + Send>,
     /// Bytes handed to `out`, written or not, so the file never holds more.
@@ -284,9 +438,18 @@ impl Sink {
     }
 }
 
-/// The `fmt` layer's writer: one [`EventLine`] per event.
+/// The `fmt` layer's writer: one [`EventLine`] per event. Dropped with the
+/// dispatcher's last clone, it closes the queue, and the writer ends once
+/// what is queued is written.
 struct LineWriter {
-    sink: Mutex<Sink>,
+    shared: Arc<Shared>,
+}
+
+impl Drop for LineWriter {
+    fn drop(&mut self) {
+        lock(&self.shared.queue).closed = true;
+        self.shared.queued.notify_one();
+    }
 }
 
 impl<'a> MakeWriter<'a> for LineWriter {
@@ -294,16 +457,16 @@ impl<'a> MakeWriter<'a> for LineWriter {
 
     fn make_writer(&'a self) -> Self::Writer {
         EventLine {
-            sink: &self.sink,
+            shared: &self.shared,
             bytes: Vec::new(),
         }
     }
 }
 
-/// One event's formatted text, scrubbed and written as a whole when the
+/// One event's formatted text, scrubbed and queued as a whole when the
 /// layer drops it, so a secret is never split across two writes.
 struct EventLine<'a> {
-    sink: &'a Mutex<Sink>,
+    shared: &'a Shared,
     bytes: Vec<u8>,
 }
 
@@ -323,13 +486,8 @@ impl Drop for EventLine<'_> {
         if self.bytes.is_empty() {
             return;
         }
-        // Scrubbed before the lock is taken: nothing that can panic runs
-        // under it, so the panic hook's own line never waits on it.
         let line = scrub_secrets(&String::from_utf8_lossy(&self.bytes));
-        self.sink
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .commit(line.as_bytes());
+        self.shared.push(line.into_bytes());
     }
 }
 
@@ -431,7 +589,12 @@ mod tests {
         log.dir.join(&log.file_name)
     }
 
+    /// The file's text once what was queued reached it (bounded).
     fn text_of(log: &DeviceLog) -> String {
+        assert!(
+            flush_within(Duration::from_secs(10)),
+            "the queue reached the file"
+        );
         std::fs::read_to_string(path_of(log)).expect("log readable")
     }
 
@@ -469,8 +632,8 @@ mod tests {
         let log = DeviceLog::open(&temp.0, level_from(None)).expect("open");
         logged(&log.dispatch, || {
             tracing::warn!(attempt = 3, "the workspace probe timed out");
-            // Written through, not buffered: the line is in the file while
-            // the log is still open, as a panic's line must be.
+            // On the file once the queue is flushed, while the log is still
+            // open, as a panic's line must be.
             let text = text_of(&log);
             assert!(
                 text.contains(" WARN ") && text.contains("the workspace probe timed out attempt=3"),
@@ -757,6 +920,7 @@ mod tests {
         let probe =
             DeviceLog::open_at(&temp.0, DEFAULT_LEVEL, at(1), 1, MAX_LOG_BYTES).expect("probe");
         logged(&probe.dispatch, event);
+        assert!(flush_within(Duration::from_secs(10)), "flushed");
         let line = std::fs::metadata(path_of(&probe)).expect("meta").len();
         assert!(line < 300, "the 300-character run is scrubbed: {line}");
 
@@ -798,6 +962,7 @@ mod tests {
             tracing::warn!("lost to a full disk");
             tracing::warn!("written once there is room");
         });
+        assert!(flush_within(Duration::from_secs(10)), "flushed");
         let state = out.0.lock().expect("state");
         let text = String::from_utf8_lossy(&state.1);
         assert!(!text.contains("lost to a full disk"), "{text}");
@@ -1019,6 +1184,7 @@ mod tests {
         assert!(!names.contains(&seeded[0]), "{names:?}");
         let own: Vec<&String> = names.iter().filter(|name| !seeded.contains(name)).collect();
         assert_eq!(own.len(), 1, "{names:?}");
+        assert!(flush_within(Duration::from_secs(10)), "flushed");
         let text = std::fs::read_to_string(dir.join(own[0])).expect("own log");
         assert!(text.contains("written by the installed log"), "{text}");
     }
@@ -1048,6 +1214,7 @@ mod tests {
         let dir = temp.0.join(DIR_NAME);
         let names = names_in(&dir);
         assert_eq!(names.len(), 1, "{names:?}");
+        assert!(flush_within(Duration::from_secs(10)), "flushed");
         let text = std::fs::read_to_string(dir.join(&names[0])).expect("own log");
         assert!(
             text.contains(" WARN ") && text.contains("`log` records are not bridged"),
@@ -1097,5 +1264,222 @@ mod tests {
             "the record's source location is not written: {text}"
         );
         assert_eq!(text.lines().count(), 2, "{text}");
+    }
+
+    /// A file write that blocks until the test releases it.
+    #[derive(Clone, Default)]
+    struct Stalled(Arc<(Mutex<StalledState>, std::sync::Condvar)>);
+
+    /// Whether the test released the file, and what reached it.
+    type StalledState = (bool, Vec<u8>);
+
+    impl Stalled {
+        fn release(&self) {
+            self.0.0.lock().expect("state").0 = true;
+            self.0.1.notify_all();
+        }
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.0.lock().expect("state").1).into_owned()
+        }
+    }
+
+    impl Write for Stalled {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let (state, released) = &*self.0;
+            let mut state = state.lock().expect("state");
+            let begun = std::time::Instant::now();
+            while !state.0 && begun.elapsed() < Duration::from_secs(20) {
+                state = released
+                    .wait_timeout(state, Duration::from_millis(50))
+                    .expect("state")
+                    .0;
+            }
+            state.1.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // S18: a stalled file never holds up the thread that logs, the lines
+    // keep their order, the queue is bounded, and so is the final flush.
+
+    #[test]
+    fn a_stalled_file_never_holds_up_the_thread_that_logs() {
+        let out = Stalled::default();
+        let dispatch = dispatch_over(Box::new(out.clone()), DEFAULT_LEVEL, MAX_LOG_BYTES);
+        let begun = std::time::Instant::now();
+        logged(&dispatch, || {
+            tracing::warn!("first, held by the stalled file");
+            tracing::warn!("second, queued behind it");
+        });
+        let took = begun.elapsed();
+        let flush_begun = std::time::Instant::now();
+        let flushed = flush_within(Duration::from_millis(200));
+        let flush_took = flush_begun.elapsed();
+        out.release();
+        assert!(took < Duration::from_millis(500), "logging waited {took:?}");
+        assert!(!flushed, "a stalled file is not flushed");
+        assert!(
+            flush_took < Duration::from_secs(2),
+            "the flush is bounded: {flush_took:?}"
+        );
+        assert!(flush_within(Duration::from_secs(10)));
+        let text = out.text();
+        let first = text.find("first, held").expect("first");
+        let second = text.find("second, queued").expect("second");
+        assert!(first < second, "in order: {text}");
+    }
+
+    #[test]
+    fn past_its_bound_the_queue_drops_lines_and_says_how_many() {
+        let out = Stalled::default();
+        let dispatch = dispatch_over(Box::new(out.clone()), DEFAULT_LEVEL, u64::MAX);
+        // Words, so the scrub leaves them whole: about 320 KiB a line.
+        let big = "a b ".repeat(80 * 1024);
+        logged(&dispatch, || {
+            tracing::warn!("held");
+            // Let the writer take the first line, then stall on it.
+            std::thread::sleep(Duration::from_millis(100));
+            for n in 0..5 {
+                tracing::warn!(n, big = %big, "queued");
+            }
+            tracing::warn!("after the drops");
+        });
+        out.release();
+        assert!(flush_within(Duration::from_secs(10)));
+        let text = out.text();
+        let queued = text.matches(" queued ").count();
+        assert!(
+            (1..5).contains(&queued),
+            "some dropped, some kept: {queued}"
+        );
+        let marker = text.find(DROPPED_LINES).expect("the drop count is written");
+        let after = text
+            .find("after the drops")
+            .expect("a later line still written");
+        assert!(marker < after, "the count comes before the next line");
+    }
+
+    /// A writer thread over `out`, as `dispatch_over` starts one, with its
+    /// queue at hand.
+    fn queue_over(out: Box<dyn Write + Send>) -> Arc<Shared> {
+        let shared = Arc::new(Shared::default());
+        let writer = Arc::clone(&shared);
+        let sink = Sink {
+            out,
+            written: 0,
+            cap: u64::MAX,
+            truncated: false,
+        };
+        std::thread::spawn(move || write_queued(&writer, sink));
+        lock(&LOGS).push(Arc::downgrade(&shared));
+        shared
+    }
+
+    /// V7: a lone line past the bound, with nothing else queued, is counted,
+    /// and the count reaches the file within the final flush.
+    #[test]
+    fn a_lone_line_past_the_bound_is_counted_in_the_file_within_the_final_flush() {
+        let temp = Temp::new("solo");
+        let log = DeviceLog::open(&temp.0, DEFAULT_LEVEL).expect("open");
+        let big = "a b ".repeat(262_145);
+        logged(&log.dispatch, || tracing::warn!("{big}"));
+        // Bounded generously: another test's stalled log may hold the
+        // process-wide flush; the final flush's own bound is tested apart.
+        assert!(
+            flush_within(Duration::from_secs(10)),
+            "the count is covered by the flush"
+        );
+        let text = std::fs::read_to_string(path_of(&log)).expect("log");
+        assert!(
+            text.contains(&format!("omnifrons: 1 {DROPPED_LINES}")),
+            "{text}"
+        );
+    }
+
+    /// The count says exactly how many lines were dropped.
+    #[test]
+    fn the_drop_count_is_exact() {
+        let out = Stalled::default();
+        let queue = queue_over(Box::new(out.clone()));
+        queue.push(b"held\n".to_vec());
+        std::thread::sleep(Duration::from_millis(100));
+        for _ in 0..3 {
+            queue.push(vec![b'x'; MAX_PENDING_BYTES + 1]);
+        }
+        out.release();
+        assert!(flush_within(Duration::from_secs(10)));
+        let text = out.text();
+        assert!(
+            text.contains(&format!("omnifrons: 3 {DROPPED_LINES}")),
+            "{text}"
+        );
+    }
+
+    /// The bound is 1 MiB: a line exactly that long is kept when nothing
+    /// else waits, one byte longer is dropped.
+    #[test]
+    fn a_line_exactly_as_long_as_the_bound_is_kept() {
+        const MIB: usize = 1024 * 1024;
+        let out = Stalled::default();
+        out.release();
+        let queue = queue_over(Box::new(out.clone()));
+        queue.push(vec![b'y'; MIB]);
+        assert!(flush_within(Duration::from_secs(10)));
+        assert_eq!(out.text().len(), MIB, "kept whole");
+        queue.push(vec![b'z'; MIB + 1]);
+        assert!(flush_within(Duration::from_secs(10)));
+        let text = out.text();
+        assert!(!text.contains('z'), "one byte past the bound is dropped");
+        assert!(text.contains(&format!("omnifrons: 1 {DROPPED_LINES}")));
+    }
+
+    /// A pending drop count holds the flush until it is written.
+    #[test]
+    fn a_pending_drop_count_holds_the_flush_until_written() {
+        let out = Stalled::default();
+        let queue = queue_over(Box::new(out.clone()));
+        queue.push(vec![b'x'; MAX_PENDING_BYTES + 1]);
+        // This queue's own flush: another test's stalled log never counts.
+        let flushed_while_stalled =
+            queue.flush_until(std::time::Instant::now() + Duration::from_millis(200));
+        out.release();
+        assert!(!flushed_while_stalled, "the count was still owed");
+        assert!(queue.flush_until(std::time::Instant::now() + Duration::from_secs(10)));
+        assert!(
+            out.text()
+                .contains(&format!("omnifrons: 1 {DROPPED_LINES}"))
+        );
+    }
+
+    /// The final flush gives a stalled file at most about half a second.
+    #[test]
+    fn the_final_flush_ends_within_its_bound_on_a_stalled_file() {
+        let out = Stalled::default();
+        let queue = queue_over(Box::new(out.clone()));
+        queue.push(b"held\n".to_vec());
+        let begun = std::time::Instant::now();
+        let flushed = flush_within(FINAL_FLUSH);
+        let took = begun.elapsed();
+        out.release();
+        assert!(!flushed);
+        assert!(took < Duration::from_secs(1), "took {took:?}");
+    }
+
+    /// Lines taken together by the writer are written in the order queued.
+    #[test]
+    fn lines_taken_together_keep_their_order() {
+        let out = Stalled::default();
+        let queue = queue_over(Box::new(out.clone()));
+        queue.push(b"first\n".to_vec());
+        std::thread::sleep(Duration::from_millis(100));
+        for line in ["second\n", "third\n", "fourth\n"] {
+            queue.push(line.as_bytes().to_vec());
+        }
+        out.release();
+        assert!(flush_within(Duration::from_secs(10)));
+        assert_eq!(out.text(), "first\nsecond\nthird\nfourth\n");
     }
 }
