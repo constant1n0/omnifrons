@@ -548,6 +548,15 @@ impl Census {
         (Self::Snapshot(identities), incomplete)
     }
 
+    /// The `(pid, starttime)` pairs this census recorded; none when it is
+    /// unavailable.
+    pub(crate) fn identities(&self) -> &[Identity] {
+        match self {
+            Self::Snapshot(recorded) => recorded,
+            Self::Unavailable(_) => &[],
+        }
+    }
+
     /// Terminate whatever this census recorded that is still running, as
     /// [`Self::settle`] does, without the group check: `true` only when
     /// every recorded process is proven gone. For a stop that adopted
@@ -629,6 +638,57 @@ fn sweep_with(
         (None, true) => Ok(()),
         (None, false) => Err(Unproven::DescendantStillRunning),
     }
+}
+
+/// `SIGKILL` at once every process of `recorded` still running as recorded
+/// (same pid, same start time, not a zombie), each re-read right before
+/// its own signal (one that cannot be read is skipped, with a log line),
+/// and wait for none of them: the supervisor's shutdown, which must
+/// end what is provably its own before the process exits, within its bound.
+/// Never a process-group signal, and nothing not recorded. Returns how
+/// many were signalled.
+pub(crate) fn kill_recorded(recorded: &[Identity]) -> usize {
+    kill_recorded_with(Path::new(PROC_ROOT), recorded, &mut |pid, signal| {
+        kill(pid, signal)
+    })
+}
+
+fn kill_recorded_with(
+    proc_root: &Path,
+    recorded: &[Identity],
+    send: &mut dyn FnMut(Pid, Signal) -> nix::Result<()>,
+) -> usize {
+    let mut signalled = 0;
+    for identity in recorded {
+        // Read right before this one signal, never as a batch: a process
+        // that ended, or whose pid a new process took, since the previous
+        // send is not signalled. What remains is the few microseconds
+        // between this read and the `kill` (no pidfd is used).
+        match read_stat(proc_root, identity.pid) {
+            Ok(Some(stat))
+                if stat.starttime == identity.starttime && stat.state != ZOMBIE_STATE =>
+            {
+                match send(identity.pid, Signal::SIGKILL) {
+                    Ok(()) => signalled += 1,
+                    Err(Errno::ESRCH) => {}
+                    Err(errno) => tracing::warn!(
+                        pid = identity.pid.as_raw(),
+                        %errno,
+                        "SIGKILL of a recorded descendant at shutdown failed"
+                    ),
+                }
+            }
+            Ok(_) => {}
+            // Only this one is skipped: the others are still read and
+            // signalled.
+            Err(reason) => tracing::warn!(
+                pid = identity.pid.as_raw(),
+                %reason,
+                "a recorded descendant could not be read at shutdown; not signalled"
+            ),
+        }
+    }
+    signalled
 }
 
 /// Poll until nothing recorded is running any more, or [`SWEEP_GRACE`]
@@ -1646,5 +1706,43 @@ mod tests {
                 .contains(&first)
         );
         let _ = (&mut unsignallable, &mut stubborn);
+    }
+
+    /// S18: each identity is re-read right before its own `SIGKILL`: one
+    /// that ended, or whose pid a new process took, between two sends is
+    /// not signalled.
+    #[test]
+    fn each_identity_is_reread_right_before_its_own_signal() {
+        let root = ProcRoot::new("reread");
+        root.entry(41, 'S', 1, 41, 9).entry(42, 'S', 1, 42, 10);
+        let mut sent = vec![];
+        let _ = super::kill_recorded_with(
+            root.path(),
+            &[identity(41, 9), identity(42, 10)],
+            &mut |process, _| {
+                sent.push(process);
+                root.entry(41, 'Z', 1, 41, 9).entry(42, 'S', 1, 42, 11);
+                Ok(())
+            },
+        );
+        assert_eq!(sent, [pid(41)]);
+    }
+
+    /// S18: an identity that cannot be read is skipped alone; the others
+    /// are still signalled.
+    #[test]
+    fn an_unreadable_identity_is_skipped_alone() {
+        let root = ProcRoot::new("unreadable-peer");
+        root.entry(41, 'S', 1, 41, 9).unreadable_entry(42);
+        let mut sent = vec![];
+        let _ = super::kill_recorded_with(
+            root.path(),
+            &[identity(42, 10), identity(41, 9)],
+            &mut |process, _| {
+                sent.push(process);
+                Ok(())
+            },
+        );
+        assert_eq!(sent, [pid(41)]);
     }
 }
