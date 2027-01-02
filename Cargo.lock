@@ -2192,6 +2192,7 @@ dependencies = [
  "tracing",
  "tracing-log",
  "tracing-subscriber",
+ "webkit2gtk",
 ]
 
 [[package]]

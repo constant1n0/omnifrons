@@ -19,6 +19,8 @@ mod outbox_state;
 mod provider_state;
 mod publication_state;
 mod vault_state;
+#[cfg(target_os = "linux")]
+mod web_process;
 mod wrong_root_state;
 
 use adapter_state::AdapterState;
@@ -197,6 +199,11 @@ pub fn run() {
             // The startup diagnostic of the vault, off the setup thread:
             // the app does not wait for it (`ipc::vault::start_startup_check`).
             ipc::vault::start_startup_check(app.handle());
+
+            // Linux: the main window comes back by itself when its web
+            // process dies, a bounded number of times (`crate::web_process`).
+            #[cfg(target_os = "linux")]
+            web_process::watch_main_window(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

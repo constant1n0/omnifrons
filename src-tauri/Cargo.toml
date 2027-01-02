@@ -37,3 +37,10 @@ omnifrons-domain = { path = "../crates/omnifrons-domain" }
 omnifrons-app = { path = "../crates/omnifrons-app" }
 omnifrons-adapters = { path = "../crates/omnifrons-adapters" }
 omnifrons-supervisor = { path = "../crates/omnifrons-supervisor" }
+
+# Linux only (`src/web_process.rs`): the main window's WebKitGTK web process
+# signal, which neither Tauri nor wry handles. Pinned to the exact version
+# wry already locks and depends on, so `Cargo.lock` gains no package;
+# `v2_20` (the signal) is already enabled by wry's own features.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "=2.0.2", features = ["v2_20"] }
