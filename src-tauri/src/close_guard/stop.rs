@@ -16,7 +16,8 @@ pub(crate) trait SupervisedRuns: Clone + Send + Sync + 'static {
     fn close_gate(&self) -> Live;
     /// Shut the launch gate without reading what is live, so a signal never
     /// waits on the supervisor's tables; by default through
-    /// [`Self::close_gate`].
+    /// [`Self::close_gate`]. Only signals use it.
+    #[cfg(unix)]
     fn shut_gate(&self) {
         let _ = self.close_gate();
     }

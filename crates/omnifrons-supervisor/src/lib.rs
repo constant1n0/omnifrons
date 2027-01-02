@@ -8560,7 +8560,8 @@ mod self_exit_tests {
 
     /// S18: past the limit after which `observe` stops deferring to a
     /// stalled reaper, `live_count` agrees with it: a child that exited is
-    /// not live, though nothing reaped it yet.
+    /// not live, though nothing reaped it yet. Off Linux the exit cannot be
+    /// peeked without reaping it, so the child still counts as running.
     #[test]
     fn live_count_stops_deferring_to_a_stalled_reaper_as_observe_does() {
         let mut supervisor = TokioProcessSupervisor::build_with(None, NEVER_POLLS);
@@ -8575,7 +8576,8 @@ mod self_exit_tests {
                 code: Some(0)
             }))
         );
-        assert_eq!(live, 0, "live as observe says");
+        let unpeekable = usize::from(!cfg!(target_os = "linux"));
+        assert_eq!(live, unpeekable, "live as observe says, where it can");
     }
 
     #[test]

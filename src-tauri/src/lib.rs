@@ -334,6 +334,7 @@ impl close_guard::SupervisedRuns for ShellRuns {
         close_guard::Live { running, starting }
     }
 
+    #[cfg(unix)]
     fn shut_gate(&self) {
         self.runs.shut_gate(|| 0);
     }
