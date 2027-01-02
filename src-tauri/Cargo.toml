@@ -44,3 +44,16 @@ omnifrons-supervisor = { path = "../crates/omnifrons-supervisor" }
 # `v2_20` (the signal) is already enabled by wry's own features.
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = { version = "=2.0.2", features = ["v2_20"] }
+# S18: whether the close dialog still exists (`src/close_guard.rs`), asked of
+# GTK on the main thread. Pinned to the exact version Tauri already locks:
+# no new package.
+gtk = "=0.18.2"
+
+# S18: the close path's run events through Tauri's mock runtime
+# (`src/close_guard.rs` tests). The `test` feature adds no package. Not on
+# Windows: a test binary that links the mock runtime lacks the application
+# manifest there and does not load (STATUS_ENTRYPOINT_NOT_FOUND,
+# tauri-apps/tauri #13419 and #13954), so those tests are gated
+# `cfg(not(windows))` and the pure ones run everywhere.
+[target.'cfg(not(windows))'.dev-dependencies]
+tauri = { workspace = true, features = ["test"] }

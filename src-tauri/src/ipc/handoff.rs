@@ -163,6 +163,7 @@ pub(crate) fn slot_refused(refusal: SlotRefusal) -> ShellError {
         SlotRefusal::WorkspaceChanging => {
             "the active workspace is changing; hand off once it is picked"
         }
+        SlotRefusal::AppClosing => return crate::ipc::switch::app_closing(),
     };
     ShellError::new(ShellErrorCode::RunActive, message)
 }
@@ -1419,7 +1420,8 @@ pub(crate) struct ResumeSteps<Preflight, Begin, Activate, Spawn, Record, Clear> 
 /// (`approval-store-unavailable`), the adapter's own launch plan
 /// (`secret-shaped-env`, `prompt-not-typeable`, and the defensive
 /// `invalid-request` and `workspace-unavailable`), the run subdirectory
-/// (`outbox-unavailable`) and the launch slot (`run-active`).
+/// (`outbox-unavailable`), the launch slot (`run-active`) and the launch
+/// gate a close shuts (`app-closing`, refused before the ticket is taken).
 ///
 /// It is the only list: every other code, an unknown or a future one
 /// included, counts as "a process may exist". That includes the
@@ -1445,6 +1447,7 @@ const fn precedes_any_process(code: ShellErrorCode) -> bool {
             | ShellErrorCode::PromptNotTypeable
             | ShellErrorCode::OutboxUnavailable
             | ShellErrorCode::RunActive
+            | ShellErrorCode::AppClosing
     )
 }
 
@@ -4326,6 +4329,7 @@ mod tests {
         #[test]
         fn every_code_known_to_precede_any_process_reopens_the_resume() {
             for code in [
+                ShellErrorCode::AppClosing,
                 ShellErrorCode::Unapproved,
                 ShellErrorCode::Revoked,
                 ShellErrorCode::ShadowedPath,
