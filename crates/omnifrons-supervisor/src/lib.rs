@@ -19,6 +19,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use omnifrons_app::harness_adapter::{EnvPlan, LaunchPlan, TransportClass};
@@ -284,7 +285,10 @@ fn record_terminal_order(
 /// run with the same pid is replaced here, and its record must not stay to
 /// evict this run later. Takes `terminal_order` and then `children`, the
 /// documented order, holding the first across the insert so no eviction
-/// can run between the purge and the insert.
+/// can run between the purge and the insert. `finish_spawn` registers
+/// through [`TokioProcessSupervisor::register_or_refuse`], the same steps
+/// with its shutdown check; this one seeds entries for tests.
+#[cfg(all(test, unix))]
 fn insert_spawned(
     children: &Mutex<HashMap<ProcessId, Tracked>>,
     terminal_order: &Mutex<VecDeque<ProcessId>>,
@@ -2980,17 +2984,39 @@ struct Inner {
     /// path lives, fixed at construction (`docs/spike-log.md` § IPC
     /// contract).
     demo_launcher: Option<PathBuf>,
+    /// Set once, by the first [`Inner::shut_down`]; from then on
+    /// `finish_spawn` refuses before it forks.
+    closed: AtomicBool,
+    /// Held for the whole of [`Inner::shut_down`], and `true` once it has
+    /// run: a call made while another runs waits for it to end.
+    shut_down_done: Mutex<bool>,
+    /// Tests only: hold a spawn between its fork and its registration,
+    /// telling the pid and waiting for the go.
+    /// [`SHUTDOWN_FORK_WAIT`]; only tests use another bound.
+    shutdown_fork_wait: Duration,
+    /// Tests only: hold a spawn after its admission, before its fork.
+    #[cfg(test)]
+    hold_fork: Mutex<Option<(std::sync::mpsc::Sender<u32>, std::sync::mpsc::Receiver<()>)>>,
+    #[cfg(test)]
+    hold_registration: Mutex<Option<(std::sync::mpsc::Sender<u32>, std::sync::mpsc::Receiver<()>)>>,
     /// Sending on this tells the driver thread's `block_on` to return.
-    /// `None` after `Drop` has already taken it. Never touched outside
-    /// construction and `Drop`, so this needs no lock of its own: by the
-    /// time `Drop::drop` runs, this `Inner` -- the last surviving
-    /// `Arc<Inner>` having just been dropped -- is uniquely owned again.
-    driver_shutdown: Option<oneshot::Sender<()>>,
-    /// Joined in `Drop`, after signalling shutdown, so the driver thread's
-    /// own `Arc<Runtime>` clone is guaranteed dropped before this `Inner`'s
-    /// other fields (including its own `runtime` clone) are.
-    driver_thread: Option<std::thread::JoinHandle<()>>,
+    /// `None` once [`Inner::shut_down`] has taken it. Touched only there
+    /// and at construction; the lock is for a shutdown called through a
+    /// shared handle ([`TokioProcessSupervisor::shutdown`]).
+    driver_shutdown: Mutex<Option<oneshot::Sender<()>>>,
+    /// Joined in `shut_down`, after signalling shutdown, so the driver
+    /// thread's own `Arc<Runtime>` clone is guaranteed dropped before this
+    /// `Inner`'s other fields (including its own `runtime` clone) are.
+    driver_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
+
+/// How long [`Inner::shut_down`] waits for a fork in progress to register
+/// or end its child (it holds [`SPAWN_LOCK`] until then), and how often it
+/// looks.
+const SHUTDOWN_FORK_WAIT: Duration = Duration::from_secs(2);
+const SHUTDOWN_FORK_POLL: Duration = Duration::from_millis(5);
+/// How long [`Inner::shut_down`] waits for the runtime's driver thread.
+const DRIVER_JOIN_WAIT: Duration = Duration::from_secs(1);
 
 impl Default for TokioProcessSupervisor {
     fn default() -> Self {
@@ -3074,8 +3100,15 @@ impl TokioProcessSupervisor {
                 #[cfg(unix)]
                 terminals: Mutex::new(HashMap::new()),
                 demo_launcher,
-                driver_shutdown: Some(driver_shutdown),
-                driver_thread: Some(driver_thread),
+                closed: AtomicBool::new(false),
+                shut_down_done: Mutex::new(false),
+                shutdown_fork_wait: SHUTDOWN_FORK_WAIT,
+                #[cfg(test)]
+                hold_fork: Mutex::new(None),
+                #[cfg(test)]
+                hold_registration: Mutex::new(None),
+                driver_shutdown: Mutex::new(Some(driver_shutdown)),
+                driver_thread: Mutex::new(Some(driver_thread)),
             }),
         }
     }
@@ -3238,6 +3271,101 @@ impl TokioProcessSupervisor {
             .collect()
     }
 
+    /// How many children this supervisor tracks as `Running` right now,
+    /// read from its bookkeeping as it stands, with no reap check (unlike
+    /// [`Self::running_ids`]): it takes one lock and never walks `/proc`,
+    /// so the shell can ask it on its main thread before a close (S18).
+    /// A child that exited but is not reaped yet still counts.
+    #[must_use]
+    pub fn live_count(&self) -> usize {
+        lock_recovery::lock(&self.inner.children, "children")
+            .values()
+            .filter(|tracked| matches!(tracked, Tracked::Running(..)))
+            .count()
+    }
+
+    /// What the last handle's `Drop` does, done now through any handle:
+    /// refuse every later fork, wait (at most 2 s) for a fork in progress
+    /// to register its child, end every child still `Running`
+    /// (its process group `SIGKILL`ed and reaped within 200 ms each on
+    /// unix, then marked ended; its job terminated on Windows), then stop
+    /// the runtime's driver thread (waited for at most 1 s), in that order
+    /// ([`Inner`]'s `Drop`). So it takes at most 2 s, plus 200 ms per
+    /// running child on unix, plus 1 s. Once: a call made
+    /// while it runs returns when it has ended, and a later call, or the
+    /// `Drop`, does nothing. The shell calls it on every exit,
+    /// since Tauri ends the process without dropping managed state.
+    ///
+    /// No terminal `State` frame is sent for the children it ends, and no
+    /// output is read afterwards; a caller that wants a run's end recorded
+    /// stops it first ([`ProcessSupervisor::stop`]). The handles stay
+    /// usable for `observe`, but nothing drives their runtime any more.
+    pub fn shutdown(&self) {
+        self.inner.shut_down();
+    }
+
+    /// `finish_spawn`'s early refusals: once [`Self::shutdown`] has begun,
+    /// then the running cap ([`Self::ensure_running_capacity`]). Its last
+    /// check is [`Self::lock_for_fork`].
+    fn admit(&self) -> Result<(), SupervisorError> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(shut_down_refusal());
+        }
+        self.ensure_running_capacity()
+    }
+
+    /// [`SPAWN_LOCK`] for one fork, refused once a shutdown has begun. The
+    /// spawn keeps it until its child is registered or ended
+    /// ([`Self::register_or_refuse`]) and `shut_down` takes it after setting
+    /// the flag, so no fork is ever half done behind a shutdown: a spawn
+    /// that locks after the flag never forks, and one that locked before
+    /// is in `children` by the time the kill pass runs.
+    fn lock_for_fork(&self) -> Result<MutexGuard<'static, ()>, SupervisorError> {
+        #[cfg(test)]
+        if let Some((reached, resume)) = &*lock_recovery::lock(&self.inner.hold_fork, "hold") {
+            let _ = reached.send(0);
+            let _ = resume.recv();
+        }
+        let guard = spawn_lock();
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(shut_down_refusal());
+        }
+        Ok(guard)
+    }
+
+    /// Record the child `finish_spawn` just started, still under
+    /// [`SPAWN_LOCK`], unless a shutdown has begun: then it kills and reaps
+    /// the child itself and refuses. That happens only to a fork that
+    /// outlasted the shutdown's wait (an exec stuck on a hung file system);
+    /// the flag is read under `children`, which the kill pass holds after
+    /// setting it, so the child is in the table that pass walks or ended
+    /// here, if the process still runs.
+    fn register_or_refuse(&self, id: ProcessId, tracked: Tracked) -> Result<(), SupervisorError> {
+        #[cfg(test)]
+        if let Some((reached, resume)) =
+            &*lock_recovery::lock(&self.inner.hold_registration, "hold")
+        {
+            let _ = reached.send(id.0);
+            let _ = resume.recv();
+        }
+        let mut order = lock_recovery::lock(&self.inner.terminal_order, "terminal_order");
+        let mut children = lock_recovery::lock(&self.inner.children, "children");
+        if !self.inner.closed.load(Ordering::SeqCst) {
+            order.retain(|queued| *queued != id);
+            children.insert(id, tracked);
+            return Ok(());
+        }
+        drop((children, order));
+        #[cfg(unix)]
+        if let Tracked::Running(mut child, ..) = tracked {
+            kill_and_reap(id, &mut child);
+        }
+        // On Windows dropping the entry closes its job, which ends the child.
+        #[cfg(not(unix))]
+        drop(tracked);
+        Err(shut_down_refusal())
+    }
+
     /// Refuse now, with [`SupervisorError::TooManyProcesses`], if
     /// [`MAX_RUNNING_CHILDREN`] children are already `Running`.
     ///
@@ -3314,7 +3442,7 @@ impl TokioProcessSupervisor {
         apply_env(&mut command, env);
         let wiring = configure_stdio(&mut command, stdio)?;
 
-        self.ensure_running_capacity()?;
+        self.admit()?;
 
         // Taken before the spawn, so a failure leaves nothing running.
         #[cfg(unix)]
@@ -3340,8 +3468,9 @@ impl TokioProcessSupervisor {
         // -- see `Drop`'s own doc comment.
         command.kill_on_drop(true);
 
-        // `SPAWN_LOCK` covers the fork and `inheritable_fd`'s flag.
-        let guard = spawn_lock();
+        // `SPAWN_LOCK` covers the fork, `inheritable_fd`'s flag and the
+        // registration: it is released when this returns.
+        let _guard = self.lock_for_fork()?;
 
         #[cfg(target_os = "linux")]
         if let Some(file) = inheritable_fd {
@@ -3379,7 +3508,6 @@ impl TokioProcessSupervisor {
             .as_mut()
             .ok()
             .map(|child| windows::contain(child, &contained));
-        drop(guard);
 
         let mut child = spawned.map_err(|error| {
             let program = program_log_name(program_label);
@@ -3436,9 +3564,7 @@ impl TokioProcessSupervisor {
         drop(command);
 
         let recorded = RecordedCensus::default();
-        insert_spawned(
-            &self.inner.children,
-            &self.inner.terminal_order,
+        self.register_or_refuse(
             id,
             Tracked::Running(
                 Box::new(child),
@@ -3447,7 +3573,7 @@ impl TokioProcessSupervisor {
                 kept_master,
                 contained,
             ),
-        );
+        )?;
 
         // From spawn, not from the readers' end: a descendant that inherited
         // the output can keep the readers running long after the child has
@@ -3988,6 +4114,47 @@ impl ProcessOutput for TokioProcessSupervisor {
     }
 }
 
+/// `SIGKILL` the process group of `id` and reap `child` within
+/// [`DROP_REAP_BUDGET`]: the shutdown's kill pass, and a spawn that
+/// registers after the shutdown began ([`TokioProcessSupervisor::register_or_refuse`]).
+///
+/// Returns whether the child was reaped.
+#[cfg(unix)]
+fn kill_and_reap(id: ProcessId, child: &mut Child) -> bool {
+    let Ok(raw_pid) = i32::try_from(id.0) else {
+        return false;
+    };
+    let pid = nix::unistd::Pid::from_raw(raw_pid);
+    if let Err(error) = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL) {
+        tracing::warn!(pid = id.0, %error, "best-effort SIGKILL on supervisor drop failed");
+    }
+    // Bounded best-effort reap: a killed child normally dies within
+    // milliseconds, so give it a short window rather than blocking drop
+    // indefinitely. Through the `Child` itself, never a raw `waitpid` behind
+    // its back: a `Child` that does not know it was reaped still sends
+    // `SIGKILL` to that pid when it is dropped (`kill_on_drop`), and by then
+    // the OS may have given the pid to something else.
+    match unix::reap_within(DROP_REAP_BUDGET, DROP_REAP_POLL, || child.try_wait()) {
+        unix::BoundedReap::Reaped => return true,
+        unix::BoundedReap::GaveUp => tracing::warn!(
+            pid = id.0,
+            budget = ?DROP_REAP_BUDGET,
+            "child not reapable within the drop window; left un-reaped"
+        ),
+        unix::BoundedReap::Failed(kind) => tracing::warn!(
+            pid = id.0,
+            ?kind,
+            "reaping a child on supervisor drop failed; left un-reaped"
+        ),
+    }
+    false
+}
+
+/// The refusal of a spawn once a shutdown has begun.
+fn shut_down_refusal() -> SupervisorError {
+    SupervisorError::Spawn("the process supervisor has shut down".to_string())
+}
+
 /// How long [`Inner`]'s `Drop` gives each killed child to become reapable.
 #[cfg(unix)]
 const DROP_REAP_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
@@ -4057,45 +4224,57 @@ impl Drop for Inner {
     /// already ended while something else still holds its master open,
     /// nothing drains it, and the bounded reap below can still give up on
     /// macOS. Best effort, not containment.
+    ///
+    /// The work itself is [`Inner::shut_down`], which
+    /// [`TokioProcessSupervisor::shutdown`] also runs through a live handle;
+    /// whichever comes first does it, once.
     fn drop(&mut self) {
+        self.shut_down();
+    }
+}
+
+impl Inner {
+    /// [`Inner`]'s `Drop`, callable through a shared handle: first refuse
+    /// every later fork and wait, bounded by `shutdown_fork_wait`, for a
+    /// fork in progress to register its child, then the kill-and-reap, then
+    /// the driver thread. Once: a call made while it runs returns only when it has
+    /// ended, and a later one does nothing.
+    fn shut_down(&self) {
+        let mut done = lock_recovery::lock(&self.shut_down_done, "shut_down_done");
+        if *done {
+            return;
+        }
+        self.closed.store(true, Ordering::SeqCst);
+        // A fork holds `SPAWN_LOCK` until its child is registered or ended
+        // (`TokioProcessSupervisor::lock_for_fork`); once this takes it, no
+        // fork is half done and every later one is refused.
+        let waited = std::time::Instant::now();
+        loop {
+            match SPAWN_LOCK.try_lock() {
+                Ok(_) | Err(std::sync::TryLockError::Poisoned(_)) => break,
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            if waited.elapsed() >= self.shutdown_fork_wait {
+                tracing::error!(
+                    waited = ?self.shutdown_fork_wait,
+                    "a fork is still in progress after the shutdown's wait; if the process \
+                     exits before it registers, its child may outlive it"
+                );
+                break;
+            }
+            std::thread::sleep(SHUTDOWN_FORK_POLL);
+        }
+
         #[cfg(unix)]
         {
             let mut children = lock_recovery::lock(&self.children, "children");
             for (id, tracked) in children.iter_mut() {
-                let Tracked::Running(child, ..) = tracked else {
-                    continue;
-                };
-                let Ok(raw_pid) = i32::try_from(id.0) else {
-                    continue;
-                };
-                let pid = nix::unistd::Pid::from_raw(raw_pid);
-                if let Err(error) = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL)
+                // A reaped child is marked ended, so `live_count` stops
+                // counting it; one left un-reaped stays `Running`.
+                if let Tracked::Running(child, ..) = tracked
+                    && kill_and_reap(*id, child)
                 {
-                    tracing::warn!(
-                        pid = id.0,
-                        %error,
-                        "best-effort SIGKILL on supervisor drop failed"
-                    );
-                }
-                // Bounded best-effort reap: a killed child normally dies
-                // within milliseconds, so give it a short window rather than
-                // blocking drop indefinitely. Through the `Child` itself,
-                // never a raw `waitpid` behind its back: a `Child` that does
-                // not know it was reaped still sends `SIGKILL` to that pid
-                // when it is dropped (`kill_on_drop`), and by then the OS may
-                // have given the pid to something else.
-                match unix::reap_within(DROP_REAP_BUDGET, DROP_REAP_POLL, || child.try_wait()) {
-                    unix::BoundedReap::Reaped => {}
-                    unix::BoundedReap::GaveUp => tracing::warn!(
-                        pid = id.0,
-                        budget = ?DROP_REAP_BUDGET,
-                        "child not reapable within the drop window; left un-reaped"
-                    ),
-                    unix::BoundedReap::Failed(kind) => tracing::warn!(
-                        pid = id.0,
-                        ?kind,
-                        "reaping a child on supervisor drop failed; left un-reaped"
-                    ),
+                    *tracked = Tracked::Terminal(ProcessTerminalState::Killed);
                 }
             }
         }
@@ -4103,13 +4282,33 @@ impl Drop for Inner {
         #[cfg(windows)]
         windows::terminate_all(&self.children);
 
-        if let Some(shutdown) = self.driver_shutdown.take() {
+        if let Some(shutdown) = lock_recovery::lock(&self.driver_shutdown, "driver_shutdown").take()
+        {
             // The driver thread's receiver can only already be gone if the
             // driver thread itself already exited (e.g. it panicked); a
             // send error here is not actionable beyond skipping the join.
             let _ = shutdown.send(());
         }
-        if let Some(driver_thread) = self.driver_thread.take()
+        // Joined within `DRIVER_JOIN_WAIT`: a driver stuck in a task that
+        // never yields is left running rather than holding up the exit.
+        let driver_thread = lock_recovery::lock(&self.driver_thread, "driver_thread").take();
+        let waited = std::time::Instant::now();
+        while driver_thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+            && waited.elapsed() < DRIVER_JOIN_WAIT
+        {
+            std::thread::sleep(SHUTDOWN_FORK_POLL);
+        }
+        if driver_thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+        {
+            tracing::error!(
+                waited = ?DRIVER_JOIN_WAIT,
+                "the process supervisor's runtime driver thread did not stop; left running"
+            );
+        } else if let Some(driver_thread) = driver_thread
             && let Err(panic_payload) = driver_thread.join()
         {
             // `Box<dyn Any + Send>` has no `Debug` impl; a panic payload is
@@ -4126,6 +4325,7 @@ impl Drop for Inner {
                 "the process supervisor's runtime driver thread panicked"
             );
         }
+        *done = true;
     }
 }
 
@@ -9568,5 +9768,121 @@ mod stop_killed_tests {
             drain_states(&frames),
             vec![ProcessTerminalState::Exited { code: None }]
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod shutdown_registration_tests {
+    //! A spawn held between its fork and its registration while a shutdown
+    //! runs: its child never outlives the spawn, in time or late.
+
+    use super::TokioProcessSupervisor;
+    use omnifrons_app::{ProcessSpec, ProcessSupervisor as _, SupervisorError};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Whether `pid` runs (a zombie does not).
+    fn runs(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat.rsplit_once(')')
+                    .map(|(_, rest)| rest.trim_start().to_string())
+            })
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|state| state != 'Z' && state != 'X')
+    }
+
+    /// Starts a spawn that stops between fork and registration; returns
+    /// the child's pid, the go, and the spawn's answer.
+    fn held_spawn(
+        supervisor: &TokioProcessSupervisor,
+    ) -> (
+        u32,
+        mpsc::Sender<()>,
+        std::thread::JoinHandle<Result<omnifrons_app::ProcessId, SupervisorError>>,
+    ) {
+        let (reached_tx, reached) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        *supervisor.inner.hold_registration.lock().expect("hold") = Some((reached_tx, resume_rx));
+        let mut spawner = supervisor.clone();
+        let spawn =
+            std::thread::spawn(move || spawner.spawn(ProcessSpec::new("sleep").with_args(["30"])));
+        let pid = reached
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the spawn forked");
+        assert!(runs(pid), "the held child runs");
+        (pid, resume, spawn)
+    }
+
+    /// The verifier's case: a spawn admitted before the shutdown and held
+    /// before its fork (as by another fork holding the spawn lock) until the
+    /// shutdown has returned never forks.
+    #[test]
+    fn a_delayed_fork_cannot_start_after_shutdown() {
+        let supervisor = TokioProcessSupervisor::new();
+        let (reached_tx, reached) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        *supervisor.inner.hold_fork.lock().expect("hold") = Some((reached_tx, resume_rx));
+        let mut spawner = supervisor.clone();
+        let spawn =
+            std::thread::spawn(move || spawner.spawn(ProcessSpec::new("sleep").with_args(["30"])));
+        reached
+            .recv_timeout(Duration::from_secs(10))
+            .expect("admitted");
+        supervisor.shutdown();
+        resume.send(()).expect("resume");
+        let answer = spawn.join().expect("spawn");
+        assert!(
+            matches!(answer, Err(SupervisorError::Spawn(_))),
+            "{answer:?}"
+        );
+        assert!(
+            supervisor.inner.outputs.lock().expect("outputs").is_empty(),
+            "nothing was forked"
+        );
+    }
+
+    /// Forked before the shutdown began and registered while it waits: the
+    /// child is gone when the shutdown returns, and the spawn is refused.
+    #[test]
+    fn a_spawn_registering_during_the_shutdown_ends_its_child() {
+        let supervisor = TokioProcessSupervisor::new();
+        let (pid, resume, spawn) = held_spawn(&supervisor);
+        let shutting = supervisor.clone();
+        let shutdown = std::thread::spawn(move || shutting.shutdown());
+        std::thread::sleep(Duration::from_millis(200));
+        resume.send(()).expect("resume");
+        shutdown.join().expect("shutdown");
+        assert!(!runs(pid), "child {pid} outlived the shutdown");
+        assert!(matches!(
+            spawn.join().expect("spawn"),
+            Err(SupervisorError::Spawn(_))
+        ));
+    }
+
+    /// Registered after the shutdown returned past its wait, the remainder
+    /// the docs name (an exec stuck past the bound): the spawn ends its own
+    /// child and is refused, provided the process still runs.
+    #[test]
+    fn a_spawn_registering_after_the_shutdown_ends_its_child() {
+        let mut supervisor = TokioProcessSupervisor::new();
+        std::sync::Arc::get_mut(&mut supervisor.inner)
+            .expect("the only handle")
+            .shutdown_fork_wait = Duration::from_millis(300);
+        let (pid, resume, spawn) = held_spawn(&supervisor);
+        supervisor.shutdown();
+        assert!(
+            runs(pid),
+            "still held: forked, not registered, when the shutdown returns"
+        );
+        resume.send(()).expect("resume");
+        let answer = spawn.join().expect("spawn");
+        assert!(
+            matches!(answer, Err(SupervisorError::Spawn(_))),
+            "{answer:?}"
+        );
+        assert!(!runs(pid), "child {pid} outlived its refused spawn");
+        supervisor.shutdown();
     }
 }
