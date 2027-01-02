@@ -17909,52 +17909,62 @@ describe('AgentPanel recovers the kept run on mount (ADR-0002 remediation RM-4, 
     expect(button('Pick workspace').disabled).toBe(false)
   })
 
-  it('lets a Start made while the recovery is pending win: nothing of the recovered run lands on top', async () => {
-    const { state, channel, sent } = mountRecovering({ ...KEPT_RUNNING, adapterId: 'claude-code' })
-    const kept = await channel()
-    act(() => {
-      kept.onmessage(keptMessage(0, 'old output'))
-    })
+  it('holds Start, the pick and the adapter while the attachment is pending, and Stop then stops the recovered run', async () => {
+    const { state, channel, sent } = mountRecovering(KEPT_RUNNING)
+    await channel()
+    expect([button('Start'), button('Pick workspace'), screen.getByLabelText('Adapter')].map((c) => (c as HTMLButtonElement).disabled)).toEqual([true, true, true])
 
-    await selectOption('Adapter', 'claude-code')
-    await selectOption('Approval', '42')
-    fireEvent.change(screen.getByLabelText('Prompt'), { target: { value: 'do the thing' } })
-    fireEvent.click(button('Start'))
-    await screen.findByText('running')
-
-    act(() => {
-      kept.onmessage(keptMessage(1, 'late output'))
-      kept.onmessage(keptEnd(2))
-    })
-    await settle(() => state.resolve?.(attached(3)))
-
-    expect(transcriptTexts()).toEqual(['you: do the thing'])
-    expect(screen.getByText('running', { selector: 'strong' })).toBeTruthy()
-    fireEvent.click(button('Stop'))
+    await settle(() => state.resolve?.(attached(0)))
+    fireEvent.click(await screen.findByRole('button', { name: 'Stop' }))
     await screen.findByText('killed')
-    expect(sent('harness_stop').map((entry) => entry.args.id)).toEqual([8])
+    expect(sent('harness_stop').map((entry) => entry.args.id)).toEqual([7])
   })
 
-  it('lets a workspace pick made while the recovery is pending win, as the panel was before it', async () => {
-    const { state, channel } = mountRecovering(KEPT_RUNNING, {
-      onCommand: (cmd) =>
-        cmd === 'workspace_pick' ? { displayPath: '/home/user/project-b', workArea: 'valid' } : null,
-    })
-    const kept = await channel()
-    act(() => {
-      kept.onmessage(keptText(0, 'old output\n'))
-    })
+  it('recovers a running run over a pick made before the summary answers, but not an ended one; an ended run keeps the chosen adapter', async () => {
+    const deferred = (pick: boolean) => {
+      let answer: (value: KeptRun) => void = () => {}
+      const mounted = mountRecovering(() => new Promise<KeptRun>((resolve) => (answer = resolve)), {
+        attach: () => attached(0),
+        onCommand: (cmd) => (cmd === 'workspace_pick' && pick ? { displayPath: '/p', workArea: 'valid' } : null),
+      })
+      return { ...mounted, answer: (kept: KeptRun) => settle(() => answer(kept)) }
+    }
+    for (const [kept, attachedTo] of [[KEPT_RUNNING, ['run-7']], [KEPT_ENDED, []]] as const) {
+      const mounted = deferred(true)
+      fireEvent.click(await screen.findByRole('button', { name: 'Pick workspace' }))
+      await screen.findByText('/p')
+      await mounted.answer(kept)
+      expect(mounted.attachedTo()).toEqual(attachedTo)
+      cleanup()
+    }
 
-    fireEvent.click(button('Pick workspace'))
-    await screen.findByText('/home/user/project-b')
-    act(() => {
-      kept.onmessage(keptText(1, 'late output\n'))
-    })
-    await settle(() => state.resolve?.(attached(2)))
+    const mounted = deferred(false)
+    await selectOption('Adapter', 'pty-cli')
+    await mounted.answer(KEPT_ENDED)
+    await screen.findByText('Omnifrons recovered 0 entries of this run after the window restarted.')
+    expect((screen.getByLabelText('Adapter') as HTMLSelectElement).value).toBe('pty-cli')
+  })
 
-    expect(transcriptTexts()).toEqual([])
-    expect(screen.getByText('idle', { selector: 'strong' })).toBeTruthy()
-    expect(button('Stop').disabled).toBe(true)
+  it('shows the newest entries of a 2,000-frame replay, its end, the recovery line and the trimmed marker, then appends a live frame', async () => {
+    const { channel } = mountRecovering(KEPT_RUNNING, {
+      attach: (kept) => {
+        for (let seq = 0; seq < 1999; seq += 1) kept.onmessage(keptMessage(seq, `entry ${seq}`))
+        kept.onmessage(keptEnd(1999))
+        return attached(2000, 40, 0)
+      },
+    })
+    await screen.findByText(/^Omnifrons recovered 2000 entries/)
+    const live = await channel()
+    act(() => live.onmessage(keptMessage(2000, 'live after')))
+
+    const texts = transcriptTexts()
+    expect([texts[0], ...texts.slice(-4)]).toEqual([
+      'showing the last 2000 entries; 3 earlier entries are not shown',
+      'entry 1998',
+      'state: exited (code 0)',
+      'Omnifrons recovered 2000 entries of this run after the window restarted; 40 older entries are no longer kept.',
+      'live after',
+    ])
   })
 
   it('drops the recovery once the panel unmounts while it is pending', async () => {
@@ -18107,17 +18117,13 @@ describe('AgentPanel recovers the kept run on mount (ADR-0002 remediation RM-4, 
     cleanup()
 
     const notKept = { code: 'run-not-kept', message: 'no kept run has that id; a newer launch may have replaced it' }
-    const endedFailed = mountRecovering(KEPT_ENDED, {
-      attach: (channel) => {
-        channel.onmessage(keptEnd(0))
-        return Promise.reject(notKept)
-      },
-    })
+    const endedFailed = mountRecovering(KEPT_ENDED, { attach: () => Promise.reject(notKept) })
     await endedFailed.channel()
     await flush()
     expect(transcriptTexts()).toEqual([])
     expect(screen.getByText('idle', { selector: 'strong' })).toBeTruthy()
     expect(screen.queryByRole('alert')).toBeNull()
+    expect(button('Pick workspace').disabled).toBe(false)
     cleanup()
 
     const runningFailed = mountRecovering(KEPT_RUNNING, {
@@ -18130,6 +18136,7 @@ describe('AgentPanel recovers the kept run on mount (ADR-0002 remediation RM-4, 
     )
     expect(transcriptTexts()).toEqual([])
     expect(button('Stop').disabled).toBe(true)
+    expect(button('Pick workspace').disabled).toBe(false)
     expect(runningFailed.attachedTo()).toHaveLength(1)
   })
 })

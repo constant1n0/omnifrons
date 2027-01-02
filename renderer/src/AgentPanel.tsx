@@ -3562,19 +3562,9 @@ export function AgentPanel() {
   const runEndedRef = useRef(true)
 
   /**
-   * The recovery of the kept run while its attachment is pending, or `null`
-   * (RM-4, S15): its generation, and the step that takes back everything it
-   * put on screen. A Start, a switch restart, a handoff resume or a
-   * workspace pick made meanwhile wins over it ({@link abandonRecovery}).
+   * A workspace pick was made or opened (RM-4): an ended kept run is then not recovered.
    */
-  const recoveryRef = useRef<{ generation: number; rollback: () => void } | null>(null)
-
-  /**
-   * False once anything a recovery must yield to has happened on this
-   * panel -- a launch or a workspace pick -- so a kept-run answer landing
-   * after it starts no recovery (RM-4).
-   */
-  const recoveryOpenRef = useRef(true)
+  const workspacePickedRef = useRef(false)
 
   /**
    * The generation of a recovered run that had already ended when the panel
@@ -3972,10 +3962,7 @@ export function AgentPanel() {
     // and the window it closes -- "confirm quarantine, then pick another
     // project" -- is ordinary clicking, not a race the user has to lose.
     if (remedyBusyRef.current) return
-    // A pick wins over a recovery still pending (RM-4): nothing of that
-    // run lands over the project the user is moving to.
-    recoveryOpenRef.current = false
-    abandonRecovery()
+    workspacePickedRef.current = true
     setError(null)
     setWorkspaceStatus(null)
     setIsPickingWorkspace(true)
@@ -4111,12 +4098,6 @@ export function AgentPanel() {
     spawned: (value: T) => ProcessId | null,
     recovery: { ended: boolean } | null = null,
   ): Promise<LaunchOutcome<T>> {
-    // A launch wins over a recovery still pending (RM-4); a recovery is
-    // this path too, and only ever the first thing a panel does.
-    if (recovery === null) {
-      recoveryOpenRef.current = false
-      abandonRecovery()
-    }
     // The previous run's transcript and candidates table, kept aside so a
     // launch that starts nothing can put them back (R3-019): both are
     // replaced below on the premise that a new run replaces them, and a
@@ -4160,35 +4141,14 @@ export function AgentPanel() {
     // Synchronously, beside the state update it mirrors: a remedy click
     // batched into this same tick must see the run as active, and the
     // pending-spawn count will not be visible to it until the next render.
-    // Not for a recovery, which holds no freeze while its attachment is
-    // pending, so a Start or a pick made meanwhile can win over it (RM-4).
-    if (recovery === null) {
-      runActiveRef.current = true
-      setPendingSpawns((pending) => pending + 1)
-    }
+    // A recovery holds it too until its attachment answers (RM-4, L73).
+    runActiveRef.current = true
+    setPendingSpawns((pending) => pending + 1)
     const isCurrent = () => mountedRef.current && generation === spawnGenerationRef.current
     /** Stops keeping the outgoing run's frames aside, unless a later launch keeps its own by now. */
     const releaseOutgoing = () => {
       if (outgoingRunRef.current === outgoing) outgoingRunRef.current = null
     }
-    /**
-     * Takes back everything a recovery put on screen (RM-4): the panel is
-     * left as it was before it, and its channel's later frames are stale.
-     */
-    const rollback = () => {
-      if (recoveryRef.current?.generation === generation) recoveryRef.current = null
-      releaseOutgoing()
-      spawnGenerationRef.current += 1
-      runEndedRef.current = true
-      runIdRef.current = null
-      runAdapterIdRef.current = outgoing.run.adapterId
-      replayedEndGenerationRef.current = null
-      updateTranscript(() => outgoing.transcript)
-      showCandidates(outgoing.candidates)
-      // A recovery only starts on a panel that has run nothing yet.
-      setBadge('idle')
-    }
-    if (recovery !== null) recoveryRef.current = { generation, rollback }
     const withdraw = () => {
       // No process started, so nothing is in flight any more -- and the
       // retry the banner invites is a Start click that must not be
@@ -4247,11 +4207,9 @@ export function AgentPanel() {
       if (!isCurrent()) return { settled: 'answered', value, current: false }
       const id = spawned(value)
       if (id === null) {
-        if (recovery !== null) rollback()
-        else withdraw()
+        withdraw()
         return { settled: 'answered', value, current: true }
       }
-      if (recoveryRef.current?.generation === generation) recoveryRef.current = null
       // A run replaced the outgoing one: what that run printed meanwhile
       // has no screen to come back to.
       releaseOutgoing()
@@ -4262,29 +4220,19 @@ export function AgentPanel() {
       // ended it before the id was known: leave it ended, never mark it
       // active after the fact (R3-002).
       if (runEndedRef.current) return { settled: 'answered', value, current: true }
-      // A launch holds this since its start; a recovery from here (RM-4).
-      runActiveRef.current = true
       setActiveId(id)
       setBadge('running')
       return { settled: 'answered', value, current: true }
     } catch (launchError: unknown) {
       if (!isCurrent()) return { settled: 'rejected', error: launchError, current: false }
-      if (recovery !== null) rollback()
-      else withdraw()
+      withdraw()
       return { settled: 'rejected', error: launchError, current: true }
     } finally {
       // This spawn's own share of the count, never the whole flag: a spawn
       // whose generation a later Start replaced must not report that no
       // spawn is pending (R3-034).
-      if (mountedRef.current && recovery === null) setPendingSpawns((pending) => pending - 1)
+      if (mountedRef.current) setPendingSpawns((pending) => pending - 1)
     }
-  }
-
-  /** Takes back a recovery whose attachment is still pending, if there is one (RM-4). */
-  function abandonRecovery() {
-    const pending = recoveryRef.current
-    if (pending !== null && pending.generation === spawnGenerationRef.current) pending.rollback()
-    recoveryRef.current = null
   }
 
   /**
@@ -4311,7 +4259,8 @@ export function AgentPanel() {
       }
       return
     }
-    setAdapterId(kept.adapterId)
+    // An ended run keeps an adapter chosen before the summary answered.
+    setAdapterId((chosen) => (kept.ended && chosen !== null ? chosen : kept.adapterId))
     updateTranscript((previous) =>
       appendTranscriptEntry(previous, {
         type: 'recovery',
@@ -4321,9 +4270,11 @@ export function AgentPanel() {
     )
   }
 
+  // No recovery over a launch in flight or a run active when the summary
+  // answers, nor of an ended run over a workspace pick made or open by then.
   const startRecovery = useEffectEvent((kept: KeptRun) => {
-    if (!mountedRef.current || !recoveryOpenRef.current) return
-    recoveryOpenRef.current = false
+    if (!mountedRef.current || runActiveRef.current) return
+    if (kept.ended && workspacePickedRef.current) return
     void recoverKeptRun(kept)
   })
 
