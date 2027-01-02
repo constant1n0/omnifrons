@@ -17748,10 +17748,13 @@ describe('AgentPanel recovers the kept run on mount (ADR-0002 remediation RM-4, 
       attach,
       onCommand,
       strict = false,
+      intercept,
     }: {
       attach?: (channel: LiveChannel) => unknown
       onCommand?: (cmd: string, args: Record<string, unknown>) => unknown
       strict?: boolean
+      /** Answers a command ahead of the shared mock, when it returns anything. */
+      intercept?: (cmd: string) => unknown
     } = {},
   ) {
     const commands: { cmd: string; args: Record<string, unknown> }[] = []
@@ -17784,7 +17787,7 @@ describe('AgentPanel recovers the kept run on mount (ADR-0002 remediation RM-4, 
     )
     mockIPC((cmd, args) => {
       commands.push({ cmd, args: (args ?? {}) as Record<string, unknown> })
-      return handlers(cmd, args)
+      return intercept?.(cmd) ?? handlers(cmd, args)
     })
     const view = render(strict ? <StrictMode>{<AgentPanel />}</StrictMode> : <AgentPanel />)
     const sent = (cmd: string) => commands.filter((entry) => entry.cmd === cmd)
@@ -18132,11 +18135,75 @@ describe('AgentPanel recovers the kept run on mount (ADR-0002 remediation RM-4, 
     const alert = await screen.findByRole('alert')
     expect(alert.textContent).toBe(
       'An agent run is still running, but this window could not reattach to it.' +
-        'launch-panicked: attaching to the kept run panicked',
+        'launch-panicked: attaching to the kept run panicked' +
+        'Try again',
     )
     expect(transcriptTexts()).toEqual([])
     expect(button('Stop').disabled).toBe(true)
     expect(button('Pick workspace').disabled).toBe(false)
     expect(runningFailed.attachedTo()).toHaveLength(1)
+  })
+
+  describe('the still-running notice', () => {
+    const panicked = (message: string) => Promise.reject({ code: 'launch-panicked', message })
+    const notice = () => screen.queryByLabelText('Agent still running')
+
+    it('survives a later panel error and the clearing of that error', async () => {
+      let failApprovals: (error: unknown) => void = () => {}
+      mountRecovering(KEPT_RUNNING, {
+        attach: () => panicked('first'),
+        intercept: (cmd) =>
+          cmd === 'approvals_list' ? new Promise((_, reject) => (failApprovals = reject)) : undefined,
+        onCommand: (cmd) => (cmd === 'workspace_pick' ? { displayPath: '/p', workArea: 'valid' } : null),
+      })
+      await screen.findByLabelText('Agent still running')
+      await settle(() => failApprovals({ code: 'approval-store-unavailable', message: 'store down' }))
+      expect(screen.getByTestId('agent-error-banner').textContent).toContain('store down')
+      expect(notice()?.textContent).toContain('launch-panicked: first')
+
+      fireEvent.click(button('Pick workspace'))
+      await screen.findByText('/p')
+      expect(screen.queryByTestId('agent-error-banner')).toBeNull()
+      expect(notice()?.textContent).toContain('launch-panicked: first')
+    })
+
+    it('Try again recovers the run by the same path, and Stop then stops it', async () => {
+      let tries = 0
+      const { sent } = mountRecovering(KEPT_RUNNING, {
+        attach: () => ((tries += 1) === 1 ? panicked('first') : attached(0)),
+      })
+      await screen.findByLabelText('Agent still running')
+      fireEvent.click(button('Try again'))
+      await screen.findByText('running')
+      expect(notice()).toBeNull()
+      expect(sent('harness_kept_run')).toHaveLength(2)
+
+      fireEvent.click(button('Stop'))
+      await screen.findByText('killed')
+      expect(sent('harness_stop').map((entry) => entry.args.id)).toEqual([7])
+    })
+
+    it('stays when Try again is refused again, with the new error', async () => {
+      let tries = 0
+      const { attachedTo } = mountRecovering(KEPT_RUNNING, { attach: () => panicked(`try ${(tries += 1)}`) })
+      await screen.findByLabelText('Agent still running')
+      fireEvent.click(button('Try again'))
+      await waitFor(() => {
+        expect(notice()?.textContent).toContain('launch-panicked: try 2')
+      })
+      expect(attachedTo()).toHaveLength(2)
+      expect(button('Try again').disabled).toBe(false)
+    })
+
+    it('goes away when a launch is accepted', async () => {
+      mountRecovering({ ...KEPT_RUNNING, adapterId: 'claude-code' }, { attach: () => panicked('first') })
+      await screen.findByLabelText('Agent still running')
+      await selectOption('Adapter', 'claude-code')
+      await selectOption('Approval', '42')
+      fireEvent.change(screen.getByLabelText('Prompt'), { target: { value: 'do the thing' } })
+      fireEvent.click(button('Start'))
+      await screen.findByText('running')
+      expect(notice()).toBeNull()
+    })
   })
 })

@@ -944,19 +944,22 @@ export async function harnessAttach(
   runId: string,
   onFrame: (frame: HarnessFrame) => void,
 ): Promise<AttachedRun> {
-  const early: HarnessFrame[] = []
-  let deliver = (frame: HarnessFrame) => {
-    early.push(frame)
-  }
+  // Direct delivery starts only once the queue is empty, so a live frame
+  // sent while the queue drains (even from inside `onFrame`) joins its end.
+  const queue: HarnessFrame[] = []
+  let direct = false
   const channel = new Channel<HarnessFrame>()
-  channel.onmessage = (frame) => deliver(frame)
+  channel.onmessage = (frame) => {
+    if (direct) onFrame(frame)
+    else queue.push(frame)
+  }
 
   const { frames, evictedFrames, evictedDrops } = await invoke<
     Omit<AttachedRun, 'replayed'> & { frames: HarnessFrame[] }
   >('harness_attach', { runId, onFrame: channel })
-  deliver = onFrame
-  for (const frame of frames) onFrame(frame)
-  for (const frame of early) onFrame(frame)
+  queue.unshift(...frames)
+  for (let frame = queue.shift(); frame !== undefined; frame = queue.shift()) onFrame(frame)
+  direct = true
   return { replayed: frames.length, evictedFrames, evictedDrops }
 }
 

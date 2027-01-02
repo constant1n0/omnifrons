@@ -983,20 +983,7 @@ interface RestoredRunError {
  * other write replaces it whole, so the restored run's line goes with the
  * banner's own error the next time an act clears or sets it.
  */
-type BannerError = PanelError | RestoredRunError | AttachFailedError
-
-/**
- * The banner after the attachment to a kept run that is still running
- * failed (RM-4): the panel shows no run, so without it the user would not
- * know an agent is at work.
- */
-interface AttachFailedError {
-  attachFailed: PanelError
-}
-
-function isAttachFailedError(banner: BannerError): banner is AttachFailedError {
-  return typeof banner === 'object' && 'attachFailed' in banner
-}
+type BannerError = PanelError | RestoredRunError
 
 function isRestoredRunError(banner: BannerError): banner is RestoredRunError {
   return typeof banner === 'object' && 'restored' in banner
@@ -2687,6 +2674,15 @@ export function AgentPanel() {
   }, [])
   const [error, setError] = useState<BannerError | null>(null)
   /**
+   * Why the window could not attach to a kept run still running (RM-4), or
+   * `null`: its own state, so no other error or act erases it. Cleared only
+   * by a recovery or a launch that holds a run, or by Try again finding no
+   * running kept run.
+   */
+  const [attachFailure, setAttachFailure] = useState<PanelError | null>(null)
+  /** True while Try again reads the kept run. */
+  const [retryingAttach, setRetryingAttach] = useState(false)
+  /**
    * True while the switch section's prepare is in flight: the shell holds
    * the launch slot for it and may be stopping the live run, so Start and
    * the workspace pick wait, as the shell would refuse them `run-active`.
@@ -4190,14 +4186,7 @@ export function AgentPanel() {
       const kept = outgoing.error
       if (restored && kept !== null) {
         setError((current) => ({
-          error:
-            current === null
-              ? null
-              : isRestoredRunError(current)
-                ? current.error
-                : isAttachFailedError(current)
-                  ? current.attachFailed
-                  : current,
+          error: current !== null && isRestoredRunError(current) ? current.error : current,
           restored: kept,
         }))
       }
@@ -4213,6 +4202,8 @@ export function AgentPanel() {
       // A run replaced the outgoing one: what that run printed meanwhile
       // has no screen to come back to.
       releaseOutgoing()
+      // The panel holds a run again: the still-running notice is done (RM-4).
+      setAttachFailure(null)
       // The id is known from here on for the rest of this generation,
       // whether or not the run is still going.
       runIdRef.current = id
@@ -4255,7 +4246,7 @@ export function AgentPanel() {
     if (!outcome.current) return
     if (outcome.settled === 'rejected') {
       if (!kept.ended) {
-        setError({ attachFailed: isShellError(outcome.error) ? outcome.error : 'unexpected' })
+        setAttachFailure(isShellError(outcome.error) ? outcome.error : 'unexpected')
       }
       return
     }
@@ -4272,6 +4263,26 @@ export function AgentPanel() {
 
   // No recovery over a launch in flight or a run active when the summary
   // answers, nor of an ended run over a workspace pick made or open by then.
+  /**
+   * The notice's Try again (RM-4): asks for the kept run again and recovers
+   * it by the same path. No kept run, or an ended one, ends the notice; a
+   * refusal keeps it, with its own error.
+   */
+  async function handleRetryAttach() {
+    if (runActiveRef.current) return
+    setRetryingAttach(true)
+    try {
+      const kept = await harnessKeptRun()
+      if (!mountedRef.current || runActiveRef.current) return
+      if (kept === null || kept.ended) setAttachFailure(null)
+      if (kept !== null) void recoverKeptRun(kept)
+    } catch (keptError: unknown) {
+      if (mountedRef.current) setAttachFailure(isShellError(keptError) ? keptError : 'unexpected')
+    } finally {
+      if (mountedRef.current) setRetryingAttach(false)
+    }
+  }
+
   const startRecovery = useEffectEvent((kept: KeptRun) => {
     if (!mountedRef.current || runActiveRef.current) return
     if (kept.ended && workspacePickedRef.current) return
@@ -5552,6 +5563,18 @@ export function AgentPanel() {
       </p>
       <p data-testid="agent-producer-line">producer: unsigned (unknown)</p>
 
+      {attachFailure !== null && (
+        // Its own alert, above the banner: no other error replaces it (RM-4).
+        <div role="alert" aria-label="Agent still running">
+          <div>{ATTACH_FAILED_LINE}</div>
+          <div>
+            <PanelErrorLine error={attachFailure} />
+          </div>
+          <button type="button" onClick={handleRetryAttach} disabled={retryingAttach || runActive}>
+            Try again
+          </button>
+        </div>
+      )}
       {error && (
         <div role="alert" data-testid="agent-error-banner">
           {isRestoredRunError(error) ? (
@@ -5566,13 +5589,6 @@ export function AgentPanel() {
               )}
               <div>
                 <PanelErrorLine error={error.restored} />
-              </div>
-            </>
-          ) : isAttachFailedError(error) ? (
-            <>
-              <div>{ATTACH_FAILED_LINE}</div>
-              <div>
-                <PanelErrorLine error={error.attachFailed} />
               </div>
             </>
           ) : (

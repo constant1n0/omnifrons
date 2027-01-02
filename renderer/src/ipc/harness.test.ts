@@ -525,6 +525,25 @@ describe('the kept run (RM-4)', () => {
     expect(captured!.onFrame).toBeInstanceOf(Channel)
   })
 
+  it('harnessAttach keeps a live terminal frame sent from inside the first delivery last', async () => {
+    let live: Channel<HarnessFrame> | undefined
+    mockIPC((_cmd, args) => {
+      live = (args as { onFrame: Channel<HarnessFrame> }).onFrame
+      const kept = (seq: number) => ({ stream: 'stdout', body: { id: 7, seq, droppedBefore: 0, text: 't' } })
+      return { frames: [kept(0), kept(1)], evictedFrames: 0, evictedDrops: 0 }
+    })
+    const seen: string[] = []
+
+    await harnessAttach('run-1-0-1', (frame) => {
+      seen.push(`${frame.stream}-${frame.body.seq}`)
+      if (seen.length === 1) {
+        live!.onmessage({ stream: 'state', body: { id: 7, seq: 2, droppedBefore: 0, state: 'exited', code: 0 } })
+      }
+    })
+
+    expect(seen).toEqual(['stdout-0', 'stdout-1', 'state-2'])
+  })
+
   it('harnessAttach rejects with the typed run-not-kept ShellError verbatim', async () => {
     const error: ShellError = { code: 'run-not-kept', message: 'no kept run has that id' }
     mockIPC(() => Promise.reject(error))
