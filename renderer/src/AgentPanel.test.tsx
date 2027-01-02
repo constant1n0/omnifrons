@@ -761,6 +761,43 @@ describe('AgentPanel', () => {
     ).toBeTruthy()
   })
 
+  it('keeps the drops that trimmed entries had reported in the trimmed line, and those of shown entries beside them', async () => {
+    const channel = await startAndCaptureChannel()
+    act(() => {
+      for (let seq = 0; seq < 2_003; seq += 1) {
+        channel.onmessage({
+          stream: 'event',
+          body: {
+            id: 7,
+            seq,
+            droppedBefore: ({ 0: 5, 2: 2, 4: 9 } as Record<number, number>)[seq] ?? 0,
+            kind: 'message',
+            payload: { text: `line ${seq}` },
+          },
+        })
+      }
+    })
+    const transcript = screen.getByLabelText('Agent transcript')
+    // The prompt and lines 0 to 2 are trimmed, with the 5 and the 2; line 3 took nothing and line 4 still shows its 9.
+    expect(transcript.querySelector('li')?.textContent).toBe(
+      'showing the last 2000 entries; 4 earlier entries are not shown, and they had reported 7 frames dropped before them',
+    )
+    expect(transcript.textContent).toContain('9 frames dropped before this entry')
+
+    // Trimming line 4 moves its 9 to the trimmed line: none is lost.
+    act(() => {
+      for (let seq = 2_003; seq < 2_005; seq += 1) {
+        channel.onmessage({
+          stream: 'event',
+          body: { id: 7, seq, droppedBefore: 0, kind: 'message', payload: { text: `line ${seq}` } },
+        })
+      }
+    })
+    expect(transcript.querySelector('li')?.textContent).toBe(
+      'showing the last 2000 entries; 6 earlier entries are not shown, and they had reported 16 frames dropped before them',
+    )
+  })
+
   it('shows the exact advisory scope badge text, and "sandbox" appears only inside it', async () => {
     await renderReady()
 
