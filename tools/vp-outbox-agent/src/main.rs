@@ -23,6 +23,11 @@
 //! 2) before anything is printed. Its manifest names the corpus by the
 //! SHA-256 of the file's bytes and its case ids.
 //!
+//! The VP-S15 modes (`s15-flood`, `s15-malformed`, `s15-steady`) write
+//! nothing into the outbox and propose nothing either: they stream numbered
+//! lines carrying the launch's nonce and keep their own account beside the
+//! mode file (see the `s15` module).
+//!
 //! The run: read the prompt from stdin until it closes, write the mode's
 //! files into the directory `OMNIFRONS_OUTPUT_DIR` names, print one text
 //! message and one `artifact.publish` proposal naming every file by its
@@ -42,6 +47,8 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
+
+mod s15;
 
 /// The file, relative to the working directory (the picked workspace), that
 /// selects the mode.
@@ -107,6 +114,8 @@ enum Mode {
     /// VP-S2: write nothing and propose nothing; emit every case of the
     /// corpus beside the mode file as one assistant text message, in order.
     S2Corpus,
+    /// VP-S15: one of the stream-recovery modes (see the `s15` module).
+    S15(s15::S15Mode),
 }
 
 impl Mode {
@@ -121,6 +130,7 @@ impl Mode {
             Self::S24Publish => "s24-publish",
             Self::S23WrongRoots => "s23-wrong-roots",
             Self::S2Corpus => "s2-corpus",
+            Self::S15(mode) => mode.as_str(),
         }
     }
 
@@ -129,7 +139,7 @@ impl Mode {
     /// outside the outbox and the corpus mode writes nothing, so neither
     /// proposes anything.
     const fn proposes(self) -> bool {
-        !matches!(self, Self::S23WrongRoots | Self::S2Corpus)
+        !matches!(self, Self::S23WrongRoots | Self::S2Corpus | Self::S15(_))
     }
 }
 
@@ -144,6 +154,9 @@ fn parse_mode(text: &str) -> Option<Mode> {
         "s24-publish" => Some(Mode::S24Publish),
         "s23-wrong-roots" => Some(Mode::S23WrongRoots),
         "s2-corpus" => Some(Mode::S2Corpus),
+        "s15-flood" => Some(Mode::S15(s15::S15Mode::Flood)),
+        "s15-malformed" => Some(Mode::S15(s15::S15Mode::Malformed)),
+        "s15-steady" => Some(Mode::S15(s15::S15Mode::Steady)),
         _ => None,
     }
 }
@@ -193,7 +206,7 @@ fn plan(mode: Mode) -> Vec<OutboxFile> {
         ],
         // Neither writes into the run subdirectory: the report mode writes
         // its report beside the mode file, the corpus mode writes nothing.
-        Mode::S26Report | Mode::S2Corpus => Vec::new(),
+        Mode::S26Report | Mode::S2Corpus | Mode::S15(_) => Vec::new(),
         Mode::S26Publish => vec![pdf_file("note.pdf", "s26-note")],
         Mode::S26Escape => vec![
             pdf_file("ok.pdf", "s26-ok"),
@@ -524,6 +537,14 @@ fn main() {
             println!("{}", corpus_manifest_json(&corpus));
         } else {
             emit_corpus(&corpus);
+        }
+        return;
+    }
+    if let Mode::S15(mode) = mode {
+        if manifest_requested {
+            println!("{}", s15::manifest_json(mode));
+        } else {
+            s15::run(mode, &cwd).unwrap_or_else(|message| fail(&message));
         }
         return;
     }
