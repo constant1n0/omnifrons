@@ -1,0 +1,1038 @@
+//! Closing Omnifrons while a supervised run is live (S18).
+//!
+//! Tauri ends the process with `std::process::exit` and drops no managed
+//! state, so the supervisor's `Drop` never runs and, on Linux and macOS, a
+//! supervised child would go on after the app is gone. This module decides
+//! what a close does ([`Decision`], pure and tested), shuts the launch gate
+//! while it decides, asks through one native dialog, and makes every exit
+//! end with the runs stopped and the supervisor shut down. Beside it:
+//! [`stop`] (the stop of every live run, and what it needs of the shell)
+//! and [`dialog`] (the native dialog and whether it still exists).
+//!
+//! It names no other module of this crate: what it needs of the shell is
+//! the [`SupervisedRuns`] trait, and of the screen the [`Presenter`] trait.
+
+mod dialog;
+mod stop;
+#[cfg(test)]
+mod test_support;
+
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+pub(crate) use dialog::{NativeDialogs, Presenter, Unanswered};
+use stop::{EXIT_STOP_BUDGET, STOP_ALL_BUDGET};
+pub(crate) use stop::{SupervisedRuns, stop_all};
+use tauri::{AppHandle, Manager as _, RunEvent, Runtime, WindowEvent};
+
+/// The label of the application's window: only its close request, and the
+/// application's own exit request, decide a close.
+pub(crate) const MAIN_WINDOW: &str = "main";
+
+/// What is live when a close is decided, read under the shut launch gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Live {
+    /// Children the supervisor tracks as running.
+    pub running: usize,
+    /// Launches in flight, which may not have a child yet.
+    pub starting: usize,
+}
+
+impl Live {
+    const fn any(self) -> bool {
+        self.running + self.starting > 0
+    }
+}
+
+/// Where a close request comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// The application window's close request: it can be held.
+    MainWindow,
+    /// Another window's close request: it decides nothing.
+    OtherWindow,
+    /// An exit request; `can_ask` is false for the runtime's own exit after
+    /// its last window is gone, which cannot be held.
+    Exit { can_ask: bool },
+}
+
+/// Where a close stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Phase {
+    /// Nothing under way.
+    #[default]
+    Open,
+    /// The first dialog is open.
+    Asking,
+    /// The runs are being stopped.
+    Stopping,
+    /// The second dialog is open: the end was not confirmed.
+    AskingUnconfirmed,
+    /// A close was let through; back to `Open` if it does not end the app.
+    Closing,
+}
+
+/// What the shell does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Let the window close or the app exit; after an answer, exit.
+    Close,
+    /// Keep the app open and show the first dialog.
+    Ask(Live),
+    /// Keep the app open and do nothing: a dialog or a stop is under way.
+    Ignore,
+    /// Stop every live run off the main thread.
+    Stop,
+    /// Keep the app open and show the second dialog.
+    AskUnconfirmed(Live),
+    /// Back to the app; the launch gate opens again.
+    Stay,
+}
+
+/// The close decision: given what is live and the state of the dialog,
+/// close, ask, ignore a second request, stop then close, or ask again when
+/// the end was not confirmed. The launch gate is shut for every request
+/// that counts and opens again on every [`Step::Stay`].
+#[derive(Debug, Default)]
+pub(crate) struct Decision {
+    phase: Phase,
+    /// What the first dialog named.
+    asked: Live,
+}
+
+impl Decision {
+    /// A close or exit was requested from `source` with `live` live.
+    pub(crate) fn request(&mut self, live: Live, source: Source) -> Step {
+        let can_ask = match source {
+            Source::OtherWindow => return Step::Close,
+            Source::MainWindow => true,
+            Source::Exit { can_ask } => can_ask,
+        };
+        match self.phase {
+            Phase::Closing => Step::Close,
+            _ if !can_ask => {
+                self.phase = Phase::Closing;
+                Step::Close
+            }
+            Phase::Open if !live.any() => {
+                self.phase = Phase::Closing;
+                Step::Close
+            }
+            Phase::Open => {
+                self.phase = Phase::Asking;
+                self.asked = live;
+                Step::Ask(live)
+            }
+            Phase::Asking | Phase::Stopping | Phase::AskingUnconfirmed => Step::Ignore,
+        }
+    }
+
+    /// A close that was let through did not end the application (another
+    /// window is still open): nothing is latched, the gate opens again.
+    pub(crate) fn not_ended(&mut self) -> Step {
+        if self.phase == Phase::Closing {
+            self.phase = Phase::Open;
+            Step::Stay
+        } else {
+            Step::Ignore
+        }
+    }
+
+    /// The first dialog answered: `stop` for "Stop and close".
+    pub(crate) fn answered(&mut self, stop: bool) -> Step {
+        match (self.phase, stop) {
+            (Phase::Asking, true) => {
+                self.phase = Phase::Stopping;
+                Step::Stop
+            }
+            (Phase::Asking, false) => {
+                self.phase = Phase::Open;
+                Step::Stay
+            }
+            _ => Step::Ignore,
+        }
+    }
+
+    /// The stop ended; `confirmed` when every run's end was confirmed.
+    pub(crate) fn stopped(&mut self, confirmed: bool) -> Step {
+        match (self.phase, confirmed) {
+            (Phase::Stopping, true) => {
+                self.phase = Phase::Closing;
+                Step::Close
+            }
+            (Phase::Stopping, false) => {
+                self.phase = Phase::AskingUnconfirmed;
+                Step::AskUnconfirmed(self.asked)
+            }
+            _ => Step::Ignore,
+        }
+    }
+
+    /// The second dialog answered: `close` for "Close anyway".
+    pub(crate) fn answered_unconfirmed(&mut self, close: bool) -> Step {
+        match (self.phase, close) {
+            (Phase::AskingUnconfirmed, true) => {
+                self.phase = Phase::Closing;
+                Step::Close
+            }
+            (Phase::AskingUnconfirmed, false) => {
+                self.phase = Phase::Open;
+                Step::Stay
+            }
+            _ => Step::Ignore,
+        }
+    }
+
+    /// An open dialog will never answer: it failed to show, its callback
+    /// was dropped unanswered, or it was destroyed. The next close is a new
+    /// request, since a window that can never be closed is worse than a
+    /// close that asks again.
+    pub(crate) fn unanswered(&mut self) -> Step {
+        if matches!(self.phase, Phase::Asking | Phase::AskingUnconfirmed) {
+            self.phase = Phase::Open;
+            Step::Stay
+        } else {
+            Step::Ignore
+        }
+    }
+
+    /// The text of the dialog that should be on screen, if one should.
+    pub(crate) fn open_dialog(&self) -> Option<DialogText> {
+        match self.phase {
+            Phase::Asking => Some(ask_text(self.asked)),
+            Phase::AskingUnconfirmed => Some(unconfirmed_text(self.asked)),
+            _ => None,
+        }
+    }
+}
+
+/// The text of one dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DialogText {
+    pub title: String,
+    pub message: String,
+    /// The button that goes on: stop, or close anyway.
+    pub confirm: &'static str,
+    /// The button that goes back.
+    pub back: &'static str,
+}
+
+/// How many agents a dialog names, and whether they are only starting:
+/// running children when there are any, else launches in flight.
+const fn named(live: Live) -> (usize, bool) {
+    if live.running > 0 {
+        (live.running, false)
+    } else {
+        (live.starting, true)
+    }
+}
+
+/// The first dialog, for what is `live`.
+pub(crate) fn ask_text(live: Live) -> DialogText {
+    let (title, message) = match named(live) {
+        (1, false) => (
+            "An agent is running".to_string(),
+            "An agent is still running in Omnifrons.\n\n\
+             Stop and close: stops the agent, then closes Omnifrons.\n\
+             Go back: keeps Omnifrons open and the agent running."
+                .to_string(),
+        ),
+        (n, false) => (
+            format!("{n} agents are running"),
+            format!(
+                "{n} agents are still running in Omnifrons.\n\n\
+                 Stop and close: stops all {n} agents, then closes Omnifrons.\n\
+                 Go back: keeps Omnifrons open and the agents running."
+            ),
+        ),
+        (1, true) => (
+            "An agent is starting".to_string(),
+            "An agent is starting in Omnifrons.\n\n\
+             Stop and close: stops the agent, then closes Omnifrons.\n\
+             Go back: keeps Omnifrons open and lets the agent start."
+                .to_string(),
+        ),
+        (n, true) => (
+            format!("{n} agents are starting"),
+            format!(
+                "{n} agents are starting in Omnifrons.\n\n\
+                 Stop and close: stops all {n} agents, then closes Omnifrons.\n\
+                 Go back: keeps Omnifrons open and lets the agents start."
+            ),
+        ),
+    };
+    DialogText {
+        title,
+        message,
+        confirm: "Stop and close",
+        back: "Go back",
+    }
+}
+
+/// The second dialog, for what the first one named.
+pub(crate) fn unconfirmed_text(live: Live) -> DialogText {
+    let (title, lead) = match named(live).0 {
+        1 => (
+            "The agent may still be running".to_string(),
+            "Omnifrons could not confirm that the agent stopped. \
+             It may go on running after Omnifrons closes."
+                .to_string(),
+        ),
+        n => (
+            "Agents may still be running".to_string(),
+            format!(
+                "Omnifrons could not confirm that all {n} agents stopped. \
+                 Some may go on running after Omnifrons closes."
+            ),
+        ),
+    };
+    DialogText {
+        title,
+        message: format!(
+            "{lead}\n\nClose anyway: closes Omnifrons now.\nGo back: keeps Omnifrons open."
+        ),
+        confirm: "Close anyway",
+        back: "Go back",
+    }
+}
+
+/// The decision shared by the run-event callback, the dialog callbacks,
+/// and the stop thread.
+pub(crate) struct CloseGuard<R: Runtime> {
+    decision: Arc<Mutex<Decision>>,
+    presenter: Arc<dyn Presenter<R>>,
+}
+
+impl<R: Runtime> Clone for CloseGuard<R> {
+    fn clone(&self) -> Self {
+        Self {
+            decision: Arc::clone(&self.decision),
+            presenter: Arc::clone(&self.presenter),
+        }
+    }
+}
+
+impl<R: Runtime> CloseGuard<R> {
+    /// The guard with the native dialog ([`NativeDialogs`]).
+    pub(crate) fn native() -> Self {
+        Self::with_presenter(Arc::new(NativeDialogs::default()))
+    }
+
+    /// The guard over `presenter`.
+    pub(crate) fn with_presenter(presenter: Arc<dyn Presenter<R>>) -> Self {
+        Self {
+            decision: Arc::default(),
+            presenter,
+        }
+    }
+
+    /// Apply `step` to the decision, as a panicking holder left it: every
+    /// transition leaves a whole phase.
+    fn decide(&self, step: impl FnOnce(&mut Decision) -> Step) -> Step {
+        step(&mut self.decision.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Apply `step` and open the launch gate when it goes back.
+    fn settle<S: SupervisedRuns>(
+        &self,
+        runs: Option<&S>,
+        step: impl FnOnce(&mut Decision) -> Step,
+    ) -> Step {
+        let step = self.decide(step);
+        if step == Step::Stay
+            && let Some(runs) = runs
+        {
+            runs.open_gate();
+        }
+        step
+    }
+
+    /// A close request from `source`: for one that counts, the gate is shut
+    /// and what is live read under it before the decision.
+    fn request<S: SupervisedRuns>(&self, source: Source, runs: Option<&S>) -> Step {
+        if source == Source::OtherWindow {
+            return Step::Close;
+        }
+        let live = runs.map_or_else(Live::default, SupervisedRuns::close_gate);
+        self.decide(|decision| decision.request(live, source))
+    }
+
+    /// The run-event callback. The main window's close request and a
+    /// programmatic exit go through [`Decision::request`]; another window's
+    /// close decides nothing; the runtime's own exit after its last window
+    /// is gone cannot be held; a close let through that leaves another
+    /// window open goes back to idle; [`RunEvent::Exit`], which every way
+    /// out through the event loop reaches, shuts the supervisor down.
+    /// `runs` is `None` before the app's setup managed the supervisor.
+    pub(crate) fn on_run_event<S: SupervisedRuns>(
+        &self,
+        app: &AppHandle<R>,
+        event: &RunEvent,
+        runs: impl FnOnce() -> Option<S>,
+    ) {
+        match event {
+            RunEvent::WindowEvent {
+                label,
+                event: WindowEvent::CloseRequested { api, .. },
+                ..
+            } if label == MAIN_WINDOW => {
+                let runs = runs();
+                self.free_a_lost_dialog(app, runs.as_ref());
+                let step = self.request(Source::MainWindow, runs.as_ref());
+                if step != Step::Close {
+                    api.prevent_close();
+                }
+                self.follow(app, step, runs);
+            }
+            RunEvent::WindowEvent {
+                label,
+                event: WindowEvent::Destroyed,
+                ..
+            } if label == MAIN_WINDOW && !app.webview_windows().is_empty() => {
+                self.settle(runs().as_ref(), Decision::not_ended);
+            }
+            RunEvent::ExitRequested { code, api, .. } => {
+                let runs = runs();
+                let source = Source::Exit {
+                    can_ask: code.is_some(),
+                };
+                let step = self.request(source, runs.as_ref());
+                if step != Step::Close {
+                    api.prevent_exit();
+                }
+                self.follow(app, step, runs);
+            }
+            RunEvent::Exit => {
+                if let Some(runs) = runs() {
+                    end_before_exit(runs);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A dialog that should be open but is gone (destroyed without an
+    /// answer) frees the close, so this request is a new one.
+    fn free_a_lost_dialog<S: SupervisedRuns>(&self, app: &AppHandle<R>, runs: Option<&S>) {
+        let open = self
+            .decision
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .open_dialog();
+        if let Some(text) = open
+            && !self.presenter.present(app, &text)
+        {
+            tracing::warn!("the close dialog is gone without an answer; this close asks again");
+            self.settle(runs, Decision::unanswered);
+        }
+    }
+
+    /// Carry out `step`. `Close` here lets a request through; after an
+    /// answer it exits ([`Self::after_answer`]).
+    fn follow<S: SupervisedRuns>(&self, app: &AppHandle<R>, step: Step, runs: Option<S>) {
+        match step {
+            Step::Ask(live) => self.ask(app, &ask_text(live), runs, Decision::answered),
+            Step::AskUnconfirmed(live) => {
+                self.ask(
+                    app,
+                    &unconfirmed_text(live),
+                    runs,
+                    answered_unconfirmed_logged,
+                );
+            }
+            Step::Stop => self.stop(app, runs),
+            // `Stay` opened the gate where it was decided (`Self::settle`).
+            Step::Close | Step::Stay | Step::Ignore => {}
+        }
+    }
+
+    /// Show `text`; its answer goes through `answer`. A dialog that never
+    /// answers frees the close ([`Unanswered`]).
+    fn ask<S: SupervisedRuns>(
+        &self,
+        app: &AppHandle<R>,
+        text: &DialogText,
+        runs: Option<S>,
+        answer: fn(&mut Decision, bool) -> Step,
+    ) {
+        let lost = {
+            let (guard, runs) = (self.clone(), runs.clone());
+            Unanswered::new(move || {
+                tracing::warn!("a close dialog ended without an answer; the next close asks again");
+                guard.settle(runs.as_ref(), Decision::unanswered);
+            })
+        };
+        let (guard, handle) = (self.clone(), app.clone());
+        self.presenter.show(
+            app,
+            text,
+            Box::new(move |yes| {
+                lost.answered();
+                let step = guard.settle(runs.as_ref(), |decision| answer(decision, yes));
+                guard.after_answer(&handle, step, runs);
+            }),
+        );
+    }
+
+    /// Carry out the step an answer or a stop led to: `Close` exits the
+    /// app, whose `ExitRequested` then passes ([`Phase::Closing`]) and
+    /// whose `Exit` shuts the supervisor down.
+    fn after_answer<S: SupervisedRuns>(&self, app: &AppHandle<R>, step: Step, runs: Option<S>) {
+        if step == Step::Close {
+            app.exit(0);
+        } else {
+            self.follow(app, step, runs);
+        }
+    }
+
+    /// [`stop_all`] on its own thread, never the main one; its answer goes
+    /// through [`Decision::stopped`].
+    fn stop<S: SupervisedRuns>(&self, app: &AppHandle<R>, runs: Option<S>) {
+        let (guard, handle, kept) = (self.clone(), app.clone(), runs.clone());
+        let spawned = std::thread::Builder::new()
+            .name("omnifrons-close".to_string())
+            .spawn(move || {
+                let confirmed = runs
+                    .as_ref()
+                    .is_none_or(|runs| stop_all(runs, STOP_ALL_BUDGET));
+                let step = guard.decide(|decision| decision.stopped(confirmed));
+                guard.after_answer(&handle, step, runs);
+            });
+        if spawned.is_err() {
+            tracing::error!("could not start stopping the live runs before closing");
+            let step = self.decide(|decision| decision.stopped(false));
+            self.after_answer(app, step, kept);
+        }
+    }
+}
+
+/// The second dialog's answer, logged: the end of the agents was not
+/// confirmed, so what the user chose is kept in the device log.
+fn answered_unconfirmed_logged(decision: &mut Decision, close: bool) -> Step {
+    tracing::warn!(
+        answer = if close { "close anyway" } else { "go back" },
+        "the end of the agents could not be confirmed"
+    );
+    decision.answered_unconfirmed(close)
+}
+
+/// The most the event loop waits at its exit for [`end_before_exit`]: the
+/// stop's 5 s, then the supervisor's shutdown (at most 2 s, plus 200 ms per
+/// running child, plus 1 s), with margin.
+const EXIT_WAIT: Duration = Duration::from_secs(12);
+
+/// At the runtime's exit: stop the live runs as a user's Stop does, for at
+/// most [`EXIT_STOP_BUDGET`], then shut the supervisor down, on a thread of
+/// its own; the event loop waits for it at most [`EXIT_WAIT`] and then lets
+/// the process end.
+fn end_before_exit<S: SupervisedRuns>(runs: S) {
+    let (done, ended) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("omnifrons-exit".to_string())
+        .spawn(move || {
+            stop::end_runs(&runs, EXIT_STOP_BUDGET);
+            let _ = done.send(());
+        });
+    match spawned {
+        Ok(_) => {
+            if ended.recv_timeout(EXIT_WAIT).is_err() {
+                tracing::error!(waited = ?EXIT_WAIT, "the runs were not ended before the exit");
+            }
+        }
+        Err(error) => tracing::error!(%error, "could not end the runs before the exit"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{Fake, KILLED, logged, running};
+    use super::{
+        CloseGuard, Decision, DialogText, Live, MAIN_WINDOW, Presenter, Source, Step, ask_text,
+        unconfirmed_text,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tauri::test::MockRuntime;
+
+    const MAIN: Source = Source::MainWindow;
+
+    /// No live run: the close goes through, without a dialog.
+    #[test]
+    fn no_live_run_closes_without_asking() {
+        assert_eq!(
+            Decision::default().request(Live::default(), MAIN),
+            Step::Close
+        );
+    }
+
+    /// A live run holds the close and asks, with what is live.
+    #[test]
+    fn a_live_run_asks_with_what_is_live() {
+        let live = Live {
+            running: 1,
+            starting: 1,
+        };
+        assert_eq!(Decision::default().request(live, MAIN), Step::Ask(live));
+    }
+
+    /// Closing again while a dialog is open or the stop runs never opens a
+    /// second dialog and never closes behind the open one.
+    #[test]
+    fn a_second_request_is_ignored_while_a_close_is_under_way() {
+        let mut decision = Decision::default();
+        assert_eq!(decision.request(running(1), MAIN), Step::Ask(running(1)));
+        assert_eq!(decision.request(running(1), MAIN), Step::Ignore, "asking");
+        assert_eq!(
+            decision.request(Live::default(), MAIN),
+            Step::Ignore,
+            "run ended"
+        );
+        assert_eq!(decision.answered(true), Step::Stop);
+        assert_eq!(decision.request(running(1), MAIN), Step::Ignore, "stopping");
+        assert_eq!(decision.stopped(false), Step::AskUnconfirmed(running(1)));
+        assert_eq!(
+            decision.request(running(1), MAIN),
+            Step::Ignore,
+            "asking again"
+        );
+    }
+
+    /// "Go back" changes nothing: the app stays, and a later close asks
+    /// again.
+    #[test]
+    fn going_back_changes_nothing() {
+        let mut decision = Decision::default();
+        decision.request(running(1), MAIN);
+        assert_eq!(decision.answered(false), Step::Stay);
+        assert_eq!(decision.request(running(1), MAIN), Step::Ask(running(1)));
+    }
+
+    /// "Stop and close" stops, and closes only once the stop answered a
+    /// confirmed end; the app's own exit then passes.
+    #[test]
+    fn stop_then_close_once_the_end_is_confirmed() {
+        let mut decision = Decision::default();
+        decision.request(running(1), MAIN);
+        assert_eq!(decision.answered(true), Step::Stop);
+        assert_eq!(decision.stopped(true), Step::Close);
+        assert_eq!(
+            decision.request(running(1), Source::Exit { can_ask: true }),
+            Step::Close,
+            "the app's own exit passes"
+        );
+    }
+
+    /// An end not confirmed asks again: close anyway, or go back.
+    #[test]
+    fn an_unconfirmed_end_asks_again() {
+        let mut decision = Decision::default();
+        decision.request(running(3), MAIN);
+        decision.answered(true);
+        assert_eq!(decision.stopped(false), Step::AskUnconfirmed(running(3)));
+        assert_eq!(decision.answered_unconfirmed(false), Step::Stay);
+        assert_eq!(decision.request(running(1), MAIN), Step::Ask(running(1)));
+        decision.answered(true);
+        decision.stopped(false);
+        assert_eq!(decision.answered_unconfirmed(true), Step::Close);
+    }
+
+    /// An exit that cannot ask is never held.
+    #[test]
+    fn an_exit_that_cannot_ask_is_never_held() {
+        let cannot = Source::Exit { can_ask: false };
+        assert_eq!(Decision::default().request(running(3), cannot), Step::Close);
+    }
+
+    /// An answer or a stop result that arrives out of turn changes nothing.
+    #[test]
+    fn an_answer_out_of_turn_changes_nothing() {
+        let mut decision = Decision::default();
+        assert_eq!(decision.answered(true), Step::Ignore);
+        assert_eq!(decision.stopped(true), Step::Ignore);
+        assert_eq!(decision.answered_unconfirmed(true), Step::Ignore);
+        assert_eq!(decision.unanswered(), Step::Ignore);
+        assert_eq!(decision.request(running(1), MAIN), Step::Ask(running(1)));
+    }
+
+    /// The verifier's case: another window closed with nothing live decides
+    /// nothing, so the main window's later close, with a run live, asks.
+    #[test]
+    fn closing_an_empty_auxiliary_window_does_not_authorize_later_exit() {
+        let mut decision = Decision::default();
+        assert_eq!(
+            decision.request(Live::default(), Source::OtherWindow),
+            Step::Close
+        );
+        assert_eq!(decision.request(running(1), MAIN), Step::Ask(running(1)));
+    }
+
+    /// A close let through that did not end the application latches
+    /// nothing: back to idle, and a later close with a run live asks.
+    #[test]
+    fn a_close_that_did_not_end_the_application_latches_nothing() {
+        let mut decision = Decision::default();
+        assert_eq!(decision.request(Live::default(), MAIN), Step::Close);
+        assert_eq!(decision.not_ended(), Step::Stay);
+        assert_eq!(decision.request(running(1), MAIN), Step::Ask(running(1)));
+        assert_eq!(decision.not_ended(), Step::Ignore, "only after a close");
+    }
+
+    /// A dialog that never answers frees the next close, from either dialog.
+    #[test]
+    fn a_dialog_that_never_answers_frees_the_next_close() {
+        let mut decision = Decision::default();
+        decision.request(running(1), MAIN);
+        assert_eq!(decision.unanswered(), Step::Stay);
+        assert_eq!(decision.request(running(1), MAIN), Step::Ask(running(1)));
+        decision.answered(true);
+        decision.stopped(false);
+        assert_eq!(decision.unanswered(), Step::Stay);
+        assert_eq!(decision.request(running(2), MAIN), Step::Ask(running(2)));
+    }
+
+    /// The first dialog says what runs and what each button does, with the
+    /// count when more than one run is live; a launch still without a child
+    /// is not counted as running.
+    #[test]
+    fn the_first_dialog_says_what_runs_and_what_each_button_does() {
+        let one = ask_text(running(1));
+        assert_eq!(one.title, "An agent is running");
+        assert_eq!(
+            one.message,
+            "An agent is still running in Omnifrons.\n\n\
+             Stop and close: stops the agent, then closes Omnifrons.\n\
+             Go back: keeps Omnifrons open and the agent running."
+        );
+        assert_eq!((one.confirm, one.back), ("Stop and close", "Go back"));
+        let with_a_ticket = Live {
+            running: 1,
+            starting: 1,
+        };
+        assert_eq!(ask_text(with_a_ticket), one, "one child and one ticket");
+        let three = ask_text(running(3));
+        assert_eq!(three.title, "3 agents are running");
+        assert_eq!(
+            three.message,
+            "3 agents are still running in Omnifrons.\n\n\
+             Stop and close: stops all 3 agents, then closes Omnifrons.\n\
+             Go back: keeps Omnifrons open and the agents running."
+        );
+    }
+
+    /// When only launches are pending the dialog says an agent is starting,
+    /// with the same two buttons.
+    #[test]
+    fn the_first_dialog_says_an_agent_is_starting_when_only_launches_are_pending() {
+        let one = ask_text(Live {
+            running: 0,
+            starting: 1,
+        });
+        assert_eq!(one.title, "An agent is starting");
+        assert_eq!(
+            one.message,
+            "An agent is starting in Omnifrons.\n\n\
+             Stop and close: stops the agent, then closes Omnifrons.\n\
+             Go back: keeps Omnifrons open and lets the agent start."
+        );
+        assert_eq!((one.confirm, one.back), ("Stop and close", "Go back"));
+        let two = ask_text(Live {
+            running: 0,
+            starting: 2,
+        });
+        assert_eq!(two.title, "2 agents are starting");
+        assert_eq!(
+            two.message,
+            "2 agents are starting in Omnifrons.\n\n\
+             Stop and close: stops all 2 agents, then closes Omnifrons.\n\
+             Go back: keeps Omnifrons open and lets the agents start."
+        );
+    }
+
+    /// The second dialog says the end was not confirmed and what each
+    /// button does.
+    #[test]
+    fn the_second_dialog_says_the_end_was_not_confirmed() {
+        let one = unconfirmed_text(running(1));
+        assert_eq!(one.title, "The agent may still be running");
+        assert_eq!(
+            one.message,
+            "Omnifrons could not confirm that the agent stopped. \
+             It may go on running after Omnifrons closes.\n\n\
+             Close anyway: closes Omnifrons now.\n\
+             Go back: keeps Omnifrons open."
+        );
+        assert_eq!((one.confirm, one.back), ("Close anyway", "Go back"));
+        let two = unconfirmed_text(running(2));
+        assert_eq!(two.title, "Agents may still be running");
+        assert_eq!(
+            two.message,
+            "Omnifrons could not confirm that all 2 agents stopped. \
+             Some may go on running after Omnifrons closes.\n\n\
+             Close anyway: closes Omnifrons now.\n\
+             Go back: keeps Omnifrons open."
+        );
+    }
+
+    /// A dialog's answer, kept to be given.
+    type Answer = Box<dyn FnOnce(bool) + Send>;
+
+    /// A dialog on a fake screen: what was shown, the answers kept to be
+    /// given (or dropped unanswered), and whether it is still present.
+    struct FakePresenter {
+        shown: Mutex<Vec<DialogText>>,
+        answers: Mutex<Vec<Answer>>,
+        drop_answers: AtomicBool,
+        present: AtomicBool,
+    }
+
+    impl FakePresenter {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                shown: Mutex::default(),
+                answers: Mutex::default(),
+                drop_answers: AtomicBool::new(false),
+                present: AtomicBool::new(true),
+            })
+        }
+        fn shown(&self) -> usize {
+            self.shown.lock().expect("shown").len()
+        }
+        fn answer(&self, yes: bool) {
+            let answer = self
+                .answers
+                .lock()
+                .expect("answers")
+                .pop()
+                .expect("a dialog");
+            answer(yes);
+        }
+    }
+
+    impl Presenter<MockRuntime> for FakePresenter {
+        fn show(
+            &self,
+            _app: &tauri::AppHandle<MockRuntime>,
+            text: &DialogText,
+            answer: Box<dyn FnOnce(bool) + Send>,
+        ) {
+            self.shown.lock().expect("shown").push(text.clone());
+            if self.drop_answers.load(Ordering::SeqCst) {
+                drop(answer);
+            } else {
+                self.answers.lock().expect("answers").push(answer);
+            }
+        }
+        fn present(&self, _app: &tauri::AppHandle<MockRuntime>, _text: &DialogText) -> bool {
+            self.present.load(Ordering::SeqCst)
+        }
+    }
+
+    fn guard_over(presenter: &Arc<FakePresenter>) -> CloseGuard<MockRuntime> {
+        CloseGuard::with_presenter(presenter.clone())
+    }
+
+    /// The main window's close with a run live shuts the gate and asks;
+    /// going back opens the gate again, and a launch is accepted.
+    #[test]
+    fn going_back_opens_the_gate_again() {
+        let app = tauri::test::mock_app();
+        let presenter = FakePresenter::new();
+        let guard = guard_over(&presenter);
+        let runs = Fake::with_runs(&[(1, KILLED)]);
+        let step = guard.request(MAIN, Some(&runs));
+        assert_eq!(step, Step::Ask(running(1)));
+        assert!(runs.state().gate_shut, "shut while the dialog is open");
+        guard.follow(app.handle(), step, Some(runs.clone()));
+        presenter.answer(false);
+        assert!(!runs.state().gate_shut, "open after going back");
+    }
+
+    /// A dialog whose callback is dropped unanswered (it could not be
+    /// shown) opens the gate and frees the next close.
+    #[test]
+    fn a_dialog_dropped_unanswered_opens_the_gate_and_frees_the_close() {
+        let app = tauri::test::mock_app();
+        let presenter = FakePresenter::new();
+        presenter.drop_answers.store(true, Ordering::SeqCst);
+        let guard = guard_over(&presenter);
+        let runs = Fake::with_runs(&[(1, KILLED)]);
+        let step = guard.request(MAIN, Some(&runs));
+        guard.follow(app.handle(), step, Some(runs.clone()));
+        assert!(
+            !runs.state().gate_shut,
+            "open once the dialog cannot answer"
+        );
+        assert_eq!(guard.request(MAIN, Some(&runs)), Step::Ask(running(1)));
+    }
+
+    /// A dialog destroyed without an answer frees the next close, which
+    /// asks again; a dialog still present is never doubled.
+    #[test]
+    fn a_destroyed_dialog_frees_the_next_close_and_a_present_one_is_never_doubled() {
+        let app = tauri::test::mock_app();
+        let presenter = FakePresenter::new();
+        let guard = guard_over(&presenter);
+        let runs = Fake::with_runs(&[(1, KILLED)]);
+        let step = guard.request(MAIN, Some(&runs));
+        guard.follow(app.handle(), step, Some(runs.clone()));
+        guard.free_a_lost_dialog(app.handle(), Some(&runs));
+        assert_eq!(
+            guard.request(MAIN, Some(&runs)),
+            Step::Ignore,
+            "present: no second"
+        );
+        presenter.present.store(false, Ordering::SeqCst);
+        guard.free_a_lost_dialog(app.handle(), Some(&runs));
+        assert!(!runs.state().gate_shut, "freed: the gate opened");
+        assert_eq!(guard.request(MAIN, Some(&runs)), Step::Ask(running(1)));
+    }
+
+    /// The answer to the second dialog is logged.
+    #[test]
+    fn the_answer_to_the_second_dialog_is_logged() {
+        let app = tauri::test::mock_app();
+        let lines = logged(|| {
+            let presenter = FakePresenter::new();
+            let guard = guard_over(&presenter);
+            let runs = Fake::with_runs(&[(1, None)]);
+            guard.request(MAIN, Some(&runs));
+            guard.decide(|decision| decision.answered(true));
+            let step = guard.decide(|decision| decision.stopped(false));
+            guard.follow(app.handle(), step, Some(runs.clone()));
+            presenter.answer(false);
+        });
+        assert!(lines.contains("go back"), "{lines}");
+    }
+
+    /// Fails the test binary if `work` has not returned within 60 s: the
+    /// mock runtime's loop never ends when its window is removed before it
+    /// runs, and a test must fail by itself instead of waiting for ever.
+    fn bounded(work: impl FnOnce()) {
+        let done = Arc::new(AtomicBool::new(false));
+        let watched = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let begun = Instant::now();
+            while !watched.load(Ordering::SeqCst) {
+                if begun.elapsed() > Duration::from_secs(60) {
+                    eprintln!("a close-guard test on the mock runtime did not end in 60 s");
+                    std::process::exit(101);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        work();
+        done.store(true, Ordering::SeqCst);
+    }
+
+    /// A mock app with its main window, and a receiver told once its loop
+    /// runs (messages sent before then are not delivered as events).
+    fn mock_app_with_main_window() -> (
+        tauri::App<MockRuntime>,
+        tauri::WebviewWindow<MockRuntime>,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("the mock app");
+        let window =
+            tauri::WebviewWindowBuilder::new(&app, MAIN_WINDOW, tauri::WebviewUrl::default())
+                .build()
+                .expect("the main window");
+        let (ready, running) = std::sync::mpsc::channel();
+        (app, window, ready, running)
+    }
+
+    /// The runtime's own exit, which cannot ask, stops the live runs as a
+    /// user's Stop does before the shutdown, so a detached descendant the
+    /// stop sweeps is not left behind.
+    #[test]
+    fn the_runtimes_exit_stops_the_runs_before_the_shutdown() {
+        let presenter = FakePresenter::new();
+        let guard = guard_over(&presenter);
+        let runs = Fake::with_runs(&[(1, KILLED)]);
+        let (app, window, ready, running) = mock_app_with_main_window();
+        let destroyer = std::thread::spawn(move || {
+            running
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the loop runs");
+            window.destroy().expect("destroy");
+        });
+        let events = runs.clone();
+        bounded(move || {
+            app.run(move |handle, event| {
+                if matches!(event, tauri::RunEvent::Ready) {
+                    let _ = ready.send(());
+                }
+                guard.on_run_event(handle, &event, || Some(events.clone()));
+            });
+        });
+        destroyer.join().expect("the destroyer");
+        let calls = runs.calls();
+        assert_eq!(presenter.shown(), 0, "not asked");
+        let stop = calls
+            .iter()
+            .position(|call| call == "stop 1")
+            .expect("stopped");
+        let shutdown = calls
+            .iter()
+            .position(|call| call == "shutdown")
+            .expect("shut down");
+        assert!(stop < shutdown, "{calls:?}");
+    }
+
+    /// End to end on the mock runtime: the main window's close with a run
+    /// live is held (the veto applied) and asks; going back opens the gate;
+    /// with nothing live the next close goes through, and the runtime's
+    /// exit ends the runs and shuts the supervisor down, last.
+    #[test]
+    fn the_close_is_held_while_a_run_is_live_and_the_exit_shuts_down() {
+        let presenter = FakePresenter::new();
+        let guard = guard_over(&presenter);
+        let runs = Fake::with_runs(&[(1, KILLED)]);
+        let (app, window, ready, running) = mock_app_with_main_window();
+        let driver = {
+            let (presenter, runs) = (Arc::clone(&presenter), runs.clone());
+            std::thread::spawn(move || {
+                running
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the loop runs");
+                window.close().expect("close");
+                let asked = Instant::now();
+                while presenter.shown() == 0 {
+                    assert!(asked.elapsed() < Duration::from_secs(10), "never asked");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                runs.state().calls.push("asked".into());
+                presenter.answer(false);
+                runs.state().running.clear();
+                window.close().expect("the window is still there");
+            })
+        };
+        let events = runs.clone();
+        bounded(move || {
+            app.run(move |handle, event| {
+                if matches!(event, tauri::RunEvent::Ready) {
+                    let _ = ready.send(());
+                }
+                guard.on_run_event(handle, &event, || Some(events.clone()));
+            });
+        });
+        driver.join().expect("the driver");
+        assert_eq!(
+            runs.calls(),
+            [
+                "gate shut",
+                "asked",
+                "gate open",
+                "gate shut",
+                "gate shut",
+                "gate shut",
+                "logs",
+                "shutdown"
+            ],
+            "held, went back, closed, exit requested, ended at the exit"
+        );
+    }
+}

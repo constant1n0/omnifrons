@@ -6,6 +6,7 @@
 //! (docs/repository-layout.md § Crate map).
 
 mod adapter_state;
+mod close_guard;
 mod device_log;
 mod executable_state;
 mod handoff_state;
@@ -103,6 +104,7 @@ fn shell_health() -> ShellHealth {
 #[allow(clippy::too_many_lines)] // the managed state and one handler listing every command
 pub fn run() {
     install_panic_hook();
+    let close_guard = close_guard::CloseGuard::<tauri::Wry>::native();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -288,8 +290,68 @@ pub fn run() {
             vault_status,
             vault_check,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running the Omnifrons Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running the Omnifrons Tauri application")
+        // Tauri exits the process without dropping managed state, so the
+        // supervisor's children are ended here: a close with a live run
+        // asks first, and every exit shuts the supervisor down (S18).
+        .run(move |app, event| close_guard.on_run_event(app, &event, || ShellRuns::from_app(app)));
+}
+
+/// The supervised runs as the close path sees them (`crate::close_guard`):
+/// the supervisor's children, and the adapter runs with their launch slot
+/// and logs.
+#[derive(Clone)]
+struct ShellRuns {
+    supervisor: TokioProcessSupervisor,
+    runs: adapter_state::RunTracker,
+}
+
+impl ShellRuns {
+    /// `None` until setup has managed both.
+    fn from_app<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<Self> {
+        Some(Self {
+            supervisor: app.try_state::<TokioProcessSupervisor>()?.inner().clone(),
+            runs: app.try_state::<AdapterState>()?.runs.clone(),
+        })
+    }
+}
+
+impl close_guard::SupervisedRuns for ShellRuns {
+    fn close_gate(&self) -> close_guard::Live {
+        let (starting, running) = self.runs.shut_gate(|| self.supervisor.live_count());
+        close_guard::Live { running, starting }
+    }
+
+    fn open_gate(&self) {
+        self.runs.open_gate();
+    }
+
+    fn running(&self) -> Vec<omnifrons_app::ProcessId> {
+        self.supervisor.running_ids()
+    }
+
+    fn stop(
+        &self,
+        id: omnifrons_app::ProcessId,
+        deadline: std::time::Duration,
+    ) -> Result<omnifrons_app::ProcessTerminalState, omnifrons_app::SupervisorError> {
+        omnifrons_app::ProcessSupervisor::stop(&mut self.supervisor.clone(), id, deadline)
+    }
+
+    fn launching(&self) -> usize {
+        self.runs.launching()
+    }
+
+    /// Each adapter run's forwarder writes its log's state line and then
+    /// records the run finished (`ipc::commands::forward_adapter_output`).
+    fn wait_logged(&self, timeout: std::time::Duration) -> bool {
+        self.runs.wait_logged(timeout)
+    }
+
+    fn shut_down(&self) {
+        self.supervisor.shutdown();
+    }
 }
 
 /// Installs a process-wide panic hook that logs every panic through

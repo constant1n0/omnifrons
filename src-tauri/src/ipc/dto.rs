@@ -2316,6 +2316,10 @@ pub enum ShellErrorCode {
     /// adapter run was kept under it, or a newer launch replaced it (RM-4).
     /// Nothing was attached.
     RunNotKept,
+    /// A launch was refused because the application is deciding or
+    /// carrying out a close (S18): its launch gate is shut until the user
+    /// goes back. Nothing was started.
+    AppClosing,
     /// `switch_prepare` found no live run to stop and no finished run of
     /// this app instance to switch from (checkpoint-and-restart
     /// switching). Nothing was stopped or saved.

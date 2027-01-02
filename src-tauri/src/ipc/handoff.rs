@@ -163,6 +163,7 @@ pub(crate) fn slot_refused(refusal: SlotRefusal) -> ShellError {
         SlotRefusal::WorkspaceChanging => {
             "the active workspace is changing; hand off once it is picked"
         }
+        SlotRefusal::AppClosing => return crate::ipc::switch::app_closing(),
     };
     ShellError::new(ShellErrorCode::RunActive, message)
 }
