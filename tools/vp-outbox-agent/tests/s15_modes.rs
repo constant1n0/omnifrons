@@ -100,7 +100,12 @@ fn the_s2_corpus_mode_prints_the_same_manifest_and_run_as_before() {
         .join("VP-001")
         .join("procedures")
         .join("vp-s2-corpus.json");
-    std::fs::copy(corpus, scratch.0.join("vp-s2-corpus.json")).expect("corpus");
+    // A Windows checkout may end its lines with `\r\n`; the digests are of
+    // the committed bytes.
+    let committed = std::fs::read_to_string(corpus)
+        .expect("corpus")
+        .replace("\r\n", "\n");
+    std::fs::write(scratch.0.join("vp-s2-corpus.json"), committed).expect("corpus");
     let (code, stdout, _) = run(&scratch.0, &["--manifest"], "");
     assert_eq!(code, Some(0));
     assert_eq!(
