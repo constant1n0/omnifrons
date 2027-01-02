@@ -18,7 +18,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { FACT_NAMES } from './vp-s15-observations.mjs';
-import { describeCallFailure, endLeftoverFixtures, endLeftoverFixturesNow, killByText, runLegs, switchToOnlyWindow } from './vp-s15-scenario.mjs';
+import { describeCallFailure, endLeftoverFixtures, endLeftoverFixturesNow, killByText, runLegs, sizeWindow } from './vp-s15-scenario.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DIGEST = 'c'.repeat(64);
@@ -194,17 +194,6 @@ test('a SIGTERM to the whole step still removes the workspace and restores the b
 
 // -- The scenario's pieces. --
 
-test('the one window is switched to only when there is exactly one handle', async () => {
-  const calls = [];
-  const request = async (baseUrl, method, segments, body) => {
-    calls.push(`${method} ${segments.slice(2).join('/')}${body ? ` ${body.handle}` : ''}`);
-    return method === 'GET' ? ['w1'] : null;
-  };
-  assert.equal(await switchToOnlyWindow('http://x', 's', request), true);
-  assert.deepEqual(calls, ['GET window/handles', 'POST window w1']);
-  for (const handles of [[], ['a', 'b'], null, [3]]) assert.equal(await switchToOnlyWindow('http://x', 's', async () => handles), false, JSON.stringify(handles));
-});
-
 test('a failed call says why and how long, never with an empty reason', async () => {
   const { WebDriverProtocolError } = await import('./webdriver-session.mjs');
   const empty = new WebDriverProtocolError('', { status: 404, error: 'no such window' });
@@ -239,36 +228,83 @@ test('every fixture still running at the end is ended by its checked pid, and on
   assert.deepEqual(await endLeftoverFixtures([], { stat, kill }), []);
 });
 
-test('the page\'s text is read through one viewable window of the app, copied twice, and Stop clicked where it was measured', LINUX_ONLY, async () => {
+/** A fake X display for `killByText`: one viewable window of the app among others, a clipboard that grows, a click that ends the fixture or not. */
+function fakeDisplay({ nonce, prompt, onClick = () => undefined, end = 'exited (code unreported)' }) {
+  const calls = [];
+  let copies = 0;
+  let stopped = false;
+  const lines = (upTo) => ['State: idle', `State: ${stopped ? end : 'running'}`, `you: ${prompt}`, ...Array.from({ length: 20 }, (_, n) => `vp-s15 run=${nonce} out=${n}`), 'Omnifrons recovered 20 entries of this run after the window restarted.', ...Array.from({ length: upTo - 20 }, (_, at) => `vp-s15 run=${nonce} out=${20 + at}`), ...(stopped ? [`state: ${end}`] : []), 'Candidates'].join('\n');
+  const exec = (command, args) => {
+    calls.push([command, ...args].join(' '));
+    if (command === 'xdotool' && args[0] === 'search') return '101\n102\n';
+    if (command === 'xwininfo') return args[1] === '101' ? '  Map State: IsViewable\n' : '  Map State: IsUnMapped\n';
+    if (command === 'xdotool' && args[0] === 'mousemove') {
+      stopped = true;
+      onClick();
+    }
+    if (command === 'xclip') return lines(stopped ? 40 : 25 + 5 * (copies += 1));
+    return '';
+  };
+  return { exec, calls };
+}
+
+test('after the kill the page is read through the app\'s one viewable window: copies, one click on Stop where it was measured, two copies after it', LINUX_ONLY, async () => {
   const { promptFor } = await import('./vp-s15-observations.mjs');
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'vp-s15-text-')));
   try {
     const nonce = '0123abcd-4567-89ef-0123-456789abcdef';
     const prompt = promptFor('kill', nonce);
     const starttime = readFileSync(`/proc/${process.pid}/stat`, 'utf8').split(') ')[1].split(' ')[19];
-    writeFileSync(join(dir, 'vp-s15-status.json'), JSON.stringify({ mode: 's15-steady', nonce, pid: process.pid, starttime, stdout: 30, stderr: 0, pending: false, done: false }));
-    const lines = (upTo) => ['State: idle', 'State: running', `you: ${prompt}`, ...Array.from({ length: 20 }, (_, n) => `vp-s15 run=${nonce} out=${n}`), 'Omnifrons recovered 20 entries of this run after the window restarted.', ...Array.from({ length: upTo - 20 }, (_, at) => `vp-s15 run=${nonce} out=${20 + at}`), 'Candidates'].join('\n');
-    const calls = [];
-    let copies = 0;
-    const exec = (command, args) => {
-      calls.push([command, ...args].join(' '));
-      if (command === 'xdotool' && args[0] === 'search') return '101\n102\n';
-      if (command === 'xwininfo') return args[1] === '101' ? '  Map State: IsViewable\n' : '  Map State: IsUnMapped\n';
-      if (command === 'xclip') return lines(25 + 5 * (copies += 1));
-      return '';
-    };
+    writeFileSync(join(dir, 'vp-s15-status.json'), JSON.stringify({ mode: 's15-steady', nonce, pid: process.pid, starttime, stdout: 40, stderr: 0, pending: false, done: false }));
+    const display = fakeDisplay({ nonce, prompt });
     const parts = { ends: {}, kill: { kill: { checked: true } } };
     const before = { page: 'p1', nonce, timeOrigin: 1, start: false, stop: true, badge: 'running', items: [[['#text', 'you: '], ['span', prompt, 0, 0]], ...Array.from({ length: 20 }, (_, n) => [['span', `vp-s15 run=${nonce} out=${n}`, 0, 0]])] };
-    const rect = { x: 40, y: 30, width: 800, height: 600, scrollX: 0, scrollY: 0, ratio: 1 };
-    await killByText({ workspaceDir: dir, exec }, parts, { prompt, nonce }, { kill: { found: { app: { pid: 4242 } } }, rect, before });
-    assert.deepEqual(calls.filter((call) => call.startsWith('xdotool mousemove')), ['xdotool mousemove --window 101 40 30 click 1']);
-    assert.equal(calls.filter((call) => call === 'xdotool key --clearmodifiers ctrl+a ctrl+c').length, 3);
-    assert.ok(calls.every((call) => !call.includes('102') || call.startsWith('xwininfo')), 'the unmapped window is never driven');
-    assert.deepEqual([parts.kill.text.cameBack, parts.kill.text.continued, parts.kill.text.recovered], [true, true, false], 'this process does not end: the click is not proven by its effect');
+    const rect = { x: 40, y: 1115, width: 1280, height: 1900, scrollX: 0, scrollY: 0, ratio: 1 };
+    await killByText({ workspaceDir: dir, exec: display.exec, gone: async () => 'alive' }, parts, { prompt, nonce }, { kill: { found: { app: { pid: 4242 } } }, rect, before });
+    assert.deepEqual(display.calls.filter((call) => call.startsWith('xdotool mousemove')), ['xdotool mousemove --window 101 40 1115 click 1'], 'one click, at the measured place');
+    assert.equal(display.calls.filter((call) => call === 'xdotool key --clearmodifiers ctrl+a ctrl+c').length, 4, 'two copies before the click, two after');
+    assert.ok(display.calls.every((call) => !call.includes('102') || call.startsWith('xwininfo')), 'the unmapped window is never driven');
+    const text = parts.kill.text;
+    assert.deepEqual([text.cameBack, text.continued, text.recovered, text.stopped], [true, true, false, false], 'this process does not end: the click is not proven by its effect');
     assert.equal(parts.ends.kill, undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('a Stop outside the window is never clicked', LINUX_ONLY, async () => {
+  const { promptFor } = await import('./vp-s15-observations.mjs');
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'vp-s15-text-')));
+  try {
+    const nonce = '0123abcd-4567-89ef-0123-456789abcdef';
+    const prompt = promptFor('kill', nonce);
+    const display = fakeDisplay({ nonce, prompt });
+    const parts = { ends: {}, kill: { kill: { checked: true } } };
+    await killByText({ workspaceDir: dir, exec: display.exec, gone: async () => 'gone' }, parts, { prompt, nonce }, { kill: { found: { app: { pid: 4242 } } }, rect: { x: 423, y: 1115, width: 800, height: 600, scrollX: 0, scrollY: 815, ratio: 1 }, before: null });
+    assert.deepEqual(display.calls.filter((call) => call.startsWith('xdotool mousemove')), []);
+    assert.equal(parts.kill.text.stopped, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the app\'s window is sized by its checked id before the legs, and the sizes obtained are printed', async () => {
+  const calls = [];
+  const exec = (command, args) => {
+    calls.push([command, ...args].join(' '));
+    if (command === 'xwininfo' && args[0] === '-root') return '  Width: 1280\n  Height: 2000\n';
+    if (command === 'xdotool' && args[0] === 'search') return '7\n8\n';
+    if (command === 'xwininfo') return args[1] === '7' ? '  Map State: IsViewable\n  Width: 1280\n  Height: 1900\n' : '  Map State: IsUnMapped\n  Width: 1\n  Height: 1\n';
+    return '';
+  };
+  const rows = [{ pid: 11, ppid: 1, comm: 'WebKitWebDriver', starttime: '1' }, { pid: 12, ppid: 11, comm: 'omnifrons-shell', starttime: '2' }];
+  const sized = await sizeWindow({ exec, table: () => rows, script: async () => ({ width: 1280, height: 1876 }) });
+  assert.deepEqual(sized, { screen: { width: 1280, height: 2000 }, requested: { width: 1280, height: 1900 }, window: { width: 1280, height: 1900 }, viewport: { width: 1280, height: 1876 } });
+  assert.ok(calls.includes('xdotool search --pid 12'));
+  assert.ok(calls.includes('xdotool windowsize 7 1280 1900'), 'only the viewable window of the app is sized');
+  assert.ok(!calls.some((call) => call.includes('windowsize 8')));
+  const noApp = await sizeWindow({ exec, table: () => [], script: async () => null });
+  assert.deepEqual([noApp.window, calls.filter((call) => call.startsWith('xdotool windowsize')).length], [null, 1], 'no app, nothing sized');
 });
 
 test('the legs run in order, the kill last, and stop at the first blocker, every part already judged kept', async () => {
@@ -385,4 +421,10 @@ test('the workflow step is gated like the other evidence steps, runs the driver 
 test('the workflow installs the clipboard reader the kill leg\'s text way needs', () => {
   const packages = /extra-apt-packages: (.+)\n/u.exec(workflow())[1].split(' ');
   for (const name of ['xdotool', 'x11-utils', 'xclip']) assert.ok(packages.includes(name), name);
+});
+
+test('the VP-S15 step, and no other, gives its display a screen tall enough for the whole control area', () => {
+  const { commands } = stepCommands();
+  assert.ok(commands.includes("xvfb-run --auto-servernum --server-args='-screen 0 1280x2000x24' -- bash -c '"), commands.join('\n'));
+  assert.equal(workflow().split("--server-args='-screen 0 1280x2000x24'").length - 1, 1);
 });

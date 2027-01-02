@@ -1843,9 +1843,14 @@ equal, and every earlier mode's output is pinned byte for byte.
 | Flood | Runs `s15-flood` to its own end and reads the whole transcript; then reloads the window and reads the recovered transcript. | Every line the fixture wrote is shown or counted by a marker (the equation below), numbers jump only where a marker says so, the screen holds exactly 2,000 entries under the trimmed line, drops are reported at all (the supervisor's queue is bounded), and, recovered, the kept run holds at most 2,000 frames and the equation closes again with the recovery line's counts. |
 | Reload | Runs `s15-steady`, reads the transcript once 20 messages are shown, reloads the window, waits for the recovery line and 20 more messages, reads, clicks Stop and reads the last transcript. | The same run comes back (its prompt, one recovery line, the badge `running`, Stop enabled), messages go on past every number read before, every number from the first kept one on is there once and in order, and Stop works on the recovered run. |
 | Cancel | Runs `s15-steady`, clicks Stop once 20 messages are shown, reads the last transcript. | Stop on a live run ends it with the product's own state, the fixture's process is gone, and nothing is written after. |
-| Kill (last) | As Reload, but the restart is a `SIGKILL` to the one `WebKitWebProcess` below the one app process the native driver started, and the harness never reloads; then the ways below. | The same facts; and the window came back by itself: a new page (the harness's mark gone, a later time origin) with the recovery line. |
+| Kill (last) | Runs `s15-steady`, reads the transcript once 20 messages are shown, sends a `SIGKILL` to the one `WebKitWebProcess` below the one app process the native driver started, and never reloads; then reads the page through copies of its text and clicks Stop for real (below). | The window came back by itself with the same run, messages went on, every number is accounted for, and Stop ended the run, as S17 asks; not that Stop is disabled afterwards, which the Reload leg shows. |
 
-The kill leg runs last, so a session it loses costs no other leg. Every leg ends with its
+The kill leg runs last, so a session it loses costs no other leg. Before the legs, the
+app's one viewable window (found by the pid of the one app below the native driver) is
+sized to the screen, less 100 pixels for its frame, and the sizes obtained are printed
+(`window_size`: the screen, the size asked for, the window's and the page's viewport); the
+workflow step gives this scenario's display a screen of 1280 by 2000 pixels, so the whole
+control area, Stop among it, shows without scrolling when the page reloads at its top. Every leg ends with its
 fixture stopped, by itself or by Stop, and its pid checked gone by its start time; at the
 very end, whatever happened (a signal included), every fixture the scenario launched that
 still runs is ended by its checked pid (SIGTERM, then SIGKILL), and that is printed as its
@@ -1901,26 +1906,41 @@ process named `omnifrons-shell` with a `WebKitWebDriver` above it, and exactly o
 `WebKitWebProcess` (its name as the kernel truncates it) below that app, through any
 sandbox process between them; none or more than one of either, and nothing is killed.
 Right before the signal, the table is read again and the same pid must have the same
-start time below the same app. WebDriver may lose its page with the web process; the ways
-the scenario then tries are below.
+start time below the same app.
 
-**After the kill, the ways to read the page**, tried in this order, each printed with
-whether it answered (`kill_way`), every failed call with its WebDriver error name, HTTP
-status, the first line of its message (paths redacted, `(empty)` for none) and how long
-it took:
+**After the kill, the page's text is the leg's way.** WebDriver deletes its session when
+the page crashes ("session deleted because of page crash or hang"), so one short call
+checks that it no longer answers (`kill_webdriver_after_kill`) and no other WebDriver way
+is tried. Every failed call prints its WebDriver error name, HTTP status, the first line
+of its message (paths redacted, `(empty)` for none) and how long it took. Without the
+page, the scenario prints (`kill_without_page`) the product's own device-log lines about
+its web process (reason and decision, from the log named by the app's pid), whether a new
+`WebKitWebProcess` runs below the app, and whether the fixture went on writing; none of
+them is a fact for the derive. Then, through the app's one viewable window (by the app's
+pid, checked viewable by `xwininfo`): a real Ctrl+A and Ctrl+C (`xdotool`) and the
+clipboard read back (`xclip`, which the workflow installs for this), repeated every 2 s
+until a copy shows the recovery line, and once more 3 s later; one real click where Stop
+was measured before the kill, only if that point is inside the window and the fixture is
+alive; two copies after it, a second apart; the fixture's account read twice, a second
+apart. A copy is read as strictly as a page reading: the one line `you: <prompt>` of this
+launch, then each line of a known entry shape, the badge the nearest `State: ` line above
+it. What the copies prove:
 
-| Way | What it may prove |
+| Fact | What it takes |
 | --- | --- |
-| The same session, polled for 30 s, then once more after 20 s | Everything a page reading proves, as in the Reload leg. |
-| W3C "Get Window Handles" and "Switch To Window" on the one window | The same. |
-| The page's text: the app's one viewable window (found by the app's pid, checked viewable by `xwininfo`) activated, a real Ctrl+A and Ctrl+C (`xdotool`), the clipboard read (`xclip`, which the workflow installs for this), twice; then a real click where Stop was measured before the kill, and a last copy | That the window came back by itself (this launch's prompt and one recovery line, no reload sent); that it recovered (the badge line `running`, and the click on Stop ended the fixture, so Stop was there and enabled); that messages went on; that the last copy accounts for every number, ended with a stop's state the badge line shows too. Never the stop itself: that Stop is disabled afterwards is not in the text. What the copies contradict is printed, not folded into the facts: the channel is new. |
-| A WebDriver refresh | Nothing: it reloads the page itself, so it is a diagnostic only, tried last because it would spoil every way after it; with the fixture still running, the page's own Stop ends it. |
+| `kill_came_back` | The kill checked, and a copy with this launch's prompt and exactly one recovery line, nothing trimmed and no end (only a fresh page recovers a run). |
+| `kill_recovered` | That, the badge line `running`, and the click on Stop ending the fixture (so Stop was there and enabled). |
+| `kill_continued` | A later copy with a number after the recovery line past every number read before the kill. |
+| `kill_accounted` | The click ended the fixture; the two copies after it are equal, each with the badge line and the last entry showing the same stop's end; and the equation closes in them against the fixture's account. |
+| `kill_stopped` | All of the above (L95, what S17 asks rather than the button's state): one real click at the measured place; the fixture alive right before it and gone after it by its checked pid and start time; two equal copies afterwards showing the same end on the badge and the last entry; the account unchanged over a second, as in the other legs, and not pending; the equation closed. Anything missing leaves it unproven. This leg does not show that Stop is disabled afterwards; the Reload leg does. |
 
-Whatever no way reads stays unread. Without the page, the scenario still prints
-(`kill_without_page`) the product's own device-log lines about its web process (reason
-and decision, read from the log named by the app's pid), whether a new `WebKitWebProcess`
-runs below the app, and whether the fixture went on writing; none of them is a fact for
-the derive.
+A gap, a repeat, a reorder or a foreign entry seen at the same place (its kind, stream and
+number) in two copies is a contradiction, and so is the same open equation in both last
+copies; one seen in a single copy is printed and decides nothing. A copy cut short by the
+clipboard loses its end, and the equation is judged only with the run's end on screen, so
+a truncated copy cannot make the count short. Both last copies showing the end while the
+account changes, or while the fixture still runs with its start time, is
+`written_after_stop`.
 
 **Threat model.** The harness must catch what a real change could bring into the
 supervisor's framing and drop count, the shell's wire mapping and sequence, the kept run
@@ -1954,8 +1974,9 @@ with `redactPaths`.
 | A line not understood that looks like a message | The panel draws a line it cannot parse as its raw text with no mark; a non-JSON line is told apart only by its raw form. |
 | A stop that had to escalate to `SIGKILL` | The fixture dies on the stop's SIGTERM; `killed` is accepted but not provoked. |
 | An exact count when a stop lands while a line is being written | The fixture's account then says a line is pending, and that leg's equation stays unproven. |
-| The stop of a recovered run after the kill, when only the page's text can be read | A copy does not show whether Stop is disabled; the leg then stays unproven. |
-| That the copied text is the whole page | A select-all and copy gives what WebKit puts on the clipboard; a lost line can leave the copy's equation short, which is why its contradictions are not facts. |
+| That Stop is disabled after the kill leg's stop | A copy of the text cannot show a button's state; the kill leg proves the stop by its effects, and the Reload leg shows Stop disabled. |
+| That the copied text is the whole page | A select-all and copy gives what WebKit puts on the clipboard. A line lost once decides nothing; a loss the clipboard made the same way twice would be taken as a contradiction. |
+| Stop outside the window | If the measured point is not inside the window, nothing is clicked and the kill leg's stop stays unproven. |
 | Windows or macOS | A Pass here is the Linux packaged-build half of VP-S15 only. |
 
 ## `record_id` uniqueness

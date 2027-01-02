@@ -402,8 +402,12 @@ jobs:
           fi
           vp15_root="$(mktemp -d "${RUNNER_TEMP}/vp-s15-root.XXXXXX")"
           # with-webdriver.sh owns tauri-driver (start, /status wait, stop);
-          # a driver that never answers or exits early fails this step.
-          xvfb-run --auto-servernum -- bash -c '
+          # a driver that never answers or exits early fails this step. The
+          # screen is 2000 pixels high, this step only: the scenario sizes
+          # the app's window to it, so the whole control area, Stop among it,
+          # shows without scrolling after the kill leg's reload, where only
+          # a real click can reach it.
+          xvfb-run --auto-servernum --server-args='-screen 0 1280x2000x24' -- bash -c '
             set -euo pipefail
             docs/evidence/VP-001/procedures/with-openbox.sh docs/evidence/VP-001/procedures/with-webdriver.sh docs/evidence/VP-001/procedures/vp-s15-linux.sh "$1" "$2" "$3" "$4"
           ' vp-s15-scenario "${artifact_path}" "${build_channel_digest}" \

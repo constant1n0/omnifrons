@@ -18,12 +18,13 @@
 //      - reload (`s15-steady`): the transcript while it runs, a reload, the
 //        recovered transcript once messages went on, Stop, the last one;
 //      - cancel (`s15-steady`): Stop on the live run, the last transcript;
-//      - kill (`s15-steady`), last, so that a session it loses costs no
-//        other leg: the restart is the kill of the one WebKitWebProcess
-//        below the one app process the native driver started (checked by
-//        pid, parent and start time, again right before the signal), with
-//        no reload from here; then the ways to read the page, in order,
-//        each printed with whether it answered (see `killLeg`).
+//      - kill (`s15-steady`), last: the restart is the kill of the one
+//        WebKitWebProcess below the one app process the native driver
+//        started (checked by pid, parent and start time, again right before
+//        the signal). WebDriver deletes its session when the page crashes,
+//        so after one short check that says so, the leg reads the page
+//        through real copies of its text and stops the run by a real click
+//        (see `killByText`).
 //      Each leg ends with its fixture stopped, by itself or by Stop, and its
 //      pid checked gone; at the very end, whatever happened, every fixture
 //      still running is ended by its checked pid and that is printed apart
@@ -37,14 +38,15 @@
 // line goes through `redactPaths`, and `vp-s15-linux.sh` filters everything
 // once more.
 //
-// After a kill, a failed reading prints why (the WebDriver error name, the
-// HTTP status, the first line of its message, how long it took) and what
-// can be known without the page (the product's own log line about its web
-// process, whether a new web process runs below the app, whether the
-// fixture went on writing). A reading made another way (the page's text
-// through a real copy) is as strict as a page reading and proves only what
-// it shows; a WebDriver refresh is a diagnostic only. What no way can read
-// stays unread.
+// Before the legs, the app's window is sized to the screen (less a margin)
+// by its checked id, so Stop shows without scrolling after a reload; the
+// sizes obtained are printed. A failed call prints why (the WebDriver error
+// name, the HTTP status, the first line of its message, how long it took).
+// After the kill, what can be known without the page is printed too (the
+// product's own log line about its web process, whether a new web process
+// runs below the app, whether the fixture went on writing). A copy of the
+// page's text is read as strictly as a page reading and proves only what
+// it shows; what it cannot read stays unread.
 //
 // Invoked as `node vp-s15-scenario.mjs <baseUrl> <applicationPath>
 // <fixturePath> <workspaceDir>` by `vp-s15-linux.sh`, after its AV1/AV2
@@ -74,6 +76,7 @@ import {
   STOP_TOKENS,
   account,
   buildFacts,
+  findApp,
   findKillTarget,
   judgeCancel,
   judgeFlood,
@@ -85,6 +88,7 @@ import {
   judgeRestart,
   judgeStop,
   manifestMatches,
+  parseGeometry,
   parseProcStat,
   parseReading,
   parseStatus,
@@ -96,7 +100,7 @@ import {
   stopClickPoint,
   targetStillHolds,
 } from './vp-s15-observations.mjs';
-import { buildEndpointUrl, clickElement, executeScript, findElement, getElementText, refreshPage, sendKeysToElement, toWebDriverError, unwrapValue } from './webdriver-session.mjs';
+import { clickElement, executeScript, findElement, getElementText, refreshPage, sendKeysToElement } from './webdriver-session.mjs';
 
 /** One transcript line, every absolute path and file URI in it redacted. */
 export function emit(key, value) {
@@ -116,8 +120,12 @@ const FLOOD_TIMEOUT_MS = 240_000;
 const RECOVERY_TIMEOUT_MS = 30_000;
 const STOP_TIMEOUT_MS = 20_000;
 const GONE_TIMEOUT_MS = 10_000;
-/** The longer wait before the same session is tried once more after a kill. */
-const LONG_WAIT_MS = 20_000;
+/** The copies of the page's text after the kill, polled until one shows the recovery line. */
+const COPY_INTERVAL_MS = 2_000;
+/** Between the two copies before the click, so messages can go on. */
+const COPY_GAP_MS = 3_000;
+/** What the window is made shorter than the screen by, so its frame fits. */
+const WINDOW_MARGIN = 100;
 const MANIFEST_TIMEOUT_MS = 5_000;
 /** After an end, long enough for a late frame to land before the judged reading. */
 const SETTLE_MS = 1_000;
@@ -178,24 +186,6 @@ const WORKSPACE_LINE_SCRIPT = `
   const line = Array.from(document.querySelectorAll('section[aria-label="Agent"] p')).find((node) => node.textContent.trim().startsWith('Workspace:'));
   return line ? line.textContent.trim() : null;
 `;
-
-// -- WebDriver: the window switch, the documented alternative after a dead web process. --
-
-async function webdriverRequest(baseUrl, method, segments, body) {
-  const response = await fetch(buildEndpointUrl(baseUrl, ...segments), { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
-  const text = await response.text();
-  const parsed = text.length > 0 ? JSON.parse(text) : null;
-  if (!response.ok) throw toWebDriverError(response.status, parsed);
-  return unwrapValue(parsed);
-}
-
-/** W3C "Get Window Handles", then "Switch To Window" when there is exactly one. Resolves whether it switched. */
-export async function switchToOnlyWindow(baseUrl, sessionId, request = webdriverRequest) {
-  const handles = await request(baseUrl, 'GET', ['session', sessionId, 'window', 'handles']);
-  if (!Array.isArray(handles) || handles.length !== 1 || typeof handles[0] !== 'string') return false;
-  await request(baseUrl, 'POST', ['session', sessionId, 'window'], { handle: handles[0] });
-  return true;
-}
 
 // -- Processes, from /proc: names, parents and start times only. --
 
@@ -527,98 +517,123 @@ function productWebProcessLog(appPid) {
   }
 }
 
-/**
- * The kill leg read through the clipboard, with no WebDriver: the app's
- * one viewable window (by the app's pid), a real select-all and copy,
- * read twice; a real click on Stop where it was measured before the kill,
- * whose effect must be that the fixture ends; a last copy. `exec` runs
- * xdotool, xwininfo and xclip (the workflow installs them).
- */
-export async function killByText(ctx, parts, run, { kill, rect, before }) {
-  const part = parts.kill;
-  const exec = ctx.exec ?? ((command, args) => execFileSync(command, args, { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'] }));
-  const appPid = kill.found.app?.pid;
-  const ids = await attemptCall('x11-search', async () => parseSearchIds(exec('xdotool', ['search', '--pid', String(appPid)])));
+/** Runs an X11 tool; tests inject their own. */
+const runTool = (command, args) => execFileSync(command, args, { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'] });
+
+/** The app's one window `xwininfo` shows viewable, by the app's checked pid, or `null`; printed under `label`. */
+async function appWindow(exec, appPid, label) {
+  if (!Number.isSafeInteger(appPid)) return null;
+  const ids = await attemptCall(`${label}-x11-search`, async () => parseSearchIds(exec('xdotool', ['search', '--pid', String(appPid)])));
   const viewable = [];
   for (const id of ids.ok ? ids.value : []) {
-    const state = await attemptCall('x11-xwininfo', async () => parseMapState(exec('xwininfo', ['-id', id])));
+    const state = await attemptCall(`${label}-x11-xwininfo`, async () => parseMapState(exec('xwininfo', ['-id', id])));
     // Only a window xwininfo shows viewable: no weaker check here.
     if (state.ok && state.value === 'IsViewable') viewable.push(id);
   }
-  emitObservation('kill_x11_window', asciiJson({ windows: ids.ok ? ids.value.length : null, viewable: viewable.length }));
-  if (viewable.length !== 1) return;
-  const window = viewable[0];
+  emitObservation(`${label}_x11_window`, asciiJson({ windows: ids.ok ? ids.value.length : null, viewable: viewable.length }));
+  return viewable.length === 1 ? viewable[0] : null;
+}
+
+const VIEWPORT_SCRIPT = 'return { width: window.innerWidth, height: window.innerHeight };';
+
+/**
+ * Before the legs: the app's one viewable window, found by the pid of the
+ * one app below the native driver, is sized to the screen less a margin,
+ * so the whole control area (Stop among it) shows without scrolling once a
+ * page reloads at its top. Prints and returns the sizes obtained: the
+ * screen, the size asked for, the window's and the page's viewport.
+ */
+export async function sizeWindow(ctx) {
+  const exec = ctx.exec ?? runTool;
+  const table = ctx.table ?? procTable;
+  const pause = ctx.pause ?? sleep;
+  const root = await attemptCall('size-x11-root', async () => parseGeometry(exec('xwininfo', ['-root'])));
+  const screen = root.ok ? root.value : null;
+  const requested = screen === null ? null : { width: screen.width, height: screen.height - WINDOW_MARGIN };
+  const app = findApp(table());
+  const id = app.status === 'one' ? await appWindow(exec, app.app.pid, 'size') : null;
+  let window = null;
+  let viewport = null;
+  if (id !== null && requested !== null) {
+    const sized = await attemptCall('size-x11-windowsize', async () => exec('xdotool', ['windowsize', id, String(requested.width), String(requested.height)]));
+    await pause(500);
+    if (sized.ok) window = (await attemptCall('size-x11-geometry', async () => parseGeometry(exec('xwininfo', ['-id', id])))).value;
+    const read = await ctx.script(VIEWPORT_SCRIPT).catch(() => null);
+    viewport = Number.isSafeInteger(read?.width) && Number.isSafeInteger(read?.height) ? { width: read.width, height: read.height } : null;
+  }
+  const result = { screen, requested, window, viewport };
+  emitObservation('window_size', asciiJson(result));
+  return result;
+}
+
+/** Whether a copy's transcript holds the recovery line. */
+const copyRecovered = (reading) => Array.isArray(reading?.items) && reading.items.some((item) => item[0]?.[0] === 'mark' && item[0][1].startsWith('Omnifrons recovered '));
+
+/**
+ * The kill leg's way, with no WebDriver (which deletes its session when the
+ * page crashes): the app's one viewable window, a real select-all and copy
+ * read back from the clipboard, polled until a copy shows the recovery
+ * line, and a second one later; one real click where Stop was measured
+ * before the kill, judged by its effect, the fixture ending; two copies
+ * after it, and the fixture's account read twice. `exec` runs xdotool,
+ * xwininfo and xclip (the workflow installs them); `gone` waits for the
+ * fixture's pid to go.
+ */
+export async function killByText(ctx, parts, run, { kill, rect, before }) {
+  const part = parts.kill;
+  const exec = ctx.exec ?? runTool;
+  const gone = ctx.gone ?? waitGone;
+  const window = await appWindow(exec, kill.found.app?.pid, 'kill');
   const copy = async (label) => {
+    if (window === null) return null;
     const activated = await attemptCall(`x11-activate-${label}`, async () => exec('xdotool', ['windowactivate', '--sync', window]));
     const keyed = activated.ok && (await attemptCall(`x11-copy-${label}`, async () => exec('xdotool', ['key', '--clearmodifiers', 'ctrl+a', 'ctrl+c']))).ok;
     await sleep(500);
     const text = keyed ? await attemptCall(`x11-clipboard-${label}`, async () => exec('xclip', ['-o', '-selection', 'clipboard'])) : { ok: false, value: null };
-    const reading = text.ok ? parseTextReading(text.value, { prompt: run.prompt }) : null;
-    emitObservation(`kill_text_${label}`, asciiJson({ copied: text.ok, lines: text.ok ? String(text.value).split('\n').length : null, entries: reading?.items.length ?? null, badge: reading?.badge ?? null }));
-    return reading;
+    return text.ok ? parseTextReading(text.value, { prompt: run.prompt }) : null;
   };
-  const first = await copy('first');
-  await sleep(3_000);
+  let first = null;
+  if (window !== null) await pollUntil(async () => copyRecovered((first = await copy('first'))), RECOVERY_TIMEOUT_MS, COPY_INTERVAL_MS);
+  if (window !== null) await sleep(COPY_GAP_MS);
   const second = await copy('second');
-  // The real click on Stop, judged by its effect: the fixture ends.
+  // One real click on Stop where it was measured, judged by its effect.
   const point = stopClickPoint(rect);
   const account0 = readStatus(ctx.workspaceDir, 's15-steady', run.nonce);
   const aliveBefore = account0 !== null && pidState(statOf(account0.pid), account0.starttime) === 'alive';
-  let clickEnded = false;
-  if (point !== null && aliveBefore) {
-    const clicked = await attemptCall('x11-click-stop', async () => exec('xdotool', ['mousemove', '--window', window, String(point.x), String(point.y), 'click', '1']));
-    clickEnded = clicked.ok && (await waitGone(account0)) === 'gone';
+  let sent = false;
+  let goneAfter = false;
+  if (window !== null && point !== null && aliveBefore) {
+    sent = (await attemptCall('x11-click-stop', async () => exec('xdotool', ['mousemove', '--window', window, String(point.x), String(point.y), 'click', '1']))).ok;
+    goneAfter = sent && (await gone(account0)) === 'gone';
   }
-  emitObservation('kill_x11_stop', asciiJson({ point, aliveBefore, clickEnded }));
-  await sleep(SETTLE_MS);
-  const final = await copy('final');
-  const status = readStatus(ctx.workspaceDir, 's15-steady', run.nonce);
-  part.text = judgeKillText({ checked: part.kill?.checked === true, reloadSent: false, before, first, second, final, prompt: run.prompt, nonce: run.nonce, status, clickEnded });
-  if (clickEnded) parts.ends.kill = 'gone';
-  for (const [label, reading] of [['first', first], ['second', second], ['final', final]]) printReading(`kill_text_${label}_reading`, reading, { prompt: run.prompt, nonce: run.nonce, written: label === 'final' && status !== null && !status.pending ? { out: status.stdout, err: status.stderr } : null });
+  emitObservation('kill_x11_stop', asciiJson({ point, aliveBefore, sent, goneAfter }));
+  if (window !== null) await sleep(SETTLE_MS);
+  const finalA = await copy('final-1');
+  if (window !== null) await sleep(ACCOUNT_GAP_MS);
+  const finalB = await copy('final-2');
+  const accountA = readStatus(ctx.workspaceDir, 's15-steady', run.nonce);
+  await sleep(ACCOUNT_GAP_MS);
+  const accountB = readStatus(ctx.workspaceDir, 's15-steady', run.nonce);
+  const pidAfter = accountB === null ? 'unread' : pidState(statOf(accountB.pid), accountB.starttime);
+  part.text = judgeKillText({ checked: part.kill?.checked === true, before, first, second, finals: [finalA, finalB], prompt: run.prompt, nonce: run.nonce, accounts: [accountA, accountB], click: { sent, aliveBefore, goneAfter }, pidAfter });
+  if (sent && goneAfter) parts.ends.kill = 'gone';
+  for (const [label, reading] of [['first', first], ['second', second], ['final_1', finalA], ['final_2', finalB]]) printReading(`kill_text_${label}_reading`, reading, { prompt: run.prompt, nonce: run.nonce, written: label.startsWith('final') && accountB !== null && !accountB.pending ? { out: accountB.stdout, err: accountB.stderr } : null });
   emitObservation('kill_text', asciiJson(part.text));
 }
 
 /**
- * A WebDriver refresh, a diagnostic only: it reloads the page itself, so
- * nothing read after it is judged. It says whether WebDriver answers again
- * once the page is loaded anew, and, with the fixture still running, ends
- * it by the page's own Stop.
- */
-async function diagnosticRefresh(ctx, parts, run) {
-  const refreshed = await attemptCall('kill-diagnostic-refresh', () => refreshPage(ctx.baseUrl, ctx.sessionId));
-  let progress = null;
-  if (refreshed.ok) progress = await pollUntil(async () => {
-    const value = await ctx.script(PROGRESS_SCRIPT);
-    return value?.recovery ? value : null;
-  }, STEP_TIMEOUT_MS, 1_000);
-  emitObservation('kill_way', `refresh-diagnostic-only answered=${progress !== null}`);
-  emitObservation('kill_diagnostic_refresh', asciiJson(progress === null ? null : { recovery: progress.recovery, badge: progress.badge, items: progress.items }));
-  const account_ = readStatus(ctx.workspaceDir, 's15-steady', run.nonce);
-  if (progress === null || account_ === null || pidState(statOf(account_.pid), account_.starttime) !== 'alive') return;
-  const clicked = await ctx.script(CLICK_SCRIPT, ['Stop']).catch(() => null);
-  const gone = clicked === 'clicked' ? await waitGone(account_) : 'unread';
-  emitObservation('kill_diagnostic_stop', asciiJson({ clicked: clicked === 'clicked', fixture: gone }));
-  if (gone === 'gone') parts.ends.kill = 'gone';
-}
-
-/**
- * The kill leg, run last: the target checked, the kill, then the ways to
- * read the page, in order, each printed with whether it answered: the same
- * session (polled, then once more after a longer wait); the one window
- * after "Get Window Handles" and "Switch To Window"; the page's text
- * through a real copy and a real click on Stop (no WebDriver); and last a
- * WebDriver refresh, a diagnostic only (after it the page was reloaded by
- * the harness, so it proves nothing, and it would spoil every way after it).
- * Whatever WebDriver cannot read stays unread.
+ * The kill leg, run last: the target checked, the kill, one short check
+ * that WebDriver no longer answers (it deletes its session when the page
+ * crashes), what is known without the page, then the page's text as the
+ * way of this leg (`killByText`). What it cannot read stays unread.
  */
 async function killLeg(ctx, parts) {
   const leg = 'kill';
   const run = await launch(ctx, leg, 's15-steady');
   if (run.blocker) return run.blocker;
-  const part = { restart: null, stop: null, notRecovered: false, kill: null, text: null };
+  const part = { kill: null, text: null };
   parts.kill = part;
-  const { before, maxBefore, accountBefore } = await beforeRestart(ctx, leg, run);
+  const { before, accountBefore } = await beforeRestart(ctx, leg, run);
   const rect = await ctx.script(STOP_RECT_SCRIPT).catch(() => null);
   emitObservation('kill_stop_rect', asciiJson(rect));
   const found = findKillTarget(procTable());
@@ -635,39 +650,16 @@ async function killLeg(ctx, parts) {
   const gone = sent && (await pollUntil(() => (pidState(statOf(found.target.pid), found.target.starttime) === 'gone' ? true : null), GONE_TIMEOUT_MS)) === true;
   const kill = { found, held, sent, gone };
   emitObservation('kill_target', asciiJson({ status: found.status, app: found.app?.pid ?? null, target: found.target?.pid ?? null, held, sent, gone }));
-  part.kill = judgeKill({ ...kill, reloadSent: false, before, after: null });
-  // Way 1: the same session, polled, then once more after a longer wait.
-  const same = (source, args) => ctx.script(source, args);
-  const polled = [];
-  let recovered = await pollRecovery(ctx, 'kill-same-session', same, polled, RECOVERY_TIMEOUT_MS);
-  emitObservation('kill_way', `same-session answered=${recovered !== null}`);
-  if (recovered === null) {
-    await sleep(LONG_WAIT_MS);
-    recovered = await pollRecovery(ctx, 'kill-same-session-late', same, polled, 5_000);
-    emitObservation('kill_way', `same-session-after-wait answered=${recovered !== null}`);
-  }
-  // Way 2: the one window, switched to.
-  if (recovered === null) {
-    const switched = await attemptCall('kill-window-switch', () => switchToOnlyWindow(ctx.baseUrl, ctx.sessionId, ctx.request));
-    if (switched.ok && switched.value) recovered = await pollRecovery(ctx, 'kill-switched-window', same, polled, 10_000);
-    emitObservation('kill_way', `window-switch switched=${switched.ok && switched.value} answered=${recovered !== null}`);
-  }
-  // What can be known without the page.
+  part.kill = judgeKill(kill);
+  // One short check: WebDriver deletes its session on a page crash.
+  const check = await attemptCall('kill-webdriver-check', () => ctx.script(PROGRESS_SCRIPT));
+  emitObservation('kill_webdriver_after_kill', `answered=${check.ok}`);
+  await sleep(COPY_GAP_MS);
   const accountAfter = readStatus(ctx.workspaceDir, 's15-steady', run.nonce);
   const now = findKillTarget(procTable());
   emitObservation('kill_without_page', asciiJson({ productLog: found.app ? productWebProcessLog(found.app.pid) : null, webProcess: { status: now.status, replaced: now.status === 'one' && found.target !== undefined && now.target.pid !== found.target.pid }, fixtureWentOn: accountBefore !== null && accountAfter !== null ? accountAfter.stdout > accountBefore.stdout : null }));
-  part.notRecovered = recovered === null && judgeNotRecovered({ readings: polled, accounts: [accountBefore, accountAfter], polls: polled.length });
-  emitObservation('kill_recovery_seen', recovered !== null);
-  if (recovered !== null) {
-    part.kill = judgeKill({ ...kill, reloadSent: false, before, after: recovered });
-    await finishRecovered(ctx, parts, leg, run, { before, maxBefore, read: same });
-    return null;
-  }
-  // Way 3: the page's text, with no WebDriver.
   await killByText(ctx, parts, run, { kill, rect, before });
-  emitObservation('kill_way', `x11-text answered=${part.text !== null && part.text.cameBack}`);
-  // Way 4: a WebDriver refresh, a diagnostic only.
-  await diagnosticRefresh(ctx, parts, run);
+  emitObservation('kill_way', `x11-text answered=${part.text?.cameBack === true}`);
   if (parts.ends.kill !== 'gone') parts.ends.kill = 'unread';
   return null;
 }
@@ -818,6 +810,7 @@ async function main() {
     body: async (sessionId) => {
       const ctx = { baseUrl, sessionId, fixturePath, workspaceDir, fixtures, script: (source, args = []) => withDeadline(executeScript(baseUrl, sessionId, source, args), 'script') };
       try {
+        await sizeWindow(ctx);
         blocker = await pickWorkspace(ctx, workspaceDir);
         if (blocker !== null) return;
         blocker = await approveFixture(ctx, fixturePath);
