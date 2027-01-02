@@ -585,6 +585,12 @@ export type ShellErrorCode =
    * was attached (RM-4).
    */
   | 'run-not-kept'
+  /**
+   * A launch was refused because the application is deciding or carrying
+   * out a close: its launch gate is shut until the user goes back. Nothing
+   * was started (RM-4).
+   */
+  | 'app-closing'
   /** {@link switchPrepare} found no live run and no finished run of this app instance to switch from. */
   | 'no-run-to-switch'
   /** A switch named a checkpoint id the store does not hold: never issued, or pruned. */

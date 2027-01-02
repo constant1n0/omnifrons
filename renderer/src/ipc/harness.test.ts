@@ -1909,6 +1909,7 @@ describe('slice 5b closed sets', () => {
         case 'input-too-large':
         case 'input-write-failed':
         case 'run-not-kept':
+        case 'app-closing':
         case 'no-run-to-switch':
         case 'checkpoint-unknown':
         case 'checkpoint-store-unavailable':
@@ -2073,6 +2074,7 @@ describe('slice 5b closed sets', () => {
       'input-too-large',
       'input-write-failed',
       'run-not-kept',
+      'app-closing',
       'no-run-to-switch',
       'checkpoint-unknown',
       'checkpoint-store-unavailable',
@@ -2174,7 +2176,7 @@ describe('slice 5b closed sets', () => {
       'memory-publish-interrupted',
       'memory-receive-first-unrecorded',
     ]
-    expect(new Set(codes).size).toBe(155)
+    expect(new Set(codes).size).toBe(156)
     expect(codes.map(codeLabel)).toEqual(codes)
     const kind: ArtifactStateFrame['kind'] = 'artifact-state'
     expect(kind).toBe('artifact-state')
@@ -4202,6 +4204,7 @@ const SHELL_ERROR_CODES = [
   'input-too-large',
   'input-write-failed',
   'run-not-kept',
+  'app-closing',
   'no-run-to-switch',
   'checkpoint-unknown',
   'checkpoint-store-unavailable',

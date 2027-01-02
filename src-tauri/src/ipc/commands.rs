@@ -531,7 +531,11 @@ fn forward_adapter_output(
         };
         // The run is drained, logged and its run end concluded: a switch
         // waiting on it may now take its inventory (`crate::ipc::switch`).
-        adapter_state.runs.record_finished(&run_id, terminal);
+        // Logged only when the log holds the run to its state line.
+        let logged = run_log.log.is_some() && terminal.is_some();
+        adapter_state
+            .runs
+            .record_finished_with_log(&run_id, terminal, logged);
     });
 }
 
@@ -3137,6 +3141,32 @@ where
 
 #[cfg(test)]
 mod tests {
+    /// Every path that starts a child takes its ticket first
+    /// (`launch_harness`): behind the shut gate it is refused `app-closing`
+    /// before anything is forked, and accepted again once the gate opens.
+    #[test]
+    fn a_launch_behind_the_shut_gate_is_refused_app_closing() {
+        let tracker = crate::adapter_state::RunTracker::default();
+        tracker.shut_gate(|| 0);
+        let refused =
+            super::take_launch_ticket(&tracker, &crate::adapter_state::LaunchOrigin::User)
+                .err()
+                .expect("refused behind the gate");
+        assert_eq!(refused.code, ShellErrorCode::AppClosing);
+        assert_eq!(
+            refused.message,
+            "Omnifrons is closing, so no agent can start now."
+        );
+        assert_eq!(
+            serde_json::to_value(&refused).expect("serializes")["code"],
+            serde_json::json!("app-closing")
+        );
+        tracker.open_gate();
+        assert!(
+            super::take_launch_ticket(&tracker, &crate::adapter_state::LaunchOrigin::User).is_ok()
+        );
+    }
+
     use super::{
         AdapterWireSequencer, PtyForwarder, ShellError, adapter_wire_frames, approval_dto,
         find_candidate, pty_wire_frames,

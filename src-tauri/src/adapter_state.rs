@@ -127,6 +127,10 @@ pub struct FinishedRun {
     /// The terminal state its forwarder observed, or `None` when the
     /// output ended without one.
     pub terminal: Option<ProcessTerminalState>,
+    /// Whether its harness log holds the run to its state line: `false`
+    /// when the log could not be opened or written, or the output ended
+    /// without a terminal state.
+    pub logged: bool,
 }
 
 /// Which switch step holds the launch slot.
@@ -158,10 +162,19 @@ pub enum SlotRefusal {
     LaunchInFlight,
     /// A workspace pick is in progress, so a switch may not start.
     WorkspaceChanging,
+    /// The application is deciding or carrying out a close: the launch gate
+    /// is shut ([`RunTracker::shut_gate`]), so nothing may start behind it.
+    AppClosing,
 }
 
 #[derive(Default)]
 struct Track {
+    /// The launch gate is shut: a close is being decided or carried out.
+    closing: bool,
+    /// From the first shutting of the gate until it opens, every run that
+    /// was live or became live, with its log's result once its forwarder
+    /// finished (`Some(true)`: held to its state line): what a close awaits.
+    closing_runs: Vec<(RunId, Option<bool>)>,
     launching: usize,
     changing: usize,
     switch: Option<SwitchSlotId>,
@@ -196,6 +209,9 @@ impl RunTracker {
     /// slot, unless `origin` is that step.
     pub fn begin_launch(&self, origin: &LaunchOrigin) -> Result<LaunchTicket, SlotRefusal> {
         let mut track = self.track();
+        if track.closing {
+            return Err(SlotRefusal::AppClosing);
+        }
         match (track.switch, origin) {
             (None, _) => {}
             (Some(holder), LaunchOrigin::Switch { step, .. }) if holder == step.id => {}
@@ -262,6 +278,9 @@ impl RunTracker {
     /// live record is dropped past [`TRACKED_RUNS`].
     pub fn record_live(&self, run: TrackedRun) {
         let mut track = self.track();
+        if track.closing && !track.closing_runs.iter().any(|(id, _)| *id == run.run_id) {
+            track.closing_runs.push((run.run_id.clone(), None));
+        }
         track.live.retain(|live| live.run_id != run.run_id);
         track.live.push_back(run);
         while track.live.len() > TRACKED_RUNS {
@@ -271,15 +290,38 @@ impl RunTracker {
 
     /// Record that the forwarder of `run_id` has drained the run, with the
     /// terminal state it observed. A run that is not live here is ignored.
+    /// The forwarder says whether the log holds it
+    /// ([`Self::record_finished_with_log`]); tests take it as logged.
+    #[cfg(test)]
     pub fn record_finished(&self, run_id: &RunId, terminal: Option<ProcessTerminalState>) {
+        self.record_finished_with_log(run_id, terminal, true);
+    }
+
+    /// [`Self::record_finished`], saying whether the run's harness log
+    /// holds it to its state line.
+    pub fn record_finished_with_log(
+        &self,
+        run_id: &RunId,
+        terminal: Option<ProcessTerminalState>,
+        logged: bool,
+    ) {
         let mut track = self.track();
+        if let Some(entry) = track.closing_runs.iter_mut().find(|(id, _)| id == run_id) {
+            entry.1 = Some(logged);
+        }
         let Some(position) = track.live.iter().position(|live| live.run_id == *run_id) else {
+            drop(track);
+            self.0.finished.notify_all();
             return;
         };
         let Some(run) = track.live.remove(position) else {
             return;
         };
-        track.finished.push_back(FinishedRun { run, terminal });
+        track.finished.push_back(FinishedRun {
+            run,
+            terminal,
+            logged,
+        });
         while track.finished.len() > TRACKED_RUNS {
             track.finished.pop_front();
         }
@@ -308,6 +350,94 @@ impl RunTracker {
             .rev()
             .find(|done| done.run.workspace == *workspace)
             .cloned()
+    }
+
+    /// Wait up to `timeout` for every run kept since the gate first shut
+    /// (live then, or live since), and every run live now, to finish with
+    /// its log held to its state line; whether they all did. A run whose log
+    /// is missing does not count as logged, and its result is kept until the
+    /// gate opens, whatever closes or launches come between.
+    #[must_use]
+    pub fn wait_logged(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut track = self.track();
+        loop {
+            let mut results: Vec<Option<bool>> = track
+                .closing_runs
+                .iter()
+                .map(|(_, logged)| *logged)
+                .collect();
+            for live in &track.live {
+                if !track.closing_runs.iter().any(|(id, _)| *id == live.run_id) {
+                    results.push(None);
+                }
+            }
+            if results.contains(&Some(false)) {
+                return false;
+            }
+            if results.iter().all(|logged| *logged == Some(true)) {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            track = crate::lock_recovery::wait_timeout(
+                &self.0.finished,
+                &self.0.track,
+                track,
+                left,
+                "run_tracker",
+            )
+            .0;
+        }
+    }
+
+    /// Shut the launch gate, then read what is live under it: the launches
+    /// in flight first, then `children()` (the supervisor's running
+    /// children). A launch holds its ticket until its child is registered,
+    /// so one that becomes a child between the two reads is counted by the
+    /// first, and none can begin after it. Returns `(launches, children)`.
+    pub fn shut_gate(&self, children: impl FnOnce() -> usize) -> (usize, usize) {
+        let launches = {
+            let mut track = self.track();
+            if !track.closing {
+                track.closing = true;
+                let live: Vec<(RunId, Option<bool>)> = track
+                    .live
+                    .iter()
+                    .map(|run| (run.run_id.clone(), None))
+                    .collect();
+                track.closing_runs = live;
+            }
+            track.launching
+        };
+        (launches, children())
+    }
+
+    /// Open the launch gate again.
+    pub fn open_gate(&self) {
+        let mut track = self.track();
+        track.closing = false;
+        track.closing_runs.clear();
+    }
+
+    /// How many launches are in flight: their tickets still live.
+    #[must_use]
+    pub fn launching(&self) -> usize {
+        self.track().launching
+    }
+
+    /// The run ids of every run recorded live whose forwarder has not
+    /// finished, oldest first.
+    #[cfg(test)]
+    #[must_use]
+    pub fn live_run_ids(&self) -> Vec<RunId> {
+        self.track()
+            .live
+            .iter()
+            .map(|live| live.run_id.clone())
+            .collect()
     }
 
     /// Wait up to `timeout` for `run_id` to finish, and return its record;
@@ -583,6 +713,95 @@ mod tests {
         assert_eq!((finished.run, finished.terminal), (run(2), killed));
     }
 
+    /// Behind the shut gate a launch is refused before anything starts,
+    /// whatever its origin; once the gate opens it is accepted.
+    #[test]
+    fn a_launch_is_refused_behind_the_shut_gate_and_accepted_once_it_opens() {
+        let tracker = RunTracker::default();
+        assert_eq!(tracker.shut_gate(|| 0), (0, 0));
+        assert_eq!(
+            tracker.begin_launch(&LaunchOrigin::User).err(),
+            Some(SlotRefusal::AppClosing)
+        );
+        let holder = Arc::new(tracker.begin_switch().expect("a switch step"));
+        let origin = holder.origin(prompt("goal"));
+        assert_eq!(
+            tracker.begin_launch(&origin).err(),
+            Some(SlotRefusal::AppClosing),
+            "a switch's own launch too"
+        );
+        drop((origin, holder));
+        tracker.open_gate();
+        assert!(tracker.begin_launch(&LaunchOrigin::User).is_ok());
+    }
+
+    /// A launch that becomes a child at the moment of the count is seen,
+    /// just before the children are read or just after: the launches are
+    /// read before the children, and a launch holds its ticket until its
+    /// child is registered.
+    #[test]
+    fn a_launch_turning_into_a_child_while_the_gate_reads_is_seen() {
+        for transition_first in [true, false] {
+            let tracker = RunTracker::default();
+            let launch = tracker.begin_launch(&LaunchOrigin::User).expect("launch");
+            let (launches, running) = tracker.shut_gate(|| {
+                // The launch registers its child, then drops its ticket.
+                if transition_first {
+                    drop(launch);
+                    1
+                } else {
+                    let counted = 0;
+                    drop(launch);
+                    counted
+                }
+            });
+            assert!(
+                launches + running > 0,
+                "transition first: {transition_first}; seen nothing"
+            );
+        }
+    }
+
+    /// Only runs whose forwarder finished with their log's state line
+    /// written count as logged: a run whose log is missing is not.
+    #[test]
+    fn a_run_whose_log_is_missing_is_not_logged() {
+        let tracker = RunTracker::default();
+        tracker.record_live(run(1));
+        tracker.record_live(run(2));
+        tracker.shut_gate(|| 0);
+        tracker.record_finished(&run(1).run_id, Some(ProcessTerminalState::Killed));
+        assert!(
+            !tracker.wait_logged(Duration::from_millis(50)),
+            "run 2 still live"
+        );
+        tracker.record_finished_with_log(&run(2).run_id, Some(ProcessTerminalState::Killed), false);
+        assert!(
+            !tracker.wait_logged(Duration::from_millis(50)),
+            "run 2's log is missing"
+        );
+        let logged = RunTracker::default();
+        logged.record_live(run(3));
+        logged.record_finished_with_log(&run(3).run_id, Some(ProcessTerminalState::Killed), true);
+        assert!(logged.wait_logged(Duration::from_millis(50)));
+    }
+
+    /// What the close path reads (S18): a launch counts while its ticket
+    /// lives, and a run is listed live until its forwarder finished it.
+    #[test]
+    fn launches_in_flight_and_unfinished_runs_are_reported() {
+        let tracker = RunTracker::default();
+        let launch = tracker.begin_launch(&LaunchOrigin::User).expect("launch");
+        assert_eq!(tracker.launching(), 1);
+        drop(launch);
+        assert_eq!(tracker.launching(), 0);
+
+        tracker.record_live(run(1));
+        tracker.record_live(run(2));
+        tracker.record_finished(&run(1).run_id, None);
+        assert_eq!(tracker.live_run_ids(), vec![run(2).run_id]);
+    }
+
     #[test]
     fn only_the_runs_of_the_asked_workspace_are_selected() {
         let tracker = RunTracker::default();
@@ -676,5 +895,27 @@ mod tests {
             tracker.last_finished_in(&project_a()).map(|done| done.run),
             Some(run(total - 1))
         );
+    }
+
+    #[test]
+    fn s18_repeat_close_keeps_log_evidence() {
+        let tracker = RunTracker::default();
+        let a = run(1);
+        tracker.record_live(a.clone());
+        tracker.shut_gate(|| 1);
+        tracker.record_finished_with_log(&a.run_id, Some(ProcessTerminalState::Killed), false);
+        tracker.shut_gate(|| 0);
+        assert!(!tracker.wait_logged(Duration::ZERO));
+    }
+    #[test]
+    fn s18_pending_launch_cannot_hide_a_failed_log() {
+        let tracker = RunTracker::default();
+        let ticket = tracker.begin_launch(&LaunchOrigin::User).unwrap();
+        tracker.shut_gate(|| 0);
+        let a = run(1);
+        tracker.record_live(a.clone());
+        tracker.record_finished_with_log(&a.run_id, Some(ProcessTerminalState::Killed), false);
+        drop(ticket);
+        assert!(!tracker.wait_logged(Duration::ZERO));
     }
 }
