@@ -351,9 +351,11 @@ mod signal_process_tests {
             .unwrap_or(0)
     }
 
-    /// The process the parent signals: a supervised `sh` whose `setsid`
-    /// descendant leaves its process group, then the watcher, then waits.
-    /// Does nothing when no parent named a directory for it.
+    /// The process the parent signals: a supervised run that ended by
+    /// itself, with its verdict, leaving a detached `sleep 120` its census
+    /// sighted, then a supervised `sh` whose `setsid` descendant leaves its
+    /// process group, then the watcher, then waits. Does nothing when no
+    /// parent named a directory for it.
     #[test]
     #[ignore = "run in its own process by the_signal_watcher_ends_the_app_in_order"]
     fn signal_watcher_process() {
@@ -362,6 +364,22 @@ mod signal_process_tests {
         };
         let dir = PathBuf::from(dir);
         let mut supervisor = TokioProcessSupervisor::new();
+        let finished = supervisor
+            .spawn(ProcessSpec::new("/bin/sh").with_args([
+                "-c",
+                r#"setsid sleep 120 >/dev/null 2>&1 & echo $! > "$1/finished"; sleep 0.7"#,
+                "sh",
+                dir.to_str().expect("utf-8"),
+            ]))
+            .expect("spawn");
+        let begun = Instant::now();
+        while !matches!(
+            supervisor.observe(finished),
+            Some(omnifrons_app::ProcessStatus::Terminal(_))
+        ) {
+            assert!(begun.elapsed() < Duration::from_secs(15), "no verdict");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         // With a `stubborn` file the child ignores SIGTERM, as does the
         // `sleep` it becomes, so a polite stop takes its whole deadline.
         let script = r#"setsid sleep 120 & echo $! > "$1/descendant"
@@ -467,7 +485,7 @@ mod signal_process_tests {
     fn clean(dir: &Path, mut child: Child) {
         let _ = child.kill();
         let _ = child.wait();
-        for name in ["child", "descendant"] {
+        for name in ["child", "descendant", "finished"] {
             if let Ok(pid) = std::fs::read_to_string(dir.join(name))
                 && let Ok(pid) = pid.trim().parse::<u32>()
                 && runs(pid)
@@ -491,7 +509,9 @@ mod signal_process_tests {
 
     /// SIGTERM, SIGHUP and SIGINT each end the process in order: the
     /// child and its detached descendant are gone, within the bound (5 s of
-    /// stop, then the shutdown), with the signal's conventional status. A
+    /// stop, then the shutdown), with the signal's conventional status,
+    /// and what a run that ended by itself left open stays open (L121),
+    /// after one SIGINT as after two. A
     /// SIGHUP ignored when the process started stays ignored, and SIGTERM
     /// still ends it. One test, so the watcher processes start one at a
     /// time.
@@ -501,13 +521,16 @@ mod signal_process_tests {
             let dir = scratch(name);
             let mut child = start(&dir, false);
             let (pid, descendant) = (pid_in(&dir, "child"), pid_in(&dir, "descendant"));
+            let finished = pid_in(&dir, "finished");
             assert!(runs(pid) && runs(descendant), "{name}: both run");
             let begun = Instant::now();
             signal(&child, name);
             let code = exit_within(&mut child, Duration::from_secs(10));
             let took = begun.elapsed();
             let left = (runs(pid), runs(descendant));
+            let finished_left = runs(finished);
             clean(&dir, child);
+            assert!(finished_left, "{name}: a finished run's worker was ended");
             assert_eq!(code, Some(128 + number), "{name}: status");
             assert!(took < Duration::from_secs(8), "{name}: took {took:?}");
             assert_eq!(left, (false, false), "{name}: child, descendant left");
@@ -521,6 +544,7 @@ mod signal_process_tests {
         let mut child = start(&dir, false);
         let pid = pid_in(&dir, "child");
         let descendant = pid_in(&dir, "descendant");
+        let finished = pid_in(&dir, "finished");
         signal(&child, "INT");
         std::thread::sleep(Duration::from_millis(300));
         let resisted = runs(pid);
@@ -530,7 +554,12 @@ mod signal_process_tests {
         let took = begun.elapsed();
         let left = runs(pid);
         let descendant_left = runs(descendant);
+        let finished_left = runs(finished);
         clean(&dir, child);
+        assert!(
+            finished_left,
+            "second SIGINT: a finished run's worker was ended"
+        );
         assert!(resisted, "the child resists the first stop");
         assert!(
             !descendant_left,

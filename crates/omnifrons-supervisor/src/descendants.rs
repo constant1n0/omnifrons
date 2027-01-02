@@ -902,6 +902,15 @@ pub(crate) fn start_time(pid: Pid) -> Option<u64> {
     start_time_in(Path::new(PROC_ROOT), pid)
 }
 
+/// The identity of the running process `pid`, for the supervisor's tests.
+#[cfg(test)]
+pub(crate) fn identity_of(pid: Pid) -> Identity {
+    Identity {
+        pid,
+        starttime: start_time(pid).expect("the process runs"),
+    }
+}
+
 fn start_time_in(proc_root: &Path, pid: Pid) -> Option<u64> {
     read_stat(proc_root, pid)
         .ok()
@@ -1919,5 +1928,89 @@ mod tests {
         root.entry(23, 'S', 21, 21, 4);
         known.fold(&super::Walk::take_in(root.path()), pid(21), 1);
         assert_eq!(known.identities(), [identity(22, 3)]);
+    }
+
+    /// Folds a walk of `root` into `census` and `recorded` as the self-exit
+    /// reaper's refresh does (`crate::refresh_census`).
+    fn refresh_through_the_reaper(
+        root: &ProcRoot,
+        census: Census,
+        bound: usize,
+        recorded: &crate::RecordedCensus,
+    ) -> Census {
+        let walks = crate::SharedWalks::default();
+        let now = std::time::Instant::now();
+        walks
+            .state
+            .lock()
+            .expect("walks")
+            .publish(std::sync::Arc::new(crate::TimedWalk {
+                started: now + std::time::Duration::from_secs(60),
+                walk: super::Walk::take_in(root.path()),
+            }));
+        crate::refresh_census(
+            census,
+            omnifrons_app::ProcessId(21),
+            bound,
+            &walks,
+            &std::sync::atomic::AtomicBool::new(false),
+            now,
+            recorded,
+        )
+    }
+
+    /// A census whose verdict is already unproven still lets a good walk
+    /// prove descendants: they are kept, and the verdict stays unproven.
+    #[test]
+    fn a_good_walk_proves_descendants_even_when_the_census_is_unproven() {
+        let root = ProcRoot::new("proves-when-unproven");
+        root.entry(21, 'S', 1, 21, 2).entry(22, 'S', 21, 22, 3);
+        let recorded = crate::RecordedCensus::default();
+        let census = refresh_through_the_reaper(
+            &root,
+            Census::Unavailable(Unproven::EntryUnreadable),
+            1,
+            &recorded,
+        );
+        assert!(matches!(census, Census::Unavailable(_)));
+        assert_eq!(
+            recorded.known.lock().expect("known").identities(),
+            [identity(22, 3)]
+        );
+    }
+
+    /// A descendant a good walk shows gone frees its place under the bound
+    /// for one the same walk sights.
+    #[test]
+    fn a_descendant_shown_gone_frees_its_place_under_the_bound() {
+        let root = ProcRoot::new("frees-place");
+        root.entry(21, 'S', 1, 21, 2).entry(22, 'S', 21, 22, 3);
+        let mut known = super::Known::default();
+        known.fold(&super::Walk::take_in(root.path()), pid(21), 1);
+        std::fs::remove_dir_all(root.path().join("22")).expect("22 gone");
+        root.entry(23, 'S', 21, 23, 4);
+        known.fold(&super::Walk::take_in(root.path()), pid(21), 1);
+        assert_eq!(known.identities(), [identity(23, 4)]);
+    }
+
+    /// A descendant the walk shows a zombie is dropped from what is known,
+    /// and the census the refresh shares does not put it back.
+    #[test]
+    fn a_zombie_is_not_put_back_among_the_known_by_the_shared_census() {
+        let root = ProcRoot::new("zombie-not-back");
+        root.entry(21, 'S', 1, 21, 2).entry(22, 'S', 21, 22, 3);
+        let recorded = crate::RecordedCensus::default();
+        let census = Census::take_in(root.path(), pid(21));
+        crate::record_census(&recorded, &census, 1);
+        root.entry(22, 'Z', 21, 22, 3);
+        let _ = refresh_through_the_reaper(&root, census, 1, &recorded);
+        assert!(
+            recorded
+                .known
+                .lock()
+                .expect("known")
+                .identities()
+                .is_empty()
+        );
     }
 }

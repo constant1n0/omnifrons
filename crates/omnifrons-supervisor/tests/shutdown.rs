@@ -353,63 +353,248 @@ fn a_run_whose_leader_ended_is_live_and_the_shutdown_ends_its_workers() {
     assert!(left.is_empty(), "workers outlived the shutdown: {left:?}");
 }
 
-/// S18: a run whose leader ended by itself and whose verdict already left
-/// its workers running (`orphan-risk/uncertain`) still has them ended by
-/// the shutdown, by identity: the one left in its group and the detached
-/// one its census sighted.
+/// Waits, at most 15 s, until `observe` gives the run's verdict.
 #[cfg(target_os = "linux")]
-#[test]
-fn the_shutdown_ends_the_workers_a_recorded_verdict_left_running() {
-    use omnifrons_app::{ProcessSpec, ProcessStatus, ProcessTerminalState};
-    let scratch = Scratch::new("verdict-left");
-    let mut supervisor = TokioProcessSupervisor::new();
-    let script = r#"sleep 60 & echo $! > "$1/worker"; setsid sleep 60 & echo $! > "$1/detached"; sleep 0.7; exit 0"#;
-    let id = supervisor
-        .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", script, "sh", &scratch.arg()]))
-        .expect("spawn");
-    let workers = pids_in(&scratch.0, &["worker", "detached"]);
+fn verdict_of(
+    supervisor: &TokioProcessSupervisor,
+    id: omnifrons_app::ProcessId,
+) -> omnifrons_app::ProcessTerminalState {
+    use omnifrons_app::ProcessStatus;
     let begun = std::time::Instant::now();
-    let verdict = loop {
+    loop {
         match supervisor.observe(id) {
             Some(ProcessStatus::Terminal(state)) => break state,
             _ if begun.elapsed() > Duration::from_secs(15) => panic!("no verdict"),
-            _ => std::thread::sleep(Duration::from_millis(50)),
+            _ => std::thread::sleep(Duration::from_millis(20)),
         }
-    };
-    supervisor.shutdown();
-    let left: Vec<u32> = workers
-        .iter()
-        .copied()
-        .filter(|pid| still_runs_after(*pid, Duration::from_millis(100)))
-        .collect();
-    workers.iter().copied().for_each(end_if_left);
-    assert_eq!(verdict, ProcessTerminalState::OrphanRiskUncertain);
-    assert!(left.is_empty(), "workers outlived the shutdown: {left:?}");
+    }
 }
 
-/// S18: a worker started in the group just before its leader exits, which
-/// no census walk sighted but the exit read found in the group, is kept
-/// with the verdict's lingering members and ended by the shutdown.
+/// Waits, at most 5 s, until the run's leader is gone.
+#[cfg(target_os = "linux")]
+fn leader_gone(id: omnifrons_app::ProcessId) {
+    let begun = std::time::Instant::now();
+    while runs(id.0) {
+        assert!(
+            begun.elapsed() < Duration::from_secs(5),
+            "the leader never ended"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Which of `pids` still run 100 ms after the shutdown returned.
+#[cfg(target_os = "linux")]
+fn running_after_the_shutdown(pids: &[u32]) -> Vec<u32> {
+    std::thread::sleep(Duration::from_millis(100));
+    pids.iter().copied().filter(|pid| runs(*pid)).collect()
+}
+
+/// S18 (L121): a run whose leader still runs is running, asked to stop or
+/// not: the shutdown ends its group and the detached worker its census
+/// sighted, by identity.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_shutdown_ends_a_group_member_only_the_exit_read_found() {
-    use omnifrons_app::{ProcessSpec, ProcessStatus};
-    let scratch = Scratch::new("exit-read");
+fn the_shutdown_ends_the_detached_worker_of_a_run_still_running() {
+    use omnifrons_app::ProcessSpec;
+    let scratch = Scratch::new("still-running");
     let mut supervisor = TokioProcessSupervisor::new();
-    let script = r#"sleep 0.7; sleep 60 & echo $! > "$1/worker"; exit 0"#;
+    let script = r#"setsid sleep 60 & echo $! > "$1/detached"; exec sleep 60"#;
+    let id = supervisor
+        .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", script, "sh", &scratch.arg()]))
+        .expect("spawn");
+    let detached = pids_in(&scratch.0, &["detached"])[0];
+    std::thread::sleep(Duration::from_millis(700));
+    supervisor.shutdown();
+    let left = running_after_the_shutdown(&[detached, id.0]);
+    end_if_left(detached);
+    assert!(left.is_empty(), "outlived the shutdown: {left:?}");
+}
+
+/// S18 (L121): closing leaves open what a finished agent left open. A run
+/// that ended by itself and has its verdict keeps its workers after the
+/// shutdown, the one in its group and the detached one, both sighted by its
+/// census, whatever its verdict: with the output held (the verdict records
+/// the group as lingering) and with it closed.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_shutdown_leaves_what_a_run_that_ended_by_itself_left_running() {
+    use omnifrons_app::ProcessSpec;
+    let mut ended = Vec::new();
+    for output in ["", " >/dev/null 2>&1"] {
+        let scratch = Scratch::new(&format!("self-ended-{}", output.len()));
+        let mut supervisor = TokioProcessSupervisor::new();
+        let script = format!(
+            r#"sleep 60{output} & echo $! > "$1/worker"; setsid sleep 60{output} & echo $! > "$1/detached"; sleep 0.7; exit 0"#
+        );
+        let id = supervisor
+            .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", &script, "sh", &scratch.arg()]))
+            .expect("spawn");
+        let workers = pids_in(&scratch.0, &["worker", "detached"]);
+        let verdict = verdict_of(&supervisor, id);
+        supervisor.shutdown();
+        let left = running_after_the_shutdown(&workers);
+        workers.iter().copied().for_each(end_if_left);
+        if left != workers {
+            ended.push((output, verdict, left));
+        }
+    }
+    assert!(
+        ended.is_empty(),
+        "(output, verdict, workers left) where the shutdown ended a worker: {ended:?}"
+    );
+}
+
+/// S18 (L121), the gap of L121: a worker started in the group just before
+/// its leader exits, which no census walk sighted and only the read at the
+/// exit found, is ended by a shutdown that comes while `observe` still
+/// calls the run running (the worker holds the output).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_shutdown_ends_a_worker_only_the_exit_read_found_while_observe_says_running() {
+    use omnifrons_app::{ProcessSpec, ProcessStatus};
+    let mut escaped = Vec::new();
+    for round in 0..2 {
+        let scratch = Scratch::new(&format!("exit-only-running-{round}"));
+        let mut supervisor = TokioProcessSupervisor::new();
+        let script = r#"sleep 0.12; sleep 60 & echo $! > "$1/worker"; exit 0"#;
+        let id = supervisor
+            .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", script, "sh", &scratch.arg()]))
+            .expect("spawn");
+        let worker = pids_in(&scratch.0, &["worker"])[0];
+        leader_gone(id);
+        std::thread::sleep(Duration::from_millis(300));
+        let observed = supervisor.observe(id);
+        supervisor.shutdown();
+        let left = running_after_the_shutdown(&[worker]);
+        end_if_left(worker);
+        assert_eq!(observed, Some(ProcessStatus::Running), "round {round}");
+        if !left.is_empty() {
+            escaped.push(round);
+        }
+    }
+    assert!(
+        escaped.is_empty(),
+        "rounds whose worker escaped: {escaped:?}"
+    );
+}
+
+/// S18 (L121): once the run has its verdict, the worker only the exit read
+/// found is left, with the output held (kept as the lingering group's
+/// member for a later Stop) and with it closed.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_shutdown_leaves_a_group_member_only_the_exit_read_found_once_the_run_has_its_verdict() {
+    use omnifrons_app::ProcessSpec;
+    let mut ended = Vec::new();
+    for output in ["", " >/dev/null 2>&1"] {
+        let scratch = Scratch::new(&format!("exit-only-ended-{}", output.len()));
+        let mut supervisor = TokioProcessSupervisor::new();
+        let script = format!(r#"sleep 0.12; sleep 60{output} & echo $! > "$1/worker"; exit 0"#);
+        let id = supervisor
+            .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", &script, "sh", &scratch.arg()]))
+            .expect("spawn");
+        let worker = pids_in(&scratch.0, &["worker"])[0];
+        let verdict = verdict_of(&supervisor, id);
+        supervisor.shutdown();
+        let left = running_after_the_shutdown(&[worker]);
+        end_if_left(worker);
+        if left.is_empty() {
+            ended.push((output, verdict));
+        }
+    }
+    assert!(
+        ended.is_empty(),
+        "(output, verdict) whose worker the shutdown ended: {ended:?}"
+    );
+}
+
+/// S18 (L121): a Stop asked while the run's verdict was still owed (its
+/// leader ended, a detached worker holds the output) makes it a run asked
+/// to stop. The Stop waits for the verdict and signals only the lingering
+/// group, as it always did, so the detached worker outlives it; the
+/// shutdown then ends it by the identity its census proved.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_shutdown_ends_what_a_stop_asked_while_the_verdict_was_owed_left_running() {
+    use omnifrons_app::{ProcessSpec, ProcessStatus};
+    let scratch = Scratch::new("stop-owed");
+    let mut supervisor = TokioProcessSupervisor::new();
+    let script = r#"setsid sleep 60 & echo $! > "$1/detached"; sleep 0.7; exit 0"#;
+    let id = supervisor
+        .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", script, "sh", &scratch.arg()]))
+        .expect("spawn");
+    let detached = pids_in(&scratch.0, &["detached"])[0];
+    leader_gone(id);
+    std::thread::sleep(Duration::from_millis(200));
+    let observed = supervisor.observe(id);
+    let stopped = supervisor.stop(id, Duration::from_secs(2));
+    let after_stop = runs(detached);
+    supervisor.shutdown();
+    let left = running_after_the_shutdown(&[detached]);
+    end_if_left(detached);
+    assert_eq!(
+        observed,
+        Some(ProcessStatus::Running),
+        "the verdict is owed"
+    );
+    assert!(stopped.is_ok(), "{stopped:?}");
+    assert!(after_stop, "the Stop leaves the detached worker, as before");
+    assert!(left.is_empty(), "the detached worker outlived the shutdown");
+}
+
+/// S18 (L121): a Stop of a run that had already ended by itself and has its
+/// verdict does what it always did (it answers that verdict, and touches
+/// only a lingering group still provably the run's) and does not make the
+/// run one asked to stop: the shutdown still leaves its detached worker.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_of_a_run_that_had_ended_by_itself_does_not_make_the_shutdown_end_it() {
+    use omnifrons_app::ProcessSpec;
+    let scratch = Scratch::new("stop-after-verdict");
+    let mut supervisor = TokioProcessSupervisor::new();
+    let script = r#"setsid sleep 60 >/dev/null 2>&1 & echo $! > "$1/detached"; sleep 0.7; exit 0"#;
+    let id = supervisor
+        .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", script, "sh", &scratch.arg()]))
+        .expect("spawn");
+    let detached = pids_in(&scratch.0, &["detached"])[0];
+    let verdict = verdict_of(&supervisor, id);
+    let stopped = supervisor.stop(id, Duration::from_secs(2));
+    supervisor.shutdown();
+    let left = running_after_the_shutdown(&[detached]);
+    end_if_left(detached);
+    assert_eq!(
+        stopped,
+        Ok(verdict),
+        "the Stop answers the recorded verdict"
+    );
+    assert_eq!(left, [detached], "the shutdown ended the detached worker");
+}
+
+/// S18 (L121): a Stop cut short by the shutdown (a second SIGINT) while
+/// the run's verdict is owed, its worker found only by the read at the
+/// exit: the shutdown ends the worker.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_shutdown_ends_what_a_stop_cut_short_had_proved_only_at_the_exit() {
+    use omnifrons_app::ProcessSpec;
+    let scratch = Scratch::new("stop-cut-exit-only");
+    let mut supervisor = TokioProcessSupervisor::new();
+    let script = r#"sleep 0.12; sleep 60 & echo $! > "$1/worker"; exit 0"#;
     let id = supervisor
         .spawn(ProcessSpec::new("/bin/sh").with_args(["-c", script, "sh", &scratch.arg()]))
         .expect("spawn");
     let worker = pids_in(&scratch.0, &["worker"])[0];
-    let begun = std::time::Instant::now();
-    while !matches!(supervisor.observe(id), Some(ProcessStatus::Terminal(_))) {
-        assert!(begun.elapsed() < Duration::from_secs(15), "no verdict");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    leader_gone(id);
+    std::thread::sleep(Duration::from_millis(200));
+    let mut stopper = supervisor.clone();
+    let stop = std::thread::spawn(move || stopper.stop(id, Duration::from_secs(2)));
+    std::thread::sleep(Duration::from_millis(100));
     supervisor.shutdown();
-    let left = still_runs_after(worker, Duration::from_millis(100));
+    let left = running_after_the_shutdown(&[worker]);
+    let _ = stop.join();
     end_if_left(worker);
-    assert!(!left, "the worker {worker} outlived the shutdown");
+    assert!(left.is_empty(), "the worker outlived the shutdown");
 }
 
 /// S18: a worker the census sighted while its parent lived, reparented when
