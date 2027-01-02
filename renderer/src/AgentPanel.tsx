@@ -850,18 +850,29 @@ interface TranscriptState {
   entries: TranscriptItem[]
   /** Cumulative count of entries ever trimmed from the front of the transcript. */
   trimmedCount: number
+  /** The drops those trimmed entries had reported, which no shown entry repeats (VP-S15: no silent gap). */
+  trimmedDrops: number
 }
 
-const EMPTY_TRANSCRIPT: TranscriptState = { entries: [], trimmedCount: 0 }
+const EMPTY_TRANSCRIPT: TranscriptState = { entries: [], trimmedCount: 0, trimmedDrops: 0 }
 
 /** Appends `entry`, trimming from the front once the cap is exceeded. */
 function appendTranscriptEntry(previous: TranscriptState, entry: TranscriptItem): TranscriptState {
   const entries = [...previous.entries, entry]
   if (entries.length <= MAX_TRANSCRIPT_ENTRIES) {
-    return { entries, trimmedCount: previous.trimmedCount }
+    return { ...previous, entries }
   }
   const overflow = entries.length - MAX_TRANSCRIPT_ENTRIES
-  return { entries: entries.slice(overflow), trimmedCount: previous.trimmedCount + overflow }
+  let { trimmedDrops } = previous
+  for (const trimmed of entries.slice(0, overflow)) {
+    if ('droppedBefore' in trimmed) trimmedDrops += trimmed.droppedBefore
+  }
+  return { entries: entries.slice(overflow), trimmedCount: previous.trimmedCount + overflow, trimmedDrops }
+}
+
+/** What entries no longer on screen had reported as dropped before them; empty for none. */
+function formatReportedDrops(drops: number): string {
+  return drops > 0 ? `, and they had reported ${drops} ${drops === 1 ? 'frame' : 'frames'} dropped before them` : ''
 }
 
 /**
@@ -872,10 +883,7 @@ function appendTranscriptEntry(previous: TranscriptState, entry: TranscriptItem)
 function formatRecoveryLine({ replayed, evictedFrames, evictedDrops }: AttachedRun): string {
   let line = `Omnifrons recovered ${replayed} ${replayed === 1 ? 'entry' : 'entries'} of this run after the window restarted`
   if (evictedFrames > 0) {
-    line += `; ${evictedFrames} older ${evictedFrames === 1 ? 'entry is' : 'entries are'} no longer kept`
-    if (evictedDrops > 0) {
-      line += `, and they had reported ${evictedDrops} ${evictedDrops === 1 ? 'frame' : 'frames'} dropped before them`
-    }
+    line += `; ${evictedFrames} older ${evictedFrames === 1 ? 'entry is' : 'entries are'} no longer kept${formatReportedDrops(evictedDrops)}`
   }
   return `${line}.`
 }
@@ -4132,6 +4140,7 @@ export function AgentPanel() {
     updateTranscript(() => ({
       entries: [{ type: 'prompt', key: `prompt-${generation}`, text: sentPrompt }],
       trimmedCount: 0,
+      trimmedDrops: 0,
     }))
     showCandidates(null)
     // Synchronously, beside the state update it mirrors: a remedy click
@@ -5858,7 +5867,7 @@ export function AgentPanel() {
         {transcript.trimmedCount > 0 && (
           <li>
             <mark>
-              {`showing the last ${MAX_TRANSCRIPT_ENTRIES} entries; ${transcript.trimmedCount} earlier entries are not shown`}
+              {`showing the last ${MAX_TRANSCRIPT_ENTRIES} entries; ${transcript.trimmedCount} earlier entries are not shown${formatReportedDrops(transcript.trimmedDrops)}`}
             </mark>
           </li>
         )}
