@@ -105,9 +105,11 @@ fn shell_health() -> ShellHealth {
 pub fn run() {
     install_panic_hook();
     let close_guard = close_guard::CloseGuard::<tauri::Wry>::native();
+    #[cfg(unix)]
+    let signal_guard = close_guard.clone();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             // No program path or argument vector for a harness request
             // ever crosses IPC (docs/spike-log.md § IPC contract): this is
             // the one place a real path lives, resolved once here and
@@ -206,6 +208,15 @@ pub fn run() {
             // process dies, a bounded number of times (`crate::web_process`).
             #[cfg(target_os = "linux")]
             web_process::watch_main_window(app)?;
+
+            // SIGTERM, SIGHUP and SIGINT end the app in order, once the
+            // supervisor is managed (`crate::close_guard`).
+            #[cfg(unix)]
+            {
+                let handle = app.handle().clone();
+                signal_guard.watch_signals(move || ShellRuns::from_app(&handle));
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

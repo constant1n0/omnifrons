@@ -32,7 +32,10 @@ tracing-log = { workspace = true, features = ["log-tracer", "std"] }
 # Only the `fmt` layer for the device log, and its reading of bridged `log`
 # records under their own target: no `env-filter`, no ANSI colours.
 tracing-subscriber = { workspace = true, features = ["fmt", "tracing-log"] }
-tokio = { workspace = true, features = ["rt", "time", "sync"] }
+# "signal" (S18): SIGTERM, SIGHUP and SIGINT end the app in order
+# (`src/close_guard.rs`). Its one dependency, `signal-hook-registry`, was
+# already in `Cargo.lock` through the supervisor's `process` feature.
+tokio = { workspace = true, features = ["rt", "time", "sync", "signal"] }
 omnifrons-domain = { path = "../crates/omnifrons-domain" }
 omnifrons-app = { path = "../crates/omnifrons-app" }
 omnifrons-adapters = { path = "../crates/omnifrons-adapters" }

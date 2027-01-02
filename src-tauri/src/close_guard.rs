@@ -6,13 +6,16 @@
 //! what a close does ([`Decision`], pure and tested), shuts the launch gate
 //! while it decides, asks through one native dialog, and makes every exit
 //! end with the runs stopped and the supervisor shut down. Beside it:
-//! [`stop`] (the stop of every live run, and what it needs of the shell)
-//! and [`dialog`] (the native dialog and whether it still exists).
+//! [`stop`] (the stop of every live run, and what it needs of the shell),
+//! [`dialog`] (the native dialog and whether it still exists) and
+//! [`signals`] (SIGTERM, SIGHUP and SIGINT on Unix).
 //!
 //! It names no other module of this crate: what it needs of the shell is
 //! the [`SupervisedRuns`] trait, and of the screen the [`Presenter`] trait.
 
 mod dialog;
+#[cfg(unix)]
+mod signals;
 mod stop;
 #[cfg(test)]
 mod test_support;
@@ -70,6 +73,9 @@ enum Phase {
     AskingUnconfirmed,
     /// A close was let through; back to `Open` if it does not end the app.
     Closing,
+    /// A signal is ending the app: the shutdown runs, then the exit.
+    #[cfg(unix)]
+    Signalled,
 }
 
 /// What the shell does next.
@@ -87,6 +93,14 @@ pub(crate) enum Step {
     AskUnconfirmed(Live),
     /// Back to the app; the launch gate opens again.
     Stay,
+    /// A signal: stop and shut down without asking, then exit with the
+    /// signal's status.
+    #[cfg(unix)]
+    ShutDown,
+    /// A second interrupt while the first signal's stop runs: shut down
+    /// without waiting for that stop, then exit.
+    #[cfg(unix)]
+    ShutDownNow,
 }
 
 /// The close decision: given what is live and the state of the dialog,
@@ -112,6 +126,8 @@ impl Decision {
             Source::Exit { can_ask } => can_ask,
         };
         match self.phase {
+            #[cfg(unix)]
+            Phase::Signalled => Step::Ignore,
             Phase::Closing => Step::Close,
             _ if !can_ask => {
                 self.phase = Phase::Closing;
@@ -185,6 +201,22 @@ impl Decision {
                 Step::Stay
             }
             _ => Step::Ignore,
+        }
+    }
+
+    /// A handled signal arrived: it wins over whatever is under way, a
+    /// dialog or a stop. Once its shutdown runs, only a second interrupt
+    /// (`interrupt`) cuts the stop short; any other signal is ignored, since the
+    /// shutdown is bounded and the end of a session often sends several.
+    #[cfg(unix)]
+    pub(crate) fn signalled(&mut self, interrupt: bool) -> Step {
+        if self.phase != Phase::Signalled {
+            self.phase = Phase::Signalled;
+            Step::ShutDown
+        } else if interrupt {
+            Step::ShutDownNow
+        } else {
+            Step::Ignore
         }
     }
 
@@ -326,7 +358,7 @@ pub(crate) fn unconfirmed_text(live: Live) -> DialogText {
 }
 
 /// The decision shared by the run-event callback, the dialog callbacks,
-/// and the stop thread.
+/// the stop thread and the signal watcher.
 pub(crate) struct CloseGuard<R: Runtime> {
     decision: Arc<Mutex<Decision>>,
     presenter: Arc<dyn Presenter<R>>,
@@ -498,6 +530,8 @@ impl<R: Runtime> CloseGuard<R> {
             Step::Stop => self.stop(app, runs),
             // `Stay` opened the gate where it was decided (`Self::settle`).
             Step::Close | Step::Stay | Step::Ignore => {}
+            #[cfg(unix)]
+            Step::ShutDown | Step::ShutDownNow => {}
         }
     }
 
@@ -785,6 +819,49 @@ mod tests {
         decision.stopped(false);
         assert_eq!(decision.unanswered(), Step::Stay);
         assert_eq!(decision.request(running(2), MAIN), Step::Ask(running(2)));
+    }
+
+    /// A handled signal shuts down without asking.
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_shuts_down_without_asking() {
+        assert_eq!(Decision::default().signalled(false), Step::ShutDown);
+    }
+
+    /// A signal wins over an open dialog or a stop; its answer and later
+    /// closes then change nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_wins_over_an_open_dialog() {
+        let mut decision = Decision::default();
+        decision.request(running(1), MAIN);
+        assert_eq!(decision.signalled(false), Step::ShutDown);
+        assert_eq!(decision.answered(true), Step::Ignore);
+        assert_eq!(decision.request(running(1), MAIN), Step::Ignore);
+        let mut stopping = Decision::default();
+        stopping.request(running(1), MAIN);
+        stopping.answered(true);
+        assert_eq!(stopping.signalled(true), Step::ShutDown, "while stopping");
+        assert_eq!(stopping.stopped(true), Step::Ignore);
+    }
+
+    /// While a signal's stop runs, only a second interrupt cuts it short;
+    /// any other signal is ignored.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_second_interrupt_cuts_the_shutdown_short() {
+        let mut decision = Decision::default();
+        assert_eq!(decision.signalled(false), Step::ShutDown);
+        assert_eq!(
+            decision.signalled(false),
+            Step::Ignore,
+            "a second SIGTERM or SIGHUP"
+        );
+        assert_eq!(
+            decision.signalled(true),
+            Step::ShutDownNow,
+            "a second SIGINT"
+        );
     }
 
     /// The first dialog says what runs and what each button does, with the
