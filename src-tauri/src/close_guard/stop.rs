@@ -127,7 +127,7 @@ const fn failure_kind(result: &Result<ProcessTerminalState, SupervisorError>) ->
 
 /// Close the launch gate, stop every live run as a user's Stop does for at
 /// most `budget`, then shut the supervisor down for what is left: the end
-/// of an exit that cannot ask (the runtime's own exit) and of
+/// of an exit that cannot ask (a signal, the runtime's own exit) and of
 /// every exit after a close.
 pub(crate) fn end_runs<S: SupervisedRuns>(runs: &S, budget: Duration) {
     runs.close_gate();
